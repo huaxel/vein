@@ -1,0 +1,416 @@
+/// Blood Phase 0 ledger builder for the Strix Halo gfx1151 Vulkan study.
+///
+/// Reads saved raw logs (llama-bench, Vulkan perf trace, test-backend-ops,
+/// memcpy/read probes) and recorded agentic_bench JSONs, then writes
+/// `ledger.jsonl` and `runs/analysis.json` with the roofline, prefix-sharing,
+/// dispatch, and kernel-headroom numbers.
+namespace phase0
+
+priv fn model_json(
+    path: str,
+    geom: ModelGeom,
+    dec: BenchValue,
+    pp: BenchValue,
+    ceiling: f64,
+    best: f64,
+    peak: f64,
+) -> str {
+    let decode_bw = geom.active_bytes_GB * dec.tps
+    let decode_pct = decode_bw / ceiling * 100.0
+    let decode_pct_best = decode_bw / best * 100.0
+    let decode_headroom = ceiling / decode_bw
+    let prefill_tflops = 2.0 * geom.active_params_B * pp.tps / 1000.0
+    let prefill_pct = prefill_tflops / peak * 100.0
+    let prefill_headroom = peak / prefill_tflops
+    let out = "{"
+    out.push("\"active_bytes_GB\":")
+    out.push(jf(geom.active_bytes_GB))
+    out.push(",\"active_params_B\":")
+    out.push(jf(geom.active_params_B))
+    out.push(",\"arch\":")
+    out.push(jstr(geom.arch.clone()))
+    out.push(",\"block_count\":")
+    out.push(ju(geom.block_count))
+    out.push(",\"decode_bw_GBps\":")
+    out.push(jf(decode_bw))
+    out.push(",\"decode_headroom_512\":")
+    out.push(jf(decode_headroom))
+    out.push(",\"decode_pct_memcpy_512\":")
+    out.push(jf(decode_pct))
+    out.push(",\"decode_pct_memcpy_best\":")
+    out.push(jf(decode_pct_best))
+    out.push(",\"decode_sd\":")
+    out.push(jf(dec.sd))
+    out.push(",\"decode_tps\":")
+    out.push(jf(dec.tps))
+    out.push(",\"expert_count\":")
+    out.push(jopt_u64(geom.expert_count))
+    out.push(",\"expert_used_count\":")
+    out.push(jopt_u64(geom.expert_used_count))
+    out.push(",\"file_size\":")
+    out.push(ju(geom.file_size))
+    out.push(",\"path\":")
+    out.push(jstr(path))
+    out.push(",\"prefill_headroom\":")
+    out.push(jf(prefill_headroom))
+    out.push(",\"prefill_pct_practical_peak\":")
+    out.push(jf(prefill_pct))
+    out.push(",\"prefill_sd\":")
+    out.push(jf(pp.sd))
+    out.push(",\"prefill_tflops\":")
+    out.push(jf(prefill_tflops))
+    out.push(",\"prefill_tps\":")
+    out.push(jf(pp.tps))
+    out.push(",\"total_bytes_GB\":")
+    out.push(jf(geom.total_bytes_GB))
+    out.push(",\"total_params_B\":")
+    out.push(jf(geom.total_params_B))
+    out.push("}")
+    out
+}
+
+priv fn trace_json(tr: TraceSummary) -> str {
+    let out = "{"
+    out.push("\"blocks\":")
+    out.push(jnum_list(tr.blocks))
+    out.push(",\"calls_per_token\":")
+    out.push(ju(tr.calls_per_token))
+    out.push(",\"dispatch_floor_est_us\":")
+    out.push(jf(tr.dispatch_floor_est_us))
+    out.push(",\"dispatch_floor_frac\":")
+    out.push(jf(tr.dispatch_floor_frac))
+    out.push(",\"min_op_avg_us\":")
+    out.push(jf(tr.min_op_avg_us))
+    out.push(",\"op_groups\":")
+    out.push(ju(tr.op_groups))
+    out.push(",\"small_le6_calls\":")
+    out.push(ju(tr.small_le6_calls))
+    out.push(",\"small_le6_frac_us\":")
+    out.push(jf(tr.small_le6_frac_us))
+    out.push(",\"small_le6_us\":")
+    out.push(jf(tr.small_le6_us))
+    out.push(",\"total_us\":")
+    out.push(jf(tr.total_us))
+    out.push("}")
+    out
+}
+
+priv fn prefix_json(p: PrefixSummary) -> str {
+    let out = "{\"cohorts\":{"
+    let first = true
+    for c in p.cohorts {
+        if !first {
+            out.push(",")
+        }
+        out.push(jstr(c.hash.clone()))
+        out.push(":{\"engines\":[")
+        let efirst = true
+        for e in c.engines {
+            if !efirst {
+                out.push(",")
+            }
+            out.push(jstr(e.clone()))
+            efirst = false
+        }
+        out.push("],\"files\":")
+        out.push(ju(c.files))
+        out.push(",\"hash\":")
+        out.push(jstr(c.hash.clone()))
+        out.push("}")
+        first = false
+    }
+    out.push("},\"files_with_prefix_sha\":")
+    out.push(ju(p.files_with_prefix_sha))
+    out.push(",\"sessions\":[")
+    let sfirst = true
+    for s in p.sessions {
+        if !sfirst {
+            out.push(",")
+        }
+        out.push("{\"engine\":")
+        out.push(jstr(s.engine.clone()))
+        out.push(",\"file\":")
+        out.push(jstr(s.file.clone()))
+        out.push(",\"intra_shared_frac\":")
+        out.push(jf(s.intra_shared_frac))
+        out.push(",\"model\":")
+        out.push(jstr(s.model.clone()))
+        out.push(",\"multi_session_shared\":{\"1\":")
+        out.push(jf(s.shared1))
+        out.push(",\"2\":")
+        out.push(jf(s.shared2))
+        out.push(",\"4\":")
+        out.push(jf(s.shared4))
+        out.push("},\"prefix_sha256\":")
+        out.push(jstr(s.prefix_sha256.clone()))
+        out.push(",\"prompt_tokens\":")
+        out.push(ju_list(s.prompt_tokens))
+        out.push(",\"recorded_ttft_s\":")
+        out.push(jnum_list_opt(s.recorded_ttft_s))
+        out.push(",\"tail_tokens\":")
+        out.push(ju(s.tail_tokens))
+        out.push(",\"total\":")
+        out.push(ju(s.total))
+        out.push(",\"turns\":")
+        out.push(ju(s.turns))
+        out.push(",\"unique\":")
+        out.push(ju(s.unique))
+        out.push("}")
+        sfirst = false
+    }
+    out.push("],\"unique_prefix_hashes\":")
+    out.push(ju(p.unique_prefix_hashes))
+    out.push("}")
+    out
+}
+
+priv fn op_json(r: OpRow) -> str {
+    let out = "{\"flops_per_run_gflop\":"
+    out.push(jf(r.flops_per_run_gflop))
+    match r.label {
+        .Some(label) => {
+            out.push(",\"label\":")
+            out.push(jstr(label))
+        },
+        .None => (),
+    }
+    out.push(",\"op\":")
+    out.push(jstr(r.op.clone()))
+    out.push(",\"params\":")
+    out.push(jstr(r.params.clone()))
+    out.push(",\"runs\":")
+    out.push(ju(r.runs))
+    out.push(",\"shape\":")
+    out.push(jstr(r.shape.clone()))
+    out.push(",\"tflops\":")
+    out.push(jf(r.tflops))
+    out.push(",\"total_gbps\":")
+    out.push(jf(r.total_gbps))
+    out.push(",\"type\":")
+    out.push(jstr(r.type_name.clone()))
+    out.push(",\"us\":")
+    out.push(jf(r.us))
+    out.push(",\"weight_gbps\":")
+    out.push(jf(r.weight_gbps))
+    out.push("}")
+    out
+}
+
+priv fn path_join2(a: str, b: str) -> str {
+    let p = a.clone()
+    p.push("/")
+    p.push(b)
+    p
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() >= 1 && args[0] == "prefix-probe" {
+        let port = if args.len() >= 2 { std.num.parse_u16(args[1].clone()) ?? 8925u16 } else { 8925u16 }
+        let model_path = if args.len() >= 3 { args[2].clone() } else { "/mnt/ai_models/models/qwen35-2b-abliterated/Huihui-Qwen3.5-2B-abliterated.Q6_K.gguf".clone() }
+        let text = try {
+            provide { std.sys.Net.Live, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks } {
+                run_prefix_probe_json(port, model_path)?
+            }
+        } catch {
+            ProbeFailure { code } => fail std.Malformed { at: code },
+            _ => ?,
+        }
+        std.sys.Stdio.write_out(text)?
+        std.sys.Stdio.write_out("\n")?
+        return ()
+    }
+    if args.len() >= 1 && args[0] == "vk-probe" {
+        let size_mib = if args.len() >= 2 { std.num.parse_u64(args[1].clone()) ?? 512u64 } else { 512u64 }
+        let reps = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 12u64 } else { 12u64 }
+        let text = provide { std.Unsafe, VkSys, CRt } { vk_probe_text(size_mib, reps)? }
+        std.sys.Stdio.write_out(text)?
+        return ()
+    }
+    let exp_dir = if args.len() >= 1 { args[0].clone() } else { "/home/juan/projects/ai-inference-bench/experiments/20261223-strix-halo-vulkan-phase0".clone() }
+    let repo_root = if args.len() >= 2 { args[1].clone() } else { "/home/juan/projects/ai-inference-bench".clone() }
+    let runs = path_join2(exp_dir.clone(), "runs")
+
+    let mem_sizes = parse_memcpy_file(path_join2(runs.clone(), "vk_memcpy.log"))?
+    let read_gbps = parse_read_probe_file(path_join2(runs.clone(), "read-probe.log"))?
+    let ceiling: f64 = 0.0
+    let best: f64 = 0.0
+    let mem_out = "{"
+    mem_out.push("\"best\":")
+    let sizes_body = "{"
+    let first_size = true
+    for s in mem_sizes {
+        if s.size_mib == 512 {
+            ceiling = s.median
+        }
+        if s.median > best {
+            best = s.median
+        }
+        if !first_size {
+            sizes_body.push(",")
+        }
+        sizes_body.push(jstr(ju(s.size_mib)))
+        sizes_body.push(":{\"max\":")
+        sizes_body.push(jf(s.max))
+        sizes_body.push(",\"median\":")
+        sizes_body.push(jf(s.median))
+        sizes_body.push(",\"min\":")
+        sizes_body.push(jf(s.min))
+        sizes_body.push("}")
+        first_size = false
+    }
+    sizes_body.push("}")
+    if ceiling == 0.0 {
+        fail std.Malformed { at: 0 }
+    }
+    mem_out.push(jf(best))
+    mem_out.push(",\"ceiling_512MiB\":")
+    mem_out.push(jf(ceiling))
+    mem_out.push(",\"read_sum_rows_GBps\":")
+    mem_out.push(jf(read_gbps))
+    mem_out.push(",\"sizes\":")
+    mem_out.push(sizes_body)
+    mem_out.push("}")
+
+    let ops = parse_ops_file(path_join2(runs.clone(), "op-probe.log"))
+    let peak: f64 = 0.0
+    for r in ops {
+        if r.label is .Some(lbl) && lbl == "coopmat_q8_0_practical" {
+            if r.tflops > peak {
+                peak = r.tflops
+            }
+        }
+    }
+
+    let models = "{"
+    let model_defs: [(str, str, str, str, str, str)] = [
+        (
+            "Gemma-4-26B-A4B",
+            "/mnt/ai_models/models/gemma-4-26b-a4b/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+            "Gemma-4-26B-A4B-decode.txt",
+            "Gemma-4-26B-A4B-prefill.txt",
+            "Gemma-4-26B-A4B",
+            "trace-gemma.log",
+        ),
+        (
+            "Qwen3.6-35B",
+            "/mnt/ai_models/models/qwen36-35b-ve/Qwen3.6-vE.gguf",
+            "Qwen3.6-35B-decode.txt",
+            "Qwen3.6-35B-prefill.txt",
+            "Qwen3.6-35B",
+            "trace-q36.log",
+        ),
+        (
+            "Qwen3.8-27B",
+            "/mnt/ai_models/catalogs/halo-box/Qwen3.8-27B/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+            "Qwen3.8-27B-decode.txt",
+            "Qwen3.8-27B-prefill.txt",
+            "Qwen3.8-27B",
+            "trace-q38.log",
+        ),
+        (
+            "Qwen4-35B",
+            "/mnt/ai_models/catalogs/halo-box/Qwen4-35B-A3B/Qwen4-35B-A3B-hybrid-vC-mtp.gguf",
+            "Qwen4-35B-decode.txt",
+            "Qwen4-35B-prefill.txt",
+            "Qwen4-35B",
+            "trace-q4.log",
+        ),
+    ]
+    let mfirst = true
+    for d in model_defs {
+        let (label, model_path, dec_file, pp_file, _trace_label, _trace_file) = d
+        let geom = read_geometry(model_path)?
+        let dec = parse_bench_file(path_join2(runs.clone(), dec_file), "decode".clone())?
+        let pp = parse_bench_file(path_join2(runs.clone(), pp_file), "prefill".clone())?
+        if !mfirst {
+            models.push(",")
+        }
+        models.push(jstr(label.clone()))
+        models.push(":")
+        models.push(model_json(model_path.clone(), geom, dec, pp, ceiling, best, peak))
+        mfirst = false
+    }
+    models.push("}")
+
+    let traces = "{"
+    traces.push("\"Gemma-4-26B-A4B\":")
+    traces.push(trace_json(parse_trace_file(path_join2(runs.clone(), "trace-gemma.log"))?))
+    traces.push(",\"Qwen3.6-35B\":")
+    traces.push(trace_json(parse_trace_file(path_join2(runs.clone(), "trace-q36.log"))?))
+    traces.push(",\"Qwen3.8-27B\":")
+    traces.push(trace_json(parse_trace_file(path_join2(runs.clone(), "trace-q38.log"))?))
+    traces.push(",\"Qwen4-35B\":")
+    traces.push(trace_json(parse_trace_file(path_join2(runs.clone(), "trace-q4.log"))?))
+    traces.push("}")
+
+    let prefix = parse_runs(repo_root.clone())
+    let prefix_body = prefix_json(prefix)
+
+    let ops_body = "["
+    let ofirst = true
+    for r in ops {
+        if !ofirst {
+            ops_body.push(",")
+        }
+        ops_body.push(op_json(r))
+        ofirst = false
+    }
+    ops_body.push("]")
+
+    let ledger = ""
+    ledger.push("{\"memcpy\":")
+    ledger.push(mem_out)
+    ledger.push("}\n")
+    ledger.push("{\"models\":")
+    ledger.push(models)
+    ledger.push("}\n")
+    ledger.push("{\"traces\":")
+    ledger.push(traces)
+    ledger.push("}\n")
+    ledger.push("{\"prefix\":")
+    ledger.push(prefix_body.clone())
+    ledger.push("}\n")
+    ledger.push("{\"ops\":")
+    ledger.push(ops_body)
+    ledger.push("}\n")
+    let probe_body = prefix_probe_json(path_join2(runs.clone(), "prefix-concurrency-probe.json"))?
+    ledger.push("{\"prefix_probe\":")
+    ledger.push(probe_body.clone())
+    ledger.push("}\n")
+    let pp38_path = path_join2(runs.clone(), "prefix-concurrency-probe-qwen38.json")
+    let probe38_body = ""
+    if std.sys.Fs.exists(pp38_path.clone())? {
+        probe38_body = prefix_probe_json(pp38_path)?
+        ledger.push("{\"prefix_probe_qwen38\":")
+        ledger.push(probe38_body.clone())
+        ledger.push("}\n")
+    }
+    ledger.push("{\"practical_coopmat_tflops\":")
+    ledger.push(jf(peak))
+    ledger.push("}\n")
+    std.sys.write_text(path_join2(exp_dir.clone(), "ledger.jsonl"), ledger)?
+
+    let analysis = "{\"memcpy\":"
+    analysis.push(mem_out)
+    analysis.push(",\"models\":")
+    analysis.push(models)
+    analysis.push(",\"traces\":")
+    analysis.push(traces)
+    analysis.push(",\"prefix\":")
+    analysis.push(prefix_body)
+    analysis.push(",\"ops\":")
+    analysis.push(ops_body)
+    analysis.push(",\"prefix_probe\":")
+    analysis.push(probe_body)
+    if probe38_body.len() > 0 {
+        analysis.push(",\"prefix_probe_qwen38\":")
+        analysis.push(probe38_body)
+    }
+    analysis.push(",\"practical_coopmat_tflops\":")
+    analysis.push(jf(peak))
+    analysis.push("}")
+    std.sys.write_text(path_join2(runs, "analysis.json"), analysis)?
+
+    std.sys.Stdio.write_out("vein: wrote ledger.jsonl and runs/analysis.json\n")?
+}

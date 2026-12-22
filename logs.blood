@@ -1,0 +1,494 @@
+/// Parser for saved Phase 0 raw logs: llama-bench tables, Vulkan timings,
+/// test-backend-ops GEMV rows, and memcpy/read probes.
+namespace phase0
+
+pub struct BenchValue {
+    pub tps: f64,
+    pub sd: f64,
+}
+
+pub struct MemcpySize {
+    pub size_mib: u64,
+    pub median: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+pub struct TraceSummary {
+    pub blocks: Vec<f64>,
+    pub total_us: f64,
+    pub calls_per_token: u64,
+    pub op_groups: u64,
+    pub small_le6_calls: u64,
+    pub small_le6_us: f64,
+    pub small_le6_frac_us: f64,
+    pub min_op_avg_us: f64,
+    pub dispatch_floor_est_us: f64,
+    pub dispatch_floor_frac: f64,
+}
+
+pub struct OpRow {
+    pub op: str,
+    pub type_name: str,
+    pub shape: str,
+    pub params: str,
+    pub us: f64,
+    pub runs: u64,
+    pub weight_gbps: f64,
+    pub total_gbps: f64,
+    pub tflops: f64,
+    pub flops_per_run_gflop: f64,
+    pub label: Option<str>,
+}
+
+/// Removes ANSI SGR/control sequences from a log line.
+pub fn strip_ansi(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == 27 && i + 1 < bytes.len && bytes[i + 1] == '[' {
+            i += 2
+            while i < bytes.len && !(bytes[i] >= 64 && bytes[i] <= 126) {
+                i += 1
+            }
+            if i < bytes.len {
+                i += 1
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Splits `s` at the first `sep`, returning owned halves; `None` if absent.
+priv fn split_owned(s: str, sep: str) -> Option<(str, str)> {
+    try {
+        let p = s.split_once(sep)?
+        .Some((p.before.clone(), p.after.clone()))
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn rsplit_owned(s: str, sep: str) -> Option<(str, str)> {
+    try {
+        let p = s.rsplit_once(sep)?
+        .Some((p.before.clone(), p.after.clone()))
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn parse_f64_prefix(s: str) -> f64 fails { std.Malformed } {
+    let t = s.trim_start()
+    let bytes: [u8] = t
+    let n = 0
+    while n < bytes.len {
+        let c = bytes[n]
+        if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' {
+            n += 1
+        } else {
+            break
+        }
+    }
+    if n == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    std.num.parse_f64(t[0..n].clone())?
+}
+
+priv fn parse_u64_prefix(s: str) -> u64 fails { std.Malformed } {
+    let t = s.trim_start()
+    let bytes: [u8] = t
+    let n = 0
+    while n < bytes.len {
+        let c = bytes[n]
+        if c >= '0' && c <= '9' {
+            n += 1
+        } else {
+            break
+        }
+    }
+    if n == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    let piece = t[0..n].clone()
+    try {
+        std.num.parse_u64(piece)?
+    } catch {
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+pub fn parse_bench_text(text: str, kind: str) -> BenchValue fails { std.Malformed } {
+    let target = if kind == "decode" { "tg128" } else { "pp4096" }
+    for raw in text.lines() {
+        if !raw.contains("|") || !raw.contains(target) {
+            continue
+        }
+        let parts = raw.split("|")
+        let i: u64 = 0
+        while i + 1 < parts.len() {
+            let cell = parts[i].trim()
+            if cell.starts_with(target) {
+                let vals = parts[i + 1].trim()
+                let toks = vals.split_whitespace()
+                if toks.len() < 3 {
+                    fail std.Malformed { at: 0 }
+                }
+                let tps = std.num.parse_f64(toks[0].clone())?
+                let sd = std.num.parse_f64(toks[2].clone())?
+                return BenchValue { tps, sd }
+            }
+            i += 1
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+pub fn parse_bench_file(path: str, kind: str) -> BenchValue needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    parse_bench_text(text, kind)?
+}
+
+pub fn parse_memcpy_text(text: str) -> Vec<MemcpySize> fails { std.Malformed } {
+    let out: Vec<MemcpySize> = Vec.new()
+    let cur_size: Option<u64> = .None
+    for raw in text.lines() {
+        let line = strip_ansi(raw).trim()
+        if line.starts_with("=== ") {
+            if split_owned(line, "=== ") is .Some(pair) {
+                let rest = pair.1
+                if split_owned(rest, " MiB") is .Some(p) {
+                    cur_size = .Some(std.num.parse_u64(p.0.trim()) ?? 0)
+                }
+            }
+        } else if line.starts_with("median_effective_copy_gbps=") {
+            if cur_size is .Some(sz) {
+                if split_owned(line, "median_effective_copy_gbps=") is .Some(p) {
+                    let parts = p.1.split_whitespace()
+                    if parts.len() < 3 {
+                        fail std.Malformed { at: 0 }
+                    }
+                    let med_v = parse_f64_prefix(parts[0].clone())?
+                    let min_after = match split_owned(parts[1].clone(), "min=") {
+                        .Some(q) => q.1,
+                        .None => "",
+                    }
+                    let max_after = match split_owned(parts[2].clone(), "max=") {
+                        .Some(q) => q.1,
+                        .None => "",
+                    }
+                    let min_v = parse_f64_prefix(min_after)?
+                    let max_v = parse_f64_prefix(max_after)?
+                    out.push(MemcpySize { size_mib: sz, median: med_v, min: min_v, max: max_v })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_memcpy_file(path: str) -> Vec<MemcpySize> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    parse_memcpy_text(text)?
+}
+
+pub fn parse_read_probe_text(text: str) -> f64 fails { std.Malformed } {
+    for raw in text.lines() {
+        let line = strip_ansi(raw)
+        if line.contains("SUM_ROWS") && line.contains("GB/s") {
+            let toks = line.split_whitespace()
+            let i: u64 = 1
+            while i < toks.len() {
+                if toks[i].trim() == "GB/s" {
+                    return parse_f64_prefix(toks[i - 1].clone())?
+                }
+                i += 1
+            }
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+pub fn parse_read_probe_file(path: str) -> f64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    parse_read_probe_text(text)?
+}
+
+pub fn parse_trace_text(text: str) -> TraceSummary fails { std.Malformed } {
+    let blocks: Vec<f64> = Vec.new()
+    let calls: u64 = 0
+    let groups: u64 = 0
+    let small_calls: u64 = 0
+    let small_us: f64 = 0.0
+    let min_avg: f64 = 1.0e300
+    let last_total: f64 = 0.0
+    let last_calls: u64 = 0
+    let last_groups: u64 = 0
+    let last_small_calls: u64 = 0
+    let last_small_us: f64 = 0.0
+    let last_min_avg: f64 = 0.0
+
+    for raw in text.lines() {
+        let line = strip_ansi(raw)
+        if line.starts_with("Total time:") {
+            if split_owned(line, "Total time:") is .Some(p) {
+                let t = parse_f64_prefix(p.1)?
+                blocks.push(t)
+                last_total = t
+                last_calls = calls
+                last_groups = groups
+                last_small_calls = small_calls
+                last_small_us = small_us
+                last_min_avg = if groups > 0 { min_avg } else { 0.0 }
+                calls = 0
+                groups = 0
+                small_calls = 0
+                small_us = 0.0
+                min_avg = 1.0e300
+            }
+        } else if line.contains(" x ") && line.contains(" us = ") {
+            if rsplit_owned(line, ": ") is .Some(bp) {
+                if split_owned(bp.1, " x ") is .Some(p1) {
+                    let cnt = parse_u64_prefix(p1.0.clone())?
+                    if split_owned(p1.1, " us = ") is .Some(p2) {
+                        let per = parse_f64_prefix(p2.0.clone())?
+                        let t0 = p2.1.split_whitespace()
+                        if t0.len() < 1 {
+                            fail std.Malformed { at: 0 }
+                        }
+                        let tot = parse_f64_prefix(t0[0].clone())?
+                        calls += cnt
+                        groups += 1
+                        if per <= 6.0 {
+                            small_calls += cnt
+                            small_us += tot
+                        }
+                        if per < min_avg {
+                            min_avg = per
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let floor = last_min_avg * last_calls.to_f64()
+    TraceSummary {
+        blocks,
+        total_us: last_total,
+        calls_per_token: last_calls,
+        op_groups: last_groups,
+        small_le6_calls: last_small_calls,
+        small_le6_us: last_small_us,
+        small_le6_frac_us: if last_total > 0.0 { last_small_us / last_total } else { 0.0 },
+        min_op_avg_us: last_min_avg,
+        dispatch_floor_est_us: floor,
+        dispatch_floor_frac: if last_total > 0.0 { floor / last_total } else { 0.0 },
+    }
+}
+
+pub fn parse_trace_file(path: str) -> TraceSummary needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    parse_trace_text(text)?
+}
+
+priv fn bpe_for(ty: str) -> Option<f64> {
+    if ty == "q5_K" {
+        .Some(176.0 / 256.0)
+    } else if ty == "q6_K" {
+        .Some(210.0 / 256.0)
+    } else if ty == "q4_K" {
+        .Some(144.0 / 256.0)
+    } else if ty == "iq4_xs" {
+        .Some(136.0 / 256.0)
+    } else if ty == "q8_0" {
+        .Some(34.0 / 32.0)
+    } else if ty == "f16" {
+        .Some(2.0)
+    } else if ty == "f32" {
+        .Some(4.0)
+    } else {
+        .None
+    }
+}
+
+priv fn param_str(inner: str, marker: str) -> Option<str> {
+    if split_owned(inner, marker) is .Some(p) {
+        if split_owned(p.1, ",") is .Some(q) {
+            .Some(q.0)
+        } else {
+            .Some(p.1)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn param_u64(inner: str, marker: str) -> Option<u64> {
+    if split_owned(inner, marker) is .Some(p) {
+        let t = p.1.trim_start()
+        try {
+            .Some(parse_u64_prefix(t.clone())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn param_bs(inner: str) -> u64 {
+    if split_owned(inner, "bs=[") is .Some(p) {
+        try {
+            parse_u64_prefix(p.1.clone())?
+        } catch {
+            std.Malformed { .. } => 1,
+        }
+    } else {
+        1
+    }
+}
+
+priv fn parse_op_metrics(metrics: str) -> Option<(u64, f64, f64, str, f64, str)> {
+    if split_owned(metrics, " runs - ") is .Some(p) {
+        let runs = try {
+            parse_u64_prefix(p.0.clone())?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        let cols = p.1.split(" - ")
+        if cols.len() < 3 {
+            return .None
+        }
+        let t0 = cols[0].split_whitespace()
+        let t1 = cols[1].split_whitespace()
+        let t2 = cols[2].split_whitespace()
+        if t0.len() < 2 || t1.len() < 2 || t2.len() < 2 {
+            return .None
+        }
+        let us = try {
+            parse_f64_prefix(t0[0].clone())?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        let flops = try {
+            parse_f64_prefix(t1[0].clone())?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        let perf = try {
+            parse_f64_prefix(t2[0].clone())?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        let flops_unit = t1[1].clone()
+        let perf_unit = t2[1].clone()
+        .Some((runs, us, flops, flops_unit, perf, perf_unit))
+    } else {
+        .None
+    }
+}
+
+pub fn parse_ops_text(text: str) -> Vec<OpRow> {
+    let rows: Vec<OpRow> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    for raw in text.lines() {
+        let line = strip_ansi(raw).trim()
+        let is_mm = line.starts_with("MUL_MAT(")
+        let is_id = line.starts_with("MUL_MAT_ID(")
+        if !is_mm && !is_id {
+            continue
+        }
+        let op_pair = match split_owned(line, "(") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let op = op_pair.0
+        let inner_pair = match split_owned(op_pair.1, "):") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let inner = inner_pair.0
+        let duplicate = false
+        for old in seen {
+            if old == inner {
+                duplicate = true
+            }
+        }
+        if duplicate {
+            continue
+        }
+        seen.push(inner.clone())
+        let type_name = param_str(inner.clone(), "type_a=") ?? ""
+        let bpe = match bpe_for(type_name) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let metrics = inner_pair.1.trim()
+        let (runs, us, flops, flops_unit, perf, perf_unit) = match parse_op_metrics(metrics) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let mm = param_u64(inner.clone(), "m=") ?? 0
+        let n = param_u64(inner.clone(), "n=") ?? 1
+        let k = param_u64(inner.clone(), "k=") ?? 0
+        let wbytes = 0.0
+        let extra = 0.0
+        let shape = "m="
+        shape.push(ju(mm))
+        shape.push(" n=")
+        shape.push(ju(n))
+        shape.push(" k=")
+        shape.push(ju(k))
+        if is_id {
+            let nm = param_u64(inner.clone(), "n_mats=") ?? 0
+            let nu = param_u64(inner.clone(), "n_used=") ?? 0
+            wbytes = nu.to_f64() * mm.to_f64() * k.to_f64() * bpe
+            extra = k.to_f64() * n.to_f64() * nu.to_f64() * 4.0 + mm.to_f64() * n.to_f64() * nu.to_f64() * 4.0
+            shape.push(" n_mats=")
+            shape.push(ju(nm))
+            shape.push(" n_used=")
+            shape.push(ju(nu))
+        } else {
+            let bs = param_bs(inner.clone())
+            wbytes = bs.to_f64() * mm.to_f64() * k.to_f64() * bpe
+            extra = bs.to_f64() * (k.to_f64() * n.to_f64() * 4.0 + mm.to_f64() * n.to_f64() * 4.0)
+            shape.push(" bs=")
+            shape.push(ju(bs))
+        }
+        let total = wbytes + extra
+        let flops_gflop = if flops_unit.starts_with("GFLOP") { flops } else { flops / 1000.0 }
+        let tf = if perf_unit.starts_with("TFLOPS") { perf } else { perf / 1000.0 }
+        let label: Option<str> = if inner.starts_with("type_a=f16,type_b=f16") {
+            .Some("coopmat_f16_f16_peak".clone())
+        } else if inner.starts_with("type_a=q8_0,type_b=f32,m=12288,n=2048,k=2048") {
+            .Some("coopmat_q8_0_practical".clone())
+        } else {
+            .None
+        }
+        rows.push(OpRow {
+            op,
+            type_name,
+            shape,
+            params: inner.clone(),
+            us,
+            runs,
+            weight_gbps: wbytes / us / 1000.0,
+            total_gbps: total / us / 1000.0,
+            tflops: tf,
+            flops_per_run_gflop: flops_gflop,
+            label,
+        })
+    }
+    rows
+}
+
+pub fn parse_ops_file(path: str) -> Vec<OpRow> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    parse_ops_text(text)
+}

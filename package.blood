@@ -1,0 +1,11 @@
+Package {
+    name: "phase0"
+    version: "0.1.0"
+    entry: "phase0.main"
+    ffi: Ffi {
+        symbols: ["vk*", "malloc", "free"]
+        linux: Link {
+            libs: ["vulkan"]
+        }
+    }
+}

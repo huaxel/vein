@@ -1,0 +1,71 @@
+namespace phase0
+
+test "strip_ansi removes SGR sequences" {
+    let raw = "\x1b[1;34m 172.46 GB/s\x1b[0m"
+    assert strip_ansi(raw) == " 172.46 GB/s"
+}
+
+test "parse memcpy log lines into sizes" {
+    let text = "=== 512 MiB ===\nmedian_effective_copy_gbps=222.7 min=220.3 max=224.3\n"
+    let sizes = parse_memcpy_text(text)?
+    assert sizes.len() == 1
+    assert sizes[0].size_mib == 512
+    assert sizes[0].median == 222.7
+    assert sizes[0].min == 220.3
+    assert sizes[0].max == 224.3
+}
+
+test "parse read probe GB/s" {
+    let text = "  SUM_ROWS(type=f32): 768 runs - 1461.10 us/run - 262176 kB/run - \x1b[1;34m 172.46 GB/s\x1b[0m\n"
+    assert parse_read_probe_text(text)? == 172.46
+}
+
+test "parse bench row for decode and prefill" {
+    let row = "| qwen35 27B Q4_K - Small | 16.68 GiB | 27.32 B | Vulkan | 99 | 1 | tg128 | 12.47 ± 0.06 |\n"
+    let b = parse_bench_text(row, "decode")?
+    assert b.tps == 12.47 && b.sd == 0.06
+    let prow = "| qwen35 27B Q4_K - Small | 16.68 GiB | 27.32 B | Vulkan | 99 | 4096 | 2048 | 1 | pp4096 | 443.59 ± 0.12 |\n"
+    let p = parse_bench_text(prow, "prefill")?
+    assert p.tps == 443.59 && p.sd == 0.12
+}
+
+test "parse trace keeps last steady block and dispatch floor" {
+    let text = "MUL_MAT_VEC q5_K m=1: 4 x 10.0 us = 40.0 us (1 GFLOPS/s)\nTotal time: 40.0 us.\nMUL_MAT_VEC q5_K m=1: 4 x 2.0 us = 8.0 us (1 GFLOPS/s)\nRMS_NORM: 2 x 1.0 us = 2.0 us\nTotal time: 10.0 us.\n"
+    let tr = parse_trace_text(text)?
+    assert tr.blocks.len() == 2
+    assert tr.total_us == 10.0
+    assert tr.calls_per_token == 6
+    assert tr.op_groups == 2
+    assert tr.small_le6_calls == 6
+    assert tr.small_le6_us == 10.0
+    assert tr.min_op_avg_us == 1.0
+    assert tr.dispatch_floor_est_us == 6.0
+}
+
+test "parse ops row computes bytes bandwidth and label" {
+    let line = "  MUL_MAT(type_a=q5_K,type_b=f32,m=17408,n=1,k=5120,bs=[1,1]): 3927 runs - 270.43 us/run - 178.26 MFLOP/run - \x1b[1;34m 659.17 GFLOPS\x1b[0m\n"
+    let rows = parse_ops_text(line)
+    assert rows.len() == 1
+    let r = rows[0]
+    assert r.op == "MUL_MAT"
+    assert r.type_name == "q5_K"
+    assert r.shape == "m=17408 n=1 k=5120 bs=1"
+    assert r.us == 270.43
+    assert r.tflops > 0.65 && r.tflops < 0.66
+    assert r.weight_gbps > 220.0 && r.weight_gbps < 230.0
+}
+
+test "JSON helpers escape strings and format finite numbers" {
+    assert jstr("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert ju(42) == "42"
+    assert jopt_u64(.None) == "null"
+    assert jopt_u64(.Some(7)) == "7"
+    assert jf(2.5) == "2.5"
+}
+
+test "shared fraction arithmetic matches recorded multi-session formula" {
+    let f = shared_fraction(4, 12975, 4860, 92430)
+    assert f > 0.912 && f < 0.913
+    let one = shared_fraction(1, 12975, 4860, 92430)
+    assert one > 0.807 && one < 0.808
+}

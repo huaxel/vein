@@ -1,0 +1,258 @@
+/// Blood implementation of the baseline prefix-cache concurrency probe.
+///
+/// Spawns the pinned llama-server standalone (no live HaloBox change), sends the
+/// same warm/sequential/concurrent completion requests over loopback HTTP, and
+/// returns the JSON-shaped timing evidence.
+namespace phase0
+
+@derive(std.Json)
+pub struct CompletionTimings {
+    pub prompt_n: Option<u64> = .None,
+    pub prompt_ms: Option<f64> = .None,
+    pub prompt_per_second: Option<f64> = .None,
+}
+
+@derive(std.Json)
+pub struct CompletionResponse {
+    pub timings: CompletionTimings,
+}
+
+@derive(Copy)
+priv struct ProbeFailure {
+    code: u64,
+}
+
+const SERVER_RELEASE: str = "/opt/halo-box/releases/4a0c3570777b-slim-20261222-173049"
+const SERVER_MODEL: str = "/mnt/ai_models/models/qwen35-2b-abliterated/Huihui-Qwen3.5-2B-abliterated.Q6_K.gguf"
+const PROBE_PREFIX_REPEATS: u64 = 250
+
+priv fn make_base() -> str {
+    let base = ""
+    let i: u64 = 0
+    while i < PROBE_PREFIX_REPEATS {
+        base.push("You are an assistant. Follow the instructions carefully. The quick brown fox jumps over the lazy dog. ")
+        i += 1
+    }
+    base
+}
+
+priv fn fresh_prompt(nonce: str) -> str {
+    let p = "[run:"
+    p.push(nonce)
+    p.push("]\n")
+    p.push(make_base())
+    p.push("\nReply with one word.")
+    p
+}
+
+priv fn tail_prompt(nonce: str, index: u64) -> str {
+    let p = "[run:"
+    p.push(nonce)
+    p.push("]\n")
+    p.push(make_base())
+    p.push("\nQuestion ")
+    p.push_u64(index)
+    p.push(": reply with one word.")
+    p
+}
+
+priv fn read_http_response(port: u16, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let bytes: [u8] = request
+    std.sys.Net.send(fd, bytes)?
+    let rx = std.bytes.Bytes.new()
+    let reading = true
+    while reading {
+        let n = std.sys.Net.recv(fd, mut rx)?
+        if n == 0u64 {
+            break
+        }
+    }
+    let text = std.bytes.to_str(rx.view_of())?
+    if split_owned(text, "\r\n\r\n") is .Some(p) {
+        p.1
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+priv fn http_post_prompt(port: u16, prompt: str) -> ProbeRequest needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let body = "{\"prompt\":"
+    body.push(jstr(prompt))
+    body.push(",\"n_predict\":1,\"temperature\":0,\"cache_prompt\":true,\"stream\":false}")
+    let req = "POST /completion HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: "
+    req.push_u64(body.len())
+    req.push("\r\nConnection: close\r\n\r\n")
+    req.push(body)
+    let t0 = std.sys.Clock.now()
+    let resp_text = read_http_response(port, req)?
+    let t1 = std.sys.Clock.now()
+    let wall_ms = if t1 > t0 { (t1 - t0).to_f64() / 1_000_000.0 } else { 0.0 }
+    let parsed = try {
+        std.json.decode<CompletionResponse>(resp_text)?
+    } catch {
+        std.json.Bad { .. } => fail std.Malformed { at: 0 },
+    }
+    let prompt_n = parsed.timings.prompt_n ?? 0u64
+    let prompt_ms = parsed.timings.prompt_ms ?? 0.0
+    ProbeRequest {
+        wall_ms,
+        prompt_n,
+        prompt_ms,
+        prompt_per_second: parsed.timings.prompt_per_second,
+    }
+}
+
+priv fn try_prompt(port: u16, nonce: str, tail_index: Option<u64>) -> std.Result<ProbeRequest, ProbeFailure> needs { std.sys.Net, std.sys.Clock } {
+    let prompt = match tail_index {
+        .Some(i) => tail_prompt(nonce, i),
+        .None => fresh_prompt(nonce),
+    }
+    try {
+        .Ok(http_post_prompt(port, prompt)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(ProbeFailure { code: 1u64 }),
+        std.Malformed { .. } => .Err(ProbeFailure { code: 2u64 }),
+    }
+}
+
+priv fn healthy(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let req: [u8] = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        std.sys.Net.send(fd, req)?
+        let rx = std.bytes.Bytes.new()
+        let stop = false
+        while !stop {
+            let n = std.sys.Net.recv(fd, mut rx)?
+            if n == 0u64 {
+                break
+            }
+            if rx.len() > 4096u64 {
+                break
+            }
+        }
+        let text = std.bytes.to_str(rx.view_of()) ?? ""
+        text.contains("\"status\":\"ok\"") || text.contains("ok")
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn unwrap_result(r: std.Result<ProbeRequest, ProbeFailure>) -> ProbeRequest fails { ProbeFailure } {
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn collect4(rs: (std.Result<ProbeRequest, ProbeFailure>, std.Result<ProbeRequest, ProbeFailure>, std.Result<ProbeRequest, ProbeFailure>, std.Result<ProbeRequest, ProbeFailure>)) -> Vec<ProbeRequest> fails { ProbeFailure } {
+    let out: Vec<ProbeRequest> = Vec.new()
+    out.push(unwrap_result(rs.0)?)
+    out.push(unwrap_result(rs.1)?)
+    out.push(unwrap_result(rs.2)?)
+    out.push(unwrap_result(rs.3)?)
+    out
+}
+
+pub fn run_prefix_probe(port: u16, model_path: str) -> PrefixProbe needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, ProbeFailure } {
+    let argv: Vec<str> = Vec.new()
+    argv.push("/opt/halo-box/releases/4a0c3570777b-slim-20261222-173049/bin/llama-server")
+    argv.push("-m")
+    argv.push(model_path.clone())
+    argv.push("--host")
+    argv.push("127.0.0.1")
+    argv.push("--port")
+    argv.push(ju(port.to_u64()))
+    argv.push("--parallel")
+    argv.push("4")
+    argv.push("--ctx-size")
+    argv.push("16384")
+    argv.push("--kv-unified")
+    argv.push("--cache-reuse")
+    argv.push("256")
+    argv.push("--flash-attn")
+    argv.push("true")
+    argv.push("--n-gpu-layers")
+    argv.push("all")
+    argv.push("--device")
+    argv.push("Vulkan0")
+    argv.push("--log-colors")
+    argv.push("off")
+    let cmd = std.sys.argv_command(argv)
+    let child = std.sys.spawn_stdin(cmd)?
+    defer std.sys.PipeChild.abort(move child)
+
+    let ready = false
+    let tries: u64 = 0
+    while tries < 120u64 && !ready {
+        if healthy(port) {
+            ready = true
+        } else {
+            std.time.sleep(std.time.millis(500))
+            tries += 1
+        }
+    }
+    if !ready {
+        fail std.Malformed { at: 100u64 }
+    }
+    let _warm = http_post_prompt(port, fresh_prompt("warm"))?
+
+    let single = http_post_prompt(port, fresh_prompt("single"))?
+    let seq: Vec<ProbeRequest> = Vec.new()
+    let si: u64 = 0
+    while si < 4u64 {
+        seq.push(http_post_prompt(port, fresh_prompt("seq"))?)
+        si += 1
+    }
+
+    let t0 = std.sys.Clock.now()
+    let cr = all {
+        try_prompt(port, "conc", .None),
+        try_prompt(port, "conc", .None),
+        try_prompt(port, "conc", .None),
+        try_prompt(port, "conc", .None),
+    }
+    let t1 = std.sys.Clock.now()
+    let conc_reqs = collect4(cr)?
+    let conc_wall = if t1 > t0 { (t1 - t0).to_f64() / 1_000_000.0 } else { 0.0 }
+
+    let t2 = std.sys.Clock.now()
+    let ct = all {
+        try_prompt(port, "conctail", .Some(0u64)),
+        try_prompt(port, "conctail", .Some(1u64)),
+        try_prompt(port, "conctail", .Some(2u64)),
+        try_prompt(port, "conctail", .Some(3u64)),
+    }
+    let t3 = std.sys.Clock.now()
+    let tail_reqs = collect4(ct)?
+    let tail_wall = if t3 > t2 { (t3 - t2).to_f64() / 1_000_000.0 } else { 0.0 }
+
+    let warm_first = http_post_prompt(port, fresh_prompt("warmconc"))?
+    let t4 = std.sys.Clock.now()
+    let wc = all {
+        try_prompt(port, "warmconc", .None),
+        try_prompt(port, "warmconc", .None),
+        try_prompt(port, "warmconc", .None),
+        try_prompt(port, "warmconc", .None),
+    }
+    let t5 = std.sys.Clock.now()
+    let warm_reqs = collect4(wc)?
+    let warm_wall = if t5 > t4 { (t5 - t4).to_f64() / 1_000_000.0 } else { 0.0 }
+
+    PrefixProbe {
+        single,
+        sequential4: seq,
+        concurrent4: ProbeConcurrent { wall_ms: conc_wall, requests: conc_reqs },
+        concurrent4_diff_tail: ProbeConcurrent { wall_ms: tail_wall, requests: tail_reqs },
+        warm_then_concurrent4_first: warm_first,
+        warm_then_concurrent4: ProbeConcurrent { wall_ms: warm_wall, requests: warm_reqs },
+    }
+}
+
+pub fn run_prefix_probe_json(port: u16, model_path: str) -> str needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, ProbeFailure } {
+    let probe = run_prefix_probe(port, model_path)?
+    std.json.encode<PrefixProbe>(probe)
+}

@@ -1,0 +1,84 @@
+/// Small deterministic JSON writer helpers for the Phase 0 ledger.
+namespace phase0
+
+pub fn jstr(s: str) -> str {
+    let v: std.json.Value = .Str { value: s.clone() }
+    std.json.Value.encode(v)
+}
+
+pub fn jf(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    s
+}
+
+pub fn jf_fixed(x: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed(x, decimals)
+}
+
+pub fn ju(x: u64) -> str {
+    let s = ""
+    s.push_u64(x)
+    s
+}
+
+pub fn jopt_u64(x: Option<u64>) -> str {
+    match x {
+        .Some(v) => ju(v),
+        .None => "null",
+    }
+}
+
+pub fn jpair_f64(a: f64, b: f64) -> str {
+    let out = "["
+    out.push(jf(a))
+    out.push(",")
+    out.push(jf(b))
+    out.push("]")
+    out
+}
+
+pub fn jnum_list(xs: Vec<f64>) -> str {
+    let out = "["
+    let first = true
+    for x in xs {
+        if !first {
+            out.push(",")
+        }
+        out.push(jf(x))
+        first = false
+    }
+    out.push("]")
+    out
+}
+
+pub fn jnum_list_opt(xs: Vec<Option<f64>>) -> str {
+    let out = "["
+    let first = true
+    for x in xs {
+        if !first {
+            out.push(",")
+        }
+        match x {
+            .Some(v) => out.push(jf(v)),
+            .None => out.push("null"),
+        }
+        first = false
+    }
+    out.push("]")
+    out
+}
+
+pub fn ju_list(xs: Vec<u64>) -> str {
+    let out = "["
+    let first = true
+    for x in xs {
+        if !first {
+            out.push(",")
+        }
+        out.push(ju(x))
+        first = false
+    }
+    out.push("]")
+    out
+}

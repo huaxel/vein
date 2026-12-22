@@ -1,0 +1,206 @@
+/// Parses recorded agentic_bench JSON runs carrying prefix_sha256 and computes
+/// intra-session/multi-session shared prefill fractions from prompt token counts.
+namespace phase0
+
+@derive(std.Json)
+pub struct RunConfigJson {
+    pub model: str = ""
+    pub prefix_sha256: str = ""
+}
+
+@derive(std.Json)
+pub struct RunTurnJson {
+    pub prompt_tokens: Option<u64> = .None
+    pub ttft_s: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct RunJson {
+    pub config: RunConfigJson
+    pub results: Vec<RunTurnJson>
+}
+
+pub struct Cohort {
+    pub hash: str,
+    pub files: u64,
+    pub engines: Vec<str>,
+}
+
+pub struct PrefixSession {
+    pub file: str,
+    pub model: str,
+    pub engine: str,
+    pub turns: u64,
+    pub prompt_tokens: Vec<u64>,
+    pub total: u64,
+    pub unique: u64,
+    pub intra_shared_frac: f64,
+    pub tail_tokens: u64,
+    pub recorded_ttft_s: Vec<Option<f64>>,
+    pub prefix_sha256: str,
+    pub shared1: f64,
+    pub shared2: f64,
+    pub shared4: f64,
+}
+
+pub struct PrefixSummary {
+    pub files_with_prefix_sha: u64,
+    pub unique_prefix_hashes: u64,
+    pub cohorts: Vec<Cohort>,
+    pub sessions: Vec<PrefixSession>,
+}
+
+priv fn engine_of(path: str) -> str {
+    if path.contains("gufo") {
+        "gufo".clone()
+    } else if path.contains("strata") {
+        "strata".clone()
+    } else {
+        "halobox".clone()
+    }
+}
+
+priv fn add_cohort(mut cohorts: Vec<Cohort>, hash: str, engine: str) {
+    let i: u64 = 0
+    while i < cohorts.len() {
+        if cohorts[i].hash == hash {
+            cohorts[i].files += 1
+            let found = false
+            for e in cohorts[i].engines {
+                if e == engine {
+                    found = true
+                }
+            }
+            if !found {
+                cohorts[i].engines.push(engine.clone())
+            }
+            return ()
+        }
+        i += 1
+    }
+    let engines: Vec<str> = Vec.new()
+    engines.push(engine.clone())
+    cohorts.push(Cohort { hash: hash.clone(), files: 1, engines })
+}
+
+fn shared_fraction(n: u64, first: u64, tail: u64, total: u64) -> f64 {
+    if n == 0 || total == 0 {
+        0.0
+    } else {
+        let unique = first.to_f64() + n.to_f64() * tail.to_f64()
+        let all = n.to_f64() * total.to_f64()
+        1.0 - unique / all
+    }
+}
+
+pub fn parse_runs(root: str) -> PrefixSummary needs { std.sys.Fs } {
+    let rels: Vec<str> = Vec.new()
+    let stack: Vec<str> = Vec.new()
+    stack.push("results")
+    stack.push("experiments")
+    while stack.len() > 0 {
+        let rel = stack.pop() ?? ""
+        if rel.len() == 0 {
+            break
+        }
+        let full = std.path.join(root, rel)
+        let entries = std.sys.Fs.list(full) ?? Vec.new()
+        for e in entries {
+            match e.kind {
+                std.sys.FileKind.Dir => {
+                    let next = rel.clone()
+                    next.push("/")
+                    next.push(e.name)
+                    stack.push(next)
+                },
+                std.sys.FileKind.File => {
+                    if e.name.ends_with(".json") {
+                        let next = rel.clone()
+                        next.push("/")
+                        next.push(e.name)
+                        rels.push(next)
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    let cohorts: Vec<Cohort> = Vec.new()
+    let sessions: Vec<PrefixSession> = Vec.new()
+    let files_with_prefix_sha: u64 = 0
+
+    for rel in rels {
+        let full = std.path.join(root, rel)
+        let text = std.sys.Fs.read_text(full) ?? ""
+        let run = try {
+            std.json.decode<RunJson>(text)?
+        } catch {
+            std.json.Bad { .. } => continue,
+        }
+        if run.config.prefix_sha256.len() == 0 {
+            continue
+        }
+        files_with_prefix_sha += 1
+        let full_hash = run.config.prefix_sha256.clone()
+        let hash = if full_hash.len() > 16 { full_hash[0..16].clone() } else { full_hash.clone() }
+        let engine = engine_of(rel.clone())
+        add_cohort(mut cohorts, hash.clone(), engine.clone())
+
+        if rel.contains("restart") || !rel.contains("warm") {
+            continue
+        }
+        let pt: Vec<u64> = Vec.new()
+        let ttfts: Vec<Option<f64>> = Vec.new()
+        let valid = true
+        for turn in run.results {
+            match turn.prompt_tokens {
+                .Some(v) => pt.push(v),
+                .None => {
+                    valid = false
+                },
+            }
+            ttfts.push(turn.ttft_s)
+        }
+        if !valid || pt.len() < 3 {
+            continue
+        }
+        let total: u64 = 0
+        for v in pt {
+            total += v
+        }
+        let first = pt[0]
+        let last = pt[pt.len() - 1]
+        let tail = if last >= first { last - first } else { 0 }
+        let intra = if total > 0 { (total - last).to_f64() / total.to_f64() } else { 0.0 }
+        let shared1 = shared_fraction(1, first, tail, total)
+        let shared2 = shared_fraction(2, first, tail, total)
+        let shared4 = shared_fraction(4, first, tail, total)
+        sessions.push(PrefixSession {
+            file: rel.clone(),
+            model: run.config.model.clone(),
+            engine,
+            turns: pt.len(),
+            prompt_tokens: pt,
+            total,
+            unique: last,
+            intra_shared_frac: intra,
+            tail_tokens: tail,
+            recorded_ttft_s: ttfts,
+            prefix_sha256: hash,
+            shared1,
+            shared2,
+            shared4,
+        })
+    }
+
+    for c in mut cohorts {
+        c.engines.sort()
+    }
+    PrefixSummary {
+        files_with_prefix_sha,
+        unique_prefix_hashes: cohorts.len(),
+        cohorts,
+        sessions,
+    }
+}

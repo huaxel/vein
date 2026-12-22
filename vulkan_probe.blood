@@ -1,0 +1,500 @@
+/// Blood FFI Vulkan copy-bandwidth probe (vkCmdCopyBuffer between two device-memory
+/// buffers). Reports effective read+write GB/s per requested transfer size, matching
+/// the Phase 0 memcpy ceiling methodology.
+namespace phase0
+
+@repr(C)
+@derive(Copy)
+pub struct VkApplicationInfo {
+    pub s_type: u32,
+    pub p_next: u64,
+    pub p_application_name: u64,
+    pub application_version: u32,
+    pub p_engine_name: u64,
+    pub engine_version: u32,
+    pub api_version: u32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VkInstanceCreateInfo {
+    pub s_type: u32,
+    pub p_next: u64,
+    pub flags: u32,
+    pub p_application_info: u64,
+    pub enabled_layer_count: u32,
+    pub pp_enabled_layer_names: u64,
+    pub enabled_extension_count: u32,
+    pub pp_enabled_extension_names: u64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VkDeviceQueueCreateInfo {
+    pub s_type: u32,
+    pub p_next: u64,
+    pub flags: u32,
+    pub queue_family_index: u32,
+    pub queue_count: u32,
+    pub p_queue_priorities: u64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VkDeviceCreateInfo {
+    pub s_type: u32,
+    pub p_next: u64,
+    pub flags: u32,
+    pub queue_create_info_count: u32,
+    pub p_queue_create_infos: u64,
+    pub enabled_layer_count: u32,
+    pub pp_enabled_layer_names: u64,
+    pub enabled_extension_count: u32,
+    pub pp_enabled_extension_names: u64,
+    pub p_enabled_features: u64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VkBufferCreateInfo {
+    pub s_type: u32,
+    pub p_next: u64,
+    pub flags: u32,
+    pub size: u64,
+    pub usage: u32,
+    pub sharing_mode: u32,
+    pub queue_family_index_count: u32,
+    pub p_queue_family_indices: u64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VkMemoryAllocateInfo {
+    pub s_type: u32,
+    pub p_next: u64,
+    pub allocation_size: u64,
+    pub memory_type_index: u32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VkCommandPoolCreateInfo {
+    pub s_type: u32,
+    pub p_next: u64,
+    pub flags: u32,
+    pub queue_family_index: u32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VkCommandBufferAllocateInfo {
+    pub s_type: u32,
+    pub p_next: u64,
+    pub command_pool: u64,
+    pub level: u32,
+    pub command_buffer_count: u32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VkFenceCreateInfo {
+    pub s_type: u32,
+    pub p_next: u64,
+    pub flags: u32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VkBufferCopy {
+    pub src_offset: u64,
+    pub dst_offset: u64,
+    pub size: u64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VkCommandBufferBeginInfo {
+    pub s_type: u32,
+    pub p_next: u64,
+    pub flags: u32,
+    pub p_inheritance_info: u64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VkSubmitInfo {
+    pub s_type: u32,
+    pub p_next: u64,
+    pub wait_semaphore_count: u32,
+    pub p_wait_semaphores: u64,
+    pub p_wait_dst_stage_mask: u64,
+    pub command_buffer_count: u32,
+    pub p_command_buffers: u64,
+    pub signal_semaphore_count: u32,
+    pub p_signal_semaphores: u64,
+}
+
+pub extern service VkSys {
+    fn vkCreateInstance(create_info: u64, allocator: u64, instance_out: u64) -> i32 = "vkCreateInstance";
+    fn vkDestroyInstance(instance: u64, allocator: u64) = "vkDestroyInstance";
+    fn vkEnumeratePhysicalDevices(instance: u64, count_ptr: u64, devices_ptr: u64) -> i32 = "vkEnumeratePhysicalDevices";
+    fn vkGetPhysicalDeviceQueueFamilyProperties(pd: u64, count_ptr: u64, props_ptr: u64) = "vkGetPhysicalDeviceQueueFamilyProperties";
+    fn vkCreateDevice(pd: u64, create_info: u64, allocator: u64, device_out: u64) -> i32 = "vkCreateDevice";
+    fn vkDestroyDevice(device: u64, allocator: u64) = "vkDestroyDevice";
+    fn vkGetDeviceQueue(device: u64, family: u32, index: u32, queue_out: u64) = "vkGetDeviceQueue";
+    fn vkGetPhysicalDeviceMemoryProperties(pd: u64, props_ptr: u64) = "vkGetPhysicalDeviceMemoryProperties";
+    fn vkCreateBuffer(device: u64, create_info: u64, allocator: u64, buffer_out: u64) -> i32 = "vkCreateBuffer";
+    fn vkDestroyBuffer(device: u64, buffer: u64, allocator: u64) = "vkDestroyBuffer";
+    fn vkGetBufferMemoryRequirements(device: u64, buffer: u64, req_ptr: u64) = "vkGetBufferMemoryRequirements";
+    fn vkAllocateMemory(device: u64, alloc_info: u64, allocator: u64, memory_out: u64) -> i32 = "vkAllocateMemory";
+    fn vkFreeMemory(device: u64, memory: u64, allocator: u64) = "vkFreeMemory";
+    fn vkBindBufferMemory(device: u64, buffer: u64, memory: u64, offset: u64) -> i32 = "vkBindBufferMemory";
+    fn vkCreateCommandPool(device: u64, create_info: u64, allocator: u64, pool_out: u64) -> i32 = "vkCreateCommandPool";
+    fn vkDestroyCommandPool(device: u64, pool: u64, allocator: u64) = "vkDestroyCommandPool";
+    fn vkAllocateCommandBuffers(device: u64, alloc_info: u64, cb_out: u64) -> i32 = "vkAllocateCommandBuffers";
+    fn vkCreateFence(device: u64, create_info: u64, allocator: u64, fence_out: u64) -> i32 = "vkCreateFence";
+    fn vkDestroyFence(device: u64, fence: u64, allocator: u64) = "vkDestroyFence";
+    fn vkResetCommandBuffer(cb: u64, flags: u32) -> i32 = "vkResetCommandBuffer";
+    fn vkResetFences(device: u64, count: u32, fences_ptr: u64) -> i32 = "vkResetFences";
+    fn vkBeginCommandBuffer(cb: u64, begin_info: u64) -> i32 = "vkBeginCommandBuffer";
+    fn vkEndCommandBuffer(cb: u64) -> i32 = "vkEndCommandBuffer";
+    fn vkCmdCopyBuffer(cb: u64, src: u64, dst: u64, region_count: u32, regions_ptr: u64) = "vkCmdCopyBuffer";
+    fn vkQueueSubmit(queue: u64, submit_count: u32, submits_ptr: u64, fence: u64) -> i32 = "vkQueueSubmit";
+    fn vkWaitForFences(device: u64, fence_count: u32, fences_ptr: u64, wait_all: u32, timeout: u64) -> i32 = "vkWaitForFences";
+}
+
+pub extern service CRt {
+    fn malloc(size: std.ffi.CSize) -> Option<std.ffi.Ptr<u8>> = "malloc";
+    fn free(ptr: std.ffi.Ptr<u8>) = "free";
+}
+
+priv fn vk_ok(rc: i32, site: u64) -> () fails { std.Malformed } {
+    if rc < 0i32 {
+        fail std.Malformed { at: site }
+    }
+}
+
+priv fn emit<T: std.Copy>(move value: T) -> u64 needs { std.Unsafe, CRt } fails { std.Malformed } {
+    let size = std.mem.size_of<T>()
+    let p = CRt.malloc(std.ffi.CSize.from_u64(size)) ?? std.ffi.Ptr<u8>.null()
+    if p.is_null() {
+        fail std.Malformed { at: 900 }
+    }
+    let raw = p.raw()
+    std.ffi.MutPtr<T>.from_raw(raw).write(value)
+    raw
+}
+
+priv fn emit_u64(value: u64) -> u64 needs { std.Unsafe, CRt } fails { std.Malformed } {
+    let p = CRt.malloc(std.ffi.CSize.from_u64(8u64)) ?? std.ffi.Ptr<u8>.null()
+    if p.is_null() {
+        fail std.Malformed { at: 901 }
+    }
+    let raw = p.raw()
+    std.ffi.MutPtr<u64>.from_raw(raw).write(value)
+    raw
+}
+
+priv fn emit_f32(value: f32) -> u64 needs { std.Unsafe, CRt } fails { std.Malformed } {
+    let p = CRt.malloc(std.ffi.CSize.from_u64(4u64)) ?? std.ffi.Ptr<u8>.null()
+    if p.is_null() {
+        fail std.Malformed { at: 902 }
+    }
+    let raw = p.raw()
+    std.ffi.MutPtr<f32>.from_raw(raw).write(value)
+    raw
+}
+
+priv fn read_u64(addr: u64, index: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr<u64>.from_raw(addr).read_at(index)
+}
+
+priv fn read_u32(addr: u64, index: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr<u32>.from_raw(addr).read_at(index)
+}
+
+priv fn write_u64(addr: u64, index: u64, value: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr<u64>.from_raw(addr).write_at(index, value)
+}
+
+priv fn release(addr: u64) needs { std.Unsafe, CRt } {
+    CRt.free(std.ffi.Ptr<u8>.from_raw(addr))
+}
+
+priv fn make_buffer(device: u64, size: u64, mem_type: u32, label: u64) -> (u64, u64) needs { std.Unsafe, CRt, VkSys } fails { std.Malformed } {
+    let bci = VkBufferCreateInfo {
+        s_type: 12u32,
+        p_next: 0u64,
+        flags: 0u32,
+        size,
+        usage: 3u32,
+        sharing_mode: 0u32,
+        queue_family_index_count: 0u32,
+        p_queue_family_indices: 0u64,
+    }
+    let bci_addr = emit<VkBufferCreateInfo>(bci)?
+    let out = emit_u64(0)?
+    let rc = VkSys.vkCreateBuffer(device, bci_addr, 0u64, out)
+    if rc < 0i32 {
+        fail std.Malformed { at: label }
+    }
+    let buffer = read_u64(out, 0)
+    let req_size = std.mem.size_of<[u64; 3]>()
+    let req_addr = emit_u64(0)?
+    // VkMemoryRequirements is 24 bytes: allocate exact 24 bytes.
+    release(req_addr)
+    let req = CRt.malloc(std.ffi.CSize.from_u64(req_size)) ?? std.ffi.Ptr<u8>.null()
+    if req.is_null() {
+        fail std.Malformed { at: label + 1u64 }
+    }
+    let req_raw = req.raw()
+    VkSys.vkGetBufferMemoryRequirements(device, buffer, req_raw)
+    let alloc_size = read_u64(req_raw, 0)
+    let ai = VkMemoryAllocateInfo {
+        s_type: 5u32,
+        p_next: 0u64,
+        allocation_size: alloc_size,
+        memory_type_index: mem_type,
+    }
+    let ai_addr = emit<VkMemoryAllocateInfo>(ai)?
+    let mem_out = emit_u64(0)?
+    let rc2 = VkSys.vkAllocateMemory(device, ai_addr, 0u64, mem_out)
+    if rc2 < 0i32 {
+        fail std.Malformed { at: label + 2u64 }
+    }
+    let memory = read_u64(mem_out, 0)
+    let rc3 = VkSys.vkBindBufferMemory(device, buffer, memory, 0u64)
+    if rc3 < 0i32 {
+        fail std.Malformed { at: label + 3u64 }
+    }
+    release(bci_addr)
+    release(req_raw)
+    release(ai_addr)
+    (buffer, memory)
+}
+
+pub fn vk_probe_text(size_mib: u64, reps: u64) -> str needs { std.Unsafe, CRt, VkSys, std.sys.Clock } fails { std.Malformed } {
+    let size_bytes = size_mib * 1024u64 * 1024u64
+    let app_addr = emit<VkApplicationInfo>(VkApplicationInfo {
+        s_type: 0u32,
+        p_next: 0u64,
+        p_application_name: 0u64,
+        application_version: 0u32,
+        p_engine_name: 0u64,
+        engine_version: 0u32,
+        api_version: 4_206_592u32,
+    })?
+    let ici_addr = emit<VkInstanceCreateInfo>(VkInstanceCreateInfo {
+        s_type: 1u32,
+        p_next: 0u64,
+        flags: 0u32,
+        p_application_info: app_addr,
+        enabled_layer_count: 0u32,
+        pp_enabled_layer_names: 0u64,
+        enabled_extension_count: 0u32,
+        pp_enabled_extension_names: 0u64,
+    })?
+    let inst_out = emit_u64(0)?
+    vk_ok(VkSys.vkCreateInstance(ici_addr, 0u64, inst_out), 1u64)?
+    let instance = read_u64(inst_out, 0)
+
+    let pd_count_addr = emit_u64(0)?
+    vk_ok(VkSys.vkEnumeratePhysicalDevices(instance, pd_count_addr, 0u64), 2u64)?
+    let pd_count = read_u32(pd_count_addr, 0).to_u64()
+    if pd_count == 0u64 {
+        fail std.Malformed { at: 3u64 }
+    }
+    let pds_bytes = CRt.malloc(std.ffi.CSize.from_u64(pd_count * 8u64)) ?? std.ffi.Ptr<u8>.null()
+    if pds_bytes.is_null() {
+        fail std.Malformed { at: 4u64 }
+    }
+    let pds_addr = pds_bytes.raw()
+    vk_ok(VkSys.vkEnumeratePhysicalDevices(instance, pd_count_addr, pds_addr), 5u64)?
+    let physical = read_u64(pds_addr, 0)
+
+    let qf_count_addr = emit_u64(0)?
+    VkSys.vkGetPhysicalDeviceQueueFamilyProperties(physical, qf_count_addr, 0u64)
+    let qf_count = read_u32(qf_count_addr, 0).to_u64()
+    if qf_count == 0u64 {
+        fail std.Malformed { at: 6u64 }
+    }
+    let qf_bytes = qf_count * 24u64
+    let qf_buf = CRt.malloc(std.ffi.CSize.from_u64(qf_bytes)) ?? std.ffi.Ptr<u8>.null()
+    if qf_buf.is_null() {
+        fail std.Malformed { at: 7u64 }
+    }
+    let qf_addr = qf_buf.raw()
+    VkSys.vkGetPhysicalDeviceQueueFamilyProperties(physical, qf_count_addr, qf_addr)
+    let qf_buf_u32 = std.ffi.Ptr<u32>.from_raw(qf_addr)
+    let qfam: u32 = 0u32
+    let found_family = false
+    let qi: u64 = 0
+    while qi < qf_count {
+        let flags = qf_buf_u32.read_at(qi * 6u64)
+        if (flags & 4u32) != 0u32 || (flags & 2u32) != 0u32 {
+            qfam = qi.to_u32()
+            found_family = true
+            break
+        }
+        qi += 1
+    }
+    if !found_family {
+        fail std.Malformed { at: 8u64 }
+    }
+
+    let prio_addr = emit_f32(1.0f32)?
+    let qci_addr = emit<VkDeviceQueueCreateInfo>(VkDeviceQueueCreateInfo {
+        s_type: 2u32,
+        p_next: 0u64,
+        flags: 0u32,
+        queue_family_index: qfam,
+        queue_count: 1u32,
+        p_queue_priorities: prio_addr,
+    })?
+    let dci_addr = emit<VkDeviceCreateInfo>(VkDeviceCreateInfo {
+        s_type: 3u32,
+        p_next: 0u64,
+        flags: 0u32,
+        queue_create_info_count: 1u32,
+        p_queue_create_infos: qci_addr,
+        enabled_layer_count: 0u32,
+        pp_enabled_layer_names: 0u64,
+        enabled_extension_count: 0u32,
+        pp_enabled_extension_names: 0u64,
+        p_enabled_features: 0u64,
+    })?
+    let dev_out = emit_u64(0)?
+    vk_ok(VkSys.vkCreateDevice(physical, dci_addr, 0u64, dev_out), 9u64)?
+    let device = read_u64(dev_out, 0)
+    let queue_out = emit_u64(0)?
+    VkSys.vkGetDeviceQueue(device, qfam, 0u32, queue_out)
+    let queue = read_u64(queue_out, 0)
+
+    // Pick the first DEVICE_LOCAL memory type from VkPhysicalDeviceMemoryProperties.
+    let props_bytes = CRt.malloc(std.ffi.CSize.from_u64(1024u64)) ?? std.ffi.Ptr<u8>.null()
+    if props_bytes.is_null() {
+        fail std.Malformed { at: 10u64 }
+    }
+    let props_addr = props_bytes.raw()
+    VkSys.vkGetPhysicalDeviceMemoryProperties(physical, props_addr)
+    let mtc = read_u32(props_addr, 0)
+    let mem_type: u32 = 0u32
+    let found_mem = false
+    let mi: u32 = 0
+    while mi < mtc {
+        let flags = read_u32(props_addr, 1u64 + 2u64 * mi.to_u64())
+        if (flags & 1u32) != 0u32 {
+            mem_type = mi
+            found_mem = true
+            break
+        }
+        mi += 1
+    }
+    if !found_mem {
+        fail std.Malformed { at: 11u64 }
+    }
+
+    let pc_addr = emit<VkCommandPoolCreateInfo>(VkCommandPoolCreateInfo {
+        s_type: 39u32,
+        p_next: 0u64,
+        flags: 2u32,
+        queue_family_index: qfam,
+    })?
+    let pool_out = emit_u64(0)?
+    vk_ok(VkSys.vkCreateCommandPool(device, pc_addr, 0u64, pool_out), 12u64)?
+    let pool = read_u64(pool_out, 0)
+    let cbai_addr = emit<VkCommandBufferAllocateInfo>(VkCommandBufferAllocateInfo {
+        s_type: 40u32,
+        p_next: 0u64,
+        command_pool: pool,
+        level: 0u32,
+        command_buffer_count: 1u32,
+    })?
+    let cb_out = emit_u64(0)?
+    vk_ok(VkSys.vkAllocateCommandBuffers(device, cbai_addr, cb_out), 13u64)?
+    let cb = read_u64(cb_out, 0)
+    let fci_addr = emit<VkFenceCreateInfo>(VkFenceCreateInfo {
+        s_type: 8u32,
+        p_next: 0u64,
+        flags: 0u32,
+    })?
+    let fence_out = emit_u64(0)?
+    vk_ok(VkSys.vkCreateFence(device, fci_addr, 0u64, fence_out), 14u64)?
+    let fence = read_u64(fence_out, 0)
+    let fence_arr = emit_u64(fence)?
+    let cb_arr = emit_u64(cb)?
+    let region_addr = emit<VkBufferCopy>(VkBufferCopy {
+        src_offset: 0u64,
+        dst_offset: 0u64,
+        size: size_bytes,
+    })?
+    let begin_addr = emit<VkCommandBufferBeginInfo>(VkCommandBufferBeginInfo {
+        s_type: 42u32,
+        p_next: 0u64,
+        flags: 1u32,
+        p_inheritance_info: 0u64,
+    })?
+    let submit_addr = emit<VkSubmitInfo>(VkSubmitInfo {
+        s_type: 4u32,
+        p_next: 0u64,
+        wait_semaphore_count: 0u32,
+        p_wait_semaphores: 0u64,
+        p_wait_dst_stage_mask: 0u64,
+        command_buffer_count: 1u32,
+        p_command_buffers: cb_arr,
+        signal_semaphore_count: 0u32,
+        p_signal_semaphores: 0u64,
+    })?
+
+    let (buf_a, mem_a) = make_buffer(device, size_bytes, mem_type, 20u64)?
+    let (buf_b, mem_b) = make_buffer(device, size_bytes, mem_type, 30u64)?
+
+    let vals: Vec<f64> = Vec.new()
+    let r: u64 = 0
+    while r < reps {
+        vk_ok(VkSys.vkResetCommandBuffer(cb, 0u32), 40u64)?
+        vk_ok(VkSys.vkResetFences(device, 1u32, fence_arr), 41u64)?
+        vk_ok(VkSys.vkBeginCommandBuffer(cb, begin_addr), 42u64)?
+        VkSys.vkCmdCopyBuffer(cb, buf_a, buf_b, 1u32, region_addr)
+        vk_ok(VkSys.vkEndCommandBuffer(cb), 43u64)?
+        let t0 = std.sys.Clock.now()
+        vk_ok(VkSys.vkQueueSubmit(queue, 1u32, submit_addr, fence), 44u64)?
+        vk_ok(VkSys.vkWaitForFences(device, 1u32, fence_arr, 1u32, 18_446_744_073_709_551_615u64), 45u64)?
+        let t1 = std.sys.Clock.now()
+        let ns = if t1 > t0 { t1 - t0 } else { 1u64 }
+        let gbps = 2.0 * size_bytes.to_f64() / ns.to_f64()
+        if r >= 2u64 {
+            vals.push(gbps)
+        }
+        r += 1
+    }
+
+    VkSys.vkDestroyFence(device, fence, 0u64)
+    VkSys.vkDestroyCommandPool(device, pool, 0u64)
+    VkSys.vkDestroyBuffer(device, buf_a, 0u64)
+    VkSys.vkDestroyBuffer(device, buf_b, 0u64)
+    VkSys.vkFreeMemory(device, mem_a, 0u64)
+    VkSys.vkFreeMemory(device, mem_b, 0u64)
+    VkSys.vkDestroyDevice(device, 0u64)
+    VkSys.vkDestroyInstance(instance, 0u64)
+
+    if vals.len() == 0u64 {
+        fail std.Malformed { at: 50u64 }
+    }
+    vals.sort_by { a, b => a.cmp(b) }
+    let min_v = vals[0]
+    let max_v = vals[vals.len() - 1]
+    let mid = vals.len() / 2u64
+    let med = if vals.len() % 2u64 == 1u64 { vals[mid] } else { (vals[mid - 1u64] + vals[mid]) / 2.0 }
+    let out = "=== "
+    out.push_u64(size_mib)
+    out.push(" MiB ===\nmedian_effective_copy_gbps=")
+    std.text.push_f64(mut out, med, 1u8)
+    out.push(" min=")
+    std.text.push_f64(mut out, min_v, 1u8)
+    out.push(" max=")
+    std.text.push_f64(mut out, max_v, 1u8)
+    out.push("\n")
+    out
+}
+
