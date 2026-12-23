@@ -29,6 +29,8 @@ std::int32_t gk_attn_in(const void*, const __half*, const float*, const float*, 
                         __half*, __half*, std::uint32_t, const std::uint32_t*, float);
 std::int32_t gk_attend(const float*, const float*, const __half*, const __half*,
                        const std::uint32_t*, std::uint32_t, float*, std::uint32_t);
+std::int32_t gk_attn_prepare(const float*, const float*, const float*, float*, float*, __half*,
+                             __half*, std::uint32_t, const std::uint32_t*, float);
 std::int32_t gk_attn_decode(const float*, const __half*, const __half*, float*, float*,
                             std::uint32_t, std::uint32_t, const std::uint32_t*);
 std::uint64_t gk_padded_stride(std::uint64_t, std::uint64_t, std::uint64_t);
@@ -405,6 +407,111 @@ static void AttnStep(const char* path, const char* off_q, const char* off_k, con
       Ok(hipFree(out), "free");
       Ok(hipFree(partials), "free");
     }
+  }
+  if (stage >= 3) {
+    // The whole decode input path for token n-1: x row -> q8_1 -> Q8_0 GEMV over
+    // the stacked qkv weight -> PrepareAttention into a copy of the cache whose
+    // row n-1 is cleared -> decode attention -> host gate. Held against
+    // prefill's query, gate, cache row and gated context for that token.
+    std::vector<float> xr(kHid);
+    for (u64 i = 0; i < kHid; ++i) {
+      __half h;
+      std::memcpy(&h, &x[(n - 1) * kHid + i], 2);
+      xr[i] = __half2float(h);
+    }
+    void* dxr = DevFrom(xr);
+    void* xq = Dev(gk_q8_1_bytes(1, kHid));
+    void* packed = Dev(9216 * 4);
+    void *q2 = Dev(kRow * 4), *g2 = Dev(kRow * 4), *k2 = Dev(n * kKv * 2), *v2 = Dev(n * kKv * 2),
+         *out = Dev(kRow * 4);
+    Ok(hipMemcpy(k2, keys, n * kKv * 2, hipMemcpyDeviceToDevice), "copy");
+    Ok(hipMemcpy(v2, values, n * kKv * 2, hipMemcpyDeviceToDevice), "copy");
+    Ok(hipMemset(static_cast<char*>(k2) + (n - 1) * kKv * 2, 0, kKv * 2), "memset");
+    Ok(hipMemset(static_cast<char*>(v2) + (n - 1) * kKv * 2, 0, kKv * 2), "memset");
+    Ok(gk_quantize_q8_1(dxr, xq, 1, kHid), "quantize");
+    Ok(gk_dense_q8_vec(dw, nullptr, xq, packed, 9216, 1, kHid), "qkv gemv");
+    Ok(gk_attn_prepare(static_cast<const float*>(packed), static_cast<const float*>(dqn),
+                       static_cast<const float*>(dkn), static_cast<float*>(q2),
+                       static_cast<float*>(g2), static_cast<__half*>(k2),
+                       static_cast<__half*>(v2), 1, static_cast<const std::uint32_t*>(dlast),
+                       1e-06f),
+       "prepare");
+    Ok(gk_attn_decode(static_cast<const float*>(q2), static_cast<const __half*>(k2),
+                      static_cast<const __half*>(v2), static_cast<float*>(out), nullptr, 1, 1,
+                      static_cast<const std::uint32_t*>(dlast)),
+       "decode attention");
+    Sync();
+    const auto cmp = [](const char* what, const std::vector<float>& want,
+                        const std::vector<float>& got) {
+      double worst = 0.0, pk = 0.0;
+      for (std::size_t i = 0; i < want.size(); ++i) {
+        pk = std::max(pk, static_cast<double>(std::fabs(want[i])));
+        worst = std::max(worst, static_cast<double>(std::fabs(want[i] - got[i])));
+      }
+      std::printf("attn stage 3: %-7s worst %.3e of peak %.4f (rel %.2e)\n", what, worst, pk,
+                  worst / std::max(pk, 1e-12));
+    };
+    const auto rows = [&](void* base, u64 at, u64 count) {
+      std::vector<float> v(count);
+      Ok(hipMemcpy(v.data(), static_cast<const float*>(base) + at, count * 4,
+                   hipMemcpyDeviceToHost),
+         "copy");
+      return v;
+    };
+    const auto halves = [&](void* base, u64 at, u64 count) {
+      std::vector<__half> h(count);
+      Ok(hipMemcpy(h.data(), static_cast<const __half*>(base) + at, count * 2,
+                   hipMemcpyDeviceToHost),
+         "copy");
+      std::vector<float> v(count);
+      for (u64 i = 0; i < count; ++i) v[i] = __half2float(h[i]);
+      return v;
+    };
+    // Discriminator: the same PrepareAttention fed an exact projection (CPU,
+    // Q8_0 weights x the f16 activations in double). If PrepareAttention is
+    // right, this matches prefill far more tightly than the int8 route does.
+    {
+      std::vector<float> exact(9216);
+      for (u64 r = 0; r < 9216; ++r) {
+        double acc = 0.0;
+        const u8* row = w.data() + r * (kHid / 32 * 34);
+        for (u64 b = 0; b < kHid / 32; ++b) {
+          __half dh;
+          std::memcpy(&dh, row + b * 34, 2);
+          const double d = __half2float(dh);
+          for (u64 j = 0; j < 32; ++j)
+            acc += d * static_cast<std::int8_t>(row[b * 34 + 2 + j]) * xr[b * 32 + j];
+        }
+        exact[r] = static_cast<float>(acc);
+      }
+      void* dexact = DevFrom(exact);
+      void *q3 = Dev(kRow * 4), *g3 = Dev(kRow * 4), *k3 = Dev(n * kKv * 2), *v3 = Dev(n * kKv * 2);
+      Ok(hipMemset(k3, 0, n * kKv * 2), "memset");
+      Ok(hipMemset(v3, 0, n * kKv * 2), "memset");
+      Ok(gk_attn_prepare(static_cast<const float*>(dexact), static_cast<const float*>(dqn),
+                         static_cast<const float*>(dkn), static_cast<float*>(q3),
+                         static_cast<float*>(g3), static_cast<__half*>(k3),
+                         static_cast<__half*>(v3), 1, static_cast<const std::uint32_t*>(dlast),
+                         1e-06f),
+         "prepare exact");
+      Sync();
+      std::printf("attn stage 3: -- exact projection into PrepareAttention --\n");
+      cmp("query", rows(query, (n - 1) * kRow, kRow), rows(q3, 0, kRow));
+      cmp("gate", g, rows(g3, 0, kRow));
+      cmp("key", halves(keys, (n - 1) * kKv, kKv), halves(k3, (n - 1) * kKv, kKv));
+      cmp("value", halves(values, (n - 1) * kKv, kKv), halves(v3, (n - 1) * kKv, kKv));
+      std::printf("attn stage 3: -- int8 decode route (q8_1 x, Q8_0 GEMV) --\n");
+      for (void* q : {dexact, q3, g3, k3, v3}) Ok(hipFree(q), "free");
+    }
+    cmp("query", rows(query, (n - 1) * kRow, kRow), rows(q2, 0, kRow));
+    cmp("gate", g, rows(g2, 0, kRow));
+    cmp("key", halves(keys, (n - 1) * kKv, kKv), halves(k2, (n - 1) * kKv, kKv));
+    cmp("value", halves(values, (n - 1) * kKv, kKv), halves(v2, (n - 1) * kKv, kKv));
+    auto got = rows(out, 0, kRow);
+    const auto g2h = rows(g2, 0, kRow);
+    for (u64 i = 0; i < kRow; ++i) got[i] /= 1.0f + std::exp(-g2h[i]);
+    cmp("context", want, got);
+    for (void* q : {dxr, xq, packed, q2, g2, k2, v2, out}) Ok(hipFree(q), "free");
   }
   for (void* q : {dw, dx, dqn, dkn, dzero, dlast, query, gate, keys, values, ctx})
     Ok(hipFree(q), "free");

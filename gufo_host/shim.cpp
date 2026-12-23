@@ -224,6 +224,19 @@ std::int32_t gk_attn_in(const void* w, const H* x, const F* q_norm, const F* k_n
              ? 0
              : -1;
 }
+// Decode attention input: the packed [q|gate per head ; k ; v] projection rows
+// (stride 9216) normalized, rotated and written - q and gate to their own rows,
+// k and v into the F16 caches at *start_pos + t (start_pos: DEVICE pointer).
+// No YaRN, no vision rope, no indexer keys: the model's plain rope, as
+// gk_attn_in uses at prefill.
+std::int32_t gk_attn_prepare(const F* packed, const F* q_norm, const F* k_norm, F* query, F* gate,
+                             H* keys, H* values, std::uint32_t n_tokens,
+                             const std::uint32_t* start_pos, F eps) {
+  return q::PrepareAttention(packed, 9216, q_norm, k_norm, query, gate, keys, values, n_tokens, 16,
+                             2, 256, kRotary, start_pos, kTheta, eps, nullptr)
+             ? 0
+             : -1;
+}
 // Decode attention: n_tokens query rows at positions *start_pos + t against
 // the K/V cache (512 halves per position, as gk_attn_in writes it). Dense (no
 // mask). `start_pos` is a DEVICE pointer. Unsplit, `out` is ungated (the

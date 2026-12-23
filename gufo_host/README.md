@@ -198,6 +198,23 @@ no kernel-log events (2026-12-23 ~19:15):
 | 1 | 4.43e-05 | 0.8244 | 0 / 4096 |
 | 4 | 4.43e-05 | 0.8244 | 0 / 4096 |
 
-Not covered yet: the decode-time projection, norm, rope and cache store
-(`PrepareAttention`), and the sparse (masked) decode route past the 2,048
-token budget.
+**Decode attention input (stage 3).** Gufo's decode route projects the token
+into a packed `[q|gate ; k ; v]` row (9,216 wide) and calls `PrepareAttention`,
+which normalises and rotates q/k and writes the F16 cache at `*start_pos`
+(`gk_attn_prepare`). Stage 3 runs that whole path for token 1,087 into a copy
+of the cache with row 1,087 cleared, then decode attention and the host gate,
+against prefill. A discriminator feeds `PrepareAttention` an exact projection
+(CPU, Q8_0 weights x the f16 activations in double) to separate its error from
+the projection's:
+
+| into `PrepareAttention` | query | gate | key | value | context |
+|---|---:|---:|---:|---:|---:|
+| exact projection | 2.6e-4 | 2.0e-4 | 3.4e-4 | 4.0e-4 | |
+| decode route (q8_1 x, Q8_0 GEMV) | 5.9e-3 | 6.4e-3 | 4.7e-3 | 6.8e-3 | 7.4e-3 |
+
+(worst |difference| / peak). `PrepareAttention` is right to f16 cache rounding;
+the decode route's ~6e-3 is the 8-bit quantisation of the activation row,
+which Gufo's own decode does too (prefill's `AttentionF16Gemm` keeps f16
+activations). Whether that is acceptable is decided end to end, on logits.
+
+Not covered yet: the sparse (masked) decode route past the 2,048-token budget.
