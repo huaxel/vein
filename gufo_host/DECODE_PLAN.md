@@ -1,0 +1,67 @@
+# Blood decode loop on Gufo's kernels: plan and status
+
+Goal: a Blood engine that generates tokens (prefill, then one token per step)
+on Gufo's HIP kernels, as the base for a batching scheduler (batched decode
+measured at ~3x aggregate tokens/s for 8 streams, `README.md`).
+
+## End test (oracle, no CPU reference run needed)
+
+Prefill N tokens, then decode token N with the carried state. Its logits must
+match the last row of a prefill of N+1 tokens, within the int8-activation gap
+already measured per kernel (decode quantises activations to q8_1 where
+prefill keeps f16; Gufo's own decode does the same, executor_layers.cpp:14).
+Then greedy-generate and compare the token stream with prefill-recompute.
+
+## n = 1 call sequence per layer (from Gufo's executor_layers.cpp n=1 paths)
+
+| step | prefill call (model.blood run_block) | decode (n = 1) | bound | verified |
+|---|---|---|---|---|
+| mixer norm | rms_norm | same (n-agnostic) | yes | prefill |
+| mixer down | quantize_q8 + dense_q8 (W8A8) | quantize_q8_1 + dense_q8_vec | yes | GEMV vs GEMM |
+| mixer up | dense_f16 (DenseF16GEMM) | SmallGemm (1-8 rows) = gk_small_f16 | yes | - |
+| mixer epilogue | silu_scale, narrow, hc_epilogue | same | yes | prefill |
+| GDN in | ssm_in (fused conv) | Q8_0 GEMV + gk_gdn_decode | yes | state handover 7e-9 |
+| GDN ab | small_f16 | same | yes | prefill |
+| GDN out | dense_f16 | SmallGemm | yes | - |
+| attn in | attn_in | Q8 GEMV + gk_attn_prepare | yes | 2-4e-4 vs prefill |
+| attend | attend | gk_attn_decode (dense, <= 2048) | yes | 4.4e-5 |
+| attn gate | inside attend | sigmoid(gate) * ctx | NO (host in check) | - |
+| combine | combine_mixer (HcCombineF16) | HcCombine(decode=true) | NO | - |
+| router | small_f16 + router_topk | same | yes | prefill |
+| shared expert | dense_q8 x2, swiglu, dense_f16 | Q8 GEMV x2, swiglu, SmallGemm | yes | - |
+| experts | compact + moe_gated + moe_down | gk_moe_decode (gated vec + down vec) | yes | vs CPU dequant |
+| MoE epilogue + combine | combine_moe(_next) | MoeEpilogueVec4 + HcCombine | NO | - |
+| head | run_head (head_q6k) | same at 1 row | check | - |
+| PLE (layer 1) | ple | n = 1 with carried history | check | - |
+
+Out of scope for the first loop: sparse attention past 2,048 context
+(indexer keys are not written during decode), MTP, LoRA, steering.
+
+## Status (2026-12-23)
+- [x] bindings: SmallGemm, HcCombine(decode), MoeEpilogueVec4, SigmoidMul,
+      Swiglu, a staged GatedDeltaNetBatch record (decode.blood, shim.cpp)
+- [x] decode_step in Blood (`decode_layer`, `decode_head`), prefill that
+      keeps each layer's state (`prefill_keep`)
+- [x] oracle `blood-host decode-check S1 S2 TOKENS 1024`: decoded token 1024
+      vs row 1024 of a 1025-token prefill: same top-1, KL 0.0056 (for scale:
+      Gufo's own int8 arithmetic vs the f32 reference scores 0.037). Residual
+      gap 0.7% after layer 0, up to 14% mid-stack, 7% at the end (q8_1
+      activations, as Gufo's decode; routing near-ties amplify it).
+- [x] greedy generation `blood-host decode-gen S1 S2 TOKENS 1024 32`:
+      a teacher-forced prefill of prompt + generated tokens picks 31/32 of
+      them (the miss: 18 vs 17 in a digit run); 8/8 in the profiled run
+- [x] speed: 22.3-23.2 ms/token device time (43-45 t/s) vs Gufo 59.2
+      (16.9 ms). rocprofv3: ~19.5 ms of kernels per token (~85% busy),
+      ~1,600 launches per token (unfused route: 405 quantize, 85 RMSNorm,
+      ...); dense Q8_0 GEMVs 7.0 ms, Q6_K head 1.8 ms. Bytes per token from
+      the tensor table: 2.47 GB non-expert (head, indexer, n-gram tables
+      included) + 8/256 of 21.94 GB experts = ~3.15 GB -> 14.3 ms floor at
+      the measured 220.4 GB/s copy rate: Gufo at ~85% of it (as measured
+      independently in phase 1), this loop at ~64%.
+- [ ] to close the gap: Gufo's fused decode kernels (HcFusedMix: combine +
+      mixer in one launch; RouterFused; routed gated MoE), and a captured
+      graph per step (needs the shim to take an explicit stream; the
+      null-stream wrappers cannot be captured)
+- [ ] host input prep is 31-37 ms/token (n-gram row and embedding read from
+      the GGUF each token): cache the tables
+- [ ] then batching: the decode step at b = 1-8 rows, one KV/state per stream

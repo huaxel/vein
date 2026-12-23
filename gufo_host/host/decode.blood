@@ -1,0 +1,488 @@
+/// One-token decode on Gufo's kernels, Blood host (DECODE_PLAN.md).
+///
+/// A decode step is run_block at n = 1 on the routes Gufo's executor takes for
+/// small batches: Q8_0 projections as q8_1 + GEMV, F16/BF16 ones through
+/// SmallGemm, the recurrent step through GatedDeltaNetBatch, attention through
+/// PrepareAttention + Attention over a per-layer KV cache, the MoE through the
+/// vector expert kernels and MoeEpilogueVec4, residual updates through
+/// HcCombine. Prefill leaves per-layer state (GDN conv and recurrent state,
+/// attention keys and values, the n-gram layer's history) that decode carries.
+namespace phase0
+
+/// The n = 1 routes not bound for prefill (shim.cpp, "decode" section).
+pub extern service Dk {
+    fn small(w: u64, ty: u32, x: u64, out: u64, n: u32, m: u32, k: u32) -> i32 = "gk_small";
+    fn hc_combine(res: u64, block_out: u64, inject: u64, n: u32) = "gk_hc_combine";
+    fn moe_epilogue(expert_out: u64, weights: u64, shared: u64, router: u64, out: u64, n: u32) = "gk_moe_epilogue";
+    fn sigmoid_mul(x: u64, g: u64, count: u64) = "gk_sigmoid_mul";
+    fn swiglu(gate: u64, up: u64, count: u64) = "gk_swiglu";
+    fn gdn_decode(qkv: u64, z: u64, ab: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, n: u32, eps: f32, qkv_stride: u32, z_stride: u32) -> i32 = "gk_gdn_decode";
+    fn gdn_item(qkv: u64, z: u64, ab: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, n: u32) -> u64 = "gk_gdn_item";
+    fn gdn_step(item: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, n: u32, eps: f32, qkv_stride: u32, z_stride: u32) -> i32 = "gk_gdn_step";
+    fn attn_prepare(packed: u64, q_norm: u64, k_norm: u64, query: u64, gate: u64, keys: u64, values: u64, n: u32, start_pos: u64, eps: f32) -> i32 = "gk_attn_prepare";
+    fn attn_decode(query: u64, keys: u64, values: u64, out: u64, partials: u64, splits: u32, n: u32, start_pos: u64) -> i32 = "gk_attn_decode";
+}
+
+const W_F16: u32 = 1u32
+const W_BF16: u32 = 30u32
+const CACHE: u64 = 2048
+
+/// State a layer carries from token to token.
+@derive(Copy)
+pub struct LState {
+    pub conv: u64,
+    pub state: u64,
+    pub keys: u64,
+    pub values: u64,
+    pub ple: u64,
+    /// GatedDeltaNetBatch's record for this layer, in device memory (0 until staged).
+    pub item: u64,
+}
+
+/// Scratch for one decode row.
+@derive(Copy)
+pub struct Dec {
+    pub res: u64,
+    pub xn: u64,
+    pub xq: u64,
+    pub lo: u64,
+    pub gate: u64,
+    pub mixed: u64,
+    pub inject: u64,
+    pub block_out: u64,
+    pub qkvz: u64,
+    pub ab: u64,
+    pub scratch: u64,
+    pub qn: u64,
+    pub kn: u64,
+    pub raw: u64,
+    pub gout: u64,
+    pub packed: u64,
+    pub query: u64,
+    pub qgate: u64,
+    pub ctx: u64,
+    pub partials: u64,
+    pub pos: u64,
+    pub router: u64,
+    pub ids: u64,
+    pub weights: u64,
+    pub counts: u64,
+    pub sg: u64,
+    pub su: u64,
+    pub so: u64,
+    pub gated: u64,
+    pub mo: u64,
+    pub ple_emb: u64,
+    pub ple_scratch: u64,
+    pub conv: u64,
+    pub hq: u64,
+    pub logits: u64,
+}
+
+priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model } fails { std.Malformed } {
+    Dec {
+        res: dev(HC * 4)?, xn: dev(HC * 4)?, xq: dev(Gufo.q8_1_bytes(1, HC))?, lo: dev(256 * 4)?,
+        gate: dev(HC * 4)?, mixed: dev(HID * 4)?, inject: dev(4 * Layer.inject_parts().to_u64() * 4)?,
+        block_out: dev(HID * 4)?, qkvz: dev(12288 * 4)?, ab: dev(64 * 4)?, scratch: dev(5 * HC * 4)?,
+        qn: dev(16 * 128 * 4)?, kn: dev(16 * 128 * 4)?, raw: dev(4096 * 4)?, gout: dev(4096 * 4)?,
+        packed: dev(9216 * 4)?, query: dev(4096 * 4)?, qgate: dev(4096 * 4)?, ctx: dev(4096 * 4)?,
+        partials: dev(16 * 4 * 258 * 4)?, pos: dev(16)?, router: dev(257 * 4)?, ids: dev(USED * 4)?,
+        weights: dev(USED * 4)?, counts: dev(EXPERTS * 4)?, sg: dev(512 * 4)?, su: dev(512 * 4)?,
+        so: dev(HID * 4)?, gated: dev(USED * 512 * 4)?, mo: dev(USED * HID * 4)?, ple_emb: dev(HID * 4)?,
+        ple_scratch: dev(9 * HC * 4)?, conv: dev(5 * HC * 4)?, hq: dev(Model.q8_1_bytes(32i32, HID.to_i32()))?,
+        logits: dev(VOCAB * 4)?,
+    }
+}
+
+/// y = W x for one row of a Q8_0 matrix (q8_1 activations, as Executor::Dense).
+priv fn vec(w: u64, x: u64, y: u64, m: u64, k: u64, d: Dec) needs { Gufo } fails { std.Malformed } {
+    hip_ok(Gufo.quantize_q8_1(x, d.xq, 1, k), 70)?
+    hip_ok(Gufo.dense_q8_vec(w, 0, d.xq, y, m, 1, k), 71)?
+}
+
+/// A hyper-connection mixer at n = 1: res -> norm -> down (256) -> silu*0.25
+/// -> up (HC) -> epilogue: the mixed row in d.mixed, inject partials in d.inject.
+priv fn mixer(d: Dec, norm: u64, down: u64, up: u64, inject_w: u64) needs { Gufo, Layer } fails { std.Malformed } {
+    Layer.rms_norm(d.res, norm, d.xn, 1u32, EPS)
+    vec(down, d.xn, d.lo, 256, HC, d)?
+    Layer.silu_scale(d.lo, 0.25f32, 256)
+    vec(up, d.lo, d.gate, HC, 256, d)?
+    Layer.hc_epilogue(d.xn, d.gate, inject_w, d.mixed, d.inject, 1u32)
+}
+
+/// One layer for the token at the position in d.pos.
+priv fn decode_layer(d: Dec, w: Blk, st: LState) needs { Gufo, Layer, Model, Dk } fails { std.Malformed } {
+    if w.ple_key != 0 {
+        hip_ok(Dk.small(w.ple_key, W_BF16, d.ple_emb, d.gate, 1u32, HC.to_u32(), HID.to_u32()), 72)?
+        hip_ok(Dk.small(w.ple_value, W_BF16, d.ple_emb, d.mixed, 1u32, HID.to_u32(), HID.to_u32()), 73)?
+        Layer.rms_norm(d.gate, w.ple_nk, d.gate, 1u32, EPS)
+        Layer.rms_norm(d.res, w.ple_nq, d.xn, 1u32, EPS)
+        Model.ple(d.gate, d.xn, d.mixed, d.qkvz, d.gate, w.ple_nc, w.ple_conv, st.ple, d.ple_scratch, d.conv, d.res, 1u32, EPS)
+    }
+    mixer(d, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
+    if w.linear {
+        vec(w.ssm_in, d.mixed, d.qkvz, 12288, HID, d)?
+        hip_ok(Dk.small(w.ssm_ab, W_F16, d.mixed, d.ab, 1u32, 64u32, HID.to_u32()), 74)?
+        if st.item != 0 {
+            hip_ok(Dk.gdn_step(st.item, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, 1u32, EPS, 12288u32, 12288u32), 75)?
+        } else {
+            hip_ok(Dk.gdn_decode(d.qkvz, d.qkvz + 8192 * 4, d.ab, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, st.conv, d.scratch, d.qn, d.kn, d.raw, st.state, d.gout, 1u32, EPS, 12288u32, 12288u32), 75)?
+        }
+        vec(w.mix_out, d.gout, d.block_out, HID, 4096, d)?
+    } else {
+        vec(w.qkv, d.mixed, d.packed, 9216, HID, d)?
+        hip_ok(Dk.attn_prepare(d.packed, w.q_norm, w.k_norm, d.query, d.qgate, st.keys, st.values, 1u32, d.pos, EPS), 76)?
+        hip_ok(Dk.attn_decode(d.query, st.keys, st.values, d.ctx, d.partials, 1u32, 1u32, d.pos), 77)?
+        Dk.sigmoid_mul(d.ctx, d.qgate, 4096)
+        vec(w.mix_out, d.ctx, d.block_out, HID, 4096, d)?
+    }
+    Dk.hc_combine(d.res, d.block_out, d.inject, 1u32)
+    mixer(d, w.ffn_norm, w.ffn_down, w.ffn_up, w.ffn_inject)?
+    hip_ok(Dk.small(w.router, W_F16, d.mixed, d.router, 1u32, 257u32, HID.to_u32()), 78)?
+    Layer.router_topk(d.router, d.ids, d.weights, d.counts, 1u32)
+    vec(w.sh_gate, d.mixed, d.sg, 512, HID, d)?
+    vec(w.sh_up, d.mixed, d.su, 512, HID, d)?
+    Dk.swiglu(d.sg, d.su, 512)
+    vec(w.sh_down, d.sg, d.so, HID, 512, d)?
+    hip_ok(Gufo.moe_decode(w.gate_type.to_i32(), w.ex_gate, w.ex_up, w.down_type.to_i32(), w.ex_down, d.mixed, d.ids, d.gated, d.mo, USED.to_u32()), 79)?
+    Dk.moe_epilogue(d.mo, d.weights, d.so, d.router, d.block_out, 1u32)
+    Dk.hc_combine(d.res, d.block_out, d.inject, 1u32)
+}
+
+/// Logits of the row in d.res.
+priv fn decode_head(d: Dec, h: Head) needs { Gufo, Layer, Model } fails { std.Malformed } {
+    Layer.rms_norm(d.res, h.norm, d.xn, 1u32, EPS)
+    vec(h.down, d.xn, d.lo, 256, HC, d)?
+    Layer.silu_scale(d.lo, 0.25f32, 256)
+    vec(h.up, d.lo, d.gate, HC, 256, d)?
+    Layer.hc_epilogue(d.xn, d.gate, 0, d.mixed, 0, 1u32)
+    hip_ok(Model.quantize_q8_1(d.mixed, d.hq, 1i32, HID.to_i32(), 0), 80)?
+    hip_ok(Model.head_q6k(h.out, d.hq, d.logits, VOCAB.to_i32(), 1i32, HID.to_i32(), 0), 81)?
+}
+
+/// Prefill `n` tokens (input rows already in s.res, n-gram rows in
+/// s.ple_emb), keeping every layer's carried state. With `keep` non-zero,
+/// row `row` of the residual after each layer goes to keep + il * HC * 4.
+priv fn prefill_keep(s: Bufs, ws: [Blk], n: u64, sts: [LState], keep: u64, row: u64) needs { std.Unsafe, Hip, Gufo, Layer, Model } fails { std.Malformed } {
+    let il: u64 = 0
+    while il < LAYERS {
+        clear_state(s)?
+        let more = il + 1 < LAYERS && il != 0
+        run_block(s, ws[il], n, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 })?
+        let st = sts[il]
+        if ws[il].linear {
+            hip_ok(Hip.hipMemcpy(st.conv, s.conv_state, 3 * HC * 4, 3i32), 82)?
+            hip_ok(Hip.hipMemcpy(st.state, s.state, 32 * 128 * 128 * 4, 3i32), 82)?
+        } else {
+            hip_ok(Hip.hipMemcpy(st.keys, s.keys, n * 512 * 2, 3i32), 82)?
+            hip_ok(Hip.hipMemcpy(st.values, s.values, n * 512 * 2, 3i32), 82)?
+        }
+        if st.ple != 0 {
+            hip_ok(Hip.hipMemcpy(st.ple, s.ple_history, 9 * HC * 4, 3i32), 82)?
+        }
+        if keep != 0 {
+            hip_ok(Hip.hipMemcpy(keep + il * HC * 4, s.res + row * HC * 4, HC * 4, 3i32), 82)?
+        }
+        il += 1
+    }
+}
+
+/// Puts token `t`'s embedding in d.res and its n-gram row (computed over the
+/// whole history `tokens[0..=t]`) in d.ple_emb, and the position in d.pos.
+priv fn decode_input(d: Dec, cat: Catalog, path0: str, tokens: [u8], t: u64) needs { std.Unsafe, CMem, Hip, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let one = embed(path0, tokens[t * 4..t * 4 + 4], 1)?
+    hip_ok(Hip.hipMemcpy(d.res, one, HC * 4, 1i32), 83)?
+    CMem.free(std.ffi.Ptr<u8>.from_raw(one))
+    let all = ngram_embeddings(cat, tokens[0..t * 4 + 4], t + 1)?
+    hip_ok(Hip.hipMemcpy(d.ple_emb, all + t * HID * 4, HID * 4, 1i32), 83)?
+    CMem.free(std.ffi.Ptr<u8>.from_raw(all))
+    let pb: Vec<u8> = Vec.new()
+    push_u32(mut pb, t.to_u32())
+    hip_ok(Hip.upload(d.pos, pb, 1i32), 83)?
+}
+
+/// Relative L2 difference of two device rows of `count` floats.
+priv fn rel_diff(a: u64, b: u64, count: u64) -> f64 needs { std.Unsafe, CMem, Hip } fails { std.Malformed } {
+    let ha = host_mem(count * 4)?
+    let hb = host_mem(count * 4)?
+    hip_ok(Hip.hipMemcpy(ha, a, count * 4, 2i32), 84)?
+    hip_ok(Hip.hipMemcpy(hb, b, count * 4, 2i32), 84)?
+    let pa = std.ffi.Ptr<f32>.from_raw(ha)
+    let pb = std.ffi.Ptr<f32>.from_raw(hb)
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    let i: u64 = 0
+    while i < count {
+        let x = pa.read_at(i).to_f64()
+        let y = pb.read_at(i).to_f64()
+        num = num + (x - y) * (x - y)
+        den = den + y * y
+        i += 1
+    }
+    CMem.free(std.ffi.Ptr<u8>.from_raw(ha))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(hb))
+    if den == 0.0 { 0.0 } else { std.f64.sqrt(num / den) }
+}
+
+priv fn argmax_dev(p: u64) -> (u64, f32) needs { std.Unsafe, CMem, Hip } fails { std.Malformed } {
+    let h = host_mem(VOCAB * 4)?
+    hip_ok(Hip.hipMemcpy(h, p, VOCAB * 4, 2i32), 85)?
+    let lp = std.ffi.Ptr<f32>.from_raw(h)
+    let bi: u64 = 0
+    let i: u64 = 0
+    while i < VOCAB {
+        if lp.read_at(i) > lp.read_at(bi) {
+            bi = i
+        }
+        i += 1
+    }
+    let v = lp.read_at(bi)
+    CMem.free(std.ffi.Ptr<u8>.from_raw(h))
+    (bi, v)
+}
+
+/// The decode oracle: decode token N after prefilling N, against row N of a
+/// prefill of N + 1 (residual after every layer, then logits).
+pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    if n < 1024 || n + 1 > CACHE {
+        fail std.Malformed { at: 86u64 }
+    }
+    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let tokens = read_all(tokens_path, (n + 1) * 4)?
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws: Vec<Blk> = Vec.new()
+    let sts: Vec<LState> = Vec.new()
+    let il: u64 = 0
+    while il < LAYERS {
+        let b = load_block(cat, il)?
+        sts.push(LState {
+            conv: if b.linear { dev(3 * HC * 4)? } else { 0u64 },
+            state: if b.linear { dev(32 * 128 * 128 * 4)? } else { 0u64 },
+            keys: if b.linear { 0u64 } else { dev(CACHE * 512 * 2)? },
+            values: if b.linear { 0u64 } else { dev(CACHE * 512 * 2)? },
+            ple: if b.ple_key != 0 { dev(9 * HC * 4)? } else { 0u64 },
+            item: 0u64,
+        })
+        ws.push(b)
+        il += 1
+    }
+    let h = load_head(cat)?
+    let want_res = dev(LAYERS * HC * 4)?
+    let got_res = dev(LAYERS * HC * 4)?
+    let want_logits = dev(VOCAB * 4)?
+    // reference: prefill N + 1, keep row N
+    {
+        let s = alloc_bufs(n + 1)?
+        let input = embed(path0.clone(), tokens[..], n + 1)?
+        let emb = ngram_embeddings(cat, tokens[..], n + 1)?
+        hip_ok(Hip.hipMemcpy(s.ple_emb, emb, (n + 1) * HID * 4, 1i32), 3)?
+        hip_ok(Hip.hipMemcpy(s.res, input, (n + 1) * HC * 4, 1i32), 3)?
+        let scratch: Vec<LState> = Vec.new()
+        for st in sts.view_of() {
+            scratch.push(st)
+        }
+        prefill_keep(s, ws[..], n + 1, scratch[..], want_res, n)?
+        let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
+        run_head(s, h, s.res + n * HC * 4, 1, hq, want_logits)?
+        sync()?
+    }
+    // decode: prefill N with state, then token N at position N
+    let s = alloc_bufs(n)?
+    let input = embed(path0.clone(), tokens[0..n * 4], n)?
+    let emb = ngram_embeddings(cat, tokens[0..n * 4], n)?
+    hip_ok(Hip.hipMemcpy(s.ple_emb, emb, n * HID * 4, 1i32), 3)?
+    hip_ok(Hip.hipMemcpy(s.res, input, n * HC * 4, 1i32), 3)?
+    prefill_keep(s, ws[..], n, sts[..], 0, 0)?
+    sync()?
+    let d = alloc_dec()?
+    decode_input(d, cat, path0.clone(), tokens[..], n)?
+    il = 0
+    while il < LAYERS {
+        decode_layer(d, ws[il], sts[il])?
+        hip_ok(Hip.hipMemcpy(got_res + il * HC * 4, d.res, HC * 4, 3i32), 87)?
+        il += 1
+    }
+    decode_head(d, h)?
+    sync()?
+    let o = "decode-check N=$n: residual after each layer, decoded row N vs prefill N+1 row N (relative L2)\n"
+    il = 0
+    while il < LAYERS {
+        let r = rel_diff(got_res + il * HC * 4, want_res + il * HC * 4, HC)?
+        let kind = if ws[il].linear { "gdn " } else { "attn" }
+        o.push("  layer $il $kind $r\n")
+        il += 1
+    }
+    let (gi, gv) = argmax_dev(d.logits)?
+    let (wi, wv) = argmax_dev(want_logits)?
+    let lr = rel_diff(d.logits, want_logits, VOCAB)?
+    let gl = host_mem(VOCAB * 4)?
+    let wl = host_mem(VOCAB * 4)?
+    hip_ok(Hip.hipMemcpy(gl, d.logits, VOCAB * 4, 2i32), 88)?
+    hip_ok(Hip.hipMemcpy(wl, want_logits, VOCAB * 4, 2i32), 88)?
+    let (l, _, _) = kl_line("decode vs prefill logits:", gl, wl, 1)
+    o.push("logits: decode top1 $gi ($gv) prefill top1 $wi ($wv) relative L2 $lr\n")
+    o.push(l)
+    std.sys.Stdio.write_out(o)?
+}
+
+/// Greedy generation: prefill N prompt tokens, take the next token from the
+/// prefill's last row, then decode K tokens one at a time with carried state.
+/// Check: one prefill of the prompt plus the generated tokens must pick each
+/// generated token at the row before it (teacher forcing on decode's own
+/// output). Timing: device time per decode step (input prepared first).
+pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    if n < 1024 || n + k > CACHE {
+        fail std.Malformed { at: 89u64 }
+    }
+    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let prompt = read_all(tokens_path, n * 4)?
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws: Vec<Blk> = Vec.new()
+    let sts: Vec<LState> = Vec.new()
+    let il: u64 = 0
+    while il < LAYERS {
+        let b = load_block(cat, il)?
+        sts.push(LState {
+            conv: if b.linear { dev(3 * HC * 4)? } else { 0u64 },
+            state: if b.linear { dev(32 * 128 * 128 * 4)? } else { 0u64 },
+            keys: if b.linear { 0u64 } else { dev(CACHE * 512 * 2)? },
+            values: if b.linear { 0u64 } else { dev(CACHE * 512 * 2)? },
+            ple: if b.ple_key != 0 { dev(9 * HC * 4)? } else { 0u64 },
+            item: 0u64,
+        })
+        ws.push(b)
+        il += 1
+    }
+    let h = load_head(cat)?
+    let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
+    let first_logits = dev(VOCAB * 4)?
+    let s = alloc_bufs(n)?
+    let input = embed(path0.clone(), prompt[..], n)?
+    let emb = ngram_embeddings(cat, prompt[..], n)?
+    hip_ok(Hip.hipMemcpy(s.ple_emb, emb, n * HID * 4, 1i32), 3)?
+    hip_ok(Hip.hipMemcpy(s.res, input, n * HC * 4, 1i32), 3)?
+    prefill_keep(s, ws[..], n, sts[..], 0, 0)?
+    run_head(s, h, s.res + (n - 1) * HC * 4, 1, hq, first_logits)?
+    sync()?
+    let (g0, _) = argmax_dev(first_logits)?
+    let seq: Vec<u8> = Vec.new()
+    for x in prompt.view_of() {
+        seq.push(x)
+    }
+    push_u32(mut seq, g0.to_u32())
+    let d = alloc_dec()?
+    // one staged GatedDeltaNetBatch record per recurrent layer
+    let staged: Vec<LState> = Vec.new()
+    for st in sts.view_of() {
+        let x = st
+        if x.conv != 0 {
+            x.item = Dk.gdn_item(d.qkvz, d.qkvz + 8192 * 4, d.ab, x.conv, d.scratch, d.qn, d.kn, d.raw, x.state, d.gout, 1u32)
+            if x.item == 0 {
+                fail std.Malformed { at: 90u64 }
+            }
+        }
+        staged.push(x)
+    }
+    let ebase = embed_base(path0.clone())?
+    let erow = host_mem(HC * 4)?
+    let step_ns: Vec<u64> = Vec.new()
+    let prep_ns: Vec<u64> = Vec.new()
+    let j: u64 = 0
+    while j < k {
+        let t = n + j
+        let p0 = std.sys.Clock.now()
+        // the n-gram row needs only the two tokens before this one
+        let lo = if t >= 2 { t - 2 } else { 0u64 }
+        embed_row(path0.clone(), ebase, std.bytes.load_u32_le(seq, t * 4).to_u64(), erow)?
+        hip_ok(Hip.hipMemcpy(d.res, erow, HC * 4, 1i32), 83)?
+        let tail = ngram_embeddings(cat, seq[lo * 4..t * 4 + 4], t - lo + 1)?
+        hip_ok(Hip.hipMemcpy(d.ple_emb, tail + (t - lo) * HID * 4, HID * 4, 1i32), 83)?
+        CMem.free(std.ffi.Ptr<u8>.from_raw(tail))
+        let pb: Vec<u8> = Vec.new()
+        push_u32(mut pb, t.to_u32())
+        hip_ok(Hip.upload(d.pos, pb, 1i32), 83)?
+        sync()?
+        let a = std.sys.Clock.now()
+        il = 0
+        while il < LAYERS {
+            decode_layer(d, ws[il], staged[il])?
+            il += 1
+        }
+        decode_head(d, h)?
+        sync()?
+        step_ns.push(std.sys.Clock.now() - a)
+        prep_ns.push(a - p0)
+        let (g, _) = argmax_dev(d.logits)?
+        push_u32(mut seq, g.to_u32())
+        j += 1
+    }
+    // teacher-forced check: prefill prompt + generated (n + k tokens), rows
+    // n-1 .. n+k-2 must pick generated tokens 0 .. k-1
+    let total = n + k
+    let s2 = alloc_bufs(total)?
+    let input2 = embed(path0.clone(), seq[0..total * 4], total)?
+    let emb2 = ngram_embeddings(cat, seq[0..total * 4], total)?
+    hip_ok(Hip.hipMemcpy(s2.ple_emb, emb2, total * HID * 4, 1i32), 3)?
+    hip_ok(Hip.hipMemcpy(s2.res, input2, total * HC * 4, 1i32), 3)?
+    let scratch: Vec<LState> = Vec.new()
+    for st in sts.view_of() {
+        scratch.push(st)
+    }
+    prefill_keep(s2, ws[..], total, scratch[..], 0, 0)?
+    let rows_logits = dev(k * VOCAB * 4)?
+    run_head(s2, h, s2.res + (n - 1) * HC * 4, k, hq, rows_logits)?
+    sync()?
+    let agree: u64 = 0
+    let o = "decode-gen N=$n K=$k\ngenerated:"
+    j = 0
+    while j < k {
+        let want = std.bytes.load_u32_le(seq, (n + j) * 4).to_u64()
+        let (p, _) = argmax_dev(rows_logits + j * VOCAB * 4)?
+        if p == want {
+            agree += 1
+        }
+        o.push(" $want")
+        if p != want {
+            o.push("(prefill:$p)")
+        }
+        j += 1
+    }
+    let ms = median(step_ns) / 1.0e6
+    let prep = median(prep_ns) / 1.0e6
+    let tps = 1000.0 / ms
+    o.push("\nteacher-forced prefill agrees on $agree/$k generated tokens\n")
+    o.push("decode step (device, 40 layers + head): median $ms ms = $tps tokens/s; host input prep median $prep ms\n")
+    std.sys.Stdio.write_out(o)?
+}
+
+/// Offset of token_embd.weight (IQ4_NL) in shard 1, found once.
+priv fn embed_base(path: str) -> u64 needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    for t in read_tensors(path)? {
+        if t.name == "token_embd.weight" && t.ggml_type == 20u32 {
+            return t.offset
+        }
+    }
+    fail std.Malformed { at: 12u64 }
+}
+
+/// One token's input row (4 identical streams), as `embed` writes it.
+priv fn embed_row(path: str, base: u64, id: u64, out: u64) needs { std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let row_bytes = HID / 32 * 18
+    let row = std.sys.Fs.read_exact_at(fd, base + id * row_bytes, row_bytes)?
+    let p = std.ffi.MutPtr<f32>.from_raw(out)
+    let i: u64 = 0
+    while i < HID {
+        let b = i / 32 * 18
+        let d = f16_value(row[b].to_u32() | (row[b + 1].to_u32() << 8))?
+        let c = row[b + 2 + i % 16]
+        let v = (d * iq4nl(if i % 32 < 16 { c & 15u8 } else { c >> 4 })).to_f32()
+        let s: u64 = 0
+        while s < 4 {
+            p.write_at(s * HID + i, v)
+            s += 1
+        }
+        i += 1
+    }
+}

@@ -310,4 +310,55 @@ void gk_ple(const F* key, const F* query, const F* value, F* gated, F* norm, con
   q::PleConv(norm, conv_w, history, history_scratch, conv, {}, n, kHc, 4, 3, nullptr);
   q::PleInject(res, gated, conv, std::size_t{n} * kHc, nullptr);
 }
+
+// ---- decode (n = 1) routes, as Executor takes them for small batches ----
+// F32/BF16/F16 weights, 1-8 F32 rows (Executor::Dense, !MatrixRows).
+std::int32_t gk_small(const void* w, std::uint32_t type, const F* x, F* out, std::uint32_t n,
+                      std::uint32_t m, std::uint32_t k) {
+  q::SmallGemm(w, static_cast<q::WeightType>(type), x, out, n, m, k, nullptr);
+  return hipGetLastError() == hipSuccess ? 0 : -1;
 }
+// Residual update only (null gamma): res[t][s] += block_out[t] * 2*sigmoid(inject).
+void gk_hc_combine(F* res, const F* block_out, const F* inject, std::uint32_t n) {
+  q::HcCombine(res, block_out, inject, q::HcInjectPartsVec4(kHidden), nullptr, nullptr, n, kHidden,
+               kStreams, 1.0e-6F, nullptr, true);
+}
+// out = sum_s weights[s] * expert_out[s] + sigmoid(router[256]) * shared.
+void gk_moe_epilogue(const F* expert_out, const F* weights, const F* shared, const F* router,
+                     F* out, std::uint32_t n) {
+  q::MoeEpilogueVec4(expert_out, weights, shared, router + kExperts, kExperts + 1, out, n, kUsed,
+                     kHidden, nullptr);
+}
+void gk_sigmoid_mul(F* x, const F* g, std::uint64_t count) { q::SigmoidMul(x, g, count, nullptr); }
+void gk_swiglu(F* gate, const F* up, std::uint64_t count) { q::Swiglu(gate, up, count, nullptr); }
+// GatedDeltaNetBatch's request record staged once in device memory (its
+// addresses are fixed per layer), so a decode step launches without the
+// malloc + copy + sync + free of gk_gdn_decode.
+void* gk_gdn_item(const F* qkv, const F* z, const F* alpha_beta, F* conv_state, F* conv_scratch,
+                  F* qn, F* kn, F* raw, F* state, F* out, std::uint32_t n) {
+  q::GdnBatchItem item{};
+  item.qkv = qkv;
+  item.z = z;
+  item.alpha_beta = alpha_beta;
+  item.conv_state = conv_state;
+  item.conv_scratch = conv_scratch;
+  item.qn = qn;
+  item.kn = kn;
+  item.raw = raw;
+  item.state = state;
+  item.out = out;
+  item.n_tokens = n;
+  void* dev_item = nullptr;
+  if (hipMalloc(&dev_item, sizeof(item)) != hipSuccess) return nullptr;
+  if (hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) != hipSuccess) return nullptr;
+  return dev_item;
+}
+std::int32_t gk_gdn_step(const void* dev_item, const F* conv_w, const F* a, const F* dt,
+                         const F* norm_w, std::uint32_t n, F eps, std::uint32_t qkv_stride,
+                         std::uint32_t z_stride) {
+  return q::GatedDeltaNetBatch(static_cast<const q::GdnBatchItem*>(dev_item), 1, n, 1, qkv_stride,
+                               z_stride, conv_w, a, dt, norm_w, 16, 32, eps, nullptr)
+             ? 0
+             : -1;
+}
+}  // extern "C"

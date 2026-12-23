@@ -828,6 +828,23 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         }
         return ()
     }
+    if args.len() >= 6 && args[0] == "decode-gen" {
+        // decode-gen SHARD1 SHARD2 TOKENS N K: greedy generation, checked
+        let count = std.num.parse_u64(args[4].clone()) ?? 1024u64
+        let steps = std.num.parse_u64(args[5].clone()) ?? 32u64
+        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk } {
+            run_decode_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps)?
+        }
+        return ()
+    }
+    if args.len() >= 5 && args[0] == "decode-check" {
+        // decode-check SHARD1 SHARD2 TOKENS N: decode token N vs prefill N+1
+        let count = std.num.parse_u64(args[4].clone()) ?? 1024u64
+        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk } {
+            run_decode_check(args[1].clone(), args[2].clone(), args[3].clone(), count)?
+        }
+        return ()
+    }
     if args.len() >= 8 && args[0] == "model" {
         let count = std.num.parse_u64(args[5].clone()) ?? 0u64
         let reps = if args.len() >= 9 { std.num.parse_u64(args[8].clone()) ?? 3u64 } else { 3u64 }
