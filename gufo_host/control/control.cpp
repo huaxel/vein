@@ -6,6 +6,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <string>
 #include <utility>
 #include <chrono>
 #include <cstdint>
@@ -24,6 +25,12 @@ void gk_compact(const void*, const void*, void*, void*, void*, void*, std::uint3
                 std::uint32_t);
 std::uint64_t gk_q8_1_bytes(std::uint64_t, std::uint64_t);
 std::int32_t gk_quantize_q8_1(const void*, void*, std::uint64_t, std::uint64_t);
+std::int32_t gk_attn_in(const void*, const __half*, const float*, const float*, float*, float*,
+                        __half*, __half*, std::uint32_t, const std::uint32_t*, float);
+std::int32_t gk_attend(const float*, const float*, const __half*, const __half*,
+                       const std::uint32_t*, std::uint32_t, float*, std::uint32_t);
+std::int32_t gk_attn_decode(const float*, const __half*, const __half*, float*, float*,
+                            std::uint32_t, std::uint32_t, const std::uint32_t*);
 std::uint64_t gk_padded_stride(std::uint64_t, std::uint64_t, std::uint64_t);
 std::int32_t gk_ssm_in(const void*, const __half*, const float*, const float*, float*, float*,
                        std::uint32_t);
@@ -322,8 +329,94 @@ static void GdnStep(const char* path, const char* off_w, const char* off_conv, c
       Ok(hipFree(q), "free");
 }
 
+// Decode attention against prefill, on real layer-3 weights. Stage 1 runs only
+// the model's own prefill sequence (gk_attn_in then dense gk_attend) over n
+// tokens, both verified in the full-model runs. Stage 2 feeds row n-1's query
+// and the same K/V cache to the decode kernel at device position n-1, unsplit
+// and with four splits, and holds sigmoid(gate) * out against prefill row n-1.
+// n stays a multiple of 64, as every prefill size run so far.
+static void AttnStep(const char* path, const char* off_q, const char* off_k, const char* off_v,
+                     const char* off_qn, const char* off_kn, u64 n, int stage) {
+  constexpr u64 kHid = 2048, kRow = 4096, kKv = 512;
+  constexpr u64 q_bytes = 8192 * kHid / 32 * 34, kv_bytes = kKv * kHid / 32 * 34;
+  auto w = Load(path, off_q, q_bytes);
+  for (const char* off : {off_k, off_v}) {
+    const auto part = Load(path, off, kv_bytes);
+    w.insert(w.end(), part.begin(), part.end());
+  }
+  const auto qn = Load(path, off_qn, 256 * 4);
+  const auto kn = Load(path, off_kn, 256 * 4);
+  u64 seed = 0x5151;
+  std::vector<u16> x(n * kHid);
+  for (auto& v : x) v = Activation(Next(seed));
+  const std::vector<std::uint32_t> zero{0}, last{static_cast<std::uint32_t>(n - 1)};
+  void *dw = DevFrom(w), *dx = DevFrom(x), *dqn = DevFrom(qn), *dkn = DevFrom(kn),
+       *dzero = DevFrom(zero), *dlast = DevFrom(last);
+  void *query = Dev(n * kRow * 4), *gate = Dev(n * kRow * 4), *keys = Dev(n * kKv * 2),
+       *values = Dev(n * kKv * 2), *ctx = Dev(n * kRow * 4);
+  Ok(hipMemset(ctx, 0, n * kRow * 4), "memset");
+  Ok(gk_attn_in(dw, static_cast<const __half*>(dx), static_cast<const float*>(dqn),
+                static_cast<const float*>(dkn), static_cast<float*>(query),
+                static_cast<float*>(gate), static_cast<__half*>(keys),
+                static_cast<__half*>(values), static_cast<std::uint32_t>(n),
+                static_cast<const std::uint32_t*>(dzero), 1e-06f),
+     "attn_in");
+  Ok(gk_attend(static_cast<const float*>(query), static_cast<const float*>(gate),
+               static_cast<const __half*>(keys), static_cast<const __half*>(values), nullptr, 0,
+               static_cast<float*>(ctx), static_cast<std::uint32_t>(n)),
+     "attend");
+  Sync();
+  std::vector<float> want(kRow), g(kRow);
+  Ok(hipMemcpy(want.data(), static_cast<const float*>(ctx) + (n - 1) * kRow, kRow * 4,
+               hipMemcpyDeviceToHost),
+     "copy");
+  Ok(hipMemcpy(g.data(), static_cast<const float*>(gate) + (n - 1) * kRow, kRow * 4,
+               hipMemcpyDeviceToHost),
+     "copy");
+  double peak = 0.0;
+  for (float v : want) peak = std::max(peak, static_cast<double>(std::fabs(v)));
+  std::printf("attn stage 1: prefill %llu ok, row %llu peak %.4f\n",
+              static_cast<unsigned long long>(n), static_cast<unsigned long long>(n - 1), peak);
+  if (stage >= 2) {
+    for (std::uint32_t splits : {1u, 4u}) {
+      void* out = Dev(kRow * 4);
+      void* partials = Dev(16 * splits * 258 * 4);
+      Ok(hipMemset(out, 0, kRow * 4), "memset");
+      Ok(gk_attn_decode(static_cast<const float*>(query) + (n - 1) * kRow,
+                        static_cast<const __half*>(keys), static_cast<const __half*>(values),
+                        static_cast<float*>(out), splits > 1 ? static_cast<float*>(partials) : nullptr,
+                        splits, 1, static_cast<const std::uint32_t*>(dlast)),
+         "decode attention");
+      Sync();
+      std::vector<float> got(kRow);
+      Ok(hipMemcpy(got.data(), out, kRow * 4, hipMemcpyDeviceToHost), "copy");
+      double worst = 0.0;
+      u64 off = 0;
+      for (u64 i = 0; i < kRow; ++i) {
+        const double gated = got[i] / (1.0 + std::exp(-static_cast<double>(g[i])));
+        const double d = std::fabs(gated - want[i]);
+        worst = std::max(worst, d);
+        if (d > 2e-3 * std::max(peak, 1e-3)) ++off;
+      }
+      std::printf("attn stage 2: decode at pos %llu, splits %u: worst %.3e of peak %.4f (%llu/%llu "
+                  "off)\n",
+                  static_cast<unsigned long long>(n - 1), splits, worst, peak,
+                  static_cast<unsigned long long>(off), static_cast<unsigned long long>(kRow));
+      Ok(hipFree(out), "free");
+      Ok(hipFree(partials), "free");
+    }
+  }
+  for (void* q : {dw, dx, dqn, dkn, dzero, dlast, query, gate, keys, values, ctx})
+    Ok(hipFree(q), "free");
+}
+
 int main(int argc, char** argv) {
   if (argc < 7) return 2;
+  // argv 9 = "attn", 10 = stage, 11..15 = attn_q, attn_k, attn_v, q_norm, k_norm offsets
+  if (argc > 15 && std::string(argv[9]) == "attn") {
+    AttnStep(argv[5], argv[11], argv[12], argv[13], argv[14], argv[15], 1088, std::atoi(argv[10]));
+    return 0;
+  }
   const u64 n = argc > 7 ? std::strtoull(argv[7], nullptr, 10) : 2048;
   const u64 reps = argc > 8 ? std::strtoull(argv[8], nullptr, 10) : 50;
   Moe(argv, n, reps);

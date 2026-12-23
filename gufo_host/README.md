@@ -177,3 +177,27 @@ final state of a 1,089-token prefill, on real layer-0 weights:
 
 The row gap is the f16 rounding of the prefill output; the state matches to
 float rounding, so prefill state hands over to the decode route intact.
+
+## Decode attention: verified against prefill
+
+`gk_attn_decode` binds Gufo's per-token `Attention` (dense, no mask): query
+rows at device position `*start_pos + t` against the same K/V cache layout
+`gk_attn_in` writes (512 halves per position, KV head at `kvh * 256`). Unsplit,
+its output is **ungated**; Gufo's executor gates in a separate launch, so the
+host must apply `sigmoid(gate)`.
+
+Check (`cpp-host 0 0 0 0 SHARD1 SHARD2 2048 3 attn STAGE` + layer-3
+`attn_q/k/v`, `q_norm`, `k_norm` offsets): stage 1 runs the model's own
+`gk_attn_in` + dense `gk_attend` over 1,088 tokens; stage 2 feeds row 1,087's
+query and the same cache to the decode kernel at device position 1,087 and
+holds `sigmoid(gate) * out` against prefill row 1,087. Both stages ran with
+no kernel-log events (2026-12-23 ~19:15):
+
+| splits | worst difference | peak | off |
+|---:|---:|---:|---:|
+| 1 | 4.43e-05 | 0.8244 | 0 / 4096 |
+| 4 | 4.43e-05 | 0.8244 | 0 / 4096 |
+
+Not covered yet: the decode-time projection, norm, rope and cache store
+(`PrepareAttention`), and the sparse (masked) decode route past the 2,048
+token budget.

@@ -224,6 +224,18 @@ std::int32_t gk_attn_in(const void* w, const H* x, const F* q_norm, const F* k_n
              ? 0
              : -1;
 }
+// Decode attention: n_tokens query rows at positions *start_pos + t against
+// the K/V cache (512 halves per position, as gk_attn_in writes it). Dense (no
+// mask). `start_pos` is a DEVICE pointer. Unsplit, `out` is ungated (the
+// executor gates in a separate launch); with splits > 1, `partials` holds
+// n_tokens * 16 * splits * 258 floats and the merge writes `out`, still ungated.
+std::int32_t gk_attn_decode(const F* query, const H* keys, const H* values, F* out, F* partials,
+                            std::uint32_t splits, std::uint32_t n_tokens,
+                            const std::uint32_t* start_pos) {
+  q::Attention(query, keys, values, nullptr, 0, out, partials, splits, n_tokens, start_pos, 16, 2,
+               256, kRatio, nullptr);
+  return hipGetLastError() == hipSuccess ? 0 : -1;
+}
 // Raw keys into the ring, then the pooled block keys of [0, n / 4).
 void gk_index_keys(const F* ik, F* ring, const F* k_norm, H* blocks, const std::uint32_t* zero,
                    std::uint32_t n, std::uint32_t capacity, F eps) {
