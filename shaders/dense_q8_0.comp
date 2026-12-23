@@ -1,0 +1,126 @@
+#version 450
+// Dense GEMM for prefill with Q8_0 weights x f16 activations -> f32.
+//
+// Qwen4's dense projections are Q8_0 (attn_qkv_gate 2048x12288, ssm_out
+// 4096x2048, hc_* 256/8192 wide) and make up 64% of prefill matrix work.
+// Gufo runs these through its own W8A8 int8 kernel; this is the Vulkan
+// counterpart, dequantizing to f16 in shared memory and using the matrix
+// units (the f16 and int8 rates are equal on this GPU: 54.5 TF measured).
+//
+// One workgroup: BM = 64 features x BN = 64 tokens. Each of the four
+// subgroups owns 16 features and all four 16-token tiles, so every
+// dequantized weight feeds 64 tokens (BN=16 re-read them 4x more often:
+// 6.8 GB vs 1.7 GB per pp4096 pass over attn_qkv_gate). Subgroups 4..7 idle
+// on wave32 drivers. The block scale d is read once per (row, block) into
+// shared memory instead of once per value.
+//
+// Bindings: W (Q8_0 bytes as uint, row-major M x K, 34 bytes per 32 values),
+// X (f16 activations as uvec4, N tokens x K), Y (f32, N tokens x M).
+//
+// Q8_0 block: d (f16) at 0, 32 int8 codes at 2; value = d * code.
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint K;
+    uint row_stride; // bytes per weight row (K/32*34)
+    uint pad;
+} p;
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer X { uvec4 x4[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+const uint BM = 64;
+const uint BN = 64;
+const uint BK = 32;
+const uint LDS = BK + 8;   // padding against bank conflicts
+const uint NT = BN / 16;   // 16-token tiles per subgroup
+
+shared float16_t As[BM * LDS];
+shared float16_t Bs[BN * LDS];
+shared float Ds[BM];       // per-row block scale for the current k step
+
+uint byte_of(uint word, uint i) {
+    return (word >> ((i & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    const uint m0 = gl_WorkGroupID.x * BM;
+    const uint n0 = gl_WorkGroupID.y * BN;
+    const uint t = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    // wave32 drivers run 8 subgroups; only four tiles exist. The idle ones
+    // must still reach every barrier, so they skip the math instead of exiting.
+    const bool owns_tile = sg < 4u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[NT];
+    [[unroll]] for (uint i = 0u; i < NT; ++i) {
+        acc[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        // d: one thread per weight row (the scale covers the whole 32-value block)
+        if (t < BM) {
+            const uint base = (m0 + t) * p.row_stride + (k0 >> 5) * 34u;
+            const uint db = base + 1u;
+            const uint dh = byte_of(w[db >> 2], db & 3u);
+            const uint dl = byte_of(w[base >> 2], base & 3u);
+            Ds[t] = unpackHalf2x16(dl | (dh << 8))[0];
+        }
+        barrier(); // Ds is written by one thread and read by eight per row
+        // A: 64 rows x 32 values = 2048 values, 8 per invocation
+        [[unroll]] for (uint s = 0; s < 8u; ++s) {
+            const uint idx = t + 256u * s;
+            const uint row = idx >> 5;
+            const uint k = idx & 31u;
+            const uint qb = (m0 + row) * p.row_stride + (k0 >> 5) * 34u + 2u + k;
+            const uint qv = byte_of(w[qb >> 2], qb & 3u);
+            const float q = float(qv) - (qv > 127u ? 256.0 : 0.0);
+            As[row * LDS + k] = float16_t(float(Ds[row]) * q);
+        }
+
+        // B: 64 tokens x 32 halves, one uvec4 (8 halves) per invocation
+        {
+            const uint row = t >> 2;
+            const uint part = (t & 3u) * 8u;
+            uvec4 v = x4[((n0 + row) * p.K + k0 + part) >> 3];
+            [[unroll]] for (uint c = 0; c < 4; ++c) {
+                const f16vec2 h = unpackFloat2x16(v[c]);
+                Bs[row * LDS + part + 2u * c] = h.x;
+                Bs[row * LDS + part + 2u * c + 1u] = h.y;
+            }
+        }
+        barrier();
+
+        // both 16-wide halves of the 32-value block, for every token tile
+        if (owns_tile) {
+            [[unroll]] for (uint kk = 0u; kk < BK; kk += 16u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopMatLoad(a, As, sg * 16u * LDS + kk, LDS, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint tn = 0u; tn < NT; ++tn) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                    coopMatLoad(b, Bs, tn * 16u * LDS + kk, LDS, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[tn] = coopMatMulAdd(a, b, acc[tn]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Y[tok * M + m], row-major over tokens
+    if (owns_tile) {
+        [[unroll]] for (uint tn = 0u; tn < NT; ++tn) {
+            coopMatStore(acc[tn], y, ((n0 + tn * 16u) * p.M + m0 + sg * 16u), p.M,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+        }
+    }
+}

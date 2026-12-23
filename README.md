@@ -188,6 +188,37 @@ removing a per-block horizontal reduction (ranges include 1.0); about 1.05x
 for the faithful port. Tokens byte-identical. Details and raw runs in the
 phase-1 experiment README.
 
+Dense Q8_0 prefill GEMM (`dense_probe.blood`, `shaders/dense_q8_0.comp`):
+the other 64% of Qwen4's prefill matrix work (attn_qkv_gate 2048x12288,
+ssm_out 4096x2048, hc_* 8192x260). One workgroup computes 64 features x 64
+tokens: each of four subgroups owns 16 features and all four 16-token tiles,
+the block scale is read once per (row, block) into shared memory, and the
+weights are dequantized to f16 for the matrix units.
+`./vein dense-probe [M] [K] [N] [reps] [spv]` checks every output against
+the CPU reference; synthetic full-range weights, K padded to whole 32-value
+blocks and N to 64 tokens as a prefill batch is.
+
+```sh
+./vein dense-probe 12288 2048 256 2     # attn_qkv_gate at pp4096-sized batch
+```
+
+Checks: every token up to N=256, then an odd stride that still visits all 64
+token positions of the tile. Lavapipe: (8192,260,64) 524,288,
+(2048,4096,256) 524,288 and (12288,2048,256) 3,145,728 elements, all within
+1e-4 of sum|wx|; a mutant that reuses one token tile and one without the
+scale-cache barrier both fail. (An earlier version of the check stepped by
+N/8 and never looked at two of the four token tiles.)
+
+**Measured on the GPU (2026-12-23): both kernels miss the ~30 TF gate.**
+Routed v2 peaks at 12.8 TF and this kernel at 12.7 TF, against a 49-55 TF
+matrix ceiling in the same session. The static matrix-share figures here and
+above are upper bounds, and were about 3x too optimistic. Details:
+`ai-inference-bench/experiments/20261223-strix-halo-phase1-gufo-bar/`.
+
+Blood host on Gufo's HIP kernels (`gufo_host/`, own package): Blood drives
+Gufo's real prefill kernels with outputs bit-identical to a C++ host. See
+`gufo_host/README.md`.
+
 Blood code on the GPU (`blood_gpu/`): Blood has no GPU target, but its
 LLVM IR function bodies retarget to Vulkan SPIR-V (scalar functions) and to
 gfx1151 (scalars and slices). `blood_gpu/build.sh OUT` builds both;

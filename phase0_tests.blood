@@ -396,3 +396,11 @@ test "memory placement picks device-local UMA or host-only types as specified" {
     assert (pick_mem_type(lvp[..], MEM_DEVICE) ?? 99u64) == 0
     assert pick_mem_type(lvp[..], MEM_HOST).is_none()
 }
+
+test "f16_bits_of round-trips every positive finite half" {
+    let bits: u32 = 0
+    while bits < 0x7C00u32 {
+        assert f16_bits_of(f16_value(bits)?).to_u32() == bits
+        bits += 1
+    }
+}

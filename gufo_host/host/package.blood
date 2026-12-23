@@ -1,0 +1,11 @@
+Package {
+    name: "gufohost"
+    version: "0.1.0"
+    entry: "phase0.main"
+    ffi: Ffi {
+        symbols: ["gk_*", "hip*", "malloc", "free", "exp"]
+        linux: Link {
+            libs: ["gufokernels", "amdhip64"]
+        }
+    }
+}

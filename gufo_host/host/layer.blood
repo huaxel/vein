@@ -1,0 +1,397 @@
+/// Layer 0 of Qwen4-35B-A3B (hyper-connection mixer, gated delta net, MoE with
+/// a shared expert) as one prefill pass: Blood schedules Gufo's kernels in the
+/// order of `Executor::ForwardBody`, from token ids to the updated residual.
+///
+/// One deliberate difference: the residual stays F32. Gufo's prefill keeps it
+/// in BF16 between layers.
+namespace phase0
+
+pub extern service Layer {
+    fn hipMemset(p: u64, v: i32, bytes: u64) -> i32 = "hipMemset";
+    fn rms_norm(x: u64, gamma: u64, out: u64, n: u32, eps: f32) = "gk_rms_norm";
+    fn narrow(x: u64, out: u64, count: u64) = "gk_narrow";
+    fn silu_scale(x: u64, scale: f32, count: u64) = "gk_silu_scale";
+    fn padded_stride(n: u64, m: u64, k: u64) -> u64 = "gk_padded_stride";
+    fn dense_f16(w: u64, x: u64, out: u64, n: u64, m: u64, k: u64, stride: u64) -> i32 = "gk_dense_f16";
+    fn small_f16(w: u64, x: u64, out: u64, n: u64, m: u64, k: u64) -> i32 = "gk_small_f16";
+    fn inject_parts() -> u32 = "gk_inject_parts";
+    fn hc_epilogue(xn: u64, gate: u64, inject_w: u64, mixed: u64, inject: u64, n: u32) = "gk_hc_epilogue";
+    fn ssm_in(w: u64, x: u64, conv_w: u64, history: u64, qkvz: u64, convolved: u64, n: u32) -> i32 = "gk_ssm_in";
+    fn gdn(qkvz: u64, ab: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, conv_state: u64, conv_scratch: u64, raw: u64, state: u64, out_half: u64, n: u32, eps: f32, stride: u32) -> i32 = "gk_gdn";
+    fn combine_mixer(res: u64, block_out: u64, inject: u64, gamma: u64, xn: u64, xn_q8: u64, n: u32, eps: f32, defer_w: u64, inject_w: u64) -> i32 = "gk_combine_mixer";
+    fn hc_down(w: u64, xn_q8: u64, out: u64, n: u32) -> i32 = "gk_hc_down";
+    fn hc_mix(up: u64, lo: u64, xn: u64, mixed: u64, mixed_q8: u64, n: u32) -> i32 = "gk_hc_mix";
+    fn router_topk(logits: u64, ids: u64, weights: u64, counts: u64, n: u32) = "gk_router_topk";
+    fn swiglu_half(gate: u64, up: u64, out: u64, count: u64) = "gk_swiglu_half";
+    fn moe_down(w: u64, ty: u32, x: u64, tiles: u64, n_tiles: u32, bounds: u64, rows_slot: u64, out: u64) -> i32 = "gk_moe_down";
+    fn combine_moe(res: u64, down: u64, weights: u64, shared: u64, router: u64, inject: u64, n: u32, eps: f32, block_out: u64, defer_w: u64) -> i32 = "gk_combine_moe";
+}
+
+const HID: u64 = 2048
+const HC: u64 = 8192
+const EXPERTS: u64 = 256
+const USED: u64 = 8
+
+/// ggml IQ4_NL code points (18-byte blocks: f16 scale, then 16 bytes
+/// whose low nibbles are values 0..15 and high nibbles 16..31).
+priv fn iq4nl(q: u8) -> f64 {
+    let t: Vec<f64> = [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0]
+    t[q.to_u64()]
+}
+
+pub struct LayerWeights {
+    pub attn_norm: u64,
+    pub attn_down: u64,
+    pub attn_up: u64,
+    pub attn_inject: u64,
+    pub ffn_norm: u64,
+    pub ffn_down: u64,
+    pub ffn_up: u64,
+    pub ffn_inject: u64,
+    pub ssm_in: u64,
+    pub ssm_conv: u64,
+    pub ssm_ab: u64,
+    pub ssm_a: u64,
+    pub ssm_dt: u64,
+    pub ssm_norm: u64,
+    pub ssm_out: u64,
+    pub router: u64,
+    pub sh_gate: u64,
+    pub sh_up: u64,
+    pub sh_down: u64,
+    pub ex_gate: u64,
+    pub ex_up: u64,
+    pub ex_down: u64,
+    pub gate_type: u32,
+    pub down_type: u32,
+}
+
+/// Q8_0 rows as F32 on the device.
+priv fn dev_q8_as_f32(rows: [u8], count: u64) -> u64 needs { std.Unsafe, CMem, Hip } fails { std.Malformed } {
+    let h = host_mem(count * 4)?
+    let p = std.ffi.MutPtr<f32>.from_raw(h)
+    let i: u64 = 0
+    while i < count {
+        p.write_at(i, q8_0_dequant(rows[i / 32 * 34..i / 32 * 34 + 34], i % 32)?.to_f32())
+        i += 1
+    }
+    let d = dev(count * 4)?
+    hip_ok(Hip.hipMemcpy(d, h, count * 4, 1i32), 3)?
+    CMem.free(std.ffi.Ptr<u8>.from_raw(h))
+    d
+}
+
+priv fn narrowed(f32s: u64, count: u64) -> u64 needs { std.Unsafe, CMem, Hip, Layer } fails { std.Malformed } {
+    let d = dev(count * 2)?
+    Layer.narrow(f32s, d, count)
+    sync()?
+    hip_ok(Hip.hipFree(f32s), 10)?
+    d
+}
+
+priv fn tensor_type(path: str, name: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for t in read_tensors(path)? {
+        if t.name == name {
+            return t.ggml_type
+        }
+    }
+    fail std.Malformed { at: 6u64 }
+}
+
+priv fn load_layer(path: str) -> LayerWeights needs { std.Unsafe, CMem, Hip, Layer, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let hc_row = HC / 32 * 34
+    let hid_row = HID / 32 * 34
+    // [down 256 rows | inject 4 rows]; inject is read as F32
+    let adi = load(path.clone(), "blk.0.hc_attn_down_inject.weight")?
+    let fdi = load(path.clone(), "blk.0.hc_ffn_down_inject.weight")?
+    // file order [beta | alpha]; the kernels take [alpha | beta] as F16
+    let ba = load(path.clone(), "blk.0.ssm_beta_alpha.weight")?
+    let ab: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < 64 * hid_row {
+        ab.push(ba[(i + 32 * hid_row) % (64 * hid_row)])
+        i += 1
+    }
+    // router rows, then the shared expert's gate row, as F16
+    let router = load(path.clone(), "blk.0.ffn_gate_inp.weight")?
+    for b in load(path.clone(), "blk.0.ffn_gate_inp_shexp.weight")? {
+        router.push(b)
+    }
+    LayerWeights {
+        attn_norm: dev_from(load(path.clone(), "blk.0.hc_attn_norm.weight")?)?,
+        attn_down: dev_from(adi[0..256 * hc_row])?,
+        attn_up: dev_from(load(path.clone(), "blk.0.hc_attn_up.weight")?)?,
+        attn_inject: dev_q8_as_f32(adi[256 * hc_row..260 * hc_row], 4 * HC)?,
+        ffn_norm: dev_from(load(path.clone(), "blk.0.hc_ffn_norm.weight")?)?,
+        ffn_down: dev_from(fdi[0..256 * hc_row])?,
+        ffn_up: dev_from(load(path.clone(), "blk.0.hc_ffn_up.weight")?)?,
+        ffn_inject: dev_q8_as_f32(fdi[256 * hc_row..260 * hc_row], 4 * HC)?,
+        ssm_in: dev_from(load(path.clone(), "blk.0.attn_qkv_gate.weight")?)?,
+        ssm_conv: dev_from(load(path.clone(), "blk.0.ssm_conv1d.weight")?)?,
+        ssm_ab: narrowed(dev_q8_as_f32(ab, 64 * HID)?, 64 * HID)?,
+        ssm_a: dev_from(load(path.clone(), "blk.0.ssm_a")?)?,
+        ssm_dt: dev_from(load(path.clone(), "blk.0.ssm_dt.bias")?)?,
+        ssm_norm: dev_from(load(path.clone(), "blk.0.ssm_norm.weight")?)?,
+        ssm_out: dev_from(load(path.clone(), "blk.0.ssm_out.weight")?)?,
+        router: narrowed(dev_from(router)?, 257 * HID)?,
+        sh_gate: dev_from(load(path.clone(), "blk.0.ffn_gate_shexp.weight")?)?,
+        sh_up: dev_from(load(path.clone(), "blk.0.ffn_up_shexp.weight")?)?,
+        sh_down: dev_from(load(path.clone(), "blk.0.ffn_down_shexp.weight")?)?,
+        ex_gate: dev_from(load(path.clone(), "blk.0.ffn_gate_exps.weight")?)?,
+        ex_up: dev_from(load(path.clone(), "blk.0.ffn_up_exps.weight")?)?,
+        ex_down: dev_from(load(path.clone(), "blk.0.ffn_down_exps.weight")?)?,
+        gate_type: tensor_type(path.clone(), "blk.0.ffn_gate_exps.weight")?,
+        down_type: tensor_type(path, "blk.0.ffn_down_exps.weight")?,
+    }
+}
+
+/// Four copies of each token's embedding row (IQ4_NL), as a host f32 buffer.
+priv fn embed(path: str, tokens: [u8], n: u64) -> u64 needs { std.Unsafe, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let at: Option<u64> = .None
+    for t in read_tensors(path.clone())? {
+        if t.name == "token_embd.weight" && t.ggml_type == 20u32 {
+            at = .Some(t.offset)
+        }
+    }
+    let base = at ?? fail std.Malformed { at: 12u64 }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = host_mem(n * HC * 4)?
+    let p = std.ffi.MutPtr<f32>.from_raw(h)
+    let row_bytes = HID / 32 * 18
+    let t: u64 = 0
+    while t < n {
+        let id = std.bytes.load_u32_le(tokens, t * 4).to_u64()
+        let row = std.sys.Fs.read_exact_at(fd, base + id * row_bytes, row_bytes)?
+        let i: u64 = 0
+        while i < HID {
+            let b = i / 32 * 18
+            let d = f16_value(row[b].to_u32() | (row[b + 1].to_u32() << 8))?
+            let c = row[b + 2 + i % 16]
+            let v = (d * iq4nl(if i % 32 < 16 { c & 15u8 } else { c >> 4 })).to_f32()
+            let s: u64 = 0
+            while s < 4 {
+                p.write_at((t * 4 + s) * HID + i, v)
+                s += 1
+            }
+            i += 1
+        }
+        t += 1
+    }
+    h
+}
+
+/// Per-token |x - ref| / |ref - in|: the error relative to what the layer
+/// changed, not to the (much larger) residual. Returns (median, worst).
+priv fn update_error(x: u64, want: u64, from: u64, n: u64) -> (f64, f64) needs { std.Unsafe } {
+    let p = std.ffi.Ptr<f32>.from_raw(x)
+    let wp = std.ffi.Ptr<f32>.from_raw(want)
+    let fp = std.ffi.Ptr<f32>.from_raw(from)
+    let errs: Vec<f64> = Vec.new()
+    let t: u64 = 0
+    while t < n {
+        let e = 0.0
+        let u = 0.0
+        let i = t * HC
+        while i < (t + 1) * HC {
+            let r = wp.read_at(i).to_f64()
+            let d = p.read_at(i).to_f64() - r
+            let c = r - fp.read_at(i).to_f64()
+            e = e + d * d
+            u = u + c * c
+            i += 1
+        }
+        errs.push((e / u).sqrt())
+        t += 1
+    }
+    errs.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    (errs[n / 2], errs[n - 1])
+}
+
+priv fn read_all(path: str, bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, 0, bytes)?
+}
+
+/// A file's first `bytes` bytes (a multiple of 8) in malloc'd memory.
+priv fn read_host(path: str, bytes: u64) -> u64 needs { std.Unsafe, CMem, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let data = read_all(path, bytes)?
+    let h = host_mem(bytes)?
+    let p = std.ffi.MutPtr<u64>.from_raw(h)
+    let i: u64 = 0
+    while i < bytes / 8 {
+        p.write_at(i, std.bytes.load_u64_le(data, i * 8))
+        i += 1
+    }
+    h
+}
+
+priv fn joined(prefix: str, suffix: str) -> str {
+    let p = prefix.clone()
+    p.push(suffix)
+    p
+}
+
+/// blood-host layer SHARD TOKENS.i32 N REF_PREFIX REF2_PREFIX [reps]
+pub fn run_layer(path: str, tokens_path: str, n: u64, ref_prefix: str, ref2_prefix: str, reps: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    if n < 1024 {
+        fail std.Malformed { at: 13u64 }
+    }
+    let eps = 0.000001f32
+    let n32 = n.to_u32()
+    let w = load_layer(path.clone())?
+    let input = embed(path, read_all(tokens_path, n * 4)?, n)?
+
+    // scratch, sized for whole 128-token tiles
+    let t = (n + 127) / 128 * 128
+    let res = dev(t * HC * 4)?
+    let xn = dev(t * HC * 4)?
+    let xn_half = dev(t * HC * 2)?
+    let q8 = dev(Gufo.q8_bytes(t, HC))?
+    let x_half = dev(t * HC * 2)?
+    let lo = dev(t * 256 * 4)?
+    let gate = dev(t * HC * 4)?
+    let mixed = dev(t * HID * 4)?
+    let inject = dev(t * 4 * Layer.inject_parts().to_u64() * 4)?
+    let block_out = dev(t * HID * 4)?
+    let defer_w = dev(t * 4 * 4)?
+    let qkvz = dev(t * 12288 * 4)?
+    let conv = dev((t + 4) * HC * 4)?
+    let raw = dev(t * 4096 * 4)?
+    let gdn_out = dev(t * 4128 * 4)?
+    let ab = dev(t * 64 * 4)?
+    let conv_state = dev(3 * HC * 4)?
+    let state = dev(32 * 128 * 128 * 4)?
+    let router = dev(t * 257 * 4)?
+    let ids = dev(t * USED * 4)?
+    let weights = dev(t * USED * 4)?
+    let counts = dev(EXPERTS * 4)?
+    let sg = dev(t * 512 * 4)?
+    let su = dev(t * 512 * 4)?
+    let sh = dev(t * 512 * 2)?
+    let so = dev(t * HID * 4)?
+    let compact = Gufo.compact_rows(t * USED, EXPERTS)
+    let bounds = dev((EXPERTS + 1) * 4)?
+    let cursors = dev(EXPERTS * 4)?
+    let rows_token = dev(compact * 4)?
+    let rows_slot = dev(compact * 4)?
+    let tiles = dev((EXPERTS + t * USED / 128) * 4)?
+    let up = dev(t * USED * 512 * 2)?
+    let down = dev(t * USED * HID * 2)?
+    let counts_h = host_mem(EXPERTS * 4)?
+    let stride = Layer.padded_stride(n, HID, 4096)
+
+    let times: Vec<u64> = Vec.new()
+    let rep: u64 = 0
+    while rep < reps + 3 {
+        hip_ok(Hip.hipMemcpy(res, input, n * HC * 4, 1i32), 3)?
+        hip_ok(Layer.hipMemset(conv_state, 0i32, 3 * HC * 4), 14)?
+        hip_ok(Layer.hipMemset(state, 0i32, 32 * 128 * 128 * 4), 14)?
+        sync()?
+        let t0 = std.sys.Clock.now()
+
+        // hyper-connection mixer in front of the recurrent block
+        Layer.rms_norm(res, w.attn_norm, xn, n32, eps)
+        Gufo.quantize_q8(xn, q8, n, HC)
+        hip_ok(Gufo.dense_q8(w.attn_down, q8, lo, n, 256, HC), 20)?
+        Layer.silu_scale(lo, 0.25f32, n * 256)
+        Layer.narrow(lo, x_half, n * 256)
+        hip_ok(Layer.dense_f16(w.attn_up, x_half, gate, n, HC, 256, 0), 21)?
+        Layer.hc_epilogue(xn, gate, w.attn_inject, mixed, inject, n32)
+
+        // gated delta net
+        Layer.narrow(mixed, x_half, n * HID)
+        hip_ok(Layer.ssm_in(w.ssm_in, x_half, w.ssm_conv, conv_state, qkvz, conv, n32), 22)?
+        hip_ok(Layer.small_f16(w.ssm_ab, x_half, ab, n, 64, HID), 23)?
+        hip_ok(Layer.gdn(qkvz, ab, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, conv_state, conv, raw, state, gdn_out, n32, eps, stride.to_u32()), 24)?
+        hip_ok(Layer.dense_f16(w.ssm_out, gdn_out, block_out, n, HID, 4096, stride), 25)?
+
+        // mixer in front of the MoE; the residual update is deferred
+        hip_ok(Layer.combine_mixer(res, block_out, inject, w.ffn_norm, xn_half, q8, n32, eps, defer_w, w.ffn_inject), 26)?
+        hip_ok(Layer.hc_down(w.ffn_down, q8, gate, n32), 27)?
+        hip_ok(Layer.hc_mix(w.ffn_up, gate, xn_half, x_half, q8, n32), 28)?
+
+        // routing, shared expert, routed experts
+        hip_ok(Layer.small_f16(w.router, x_half, router, n, 257, HID), 29)?
+        Layer.router_topk(router, ids, weights, counts, n32)
+        hip_ok(Gufo.dense_q8(w.sh_gate, q8, sg, n, 512, HID), 30)?
+        hip_ok(Gufo.dense_q8(w.sh_up, q8, su, n, 512, HID), 31)?
+        Layer.swiglu_half(sg, su, sh, n * 512)
+        hip_ok(Layer.dense_f16(w.sh_down, sh, so, n, HID, 512, 0), 32)?
+        hip_ok(Hip.hipMemcpy(counts_h, counts, EXPERTS * 4, 2i32), 9)?
+        let cp = std.ffi.Ptr<u32>.from_raw(counts_h)
+        let tb: Vec<u8> = Vec.new()
+        let n_tiles: u32 = 0u32
+        let routed: u64 = 0
+        let e: u64 = 0
+        while e < EXPERTS {
+            let c = cp.read_at(e)
+            routed += c.to_u64()
+            let j: u32 = 0u32
+            while j < (c + 127u32) / 128u32 {
+                push_u32(mut tb, e.to_u32() | (j << 16))
+                n_tiles += 1u32
+                j += 1u32
+            }
+            e += 1
+        }
+        if routed != n * USED {
+            fail std.Malformed { at: 15u64 }
+        }
+        hip_ok(Hip.upload(tiles, tb, 1i32), 3)?
+        Gufo.compact(ids, counts, bounds, cursors, rows_token, rows_slot, n32, USED.to_u32(), EXPERTS.to_u32())
+        hip_ok(Gufo.moe_gated(w.ex_gate, w.ex_up, w.gate_type, x_half, tiles, n_tiles, bounds, rows_token, rows_slot, up, 512, HID), 33)?
+        hip_ok(Layer.moe_down(w.ex_down, w.down_type, up, tiles, n_tiles, bounds, rows_slot, down), 34)?
+        hip_ok(Layer.combine_moe(res, down, weights, so, router, inject, n32, eps, block_out, defer_w), 35)?
+        sync()?
+        if rep >= 3 {
+            times.push(std.sys.Clock.now() - t0)
+        }
+        rep += 1
+    }
+
+    let host = host_mem(n * HC * 4)?
+    hip_ok(Hip.hipMemcpy(host, res, n * HC * 4, 2i32), 9)?
+    let from = read_host(joined(ref_prefix.clone(), ".in.f32"), n * HC * 4)?
+    let want = read_host(joined(ref_prefix, ".out.f32"), n * HC * 4)?
+    let want2 = read_host(joined(ref2_prefix, ".out.f32"), n * HC * 4)?
+    let ip = std.ffi.Ptr<u32>.from_raw(input)
+    let fp = std.ffi.Ptr<u32>.from_raw(from)
+    let same: u64 = 0
+    let i: u64 = 0
+    while i < n * HC {
+        if ip.read_at(i) == fp.read_at(i) {
+            same += 1
+        }
+        i += 1
+    }
+    let (m1, w1) = update_error(host, want, from, n)
+    let (m2, w2) = update_error(host, want2, from, n)
+    let (m3, w3) = update_error(want2, want, from, n)
+    let o = "layer0 tokens="
+    o.push_u64(n)
+    o.push(" median_ms=")
+    std.text.push_f64(mut o, median(times) / 1.0e6, 3u8)
+    o.push(" embedding_bits_equal=")
+    o.push_u64(same)
+    o.push("/")
+    o.push_u64(n * HC)
+    o.push(" hash=")
+    o.push_u64(fnv(host, n * HC))
+    for (label, a, b) in [("\n  gpu vs f32 reference:    ", m1, w1), ("\n  gpu vs decode reference: ", m2, w2), ("\n  decode vs f32 reference: ", m3, w3)] {
+        o.push(label)
+        o.push("median ")
+        std.text.push_f64(mut o, a, 5u8)
+        o.push(" worst ")
+        std.text.push_f64(mut o, b, 5u8)
+    }
+    // Limits: twice the spread between Gufo's float reference and its own
+    // int8-rounding emulation on 1,100 tokens (median 0.00995, worst 0.08351).
+    let ok = same == n * HC && m1 <= 0.0199 && w1 <= 0.167
+    o.push(if ok { "\nPASS\n" } else { "\nFAIL\n" })
+    std.sys.Stdio.write_out(o)?
+    if !ok {
+        fail std.Malformed { at: 16u64 }
+    }
+}

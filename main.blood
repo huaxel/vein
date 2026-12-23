@@ -389,6 +389,41 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         std.sys.Stdio.write_out(text)?
         return ()
     }
+    if args.len() >= 1 && args[0] == "dense-probe" {
+        // dense-probe [M] [K] [N] [reps] [spv]: Q8_0 dense GEMM, checked per element
+        let m = if args.len() >= 2 { std.num.parse_u64(args[1].clone()) ?? 256u64 } else { 256u64 }
+        let k = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 2048u64 } else { 2048u64 }
+        let n = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 16u64 } else { 16u64 }
+        let reps = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 5u64 } else { 5u64 }
+        let spv = if args.len() >= 6 { args[5].clone() } else { "shaders/dense_q8_0.spv".clone() }
+        let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
+        let r = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_dense_probe(m, k, n, reps, spv, placement, (std.sys.Env.var("VEIN_DENSE_DUMP") ?? "") != "")? }
+        let text = "dense-q8_0 M="
+        text.push_u64(r.m)
+        text.push(" K=")
+        text.push_u64(r.k)
+        text.push(" N=")
+        text.push_u64(r.n)
+        text.push(" check=")
+        text.push_u64(r.checked - r.failed)
+        text.push("/")
+        text.push_u64(r.checked)
+        text.push(" worst_rel=")
+        std.text.push_f64(mut text, r.worst, 5u8)
+        text.push(" median_ms=")
+        std.text.push_f64(mut text, median_f64(r.ms.clone()), 3u8)
+        text.push(" median_tflops=")
+        std.text.push_f64(mut text, median_f64(r.tflops.clone()), 2u8)
+        text.push(if r.failed == 0u64 { " PASS\n" } else { " FAIL\n" })
+        std.sys.Stdio.write_out(text)?
+        if r.dbg.len() > 0u64 {
+            std.sys.Stdio.write_out(r.dbg)?
+        }
+        if r.failed > 0u64 {
+            fail std.Malformed { at: 30001 }
+        }
+        return ()
+    }
     if args.len() >= 1 && args[0] == "read-bw" {
         // read-bw [reps] [spv]: re-read bandwidth at 4, 16, 64, 1024 MiB (VEIN_VK_MEM=host for GTT)
         let reps = if args.len() >= 2 { std.num.parse_u64(args[1].clone()) ?? 5u64 } else { 5u64 }

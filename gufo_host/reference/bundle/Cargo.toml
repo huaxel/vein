@@ -1,0 +1,15 @@
+[package]
+name = "layer-ref-bundle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+# Gufo's GGUF parser and SHA-256, linked into the C++ reference.
+[dependencies]
+gufo-gguf = { path = "../../../../gufo/src/formats/gguf" }
+gufo-crypto = { path = "../../../../gufo/src/platform/crypto" }
+
+[workspace]

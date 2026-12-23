@@ -1,0 +1,201 @@
+/// Runs the dense Q8_0 prefill GEMM (shaders/dense_q8_0.comp) on a GPU or the
+/// CPU Vulkan driver and checks every output against the CPU reference in
+/// q4k.blood. Weights and activations are synthetic but full-range (negative
+/// scales, all code values), so the check does not depend on a model file.
+namespace phase0
+
+pub struct DenseReport {
+    pub m: u64,
+    pub k: u64,
+    pub n: u64,
+    pub checked: u64,
+    pub failed: u64,
+    pub worst: f64,
+    pub ms: Vec<f64>,
+    pub tflops: Vec<f64>,
+    /// Per-element dump when `dump` was requested (empty otherwise).
+    pub dbg: str,
+}
+
+/// Deterministic Q8_0 weights: 34 bytes per 32 values, d in [2^-6, 1), codes
+/// from the full int8 range.
+pub fn make_q8_0(m: u64, k: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let blocks = k / 32
+    let s = seed
+    let row: u64 = 0
+    while row < m {
+        let b: u64 = 0
+        while b < blocks {
+            let (s1, r1) = splitmix64(s)
+            s = s1
+            // d = 2^-6 * (1 + (r1 & 0xFFF) / 4096) in f16
+            let d = f16_bits_of(0.015625 * (1.0 + (r1 & 0xFFFu64).to_f64() / 4096.0))
+            out.push((d & 255u16).to_u8())
+            out.push((d >> 8).to_u8())
+            let j: u64 = 0
+            while j < 32 {
+                let (s2, r2) = splitmix64(s)
+                s = s2
+                out.push((r2 & 255u64).to_u8())
+                j += 1
+            }
+            b += 1
+        }
+        row += 1
+    }
+    out
+}
+
+/// Nearest f16 bits for a finite positive value (round half up).
+pub fn f16_bits_of(v: f64) -> u16 {
+    if v <= 0.0 {
+        return 0u16
+    }
+    // below 2^-14: subnormal, in units of 2^-24 (rounding up to 1024 lands
+    // exactly on the smallest normal)
+    if v < 0.00006103515625 {
+        return (v * 16_777_216.0 + 0.5).to_u64().to_u16()
+    }
+    // scale to [1,2)
+    let mut_e: i64 = 0
+    let x = v
+    loop {
+        if x >= 2.0 {
+            x = x / 2.0
+            mut_e = mut_e + 1
+        } else if x < 1.0 {
+            x = x * 2.0
+            mut_e = mut_e - 1
+        } else {
+            break
+        }
+    }
+    let mant = ((x - 1.0) * 1024.0 + 0.5).to_u64()
+    let e = mut_e + 15
+    if mant >= 1024u64 {
+        ((e + 1).to_u64() << 10).to_u16()
+    } else {
+        (((e.to_u64() & 31u64) << 10) | mant).to_u16()
+    }
+}
+
+/// Synthetic f16 activations, n tokens x k, values in [-8, 8).
+pub fn make_x(n: u64, k: u64, seed: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    let s = seed
+    let i: u64 = 0
+    while i < n * k {
+        let (s2, r) = splitmix64(s)
+        s = s2
+        let v = ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 16.0) - 8.0
+        out.push(f16_bits_of(if v < 0.0 { 0.0 - v } else { v }) | (if v < 0.0 { 0x8000u16 } else { 0u16 }))
+        i += 1
+    }
+    out
+}
+
+pub fn run_dense_probe(m: u64, k: u64, n: u64, reps: u64, spv: str, placement: u64, dump: bool) -> DenseReport needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    // Q8_0 rows are whole 32-value blocks: pad K, with zero activations in the
+    // padding so its (random) codes cannot contribute
+    let kp = if k % 32 == 0 { k } else { (k / 32 + 1) * 32 }
+    // the workgroup covers 64 tokens: pad N, check the real ones
+    let np = if n % 64 == 0 { n } else { (n / 64 + 1) * 64 }
+    let w = make_q8_0(m, kp, 0xD3E5u64)
+    let x0 = make_x(np, kp, 0x5EEDu64)
+    let x: Vec<u16> = Vec.with_capacity(x0.len())
+    let zi: u64 = 0
+    while zi < x0.len() {
+        x.push(if zi % kp < k { x0[zi] } else { 0u16 })
+        zi += 1
+    }
+    let ctx = vk_ctx_new_placed(placement)?
+    let wb = vk_buf(ctx, w.len(), 500)?
+    let xb = vk_buf(ctx, x.len() * 2, 510)?
+    let yb = vk_buf(ctx, np * m * 4, 520)?
+    let wp = std.ffi.MutPtr<u8>.from_raw(wb.mapped)
+    let i: u64 = 0
+    while i < w.len() {
+        wp.write_at(i, w[i])
+        i += 1
+    }
+    let xp = std.ffi.MutPtr<u16>.from_raw(xb.mapped)
+    let j: u64 = 0
+    while j < x.len() {
+        xp.write_at(j, x[j])
+        j += 1
+    }
+    let pipe = vk_pipe(ctx, spv, 3, 16u32, 0u64, 0u32)?
+    vk_pipe_bind(ctx, pipe, [wb, xb, yb])?
+    let push = blob(16)?
+    put32(push, 0, m.to_u32())
+    put32(push, 4, kp.to_u32())
+    put32(push, 8, (kp / 32 * 34).to_u32())
+    let ms: Vec<f64> = Vec.new()
+    let tf: Vec<f64> = Vec.new()
+    let flops = 2.0 * m.to_f64() * kp.to_f64() * np.to_f64()
+    let rep: u64 = 0
+    while rep < reps + 2 {
+        let ns = vk_dispatch(ctx, pipe, push, (m / 64).to_u32(), (np / 64).to_u32(), 1u32)?
+        if rep >= 2 {
+            ms.push(ns.to_f64() / 1.0e6)
+            tf.push(flops / ns.to_f64() / 1000.0)
+        }
+        rep += 1
+    }
+    // Every token up to 256; beyond that an odd stride, so the sample still
+    // visits all 64 positions of the token tile (a multiple of 16 would not).
+    let y = std.ffi.Ptr<f32>.from_raw(yb.mapped)
+    let checked: u64 = 0
+    let failed: u64 = 0
+    let worst = 0.0
+    let tok: u64 = 0
+    let step = if n > 256 { (n / 64) | 1u64 } else { 1u64 }
+    let dbg = ""
+    while tok < n {
+        let mm: u64 = 0
+        while mm < m {
+            let (acc, mag) = q8_0_row_dot_abs(w[..], mm * (kp / 32 * 34), x[..], tok * kp, kp)?
+            let got = y.read_at(tok * m + mm).to_f64()
+            let err = if got > acc { got - acc } else { acc - got }
+            let rel = if mag > 0.0 { err / mag } else { err }
+            if rel > worst {
+                worst = rel
+            }
+            if rel > 5.0e-4 {
+                failed += 1
+            }
+            if dump && checked < 8u64 {
+                dbg.push("  m=")
+                dbg.push_u64(mm)
+                dbg.push(" tok=")
+                dbg.push_u64(tok)
+                dbg.push(" want=")
+                std.text.push_f64(mut dbg, acc, 5u8)
+                dbg.push(" got=")
+                std.text.push_f64(mut dbg, got, 5u8)
+                dbg.push("\n")
+            }
+            checked += 1
+            mm += 1
+        }
+        tok += step
+    }
+    free_blob(push)
+    vk_pipe_free(ctx, pipe)
+    vk_buf_free(ctx, wb)
+    vk_buf_free(ctx, xb)
+    vk_buf_free(ctx, yb)
+    vk_ctx_free(ctx)
+    DenseReport {
+        m,
+        k,
+        n,
+        checked,
+        failed,
+        worst,
+        ms,
+        tflops: tf,
+        dbg,
+    }
+}

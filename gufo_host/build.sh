@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Builds Gufo's prefill kernels out of tree (its checkout is only read), then
+# the Blood host and the C++ control against the same shared library.
+# Usage: gufo_host/build.sh OUT      env: GUFO (checkout), BLOOD_CC
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd); out=$(mkdir -p "$1" && cd "$1" && pwd)
+gufo=${GUFO:-$here/../../gufo}; pin=072d5398
+[ "$(git -C "$gufo" rev-parse --short=8 HEAD)" = "$pin" ] || { echo "gufo is not at $pin" >&2; exit 1; }
+# first output path (no `| head`: with pipefail an early close can fail the build)
+p() { local o; o=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.$1"); echo "${o%%$'\n'*}"; }
+clr=$(p clr); inc=(); for x in hipblas hipblas-common hipcub rocprim; do inc+=(-isystem "$(p $x)/include"); done
+export HIP_PATH=$clr ROCM_PATH=$clr HIP_DEVICE_LIB_PATH="$(p rocm-device-libs)/amdgcn/bitcode"
+# Gufo's own flags (qwen4exp_engine/CMakeLists.txt)
+flags=(--offload-arch=gfx1151 -std=c++20 -fPIC -O3 -ffast-math -fno-finite-math-only -DENGINE_ENABLE_HIP=1
+       -Wno-unused-command-line-argument -I"$gufo" -I"$gufo/include" "${inc[@]}")
+r=$gufo/src/families/qwen/qwen4exp_engine/rocm; objs=(); pids=()
+cc() { local o=$out/$1.o; shift; objs+=("$o"); "$clr/bin/hipcc" -x hip "${flags[@]}" "$@" -c -o "$o" & pids+=($!); }
+for f in kernels kernels_gemm kernels_moe kernels_routed_gemm kernels_gdn kernels_small_gemm; do cc $f "$r/$f.hip.cpp"; done
+cc w8a8_wave64 -mwavefrontsize64 "$r/w8a8_wave64.hip"
+cc shim "$here/shim.cpp"
+for x in "${pids[@]}"; do wait "$x"; done
+"$clr/bin/hipcc" -shared -Wl,-z,defs "${objs[@]}" -o "$out/libgufokernels.so"
+"$clr/bin/hipcc" -std=c++20 -O3 "$here/control/control.cpp" -o "$out/cpp-host" -L"$out" -lgufokernels
+rm -rf "$out/pkg"; mkdir "$out/pkg"
+cp "$here"/host/*.blood "$here/../gguf.blood" "$here/../q4k.blood" "$out/pkg/"
+(cd "$out/pkg" && LIBRARY_PATH="$out:$clr/lib" blood build --release -o "$out/blood-host")
+echo "run with LD_LIBRARY_PATH=$out:$clr/lib"
