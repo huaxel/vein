@@ -8,8 +8,16 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
+#include "src/families/qwen/qwen4exp_kernels/hc_mix_fused.hip.hpp"
+#include "src/families/qwen/qwen4exp_kernels/qwen4exp_ops.hpp"
+#include "src/families/qwen/qwen4exp_model/config.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
+
+// Every wrapper below launches on this stream. Null by default (the legacy
+// default stream, as before); decode sets it to an explicit stream so a
+// whole token can be captured into a HIP graph and replayed.
+static hipStream_t g_stream = nullptr;
 
 extern "C" {
 std::uint64_t gk_q8_bytes(std::uint64_t n, std::uint64_t k) { return q::Q8TiledBytes(n, k); }
@@ -24,15 +32,17 @@ std::int32_t gk_dense_q8(const void* w, const void* xq, void* y, std::uint64_t n
 std::uint64_t gk_q8_1_bytes(std::uint64_t n, std::uint64_t k) {
   return qwen4exp_mmq_q8_1_bytes(static_cast<int>(n), static_cast<int>(k));
 }
+void gk_set_stream(void* s) { g_stream = static_cast<hipStream_t>(s); }
+std::uint64_t gk_curr_stream() { return reinterpret_cast<std::uint64_t>(g_stream); }
 std::int32_t gk_quantize_q8_1(const void* x, void* out, std::uint64_t n, std::uint64_t k) {
   return qwen4exp_mmq_quantize_q8_1(static_cast<const float*>(x), out, static_cast<int>(n),
-                                    static_cast<int>(k), nullptr);
+                                    static_cast<int>(k), g_stream);
 }
 std::int32_t gk_dense_q8_vec(const void* w, const void* w_gate, const void* xq, void* y,
                              std::uint64_t m, std::uint64_t n, std::uint64_t k) {
   return qwen4exp_mmq_q8_0_dense_vec_preq(w, w_gate, xq, static_cast<float*>(y),
                                           static_cast<int>(m), static_cast<int>(n),
-                                          static_cast<int>(k), nullptr);
+                                          static_cast<int>(k), g_stream);
 }
 
 std::uint64_t gk_compact_rows(std::uint64_t slots, std::uint64_t experts) {
@@ -66,12 +76,12 @@ constexpr std::uint32_t kHidden = 2048, kStreams = 4, kHc = 8192, kRank = 256, k
                         kSsmRows = 12288, kExperts = 256, kUsed = 8;
 
 void gk_rms_norm(const F* x, const F* gamma, F* out, std::uint32_t n, F eps) {
-  q::RmsNormRows(x, gamma, out, n, kHc, kStreams, eps, nullptr);
+  q::RmsNormRows(x, gamma, out, n, kHc, kStreams, eps, g_stream);
 }
 void gk_narrow(const F* x, void* out, std::uint64_t count) {
   q::NarrowActivations(x, out, false, count, nullptr);
 }
-void gk_silu_scale(F* x, F scale, std::uint64_t count) { q::SiluScale(x, scale, count, nullptr); }
+void gk_silu_scale(F* x, F scale, std::uint64_t count) { q::SiluScale(x, scale, count, g_stream); }
 std::uint64_t gk_padded_stride(std::uint64_t n, std::uint64_t m, std::uint64_t k) {
   return q::DenseF16PaddedStride(n, m, k);
 }
@@ -86,7 +96,7 @@ std::int32_t gk_small_f16(const void* w, const H* x, F* out, std::uint64_t n, st
 std::uint32_t gk_inject_parts() { return q::HcInjectPartsVec4(kHidden); }
 void gk_hc_epilogue(const F* xn, const F* gate, const F* inject_w, F* mixed, F* inject,
                     std::uint32_t n) {
-  q::HcMixEpilogueVec4(xn, gate, inject_w, mixed, inject, n, kHidden, kStreams, nullptr);
+  q::HcMixEpilogueVec4(xn, gate, inject_w, mixed, inject, n, kHidden, kStreams, g_stream);
 }
 std::int32_t gk_ssm_in(const void* w, const H* x, const F* conv_w, const F* history, F* qkvz,
                        F* convolved, std::uint32_t n) {
@@ -161,8 +171,8 @@ std::int32_t gk_hc_mix(const void* up, const H* lo, const H* xn, H* mixed, void*
 }
 void gk_router_topk(const F* logits, std::int32_t* ids, F* weights, std::uint32_t* counts,
                     std::uint32_t n) {
-  q::RouterTopK(logits, kExperts + 1, ids, weights, n, kExperts, kUsed, nullptr);
-  q::ExpertCounts(ids, counts, n, kExperts, kUsed, nullptr);
+  q::RouterTopK(logits, kExperts + 1, ids, weights, n, kExperts, kUsed, g_stream);
+  q::ExpertCounts(ids, counts, n, kExperts, kUsed, g_stream);
 }
 void gk_swiglu_half(const F* gate, const F* up, H* out, std::uint64_t count) {
   q::SwigluHalf(gate, up, out, count, nullptr);
@@ -233,10 +243,10 @@ std::int32_t gk_moe_decode(int gate_type, const void* gate, const void* up, int 
                            F* out, std::uint32_t used) {
   constexpr int kExpertFf = 512;
   if (qwen4exp_mmq_moe_gated_vec(gate_type, gate, up, x, ids, gated, kExpertFf, kHidden, 1,
-                                 kExperts, static_cast<int>(used), nullptr) != 0)
+                                 kExperts, static_cast<int>(used), g_stream) != 0)
     return -1;
   return qwen4exp_mmq_moe_vec(down_type, down, gated, ids, out, kHidden, kExpertFf,
-                              static_cast<int>(used), kExperts, 1, nullptr) == 0
+                              static_cast<int>(used), kExperts, 1, g_stream) == 0
              ? 0
              : -2;
 }
@@ -249,7 +259,7 @@ std::int32_t gk_attn_prepare(const F* packed, const F* q_norm, const F* k_norm, 
                              H* keys, H* values, std::uint32_t n_tokens,
                              const std::uint32_t* start_pos, F eps) {
   return q::PrepareAttention(packed, 9216, q_norm, k_norm, query, gate, keys, values, n_tokens, 16,
-                             2, 256, kRotary, start_pos, kTheta, eps, nullptr)
+                             2, 256, kRotary, start_pos, kTheta, eps, g_stream)
              ? 0
              : -1;
 }
@@ -262,7 +272,7 @@ std::int32_t gk_attn_decode(const F* query, const H* keys, const H* values, F* o
                             std::uint32_t splits, std::uint32_t n_tokens,
                             const std::uint32_t* start_pos) {
   q::Attention(query, keys, values, nullptr, 0, out, partials, splits, n_tokens, start_pos, 16, 2,
-               256, kRatio, nullptr);
+               256, kRatio, g_stream);
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 // Raw keys into the ring, then the pooled block keys of [0, n / 4).
@@ -305,32 +315,32 @@ std::int32_t gk_attend(const F* query, const F* gate, const H* keys, const H* va
 void gk_ple(const F* key, const F* query, const F* value, F* gated, F* norm, const F* conv_norm,
             const F* conv_w, F* history, F* history_scratch, F* conv, F* res, std::uint32_t n,
             F eps) {
-  q::PleGate(key, query, value, gated, n, kHidden, kStreams, nullptr);
-  q::RmsNormRows(gated, conv_norm, norm, n, kHc, kStreams, eps, nullptr);
-  q::PleConv(norm, conv_w, history, history_scratch, conv, {}, n, kHc, 4, 3, nullptr);
-  q::PleInject(res, gated, conv, std::size_t{n} * kHc, nullptr);
+  q::PleGate(key, query, value, gated, n, kHidden, kStreams, g_stream);
+  q::RmsNormRows(gated, conv_norm, norm, n, kHc, kStreams, eps, g_stream);
+  q::PleConv(norm, conv_w, history, history_scratch, conv, {}, n, kHc, 4, 3, g_stream);
+  q::PleInject(res, gated, conv, std::size_t{n} * kHc, g_stream);
 }
 
 // ---- decode (n = 1) routes, as Executor takes them for small batches ----
 // F32/BF16/F16 weights, 1-8 F32 rows (Executor::Dense, !MatrixRows).
 std::int32_t gk_small(const void* w, std::uint32_t type, const F* x, F* out, std::uint32_t n,
                       std::uint32_t m, std::uint32_t k) {
-  q::SmallGemm(w, static_cast<q::WeightType>(type), x, out, n, m, k, nullptr);
+  q::SmallGemm(w, static_cast<q::WeightType>(type), x, out, n, m, k, g_stream);
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 // Residual update only (null gamma): res[t][s] += block_out[t] * 2*sigmoid(inject).
 void gk_hc_combine(F* res, const F* block_out, const F* inject, std::uint32_t n) {
   q::HcCombine(res, block_out, inject, q::HcInjectPartsVec4(kHidden), nullptr, nullptr, n, kHidden,
-               kStreams, 1.0e-6F, nullptr, true);
+               kStreams, 1.0e-6F, g_stream, true);
 }
 // out = sum_s weights[s] * expert_out[s] + sigmoid(router[256]) * shared.
 void gk_moe_epilogue(const F* expert_out, const F* weights, const F* shared, const F* router,
                      F* out, std::uint32_t n) {
   q::MoeEpilogueVec4(expert_out, weights, shared, router + kExperts, kExperts + 1, out, n, kUsed,
-                     kHidden, nullptr);
+                     kHidden, g_stream);
 }
-void gk_sigmoid_mul(F* x, const F* g, std::uint64_t count) { q::SigmoidMul(x, g, count, nullptr); }
-void gk_swiglu(F* gate, const F* up, std::uint64_t count) { q::Swiglu(gate, up, count, nullptr); }
+void gk_sigmoid_mul(F* x, const F* g, std::uint64_t count) { q::SigmoidMul(x, g, count, g_stream); }
+void gk_swiglu(F* gate, const F* up, std::uint64_t count) { q::Swiglu(gate, up, count, g_stream); }
 // GatedDeltaNetBatch's request record staged once in device memory (its
 // addresses are fixed per layer), so a decode step launches without the
 // malloc + copy + sync + free of gk_gdn_decode.
@@ -357,7 +367,69 @@ std::int32_t gk_gdn_step(const void* dev_item, const F* conv_w, const F* a, cons
                          const F* norm_w, std::uint32_t n, F eps, std::uint32_t qkv_stride,
                          std::uint32_t z_stride) {
   return q::GatedDeltaNetBatch(static_cast<const q::GdnBatchItem*>(dev_item), 1, n, 1, qkv_stride,
-                               z_stride, conv_w, a, dt, norm_w, 16, 32, eps, nullptr)
+                               z_stride, conv_w, a, dt, norm_w, 16, 32, eps, g_stream)
+             ? 0
+             : -1;
+}
+
+// ---- fused decode mixer (HcMixQ8Fused): combine + HC mixer in one launch ----
+std::uint64_t gk_hc_fused_bytes() { return q::HcMixQ8FusedStateBytes(); }
+// The parts HcMixEpilogue (not Vec4) and HcMixQ8Fused write: Blocks(hidden).
+std::uint32_t gk_inject_parts8() { return q::HcInjectParts(kHidden); }
+void gk_hc_epilogue8(const F* xn, const F* gate, const F* inject_w, F* mixed, F* inject,
+                     void* mixed_q8, std::uint32_t n) {
+  q::HcMixEpilogue(xn, gate, inject_w, mixed, inject, n, kHidden, kStreams, g_stream, mixed_q8);
+}
+void gk_hc_combine8(F* res, const F* block_out, const F* inject, std::uint32_t n) {
+  q::HcCombine(res, block_out, inject, q::HcInjectParts(kHidden), nullptr, nullptr, n, kHidden,
+               kStreams, 1.0e-6F, g_stream, true);
+}
+// Gufo's Executor::Combine + HcMix fused: combines block_out into res, then
+// runs the mixer (norm, down, SiLU, up, epilogue) writing mixed and mixed_q8.
+// With moe_out, runs the deferred MoeEpilogue into block_out first. All
+// pointers are device addresses; inject/inject_out have [streams][8] floats.
+std::int32_t gk_hc_fused(void* state, const F* down, const F* up, F* res, F* block_out,
+                         const F* inject, const F* gamma, F* xn, void* xn_q8, F* lo, void* lo_q8,
+                         const F* inject_w, F* mixed, void* mixed_q8, F* inject_out, F eps,
+                         const F* moe_out, const F* moe_weights, const F* moe_shared,
+                         const F* moe_gate, std::uint32_t moe_k) {
+  q::HcFusedMix mix{};
+  mix.down = down;
+  mix.up = up;
+  mix.res = res;
+  mix.block_out = block_out;
+  mix.inject = inject;
+  // After the unfused HcMixEpilogue (parts = Blocks(hidden) = 8) and before
+  // the next fused launch, which reads this same layout.
+  mix.inject_parts = q::HcInjectParts(kHidden);
+  mix.gamma = gamma;
+  mix.xn = xn;
+  mix.xn_q8 = xn_q8;
+  mix.lo = lo;
+  mix.lo_q8 = lo_q8;
+  mix.lo_q8_cols = static_cast<std::uint32_t>(qwen4exp_mmq_q8_1_bytes(1, kRank) / 36 * 32);
+  mix.inject_w = inject_w;
+  mix.mixed = mixed;
+  mix.mixed_q8 = mixed_q8;
+  mix.inject_out = inject_out;
+  mix.hidden = kHidden;
+  mix.streams = kStreams;
+  mix.rank = kRank;
+  mix.eps = eps;
+  mix.scale = 1.0F / static_cast<F>(kStreams);
+  if (moe_out != nullptr) {
+    if (block_out == nullptr || moe_weights == nullptr || moe_shared == nullptr ||
+        moe_gate == nullptr || moe_k > q::hc_fused_detail::kFusedMoeSlots)
+      return -2;
+    mix.moe_out = moe_out;
+    mix.moe_block_out = block_out;
+    mix.moe_weights = moe_weights;
+    mix.moe_shared = moe_shared;
+    mix.moe_gate = moe_gate;
+    mix.moe_gate_stride = kExperts + 1;
+    mix.moe_k = moe_k;
+  }
+  return q::HcMixQ8Fused<gufo::models::qwen4exp::kQwen4_35B_A3BGeometry>(state, mix, 1, g_stream)
              ? 0
              : -1;
 }

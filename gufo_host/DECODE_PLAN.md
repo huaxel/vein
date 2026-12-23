@@ -50,8 +50,22 @@ Out of scope for the first loop: sparse attention past 2,048 context
 - [x] greedy generation `blood-host decode-gen S1 S2 TOKENS 1024 32`:
       a teacher-forced prefill of prompt + generated tokens picks 31/32 of
       them (the miss: 18 vs 17 in a digit run); 8/8 in the profiled run
+- [x] fused decode mixer: HcMixQ8Fused bound (gk_hc_fused) and called the
+      way Executor::Combine + HcMix / FfnOutput do: the attention mixer
+      absorbs the previous layer's MoE epilogue and combine, the FFN mixer
+      absorbs the attention combine; unfused mixers use HcMixEpilogue
+      (parts 8, as Gufo's n=1 route does) and write mixed's Q8_1 rows so the
+      next projections skip quantize. 22.0 -> 19.3 ms/token (51.8 t/s);
+      generated tokens unchanged, 16/16 confirmed; decode-check KL 0.0022.
+- [x] graph capture: all shim launches go through g_stream (gk_set_stream);
+      decode-gen takes an extra arg `1` to capture one token's kernels on an
+      explicit stream and replay them. Correctness: identical tokens (16/16
+      confirmed by the teacher-forced prefill), no kernel events. Needs a
+      warm-up dummy token on the stream first: Gufo's mmq scratch pool
+      allocates blocks only in eager passes and refuses during capture.
+      Speed A/B pending a quiet window (a training job holds the GPU).
 - [x] speed: 22.3-23.2 ms/token device time (43-45 t/s) vs Gufo 59.2
-      (16.9 ms). rocprofv3: ~19.5 ms of kernels per token (~85% busy),
+      (16.9 ms); 19.3 ms after the fused mixer. rocprofv3: ~19.5 ms of kernels per token (~85% busy),
       ~1,600 launches per token (unfused route: 405 quantize, 85 RMSNorm,
       ...); dense Q8_0 GEMVs 7.0 ms, Q6_K head 1.8 ms. Bytes per token from
       the tensor table: 2.47 GB non-expert (head, indexer, n-gram tables

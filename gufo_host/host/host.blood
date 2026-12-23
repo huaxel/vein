@@ -832,8 +832,9 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         // decode-gen SHARD1 SHARD2 TOKENS N K: greedy generation, checked
         let count = std.num.parse_u64(args[4].clone()) ?? 1024u64
         let steps = std.num.parse_u64(args[5].clone()) ?? 32u64
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk } {
-            run_decode_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps)?
+        let graph = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 0u64 } else { 0u64 }
+        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph } {
+            run_decode_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, graph)?
         }
         return ()
     }
