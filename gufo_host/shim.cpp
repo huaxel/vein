@@ -238,6 +238,17 @@ std::int32_t gk_attn_in(const void* w, const H* x, const F* q_norm, const F* k_n
 // then Executor::Experts at n = 1): SwiGLU(gate, up) for each of `used` slots,
 // then the down projection with one expert per slot row. `ids` is a DEVICE
 // int32 [used] array; x is one F32 row; gated is [used][m]; down is [used][k].
+// Gufo's n = 1 routed-expert route (FusedDownInput): gate/up + SwiGLU from the
+// mixed row's Q8_1 rows (ReadyQ8), quantizing the down input in the gated
+// launch, then the down projection. `counters`: 4096 bytes zeroed, 128 words
+// used (8 experts x 512 rows / 32), left zero.
+std::uint64_t gk_moe_down_state_bytes() { return std::uint64_t{32} * (1024 / 32) * sizeof(std::uint32_t); }
+std::int32_t gk_moe_gated_down(int gate_type, const void* gate, const void* up, const void* x_q8,
+                               const std::int32_t* ids, F* gate_out, int down_type,
+                               const void* down, F* down_out, std::uint32_t* counters) {
+  return qwen4exp_mmq_moe_gated_down_vec(gate_type, gate, up, x_q8, ids, gate_out, down_type,
+                                         down, down_out, 512, 2048, 256, 8, counters, g_stream);
+}
 std::int32_t gk_moe_decode(int gate_type, const void* gate, const void* up, int down_type,
                            const void* down, const F* x, const std::int32_t* ids, F* gated,
                            F* out, std::uint32_t used) {

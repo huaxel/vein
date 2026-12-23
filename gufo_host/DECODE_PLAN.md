@@ -67,8 +67,15 @@ Out of scope for the first loop: sparse attention past 2,048 context
       training job holds the GPU 40-100% of the time); needs a quiet window.
 - [x] RouterFused bound (router projection + top-k + expert counts, 3
       launches -> 1 per layer). Tokens unchanged (16/16 confirmed), same in
-      direct and graph mode. Current step 19.3-19.8 ms/token (50-52 t/s)
-      under training contention; Gufo 16.9 ms (59.2 t/s).
+      direct and graph mode.
+- [x] qwen4exp_mmq_moe_gated_down_vec bound (Gufo's FusedDownInput route):
+      reads mixed's Q8_1 rows (d.xq, written by the fused mixer) and
+      quantizes the down input inside the gated launch; the routed MoE is
+      two launches and no quantize launch. Tokens unchanged 16/16 in direct
+      and graph modes.
+- [ ] clean timing: the GRPO training job keeps the GPU busy 50-100%
+      during runs; direct and graph both read 19.5 ms/token (50 t/s) under
+      it. Re-measure on an idle GPU. Gufo 16.9 ms (59.2 t/s).
 - [x] speed: 22.3-23.2 ms/token device time (43-45 t/s) vs Gufo 59.2
       (16.9 ms); 19.3 ms after the fused mixer. rocprofv3: ~19.5 ms of kernels per token (~85% busy),
       ~1,600 launches per token (unfused route: 405 quantize, 85 RMSNorm,
