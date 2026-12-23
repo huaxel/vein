@@ -338,3 +338,12 @@ Real routing correlates across tokens more than random picks, so this is
 a lower bound on the gain. The chain omits attention/GDN, router, shared
 expert and head (it runs 92 t/s single-stream against Gufo's 59), so the
 absolute numbers are the chain's, not the model's; the shape is the point.
+
+## Decode loop: status and next steps
+
+See [DECODE_PLAN.md](DECODE_PLAN.md). One token decodes through all 40
+layers and the head in Blood on Gufo's n=1 kernels and matches a prefill
+(same top-1, KL 0.0056 at N=1024); greedy generation is confirmed 31/32 by a
+teacher-forced prefill. 22.3 ms/token device time vs Gufo's 16.9 ms, from
+~1,600 unfused launches; host input prep 2.7 ms/token after caching the
+n-gram table layout (it reread a 64 MB header per token before).

@@ -62,6 +62,8 @@ Out of scope for the first loop: sparse attention past 2,048 context
       mixer in one launch; RouterFused; routed gated MoE), and a captured
       graph per step (needs the shim to take an explicit stream; the
       null-stream wrappers cannot be captured)
-- [ ] host input prep is 31-37 ms/token (n-gram row and embedding read from
-      the GGUF each token): cache the tables
+- [x] host input prep: 31-37 ms -> 2.7 ms/token. `ngram_embeddings` for one
+      token reread and reparsed a 64 MB GGUF header every step; `ngram_ctx`
+      parses the PLE table layout once and `ngram_row` decodes only the 16
+      rows the token needs. Same 16 generated tokens, 16/16 confirmed.
 - [ ] then batching: the decode step at b = 1-8 rows, one KV/state per stream

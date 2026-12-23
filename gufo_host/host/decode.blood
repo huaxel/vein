@@ -384,6 +384,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64) 
         staged.push(x)
     }
     let ebase = embed_base(path0.clone())?
+    let ng = ngram_ctx(cat)?
     let erow = host_mem(HC * 4)?
     let step_ns: Vec<u64> = Vec.new()
     let prep_ns: Vec<u64> = Vec.new()
@@ -395,9 +396,11 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64) 
         let lo = if t >= 2 { t - 2 } else { 0u64 }
         embed_row(path0.clone(), ebase, std.bytes.load_u32_le(seq, t * 4).to_u64(), erow)?
         hip_ok(Hip.hipMemcpy(d.res, erow, HC * 4, 1i32), 83)?
-        let tail = ngram_embeddings(cat, seq[lo * 4..t * 4 + 4], t - lo + 1)?
-        hip_ok(Hip.hipMemcpy(d.ple_emb, tail + (t - lo) * HID * 4, HID * 4, 1i32), 83)?
-        CMem.free(std.ffi.Ptr<u8>.from_raw(tail))
+        let x0 = std.bytes.load_u32_le(seq, t * 4).to_u64()
+        let x1 = if t >= 1 { std.bytes.load_u32_le(seq, (t - 1) * 4).to_u64() } else { ng.eos }
+        let x2 = if t >= 2 && x1 != ng.eos { std.bytes.load_u32_le(seq, (t - 2) * 4).to_u64() } else { ng.eos }
+        ngram_row(ng, x0, x1, x2, erow)?
+        hip_ok(Hip.hipMemcpy(d.ple_emb, erow, HID * 4, 1i32), 83)?
         let pb: Vec<u8> = Vec.new()
         push_u32(mut pb, t.to_u32())
         hip_ok(Hip.upload(d.pos, pb, 1i32), 83)?
@@ -484,5 +487,58 @@ priv fn embed_row(path: str, base: u64, id: u64, out: u64) needs { std.Unsafe, s
             s += 1
         }
         i += 1
+    }
+}
+
+/// The n-gram (PLE) table's layout, parsed once. Reading it per token meant
+/// rereading a 64 MB header from the GGUF on every step (30+ ms).
+priv struct Ngram {
+    mul: Vec<u64>,
+    offs: Vec<u64>,
+    vocab: Vec<u64>,
+    eos: u64,
+    base: u64,
+    path: str,
+}
+
+priv fn ngram_ctx(cat: Catalog) -> Ngram needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(cat.path0.clone(), std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (shard, ti) = find(cat, "per_layer_token_embd.weight")?
+    let head = std.sys.Fs.read_exact_at(fd, 0, 64u64 * 1024 * 1024)?
+    let mul = meta_ints(head, "qwen4exp.ple.layer_multipliers")?
+    let offs = meta_ints(head, "qwen4exp.ple.head_offsets")?
+    let vocab = meta_ints(head, "qwen4exp.ple.head_vocab_sizes")?
+    let eos = meta_ints(head, "qwen4exp.ple.eos_token_id")?[0]
+    if mul.len() != 3 || offs.len() != 16 || meta_ints(head, "qwen4exp.rope.freq_base")?[0] != 0x4B18_9680u64 || meta_ints(head, "qwen4exp.attention.indexer.top_k")?[0] != 2048 {
+        fail std.Malformed { at: 44u64 }
+    }
+    Ngram {
+        mul,
+        offs,
+        vocab,
+        eos,
+        base: if shard == 0 { cat.shard0[ti].offset } else { cat.shard1[ti].offset },
+        path: if shard == 0 { cat.path0.clone() } else { cat.path1.clone() },
+    }
+}
+
+/// Token t's n-gram embedding row (16 x 128 F32) to host memory `out`.
+priv fn ngram_row(ng: Ngram, t0: u64, t1: u64, t2: u64, out: u64) needs { std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let table = std.sys.Fs.open(ng.path.clone(), std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move table)
+    let p = std.ffi.MutPtr<f32>.from_raw(out)
+    let g: u64 = 0
+    for r in ngram_rows(t0, t1, t2, ng.mul.clone(), ng.offs.clone(), ng.vocab.clone()) {
+        let row = std.sys.Fs.read_exact_at(table, ng.base + r * 72, 72)?
+        let i: u64 = 0
+        while i < 128 {
+            let b = i / 32 * 18
+            let d = f16_value(row[b].to_u32() | (row[b + 1].to_u32() << 8))?
+            let c = row[b + 2 + i % 16]
+            p.write_at(g * 128 + i, (d * iq4nl(if i % 32 < 16 { c & 15u8 } else { c >> 4 })).to_f32())
+            i += 1
+        }
+        g += 1
     }
 }
