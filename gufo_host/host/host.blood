@@ -650,6 +650,173 @@ priv fn run_chain(path: str, tokens: u64, graph: bool) needs { std.Unsafe, CMem,
     }
 }
 
+/// One decode layer's weights on the device (Q8_0 projections, Q4_K/Q5_K experts).
+@derive(Copy)
+priv struct LayerW {
+    qkv: u64, out_w: u64, gate: u64, up: u64, down: u64,
+}
+
+/// Device buffers for up to 8 rows (streams) of the batched decode chain.
+@derive(Copy)
+priv struct BatchBufs {
+    x: u64, x2: u64, ids: u64, xq: u64, xq2: u64, y: u64, y2: u64, gated: u64, mo: u64,
+}
+
+/// One decode step for `b` streams: per layer, quantise x -> qkv GEMV ->
+/// quantise x2 -> ssm_out GEMV -> gated MoE -> MoE down, each launch covering
+/// all `b` rows (Gufo's vector kernels take 1-8 rows; the down projection
+/// takes b * 8 one-expert rows). Every row routes to its own 8 experts.
+priv fn batch_step(ws: [LayerW], k: BatchBufs, b: u64, layers: u64) needs { Gufo, Graph } fails { std.Malformed } {
+    let bi = b.to_i32()
+    let l: u64 = 0
+    while l < layers {
+        let w = ws[l % ws.len()]
+        hip_ok(Gufo.quantize_q8_1(k.x, k.xq, b, 2048), 91)?
+        hip_ok(Gufo.dense_q8_vec(w.qkv, 0, k.xq, k.y, 12288, b, 2048), 92)?
+        hip_ok(Gufo.quantize_q8_1(k.x2, k.xq2, b, 4096), 93)?
+        hip_ok(Gufo.dense_q8_vec(w.out_w, 0, k.xq2, k.y2, 2048, b, 4096), 94)?
+        hip_ok(Graph.moe_gated(12i32, w.gate, w.up, k.x, k.ids, k.gated, 512i32, 2048i32, bi, 256i32, 8i32, 0), 95)?
+        hip_ok(Graph.moe_vec(13i32, w.down, k.gated, k.ids, k.mo, 2048i32, 512i32, bi * 8i32, 256i32, 1i32, 0, 0, 0), 96)?
+        l += 1
+    }
+}
+
+priv fn batch_bufs(rows: u64) -> BatchBufs needs { std.Unsafe, CMem, Hip, Gufo } fails { std.Malformed } {
+    BatchBufs {
+        x: dev(rows * 2048 * 4)?, x2: dev(rows * 4096 * 4)?, ids: dev(rows * 8 * 4)?,
+        xq: dev(Gufo.q8_1_bytes(rows, 2048))?, xq2: dev(Gufo.q8_1_bytes(rows, 4096))?,
+        y: dev(rows * 12288 * 4)?, y2: dev(rows * 2048 * 4)?, gated: dev(rows * 8 * 512 * 4)?, mo: dev(rows * 8 * 2048 * 4)?,
+    }
+}
+
+/// Copy row `src` of `a` (row width `words` u32) to row `dst` of `b`.
+priv fn copy_row(to: u64, dst: u64, from: u64, src: u64, words: u64) needs { Hip } fails { std.Malformed } {
+    hip_ok(Hip.hipMemcpy(to + dst * words * 4, from + src * words * 4, words * 4, 3i32), 97)?
+}
+
+/// Hash of row `r` of a device array of rows `words` u32 wide.
+priv fn row_hash(p: u64, r: u64, words: u64) -> u64 needs { std.Unsafe, CMem, Hip } fails { std.Malformed } {
+    let host = host_mem(words * 4)?
+    hip_ok(Hip.hipMemcpy(host, p + r * words * 4, words * 4, 2i32), 98)?
+    let h = fnv(host, words)
+    CMem.free(std.ffi.Ptr<u8>.from_raw(host))
+    h
+}
+
+/// Batched decode on Gufo's vector kernels from Blood: does decoding b
+/// streams at once cost much less than b x one stream? 10 distinct layers
+/// (about 5 GB, so weights stream from DRAM as in real decode) cycled to 40
+/// layer steps per token. Correctness first: every row of a batch of 8 must
+/// equal that row decoded alone, bit for bit, in all four outputs.
+priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    hip_ok(Gufo.mmq_init(0i32), 90)?
+    let ws: Vec<LayerW> = Vec.new()
+    for li in [0u64, 1u64, 2u64, 4u64, 5u64, 6u64, 8u64, 9u64, 10u64, 12u64] {
+        ws.push(LayerW {
+            qkv: dev_from(load(path.clone(), "blk.$li.attn_qkv_gate.weight")?)?,
+            out_w: dev_from(load(path.clone(), "blk.$li.ssm_out.weight")?)?,
+            gate: dev_from(load(path.clone(), "blk.$li.ffn_gate_exps.weight")?)?,
+            up: dev_from(load(path.clone(), "blk.$li.ffn_up_exps.weight")?)?,
+            down: dev_from(load(path.clone(), "blk.$li.ffn_down_exps.weight")?)?,
+        })
+    }
+    // 8 streams: distinct activations, each routed to its own 8 experts
+    let seed = 0xBA7Cu64
+    let xb: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < 8 * 2048 {
+        let (s2, r) = splitmix64(seed)
+        seed = s2
+        push_u32(mut xb, half_to_f32_bits(activation_bits(r)))
+        i += 1
+    }
+    let x2b: Vec<u8> = Vec.new()
+    i = 0
+    while i < 8 * 4096 {
+        let (s2, r) = splitmix64(seed)
+        seed = s2
+        push_u32(mut x2b, half_to_f32_bits(activation_bits(r)))
+        i += 1
+    }
+    let idb: Vec<u8> = Vec.new()
+    let row: u64 = 0
+    while row < 8 {
+        let used: Vec<u64> = Vec.new()
+        while used.len() < 8 {
+            let (s2, r) = splitmix64(seed)
+            seed = s2
+            let e = r % 256
+            let dup = false
+            for u in used.view_of() {
+                if u == e {
+                    dup = true
+                }
+            }
+            if !dup {
+                used.push(e)
+                push_u32(mut idb, e.to_u32())
+            }
+        }
+        row += 1
+    }
+    let big = batch_bufs(8)?
+    hip_ok(Hip.upload(big.x, xb[..], 1i32), 99)?
+    hip_ok(Hip.upload(big.x2, x2b[..], 1i32), 99)?
+    hip_ok(Hip.upload(big.ids, idb[..], 1i32), 99)?
+    let one = batch_bufs(1)?
+    // correctness: batch of 8 (one layer) vs each row alone
+    let w0 = [ws[0]]
+    batch_step(w0[..], big, 8, 1)?
+    sync()?
+    let bad: u64 = 0
+    row = 0
+    while row < 8 {
+        copy_row(one.x, 0, big.x, row, 2048)?
+        copy_row(one.x2, 0, big.x2, row, 4096)?
+        copy_row(one.ids, 0, big.ids, row, 8)?
+        batch_step(w0[..], one, 1, 1)?
+        sync()?
+        for (pb, po, wd) in [(big.y, one.y, 12288u64), (big.y2, one.y2, 2048u64), (big.gated, one.gated, 4096u64), (big.mo, one.mo, 16384u64)] {
+            if row_hash(pb, row, wd)? != row_hash(po, 0, wd)? {
+                bad += 1
+            }
+        }
+        row += 1
+    }
+    let o = "blood decode-batch: per-row check, 8 rows x 4 outputs vs single-row decode: $bad differ\n"
+    std.sys.Stdio.write_out(o)?
+    // timing: synced ms per decode step (40 layer steps) for b = 1..8
+    let base: f64 = 0.0
+    for b in [1u64, 2u64, 4u64, 8u64] {
+        let w: u64 = 0
+        while w < 3 {
+            batch_step(ws[..], big, b, 40)?
+            w += 1
+        }
+        sync()?
+        let ts: Vec<u64> = Vec.new()
+        let t: u64 = 0
+        while t < tokens {
+            let a = std.sys.Clock.now()
+            batch_step(ws[..], big, b, 40)?
+            sync()?
+            ts.push(std.sys.Clock.now() - a)
+            t += 1
+        }
+        let ms = median(ts) / 1000000.0
+        if b == 1 {
+            base = ms
+        }
+        let tps = b.to_f64() * 1000.0 / ms
+        let cost = ms / base
+        let line = "blood decode-batch: streams $b ms/step $ms tokens/s $tps step cost vs 1 stream $cost\n"
+        std.sys.Stdio.write_out(line)?
+    }
+    if bad != 0 {
+        fail std.Malformed { at: 100u64 }
+    }
+}
+
 /// blood-host MOE_SHARD DENSE_SHARD [tokens] [reps]
 pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
@@ -667,6 +834,13 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let stride = if args.len() >= 10 { std.num.parse_u64(args[9].clone()) ?? 64u64 } else { 64u64 }
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model } {
             run_model(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, args[6].clone(), args[7].clone(), reps, stride)?
+        }
+        return ()
+    }
+    if args.len() >= 2 && args[0] == "batch" {
+        let tokens = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 20u64 } else { 20u64 }
+        provide { std.Unsafe, CMem, Hip, Gufo, Graph } {
+            run_batch(args[1].clone(), tokens)?
         }
         return ()
     }

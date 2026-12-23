@@ -307,3 +307,34 @@ Replay cuts Blood's host work per token ~30x (one `hipGraphLaunch`), with
 outputs bit-identical to direct launches; wall time is unchanged because the
 token was already GPU-bound. So Blood has the same decode mechanism Gufo
 relies on, not just the same per-call cost.
+
+## Batched decode from Blood: how much do extra streams cost? (2026-12-23)
+
+`blood-host batch SHARD1 [tokens]` runs the decode chain (per layer: q8_1
+quantise, qkv GEMV 12288 x 2048, quantise, ssm_out GEMV 2048 x 4096, gated
+MoE, MoE down) for 1, 2, 4 and 8 streams at once on Gufo's vector kernels,
+which take 1-8 rows per launch. 10 distinct real layers (~5 GB, so weights
+stream from DRAM, unlike the cache-assisted layer-0 chain) cycled to 40
+layer steps; every stream has its own activations and its own 8 random
+experts.
+
+Correctness: each row of a batch of 8 equals that row decoded alone, bit
+for bit, in all four outputs (32/32).
+
+| streams | ms/step | tokens/s (all streams) | step cost vs 1 | bytes-moved model |
+|---:|---:|---:|---:|---:|
+| 1 | 10.77 / 10.86 | 93 / 92 | 1.00 | 1.00 |
+| 2 | 13.52 / 13.38 | 148 / 149 | 1.26 / 1.23 | 1.29 |
+| 4 | 19.52 / 19.31 | 205 / 207 | 1.81 / 1.77 | 1.84 |
+| 8 | 28.40 / 28.79 | 282 / 278 | 2.64 / 2.65 | 2.85 |
+
+(two runs; CPU load 12-14 from other sessions, GPU idle at start.) The
+model: per layer the dense projections are read once (35.6 MB) and the
+experts once per distinct expert in the batch (0.94 MB each; with 8 random
+picks of 256 per stream, 8 streams touch ~57 distinct experts). Step cost
+tracks it within ~7%, so batched decode is bandwidth-bound and its gain is
+set by expert overlap: 8 streams give ~3x the aggregate tokens/s, not 8x.
+Real routing correlates across tokens more than random picks, so this is
+a lower bound on the gain. The chain omits attention/GDN, router, shared
+expert and head (it runs 92 t/s single-stream against Gufo's 59), so the
+absolute numbers are the chain's, not the model's; the shape is the point.
