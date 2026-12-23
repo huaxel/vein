@@ -31,10 +31,14 @@ python3 -I "$here/retarget.py" amdgcn "$shard" "$dl" "$out/blood_amdgcn.ll"
 rms=$(grep -oE 'blood\$kern_kern\.k_rms8\$[0-9a-f]+' "$work/all.ll" | head -1)
 amax=$(grep -oE 'blood\$kern_kern\.k_absmax8\$[0-9a-f]+' "$work/all.ll" | head -1)
 esc=$(grep -oE 'blood\$kern_kern\.k_escape8\$[0-9a-f]+' "$work/all.ll" | head -1)
-"$LLVM22/llvm-extract" --recursive --func="$rms" --func="$amax" --func="$esc" "$work/all.ll" -S -o "$work/simd.ll"
+q8=$(grep -oE 'blood\$kern_kern\.k_q8\$[0-9a-f]+' "$work/all.ll" | head -1)
+q8s=$(grep -oE 'blood\$kern_kern\.k_q8_scale\$[0-9a-f]+' "$work/all.ll" | head -1)
+"$LLVM22/llvm-extract" --recursive --func="$rms" --func="$amax" --func="$esc" --func="$q8" --func="$q8s" "$work/all.ll" -S -o "$work/simd.ll"
 # inline Blood's std.simd helpers (inlinehint -> alwaysinline), then SSA over <8 x float>
 sed -i -E 's/^(attributes #[0-9]+ = \{ )inlinehint/\1alwaysinline/' "$work/simd.ll"
-"$LLVM22/opt" -passes='always-inline,function(sroa,early-cse,instcombine,simplifycfg,dce)' "$work/simd.ll" -S -o "$work/simd.ssa.ll"
+# slp-vectorizer re-vectorises std's lane-by-lane helpers (abs, to_i32,
+# to_f32), which would otherwise each cost 8 cross-lane reads after lowering
+"$LLVM22/opt" -passes='always-inline,function(sroa,early-cse,instcombine,slp-vectorizer,instcombine,simplifycfg,dce)' "$work/simd.ll" -S -o "$work/simd.ssa.ll"
 { python3 -I "$here/lanes.py" "$work/simd.ssa.ll" k_rms8 rms8_lane
   python3 -I "$here/lanes.py" "$work/simd.ssa.ll" k_absmax8 absmax8_lane; } > "$out/lanes.ll"
 python3 -I "$here/simd_shim.py" vulkan "$out/lanes.ll" "$out/simd_vk.ll"
@@ -58,5 +62,12 @@ python3 -I "$here/simd_shim.py" amdgcn:escape "$out/escape_lanes.ll" "$dl" "$out
 "$ROCM/opt" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 "$out/escape_amd.ll" -o "$out/escape_amd.bc"
 "$ROCM/llc" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$out/escape_amd.bc" -o "$out/escape8.o"
 "$ROCM/ld.lld" -shared "$out/escape8.o" -o "$out/escape8.hsaco"
+# integer SIMD with Blood's overflow checks: ggml q8_0 quantisation
+{ python3 -I "$here/lanes.py" "$work/simd.ssa.ll" k_q8 q8_lane
+  python3 -I "$here/lanes.py" "$work/simd.ssa.ll" k_q8_scale q8_scale_lane; } > "$out/q8_lanes.ll"
+python3 -I "$here/simd_shim.py" vulkan:q8 "$out/q8_lanes.ll" "$out/q8_vk.ll"
+"$LLVM22/opt" -passes='always-inline,function(instcombine,early-cse,dce)' "$out/q8_vk.ll" -S -o "$out/q8_vk.opt.ll"
+"$LLVM22/llc" -O2 -filetype=obj "$out/q8_vk.opt.ll" -o "$out/q8.raw.spv"
+nix shell nixpkgs#spirv-tools -c sh -c "spirv-dis '$out/q8.raw.spv' -o '$out/q8.raw.spvasm' && python3 -I '$here/exact_spv.py' '$out/q8.raw.spvasm' '$out/q8.spvasm' && spirv-as --target-env vulkan1.3 '$out/q8.spvasm' -o '$out/q8.spv' && spirv-val --target-env vulkan1.3 '$out/q8.spv'"
 rm -rf "$work"
 echo "built $out/saxpy_blood.spv $out/blood.hsaco $out/simd8.spv $out/simd8.hsaco"

@@ -306,3 +306,135 @@ pub fn run_blood_escape8(spv: str, side: u64, placement: u64) -> str needs { std
     out.push("\n")
     out
 }
+
+/// Same source as blood_gpu/kern/kern.blood (q8_amax, q8_round_i32, k_q8, k_q8_scale).
+fn q8_amax(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) -> f32 {
+    let m = std.simd.f32x8.max(std.simd.f32x8.max(std.simd.f32x8.abs(a), std.simd.f32x8.abs(b)), std.simd.f32x8.max(std.simd.f32x8.abs(c), std.simd.f32x8.abs(d)))
+    std.simd.f32x8.reduce_max(m)
+}
+
+/// roundf (half away from zero), exactly: truncate, then step if |frac| >= 0.5.
+fn q8_round_i32(v: simd<f32, 8>) -> simd<i32, 8> {
+    let t = std.simd.f32x8.to_i32(v)
+    let frac = v - std.simd.i32x8.to_f32(t)
+    let up = frac >= std.simd.f32x8.splat(0.5f32)
+    let dn = frac <= std.simd.f32x8.splat(-0.5f32)
+    let t1 = std.simd.i32x8.select(up, t + std.simd.i32x8.splat(1i32), t)
+    std.simd.i32x8.select(dn, t1 - std.simd.i32x8.splat(1i32), t1)
+}
+
+/// ggml quantize_row_q8_0 for one 32-value block held as 4 x f32x8: lane i
+/// returns the int8 codes of x0[i], x1[i], x2[i], x3[i] packed low to high.
+pub fn k_q8(x0: simd<f32, 8>, x1: simd<f32, 8>, x2: simd<f32, 8>, x3: simd<f32, 8>) -> simd<i32, 8> {
+    let d = q8_amax(x0, x1, x2, x3) / 127.0f32
+    let id = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+    let s = std.simd.f32x8.splat(id)
+    let m = std.simd.i32x8.splat(255i32)
+    let q0 = q8_round_i32(x0 * s) & m
+    let q1 = q8_round_i32(x1 * s) & m
+    let q2 = q8_round_i32(x2 * s) & m
+    let q3 = q8_round_i32(x3 * s) & m
+    q0 | (q1 << std.simd.i32x8.splat(8i32)) | (q2 << std.simd.i32x8.splat(16i32)) | (q3 << std.simd.i32x8.splat(24i32))
+}
+
+/// The block scale d = amax / 127 (ggml stores it as f16; kept f32 here).
+pub fn k_q8_scale(x0: simd<f32, 8>, x1: simd<f32, 8>, x2: simd<f32, 8>, x3: simd<f32, 8>) -> f32 {
+    q8_amax(x0, x1, x2, x3) / 127.0f32
+}
+
+/// Runs blood_gpu's q8.spv: ggml q8_0 quantisation written in Blood SIMD
+/// (f32 and i32 vectors, Blood's overflow checks included), one 32-value
+/// block per 8-lane group. Checks every code and scale bit for bit against
+/// the same Blood source on the CPU, and the codes against an independent
+/// scalar ggml formula: q = roundf(x * (1 / (amax / 127))).
+pub fn run_blood_q8(spv: str, blocks: u64, placement: u64) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let n = blocks * 32
+    let ctx = vk_ctx_new_placed(placement)?
+    let xb = vk_buf(ctx, n * 4, 440)?
+    let yb = vk_buf(ctx, blocks * 8 * 4, 441)?
+    let mb = vk_buf(ctx, blocks * 4, 442)?
+    let tb = vk_buf(ctx, 16, 443)?
+    let xp = std.ffi.MutPtr<f32>.from_raw(xb.mapped)
+    let tp = std.ffi.MutPtr<u32>.from_raw(tb.mapped)
+    tp.write_at(0, 0u32)
+    let state = 0x0A8Bu64
+    let i: u64 = 0
+    while i < n {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        let b = i / 32
+        // block kinds: all zero, one huge outlier, exact half-steps, wide random
+        // b % 5 blocks: amax 127 makes d = 1, so x * id lands on exact .5 ties
+        let v = if b % 61 == 0 { 0.0 } else if b % 7 == 0 && i % 32 == 5 { 1000.0 } else if b % 5 == 0 && i % 32 == 0 { 127.0 } else if b % 5 == 0 { ((r % 509u64).to_f64() - 254.0) * 0.5 } else { (r >> 11).to_f64() / 9_007_199_254_740_992.0 * 20.0 - 10.0 }
+        xp.write_at(i, v.to_f32())
+        i += 1
+    }
+    let pipe = vk_pipe(ctx, spv, 4, 0u32, 0u64, 0u32)?
+    vk_pipe_bind(ctx, pipe, [xb, yb, mb, tb])?
+    let ns = vk_dispatch(ctx, pipe, 0u64, (blocks * 8 / 64).to_u32(), 1u32, 1u32)?
+    let xr = std.ffi.Ptr<f32>.from_raw(xb.mapped)
+    let yr = std.ffi.Ptr<u32>.from_raw(yb.mapped)
+    let mr = std.ffi.Ptr<f32>.from_raw(mb.mapped)
+    let bad_codes: u64 = 0
+    let bad_scale: u64 = 0
+    let bad_ggml: u64 = 0
+    let b: u64 = 0
+    while b < blocks {
+        let xs: Vec<f32> = Vec.with_capacity(32)
+        let j: u64 = 0
+        while j < 32 {
+            xs.push(xr.read_at(b * 32 + j))
+            j += 1
+        }
+        let v0 = std.simd.f32x8.load_slice(xs[..], 0)
+        let v1 = std.simd.f32x8.load_slice(xs[..], 8)
+        let v2 = std.simd.f32x8.load_slice(xs[..], 16)
+        let v3 = std.simd.f32x8.load_slice(xs[..], 24)
+        let q = k_q8(v0, v1, v2, v3)
+        if mr.read_at(b).to_bits() != k_q8_scale(v0, v1, v2, v3).to_bits() {
+            bad_scale += 1
+        }
+        // independent scalar ggml formula
+        let amax: f32 = 0.0f32
+        j = 0
+        while j < 32 {
+            let a = if xs[j] < 0.0f32 { 0.0f32 - xs[j] } else { xs[j] }
+            if a > amax {
+                amax = a
+            }
+            j += 1
+        }
+        let d = amax / 127.0f32
+        let id = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+        let lane: u64 = 0
+        while lane < 8 {
+            let got = yr.read_at(b * 8 + lane)
+            if got != std.simd.i32x8.lane(q, lane).to_u32() {
+                bad_codes += 1
+            }
+            let k: u64 = 0
+            while k < 4 {
+                let v = (xs[k * 8 + lane] * id).to_f64()
+                let r = if v >= 0.0 { std.f64.floor(v + 0.5) } else { 0.0 - std.f64.floor(0.5 - v) }
+                let want = (r.to_i64() & 255i64).to_u32()
+                if ((got >> (k * 8).to_u32()) & 255u32) != want {
+                    bad_ggml += 1
+                }
+                k += 1
+            }
+            lane += 1
+        }
+        b += 1
+    }
+    let trapped = std.ffi.Ptr<u32>.from_raw(tb.mapped).read_at(0)
+    vk_pipe_free(ctx, pipe)
+    vk_buf_free(ctx, xb)
+    vk_buf_free(ctx, yb)
+    vk_buf_free(ctx, mb)
+    vk_buf_free(ctx, tb)
+    vk_ctx_free(ctx)
+    let ok = bad_codes == 0 && bad_scale == 0 && bad_ggml == 0 && trapped == 0u32
+    let ms = ns.to_f64() / 1.0e6
+    let verdict = if ok { "PASS" } else { "FAIL" }
+    "blood-q8 blocks=$blocks code-word mismatches vs CPU Blood=$bad_codes scale mismatches=$bad_scale codes vs scalar ggml formula=$bad_ggml trap_flag=$trapped ms=$ms $verdict\n"
+}

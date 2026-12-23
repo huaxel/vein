@@ -183,6 +183,16 @@ define internal i32 @lane_read_i32(i32 %v, i32 %i) #91 {{
   %r = call i32 @llvm.spv.wave.readlane.i32(i32 %v, i32 %i)
   ret i32 %r
 }}
+declare <4 x i32> @llvm.spv.wave.ballot(i1)
+define internal i8 @group_mask(i1 %p, i32 %base) #91 {{
+  %b = call <4 x i32> @llvm.spv.wave.ballot(i1 %p)
+  %w = lshr i32 %base, 5
+  %word = extractelement <4 x i32> %b, i32 %w
+  %sh = and i32 %base, 31
+  %v = lshr i32 %word, %sh
+  %m = trunc i32 %v to i8
+  ret i8 %m
+}}
 
 ; ---- entry ----
 declare i32 @llvm.spv.thread.id.i32(i32)
@@ -239,6 +249,14 @@ define internal i32 @lane_read_i32(i32 %v, i32 %i) #91 {{
   %r = call i32 @llvm.amdgcn.ds.bpermute(i32 %a, i32 %v)
   ret i32 %r
 }}
+declare i64 @llvm.amdgcn.ballot.i64(i1)
+define internal i8 @group_mask(i1 %p, i32 %base) #91 {{
+  %b = call i64 @llvm.amdgcn.ballot.i64(i1 %p)
+  %s64 = zext i32 %base to i64
+  %v = lshr i64 %b, %s64
+  %m = trunc i64 %v to i8
+  ret i8 %m
+}}
 
 ; ---- entry (wave32: lane id = mbcnt_lo) ----
 declare i32 @llvm.amdgcn.workitem.id.x()
@@ -271,7 +289,7 @@ attributes #92 = {{ "amdgpu-flat-work-group-size"="64,64" "target-features"="+wa
 '''
 
 
-if __name__ == '__main__':
+if __name__ == '__main__' and sys.argv[1] != 'vulkan:q8':
     # simd_shim.py vulkan|amdgcn[:KIND] LANES.ll [DATALAYOUT] OUT.ll
     mode, _, kind = sys.argv[1].partition(':')
     lanes = open(sys.argv[2]).read()
@@ -279,3 +297,86 @@ if __name__ == '__main__':
         open(sys.argv[3], 'w').write(vulkan(lanes, kind or 'norm'))
     else:
         open(sys.argv[4], 'w').write(amdgcn(lanes, sys.argv[3], kind or 'norm'))
+
+
+# ---- q8_0 quantise: one ggml block (32 values) per 8-lane group ----
+# X: blocks*32 floats; lane i of block b gets X[b*32 + 8k + i] for k = 0..3.
+# Y: one i32 per lane (its 4 int8 codes, value k in byte k), stored as bits.
+# M: the block scale (lane 0). T[0] = 1 if Blood trapped (overflow check).
+def q8_vulkan(lanes):
+    lanes = exact_ops(lanes) + EXACT
+    hb = '@llvm.spv.resource.handlefrombinding.tspirv.VulkanBuffer_a0f32_12_1t'
+    names = ''.join(f'@.n{c} = private unnamed_addr constant [2 x i8] c"{c}\\00", align 1\n' for c in 'XYMT')
+    handles = '\n'.join(f'  %h{c} = call {BUF} {hb}(i32 0, i32 {i}, i32 1, i32 0, ptr @.n{c})' for i, c in enumerate('XYMT'))
+    loads = ''.join(f'''  %i{k} = add i32 %b32, {8 * k}
+  %j{k} = add i32 %i{k}, %lane
+  %q{k} = call ptr addrspace(11) {GP}({BUF} %hX, i32 %j{k})
+  %x{k} = load float, ptr addrspace(11) %q{k}
+''' for k in range(4))
+    return f'''source_filename = "blood_q8"
+target datalayout = "e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-n8:16:32:64-G10"
+target triple = "spirv1.6-unknown-vulkan1.3-compute"
+
+{lanes}
+{ATTR}
+
+declare float @llvm.spv.wave.readlane.f32(float, i32)
+define internal float @lane_read(float %v, i32 %i) #91 {{
+  %r = call float @llvm.spv.wave.readlane.f32(float %v, i32 %i)
+  ret float %r
+}}
+declare i32 @llvm.spv.wave.readlane.i32(i32, i32)
+define internal i32 @lane_read_i32(i32 %v, i32 %i) #91 {{
+  %r = call i32 @llvm.spv.wave.readlane.i32(i32 %v, i32 %i)
+  ret i32 %r
+}}
+declare <4 x i32> @llvm.spv.wave.ballot(i1)
+define internal i8 @group_mask(i1 %p, i32 %base) #91 {{
+  %b = call <4 x i32> @llvm.spv.wave.ballot(i1 %p)
+  %w = lshr i32 %base, 5
+  %word = extractelement <4 x i32> %b, i32 %w
+  %sh = and i32 %base, 31
+  %v = lshr i32 %word, %sh
+  %m = trunc i32 %v to i8
+  ret i8 %m
+}}
+declare i32 @llvm.spv.thread.id.i32(i32)
+declare i32 @llvm.spv.subgroup.local.invocation.id()
+declare {BUF} {hb}(i32, i32, i32, i32, ptr)
+declare ptr addrspace(11) {GP}({BUF}, i32)
+{names}
+; Blood trap -> flag (no wave kill: a GPU trap would hang the queue)
+define internal void @blood_trap() #91 {{
+  %h = call {BUF} {hb}(i32 0, i32 3, i32 1, i32 0, ptr @.nT)
+  %p = call ptr addrspace(11) {GP}({BUF} %h, i32 0)
+  store float 1.000000e+00, ptr addrspace(11) %p
+  ret void
+}}
+define void @main() #90 {{
+{handles}
+  %e = call i32 @llvm.spv.thread.id.i32(i32 0)
+  %sg = call i32 @llvm.spv.subgroup.local.invocation.id()
+  %lane = and i32 %sg, 7
+  %base = sub i32 %sg, %lane
+  %blk = lshr i32 %e, 3
+  %b32 = shl i32 %blk, 5
+{loads}  %codes = call i32 @q8_lane(float %x0, float %x1, float %x2, float %x3, i32 %lane, i32 %base)
+  %cf = bitcast i32 %codes to float
+  %py = call ptr addrspace(11) {GP}({BUF} %hY, i32 %e)
+  store float %cf, ptr addrspace(11) %py
+  %d = call float @q8_scale_lane(float %x0, float %x1, float %x2, float %x3, i32 %lane, i32 %base)
+  %first = icmp eq i32 %lane, 0
+  br i1 %first, label %wm, label %done
+wm:
+  %pm = call ptr addrspace(11) {GP}({BUF} %hM, i32 %blk)
+  store float %d, ptr addrspace(11) %pm
+  br label %done
+done:
+  ret void
+}}
+attributes #90 = {{ "hlsl.numthreads"="64,1,1" "hlsl.shader"="compute" }}
+'''
+
+
+if __name__ == '__main__' and sys.argv[1] == 'vulkan:q8':
+    open(sys.argv[3], 'w').write(q8_vulkan(open(sys.argv[2]).read()))

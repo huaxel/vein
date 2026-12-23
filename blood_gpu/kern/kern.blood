@@ -56,6 +56,40 @@ pub fn k_escape8(cx: simd<f32, 8>, cy: simd<f32, 8>) -> simd<f32, 8> {
     counts
 }
 
+fn q8_amax(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) -> f32 {
+    let m = std.simd.f32x8.max(std.simd.f32x8.max(std.simd.f32x8.abs(a), std.simd.f32x8.abs(b)), std.simd.f32x8.max(std.simd.f32x8.abs(c), std.simd.f32x8.abs(d)))
+    std.simd.f32x8.reduce_max(m)
+}
+
+/// roundf (half away from zero), exactly: truncate, then step if |frac| >= 0.5.
+fn q8_round_i32(v: simd<f32, 8>) -> simd<i32, 8> {
+    let t = std.simd.f32x8.to_i32(v)
+    let frac = v - std.simd.i32x8.to_f32(t)
+    let up = frac >= std.simd.f32x8.splat(0.5f32)
+    let dn = frac <= std.simd.f32x8.splat(-0.5f32)
+    let t1 = std.simd.i32x8.select(up, t + std.simd.i32x8.splat(1i32), t)
+    std.simd.i32x8.select(dn, t1 - std.simd.i32x8.splat(1i32), t1)
+}
+
+/// ggml quantize_row_q8_0 for one 32-value block held as 4 x f32x8: lane i
+/// returns the int8 codes of x0[i], x1[i], x2[i], x3[i] packed low to high.
+pub fn k_q8(x0: simd<f32, 8>, x1: simd<f32, 8>, x2: simd<f32, 8>, x3: simd<f32, 8>) -> simd<i32, 8> {
+    let d = q8_amax(x0, x1, x2, x3) / 127.0f32
+    let id = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+    let s = std.simd.f32x8.splat(id)
+    let m = std.simd.i32x8.splat(255i32)
+    let q0 = q8_round_i32(x0 * s) & m
+    let q1 = q8_round_i32(x1 * s) & m
+    let q2 = q8_round_i32(x2 * s) & m
+    let q3 = q8_round_i32(x3 * s) & m
+    q0 | (q1 << std.simd.i32x8.splat(8i32)) | (q2 << std.simd.i32x8.splat(16i32)) | (q3 << std.simd.i32x8.splat(24i32))
+}
+
+/// The block scale d = amax / 127 (ggml stores it as f16; kept f32 here).
+pub fn k_q8_scale(x0: simd<f32, 8>, x1: simd<f32, 8>, x2: simd<f32, 8>, x3: simd<f32, 8>) -> f32 {
+    q8_amax(x0, x1, x2, x3) / 127.0f32
+}
+
 pub fn main() {
     let v: Vec<f32> = [std.f32.black_box(1.0f32), 2.0f32, 3.0f32]
     let d = k_dot(v[..], v[..]) + k_saxpy(std.f32.black_box(2.0f32), 3.0f32, 4.0f32)
@@ -66,4 +100,6 @@ pub fn main() {
     let _ = std.f32.black_box(std.simd.f32x8.lane(y, 3) + k_absmax8(y))
     let c = k_escape8(a, b)
     let _ = std.f32.black_box(std.simd.f32x8.lane(c, 0))
+    let q = k_q8(a, b, c, y)
+    let _ = std.f32.black_box(k_q8_scale(a, b, c, y) + std.simd.i32x8.lane(q, 0).to_f32())
 }

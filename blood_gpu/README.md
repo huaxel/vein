@@ -85,6 +85,35 @@ legal freedom rather than the lowering:
   exponents) and over every one of the 2,139,095,041 non-negative f32 for
   sqrt.
 
+Integer SIMD and Blood's checks: `k_q8` is ggml's `quantize_row_q8_0` for
+one 32-value block (4 x f32x8 -> 8 x i32 of packed int8 codes) in plain
+Blood: `abs`/`max` reduction, `to_i32` (saturating), `to_f32`, an exact
+`roundf` (truncate, step on |frac| >= 0.5), masks, shifts. Blood keeps its
+integer overflow checks in vector code (`sadd.with.overflow` + `any` ->
+trap), and `lanes.py` keeps them too:
+- `with.overflow` is expanded to plain integer ops (the SPIR-V backend
+  cannot select it; the sign rule was checked exhaustively on 8-bit
+  analogues), saturating `fptosi.sat` to compares and selects (the backend
+  marks it SaturatedConversion, a Kernel-only decoration), and the NaN test
+  is done on the bits (`x != x` becomes OpUnordered, also Kernel-only).
+- `__blood_trap_*` + `unreachable` becomes `blood_trap()` + return: the shim
+  sets a flag buffer, never a GPU trap (which would hang the queue).
+- `any`/`all` masks are one subgroup ballot (`OpGroupNonUniformBallot` /
+  `llvm.amdgcn.ballot`) shifted to the group's 8 bits, instead of 8 reads.
+- `opt` runs `slp-vectorizer` before lowering: Blood's std writes `abs`,
+  `to_i32`, `to_f32` lane by lane, and re-vectorising them avoids 8
+  cross-lane reads per op. Cross-lane reads: q8 136 -> 16 (+ 8 ballots),
+  rms8/absmax8 -> 16 total, escape8 -> 1 ballot.
+
+`./vein blood-q8 OUT/q8.spv [blocks]` checks 65,536 blocks (zero blocks,
+one 1000.0 outlier per block, blocks with amax 127 so x * id falls on exact
+.5 ties, random) against the same Blood on the CPU and against an
+independent scalar ggml formula (`roundf(x * (1 / (amax / 127)))` in f64).
+lavapipe and RADV: 0 code-word, 0 scale, 0 formula mismatches, trap flag 0.
+Mutants: `>= 0.5` -> `> 0.5` (round-half-even style) fails with 59,166
+code-word mismatches; a flipped overflow test sets the trap flag; a group
+mask shifted by 8 bits fails escape8 (1,048,576 / 904,694).
+
 `./vein blood-simd8 OUT/simd8.spv [groups] [sum]` and
 `./vein blood-escape8 OUT/escape8.spv [side]` check every output bit for bit
 against the same Blood source run on the CPU (x86 AVX2):
