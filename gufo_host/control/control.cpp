@@ -29,6 +29,8 @@ std::int32_t gk_attn_in(const void*, const __half*, const float*, const float*, 
                         __half*, __half*, std::uint32_t, const std::uint32_t*, float);
 std::int32_t gk_attend(const float*, const float*, const __half*, const __half*,
                        const std::uint32_t*, std::uint32_t, float*, std::uint32_t);
+std::int32_t gk_moe_decode(int, const void*, const void*, int, const void*, const float*,
+                           const std::int32_t*, float*, float*, std::uint32_t);
 std::int32_t gk_attn_prepare(const float*, const float*, const float*, float*, float*, __half*,
                              __half*, std::uint32_t, const std::uint32_t*, float);
 std::int32_t gk_attn_decode(const float*, const __half*, const __half*, float*, float*,
@@ -517,8 +519,116 @@ static void AttnStep(const char* path, const char* off_q, const char* off_k, con
     Ok(hipFree(q), "free");
 }
 
+// Gufo's CPU dequantisers (src/runtime/quant/ggml_dequant.cpp), the code its
+// scalar reference uses, as the independent oracle.
+void MoeRefDequant(int type, const void* src, float* dst, std::size_t k);
+
+// q8_1 rounding of one row, as quantize_q8_1 does it: per 32 values
+// d = amax / 127, q = round(x / d).
+static std::vector<float> RoundQ8_1(const std::vector<float>& x) {
+  std::vector<float> y(x.size());
+  for (std::size_t b = 0; b < x.size(); b += 32) {
+    float amax = 0.0f;
+    for (std::size_t j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[b + j]));
+    const float d = amax / 127.0f;
+    for (std::size_t j = 0; j < 32; ++j)
+      y[b + j] = amax == 0.0f ? 0.0f : d * static_cast<float>(std::roundf(x[b + j] / d));
+  }
+  return y;
+}
+
+// Decode MoE for one token on real expert weights against the CPU dequant:
+// "exact" feeds f32 activations (the route's whole error), "q8_1" rounds the
+// activations as the GPU does (what is left must be the kernels' own).
+static void MoeStep(const char* path, const char* name, int gtype, const char* off_g,
+                    const char* off_u, int dtype, const char* off_d) {
+  constexpr u64 kHid = 2048, kFf = 512, kUsed = 8, kExp = 256;
+  const auto block = [](int t) -> u64 { return t == 12 ? 144 : t == 13 ? 176 : 210; };
+  const u64 gate_row = kHid / 256 * block(gtype), down_row = kFf / 256 * block(dtype);
+  const auto g = Load(path, off_g, kExp * kFf * gate_row);
+  const auto u = Load(path, off_u, kExp * kFf * gate_row);
+  const auto d = Load(path, off_d, kExp * kHid * down_row);
+  u64 seed = 0x77 + static_cast<u64>(gtype) * 131 + static_cast<u64>(dtype);
+  std::vector<float> x(kHid);
+  for (auto& v : x) {
+    __half h;
+    const u16 bits = Activation(Next(seed));
+    std::memcpy(&h, &bits, 2);
+    v = __half2float(h) * 4.0f;
+  }
+  std::vector<std::int32_t> ids;
+  while (ids.size() < kUsed) {
+    const auto e = static_cast<std::int32_t>(Next(seed) % kExp);
+    if (std::find(ids.begin(), ids.end(), e) == ids.end()) ids.push_back(e);
+  }
+  void *dg = DevFrom(g), *du = DevFrom(u), *dd = DevFrom(d), *dx = DevFrom(x),
+       *dids = DevFrom(ids), *gated = Dev(kUsed * kFf * 4), *out = Dev(kUsed * kHid * 4);
+  Ok(gk_moe_decode(gtype, dg, du, dtype, dd, static_cast<const float*>(dx),
+                   static_cast<const std::int32_t*>(dids), static_cast<float*>(gated),
+                   static_cast<float*>(out), kUsed),
+     "moe decode");
+  Sync();
+  std::vector<float> got_h(kUsed * kFf), got_o(kUsed * kHid);
+  Ok(hipMemcpy(got_h.data(), gated, got_h.size() * 4, hipMemcpyDeviceToHost), "copy");
+  Ok(hipMemcpy(got_o.data(), out, got_o.size() * 4, hipMemcpyDeviceToHost), "copy");
+  // CPU reference, both input roundings
+  std::vector<float> wrow(kHid), drow(kFf);
+  const auto run = [&](bool q8, std::vector<float>& h, std::vector<float>& o) {
+    const auto xin = q8 ? RoundQ8_1(x) : x;
+    h.assign(kUsed * kFf, 0.0f);
+    o.assign(kUsed * kHid, 0.0f);
+    for (u64 s = 0; s < kUsed; ++s) {
+      const u64 e = static_cast<u64>(ids[s]);
+      for (u64 r = 0; r < kFf; ++r) {
+        double gv = 0.0, uv = 0.0;
+        MoeRefDequant(gtype, g.data() + (e * kFf + r) * gate_row, wrow.data(), kHid);
+        for (u64 c = 0; c < kHid; ++c) gv += static_cast<double>(wrow[c]) * xin[c];
+        MoeRefDequant(gtype, u.data() + (e * kFf + r) * gate_row, wrow.data(), kHid);
+        for (u64 c = 0; c < kHid; ++c) uv += static_cast<double>(wrow[c]) * xin[c];
+        h[s * kFf + r] = static_cast<float>(gv / (1.0 + std::exp(-gv)) * uv);
+      }
+      std::vector<float> hs(h.begin() + s * kFf, h.begin() + (s + 1) * kFf);
+      // the down input is the GPU's own gated row, rounded as the GPU rounds it,
+      // so the down check does not inherit the gate check's error
+      std::vector<float> hin(got_h.begin() + s * kFf, got_h.begin() + (s + 1) * kFf);
+      if (q8) hin = RoundQ8_1(hin);
+      for (u64 r = 0; r < kHid; ++r) {
+        MoeRefDequant(dtype, d.data() + (e * kHid + r) * down_row, drow.data(), kFf);
+        double acc = 0.0;
+        for (u64 c = 0; c < kFf; ++c) acc += static_cast<double>(drow[c]) * hin[c];
+        o[s * kHid + r] = static_cast<float>(acc);
+      }
+    }
+  };
+  const auto rel = [](const std::vector<float>& want, const std::vector<float>& got) {
+    double worst = 0.0, pk = 0.0;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      pk = std::max(pk, static_cast<double>(std::fabs(want[i])));
+      worst = std::max(worst, static_cast<double>(std::fabs(want[i] - got[i])));
+    }
+    return std::pair{worst / std::max(pk, 1e-30), pk};
+  };
+  for (bool q8 : {false, true}) {
+    std::vector<float> h, o;
+    run(q8, h, o);
+    const auto [rh, ph] = rel(h, got_h);
+    const auto [ro, po] = rel(o, got_o);
+    std::printf("moe %s gate/up type %d down type %d, ref %-5s: gated rel %.2e (peak %.3f), down "
+                "rel %.2e (peak %.3f)\n",
+                name, gtype, dtype, q8 ? "q8_1" : "exact", rh, ph, ro, po);
+  }
+  for (void* q : {dg, du, dd, dx, dids, gated, out}) Ok(hipFree(q), "free");
+}
+
 int main(int argc, char** argv) {
   if (argc < 7) return 2;
+  // argv 9 = "moe", then triples per layer: name gate_type off_gate off_up down_type off_down
+  if (argc > 9 && std::string(argv[9]) == "moe") {
+    for (int i = 10; i + 5 < argc; i += 6)
+      MoeStep(argv[5], argv[i], std::atoi(argv[i + 1]), argv[i + 2], argv[i + 3],
+              std::atoi(argv[i + 4]), argv[i + 5]);
+    return 0;
+  }
   // argv 9 = "attn", 10 = stage, 11..15 = attn_q, attn_k, attn_v, q_norm, k_norm offsets
   if (argc > 15 && std::string(argv[9]) == "attn") {
     AttnStep(argv[5], argv[11], argv[12], argv[13], argv[14], argv[15], 1088, std::atoi(argv[10]));

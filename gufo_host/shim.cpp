@@ -224,6 +224,22 @@ std::int32_t gk_attn_in(const void* w, const H* x, const F* q_norm, const F* k_n
              ? 0
              : -1;
 }
+// Decode MoE for one token, Gufo's generic vector route (Executor::GatedExperts
+// then Executor::Experts at n = 1): SwiGLU(gate, up) for each of `used` slots,
+// then the down projection with one expert per slot row. `ids` is a DEVICE
+// int32 [used] array; x is one F32 row; gated is [used][m]; down is [used][k].
+std::int32_t gk_moe_decode(int gate_type, const void* gate, const void* up, int down_type,
+                           const void* down, const F* x, const std::int32_t* ids, F* gated,
+                           F* out, std::uint32_t used) {
+  constexpr int kExpertFf = 512;
+  if (qwen4exp_mmq_moe_gated_vec(gate_type, gate, up, x, ids, gated, kExpertFf, kHidden, 1,
+                                 kExperts, static_cast<int>(used), nullptr) != 0)
+    return -1;
+  return qwen4exp_mmq_moe_vec(down_type, down, gated, ids, out, kHidden, kExpertFf,
+                              static_cast<int>(used), kExperts, 1, nullptr) == 0
+             ? 0
+             : -2;
+}
 // Decode attention input: the packed [q|gate per head ; k ; v] projection rows
 // (stride 9216) normalized, rotated and written - q and gate to their own rows,
 // k and v into the F16 caches at *start_pos + t (start_pos: DEVICE pointer).

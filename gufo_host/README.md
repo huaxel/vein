@@ -218,3 +218,35 @@ which Gufo's own decode does too (prefill's `AttentionF16Gemm` keeps f16
 activations). Whether that is acceptable is decided end to end, on logits.
 
 Not covered yet: the sparse (masked) decode route past the 2,048-token budget.
+
+## Decode MoE: verified against Gufo's CPU dequantisers
+
+`gk_moe_decode` is Gufo's generic one-token route (`Executor::GatedExperts`
+then `Executor::Experts`): `qwen4exp_mmq_moe_gated_vec` (SwiGLU = silu(gate) *
+up, per routed slot) and `qwen4exp_mmq_moe_vec` for down with one expert per
+slot row. `moe_vector_projection` accepts Q6_K even though the header comment
+lists only Q4_K/Q5_K/Q5_1/Q8_0 (checked in qwen4exp_mmq.hip.cpp).
+
+Oracle: Gufo's own CPU `DequantizeQ4_K/Q5_K/Q6_K` (linked into `cpp-host` via
+the host-compiled `control/moe_ref.cpp`), in double. Two references: exact f32
+activations (the route's whole error) and the activations rounded as
+`quantize_q8_1` rounds them (what remains is the kernels' own). The down
+reference reads the GPU's own gated rows, so it does not inherit the gate's
+error. Eight distinct random experts, one token, real weights, no GPU events
+(`cpp-host 0 0 0 0 SHARD1 SHARD2 2048 3 moe NAME GTYPE OFF_GATE OFF_UP DTYPE
+OFF_DOWN ...`):
+
+| layer | gate/up | down | gated exact | gated q8_1 | down exact | down q8_1 |
+|---|---|---|---:|---:|---:|---:|
+| 0 | Q4_K | Q5_K | 6.0e-3 | 1.9e-4 | 8.8e-3 | 3.1e-4 |
+| 16 | Q4_K | Q6_K | 6.8e-3 | 6.8e-4 | 8.7e-3 | 2.5e-4 |
+| 24 | Q5_K | Q6_K | 5.5e-3 | 7.4e-4 | 7.0e-3 | 3.5e-4 |
+
+(worst |difference| / peak). Modelling the 8-bit activation rounding removes
+90-97% of the gap; the residual is the size of `block_q8_1` keeping its scale
+in f16 (2^-11 relative), which the CPU rounding keeps in f32.
+
+Every kernel type a decode step needs is now bound and checked: dense GEMV,
+GDN step with prefill state handover, attention input (`PrepareAttention`),
+attention over the cache, MoE. Not yet: the router/shared expert/combine at
+n = 1, the sparse attention route past 2,048 tokens, and the Blood loop.

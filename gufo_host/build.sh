@@ -25,7 +25,11 @@ done
 cc shim "$here/shim.cpp"
 for x in "${pids[@]}"; do wait "$x"; done
 "$clr/bin/hipcc" -shared -Wl,-z,defs "${objs[@]}" -o "$out/libgufokernels.so"
-"$clr/bin/hipcc" -std=c++20 -O3 "$here/control/control.cpp" -o "$out/cpp-host" -L"$out" -lgufokernels
+# the control's CPU oracle: Gufo's own dequantisers, built for the host only
+gi=(-I"$gufo" -I"$gufo/include" -I"$gufo/src/formats/gguf/include")
+nix shell nixpkgs#gcc -c g++ -std=c++20 -O2 -mavx2 -mfma -mf16c "${gi[@]}" -c "$gufo/src/runtime/quant/ggml_dequant.cpp" -o "$out/ref_dequant.o"
+nix shell nixpkgs#gcc -c g++ -std=c++20 -O2 "${gi[@]}" -c "$here/control/moe_ref.cpp" -o "$out/ref_moe.o"
+"$clr/bin/hipcc" -std=c++20 -O3 "$here/control/control.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/cpp-host" -L"$out" -lgufokernels
 rm -rf "$out/pkg"; mkdir "$out/pkg"
 cp "$here"/host/*.blood "$here/../gguf.blood" "$here/../q4k.blood" "$out/pkg/"
 (cd "$out/pkg" && LIBRARY_PATH="$out:$clr/lib" blood build --release -o "$out/blood-host")
