@@ -153,7 +153,7 @@ The kernel log (`journalctl -k`) attributes all of them to `cpp-host`:
 |---|---|---|
 | 18:48:51 | full device reset(7) | check skipped `ssm_in`, so prefill `GatedDeltaNet` (`convolved = true`) read a never-written conv buffer. The decode kernel never launched in this run. |
 | 18:49:05 | full device reset(9) | same prefill misuse, again |
-| 18:55:08 | compute-queue reset | decode route: `GatedDeltaNetBatch` reads `items` **on the device**; the shim passed `&item`, a host stack address |
+| 18:55:04-14 | gfx ring timeout, queue resets, then full device reset(11) | decode route: `GatedDeltaNetBatch` reads `items` **on the device**; the shim passed `&item`, a host stack address |
 
 An earlier note blamed null `qn`/`kn`. That was wrong (they must be real
 buffers too, but the log shows a reset before the decode kernel ever ran).
@@ -164,4 +164,16 @@ first launch, and stage a new check so the already-verified part runs alone
 first. The check is now staged: `cpp-host ... 2048 3 STAGE OFF_SSM_IN OFF_CONV
 OFF_A OFF_DT OFF_NORM`, stage 1 = the layer's own `ssm_in` + prefill `gdn`
 sequence (passes, no reset), stage 2 adds the decode step (shim now stages
-the item in device memory; **not yet rerun**).
+the item in device memory).
+
+**Stage 2 passes (2026-12-23 18:57, no kernel-log events):** one decode step
+from the 1,088-token state, fed token 1,088, against the last row and the
+final state of a 1,089-token prefill, on real layer-0 weights:
+
+| | worst difference | scale | off |
+|---|---:|---:|---:|
+| output row | 4.66e-04 | peak 2.549 | 0 / 4096 (tolerance 2e-3 relative) |
+| recurrent state | 7.45e-09 | peak 0.213 | |
+
+The row gap is the f16 rounding of the prefill output; the state matches to
+float rounding, so prefill state hands over to the decode route intact.
