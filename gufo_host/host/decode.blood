@@ -25,6 +25,8 @@ pub extern service Dk {
     fn hc_epilogue8(xn: u64, gate: u64, inject_w: u64, mixed: u64, inject: u64, mixed_q8: u64, n: u32) = "gk_hc_epilogue8";
     fn hc_combine8(res: u64, block_out: u64, inject: u64, n: u32) = "gk_hc_combine8";
     fn hc_fused(state: u64, down: u64, up: u64, res: u64, block_out: u64, inject: u64, gamma: u64, xn: u64, xn_q8: u64, lo: u64, lo_q8: u64, inject_w: u64, mixed: u64, mixed_q8: u64, inject_out: u64, eps: f32, moe_out: u64, moe_weights: u64, moe_shared: u64, moe_gate: u64, moe_k: u32) -> i32 = "gk_hc_fused";
+    fn router_fused_bytes() -> u64 = "gk_router_fused_bytes";
+    fn router_fused(state: u64, w: u64, ty: u32, x: u64, logits: u64, ids: u64, weights: u64, counts: u64, n: u32, m: u32, k: u32, n_experts: u32, top_k: u32) -> i32 = "gk_router_fused";
     fn set_stream(s: u64) = "gk_set_stream";
     fn curr_stream() -> u64 = "gk_curr_stream";
 }
@@ -87,12 +89,16 @@ pub struct Dec {
     pub xqn: u64,
     pub lq: u64,
     pub hfs: u64,
+    pub rfs: u64,
 }
 
 priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk } fails { std.Malformed } {
     let hb = Dk.hc_fused_bytes()
     let hfs = dev(hb)?
     hip_ok(Layer.hipMemset(hfs, 0i32, hb), 14)?
+    let rb = Dk.router_fused_bytes()
+    let rfs = dev(rb)?
+    hip_ok(Layer.hipMemset(rfs, 0i32, rb), 14)?
     Dec {
         res: dev(HC * 4)?, xn: dev(HC * 4)?, xq: dev(Gufo.q8_1_bytes(1, HC))?, lo: dev(256 * 4)?,
         gate: dev(HC * 4)?, mixed: dev(HID * 4)?, inject: dev(4 * 8 * 4)?,
@@ -104,7 +110,7 @@ priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk
         so: dev(HID * 4)?, gated: dev(USED * 512 * 4)?, mo: dev(USED * HID * 4)?, ple_emb: dev(HID * 4)?,
         ple_scratch: dev(9 * HC * 4)?, conv: dev(5 * HC * 4)?, hq: dev(Model.q8_1_bytes(32i32, HID.to_i32()))?,
         logits: dev(VOCAB * 4)?,
-        xqn: dev(Gufo.q8_1_bytes(1, HC))?, lq: dev(Gufo.q8_1_bytes(1, 256))?, hfs,
+        xqn: dev(Gufo.q8_1_bytes(1, HC))?, lq: dev(Gufo.q8_1_bytes(1, 256))?, hfs, rfs,
     }
 }
 
@@ -183,8 +189,7 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
     }
     // combine the mixer's block output into res and run the FFN mixer
     fused_mix(d, d.block_out, w.ffn_norm, w.ffn_down, w.ffn_up, w.ffn_inject, 0)?
-    hip_ok(Dk.small(w.router, W_F16, d.mixed, d.router, 1u32, 257u32, HID.to_u32()), 78)?
-    Layer.router_topk(d.router, d.ids, d.weights, d.counts, 1u32)
+    hip_ok(Dk.router_fused(d.rfs, w.router, W_F16, d.mixed, d.router, d.ids, d.weights, d.counts, 1u32, 257u32, HID.to_u32(), EXPERTS.to_u32(), USED.to_u32()), 78)?
     vec_pre(w.sh_gate, d.sg, 512, HID, d)?
     vec_pre(w.sh_up, d.su, 512, HID, d)?
     Dk.swiglu(d.sg, d.su, 512)

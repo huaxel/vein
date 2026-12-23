@@ -388,6 +388,17 @@ void gk_hc_combine8(F* res, const F* block_out, const F* inject, std::uint32_t n
 // runs the mixer (norm, down, SiLU, up, epilogue) writing mixed and mixed_q8.
 // With moe_out, runs the deferred MoeEpilogue into block_out first. All
 // pointers are device addresses; inject/inject_out have [streams][8] floats.
+// Router projection + top-k (+ counts) in one launch, Gufo's decode route.
+std::uint64_t gk_router_fused_bytes() { return q::RouterFusedStateBytes(); }
+std::int32_t gk_router_fused(void* state, const void* w, std::uint32_t type, const F* x, F* logits,
+                             std::int32_t* ids, F* weights, std::uint32_t* counts, std::uint32_t n,
+                             std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
+                             std::uint32_t top_k) {
+  return q::RouterFused(w, static_cast<q::WeightType>(type), x, logits, ids, weights, n, m, k,
+                        n_experts, top_k, state, g_stream, counts, nullptr)
+             ? 0
+             : -1;
+}
 std::int32_t gk_hc_fused(void* state, const F* down, const F* up, F* res, F* block_out,
                          const F* inject, const F* gamma, F* xn, void* xn_q8, F* lo, void* lo_q8,
                          const F* inject_w, F* mixed, void* mixed_q8, F* inject_out, F eps,

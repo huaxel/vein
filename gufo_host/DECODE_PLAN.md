@@ -63,7 +63,12 @@ Out of scope for the first loop: sparse attention past 2,048 context
       confirmed by the teacher-forced prefill), no kernel events. Needs a
       warm-up dummy token on the stream first: Gufo's mmq scratch pool
       allocates blocks only in eager passes and refuses during capture.
-      Speed A/B pending a quiet window (a training job holds the GPU).
+      Speed A/B: direct vs graph differ by <1 ms in noisy rounds (a GRPO
+      training job holds the GPU 40-100% of the time); needs a quiet window.
+- [x] RouterFused bound (router projection + top-k + expert counts, 3
+      launches -> 1 per layer). Tokens unchanged (16/16 confirmed), same in
+      direct and graph mode. Current step 19.3-19.8 ms/token (50-52 t/s)
+      under training contention; Gufo 16.9 ms (59.2 t/s).
 - [x] speed: 22.3-23.2 ms/token device time (43-45 t/s) vs Gufo 59.2
       (16.9 ms); 19.3 ms after the fused mixer. rocprofv3: ~19.5 ms of kernels per token (~85% busy),
       ~1,600 launches per token (unfused route: 405 quantize, 85 RMSNorm,
