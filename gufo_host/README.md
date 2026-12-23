@@ -339,11 +339,25 @@ a lower bound on the gain. The chain omits attention/GDN, router, shared
 expert and head (it runs 92 t/s single-stream against Gufo's 59), so the
 absolute numbers are the chain's, not the model's; the shape is the point.
 
-## Decode loop: status and next steps
+## Decode loop
 
-See [DECODE_PLAN.md](DECODE_PLAN.md). One token decodes through all 40
-layers and the head in Blood on Gufo's n=1 kernels and matches a prefill
-(same top-1, KL 0.0056 at N=1024); greedy generation is confirmed 31/32 by a
-teacher-forced prefill. 22.3 ms/token device time vs Gufo's 16.9 ms, from
-~1,600 unfused launches; host input prep 2.7 ms/token after caching the
-n-gram table layout (it reread a 64 MB header per token before).
+`./blood-host decode-check SHARD1 SHARD2 TOKENS.i32 N` decodes token N after
+a prefill of N and compares residual rows and logits against row N of a
+prefill of N+1. `./blood-host decode-gen SHARD1 SHARD2 TOKENS.i32 N K [graph]`
+prefills N tokens, then decodes K greedy tokens, and checks them with one
+teacher-forced prefill of N+K tokens (`graph` = 1 captures one token's
+kernels on an explicit stream and replays the graph).
+
+The loop follows Executor's n = 1 decode routes on Gufo's kernels:
+HcMixQ8Fused (combine + HC mixer + deferred MoE epilogue), RouterFused,
+qwen4exp_mmq_moe_gated_down_vec, GatedDeltaNet fused (conv, recurrence,
+epilogue, alpha/beta projection), PrepareAttention + Attention, and the
+Q6_K head; Q8_1 rows written by the mixers and GDN are reused by the next
+projections. Side-stream prefetch mirrors Executor::Prefetch / PrefetchStep.
+
+Checks on real Qwen4-35B-A3B weights, 1,024-token prompt: decode-check top-1
+matches the prefill (KL 0.00225); decode-gen's 16 greedy tokens agree 16/16
+with the teacher-forced prefill, identical in direct and graph modes.
+Device time 18.3-19.0 ms/token (52-55 t/s) measured with the GPU 50% busy
+from other jobs; Gufo's earlier quiet-window figure is 16.9 ms (59.2 t/s).
+Details and open items: [DECODE_PLAN.md](DECODE_PLAN.md).

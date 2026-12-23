@@ -91,8 +91,12 @@ Out of scope for the first loop: sparse attention past 2,048 context
       the host sampling/prep gap. Off during graph capture. Tokens 16/16.
       18.30 ms/token graph (54.6 t/s), 18.66 direct, with the GPU 50% busy
       from the eval job; host prep 0.3-3.0 ms.
-- [ ] clean timing: the eval job keeps the GPU busy ~50% during runs;
-      re-measure direct vs graph vs Gufo on an idle GPU.
+- [ ] clean timing: attempts hit other GPU jobs (eval_local_hf.py at 50-90%
+      busy, then umallama-slim's llama-bench which starts as soon as the GPU
+      idles). During those runs Gufo's own bench read 6-8 t/s instead of
+      its usual 59, so the runs were discarded. Gufo's pinned image is
+      cached locally; re-run ours and `gufo bench -p 1024 -n 128 -r 3` in
+      one quiet window.
 - [x] speed: 22.3-23.2 ms/token device time (43-45 t/s) vs Gufo 59.2
       (16.9 ms); 19.3 ms after the fused mixer. rocprofv3: ~19.5 ms of kernels per token (~85% busy),
       ~1,600 launches per token (unfused route: 405 quantize, 85 RMSNorm,
@@ -101,10 +105,8 @@ Out of scope for the first loop: sparse attention past 2,048 context
       included) + 8/256 of 21.94 GB experts = ~3.15 GB -> 14.3 ms floor at
       the measured 220.4 GB/s copy rate: Gufo at ~85% of it (as measured
       independently in phase 1), this loop at ~64%.
-- [ ] to close the gap: Gufo's fused decode kernels (HcFusedMix: combine +
-      mixer in one launch; RouterFused; routed gated MoE), and a captured
-      graph per step (needs the shim to take an explicit stream; the
-      null-stream wrappers cannot be captured)
+- [x] Gufo's fused decode kernels bound: HcMixQ8Fused, RouterFused,
+      moe_gated_down_vec, fused GatedDeltaNet, graph capture, prefetch.
 - [x] host input prep: 31-37 ms -> 2.7 ms/token. `ngram_embeddings` for one
       token reread and reparsed a 64 MB GGUF header every step; `ngram_ctx`
       parses the PLE table layout once and `ngram_row` decodes only the 16
