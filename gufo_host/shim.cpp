@@ -374,6 +374,51 @@ void* gk_gdn_item(const F* qkv, const F* z, const F* alpha_beta, F* conv_state, 
   if (hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) != hipSuccess) return nullptr;
   return dev_item;
 }
+// Gufo's decode prefetch (Executor::Prefetch / PrefetchStep): read weight
+// ranges on a side stream so the following kernels hit the cache. Best
+// effort: a fork event orders it after the work already queued on g_stream;
+// nothing waits for it. Off during graph capture.
+static hipStream_t g_pf = nullptr;
+static hipEvent_t g_pf_fork = nullptr;
+static bool g_pf_on = true;
+void gk_prefetch_enable(int on) { g_pf_on = on != 0; }
+static bool pf_ready() {
+  if (g_pf != nullptr) return true;
+  return hipStreamCreateWithFlags(&g_pf, hipStreamNonBlocking) == hipSuccess &&
+         hipEventCreateWithFlags(&g_pf_fork, hipEventDisableTiming) == hipSuccess;
+}
+static void pf_launch(const q::PrefetchRanges& r, std::uint32_t blocks) {
+  if (r.count == 0 || !pf_ready()) return;
+  if (hipEventRecord(g_pf_fork, g_stream) != hipSuccess) return;
+  if (hipStreamWaitEvent(g_pf, g_pf_fork, 0) != hipSuccess) return;
+  q::PrefetchRangesKernelLaunch(r, blocks, g_pf);
+}
+void gk_prefetch2(const void* a, std::uint64_t ba, const void* b, std::uint64_t bb) {
+  if (!g_pf_on) return;
+  q::PrefetchRanges r{};
+  if (a != nullptr && ba != 0) {
+    r.data[r.count] = a;
+    r.bytes[r.count++] = static_cast<std::size_t>(ba);
+  }
+  if (b != nullptr && bb != 0 && r.count < q::PrefetchRanges::kMax) {
+    r.data[r.count] = b;
+    r.bytes[r.count++] = static_cast<std::size_t>(bb);
+  }
+  pf_launch(r, 16);
+}
+void gk_prefetch3(const void* a, std::uint64_t ba, const void* b, std::uint64_t bb, const void* c,
+                  std::uint64_t bc) {
+  if (!g_pf_on) return;
+  q::PrefetchRanges r{};
+  const void* ptrs[3] = {a, b, c};
+  const std::uint64_t bytes[3] = {ba, bb, bc};
+  for (int i = 0; i < 3; ++i)
+    if (ptrs[i] != nullptr && bytes[i] != 0 && r.count < q::PrefetchRanges::kMax) {
+      r.data[r.count] = ptrs[i];
+      r.bytes[r.count++] = static_cast<std::size_t>(bytes[i]);
+    }
+  pf_launch(r, 80);
+}
 // Gufo's single-token fused recurrent step (Executor::LinearAttention's
 // GatedDeltaNet call): conv, recurrence, norm/gate epilogue and the
 // alpha/beta projection in one launch; out_q8_1 also receives the output's

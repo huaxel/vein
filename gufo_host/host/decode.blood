@@ -28,6 +28,9 @@ pub extern service Dk {
     fn hc_combine8(res: u64, block_out: u64, inject: u64, n: u32) = "gk_hc_combine8";
     fn hc_fused(state: u64, down: u64, up: u64, res: u64, block_out: u64, inject: u64, gamma: u64, xn: u64, xn_q8: u64, lo: u64, lo_q8: u64, inject_w: u64, mixed: u64, mixed_q8: u64, inject_out: u64, eps: f32, moe_out: u64, moe_weights: u64, moe_shared: u64, moe_gate: u64, moe_k: u32, next: u64, next_bytes: u64) -> i32 = "gk_hc_fused";
     fn router_fused_bytes() -> u64 = "gk_router_fused_bytes";
+    fn prefetch_enable(on: i32) = "gk_prefetch_enable";
+    fn prefetch2(a: u64, ba: u64, b: u64, bb: u64) = "gk_prefetch2";
+    fn prefetch3(a: u64, ba: u64, b: u64, bb: u64, c: u64, bc: u64) = "gk_prefetch3";
     fn moe_down_state_bytes() -> u64 = "gk_moe_down_state_bytes";
     fn moe_gated_down(gt: i32, gate: u64, up: u64, xq: u64, ids: u64, gated: u64, dt: i32, down: u64, out: u64, counters: u64) -> i32 = "gk_moe_gated_down";
     fn router_fused(state: u64, w: u64, ty: u32, x: u64, logits: u64, ids: u64, weights: u64, counts: u64, n: u32, m: u32, k: u32, n_experts: u32, top_k: u32) -> i32 = "gk_router_fused";
@@ -187,12 +190,15 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
     }
     if w.linear {
         vec_pre(w.ssm_in, d.qkvz, 12288, HID, d)?
+        // side-stream prefetch of the next two big reads while GDN runs
+        Dk.prefetch2(w.ffn_down, 2228224u64, w.mix_out, 8912896u64)
         // one launch: alpha/beta projection, conv, recurrence, epilogue;
         // d.xq receives gout's Q8_1 rows for ssm_out
         hip_ok(Dk.gdn_fused(d.qkvz, d.qkvz + 8192 * 4, d.ab, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, st.conv, d.scratch, d.qn, d.kn, d.raw, st.state, d.gout, d.xq, d.gfs, w.ssm_ab, W_F16, d.mixed, d.ab, HID.to_u32(), 1u32, EPS), 75)?
         vec_pre(w.mix_out, d.block_out, HID, 4096, d)?
     } else {
         vec_pre(w.qkv, d.packed, 9216, HID, d)?
+        Dk.prefetch2(w.ffn_down, 2228224u64, w.mix_out, 8912896u64)
         hip_ok(Dk.attn_prepare(d.packed, w.q_norm, w.k_norm, d.query, d.qgate, st.keys, st.values, 1u32, d.pos, EPS), 76)?
         hip_ok(Dk.attn_decode(d.query, st.keys, st.values, d.ctx, d.partials, 1u32, 1u32, d.pos), 77)?
         Dk.sigmoid_mul(d.ctx, d.qgate, 4096)
@@ -518,6 +524,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
         if graph != 0 {
             if exec == 0 {
                 // capture this token's kernel sequence on the explicit stream
+                Dk.prefetch_enable(0i32)
                 hip_ok(Graph.hipStreamBeginCapture(st, 1i32), 93)?
                 let captured = try {
                     decode_all(d, ws[..], staged[..], h)?
@@ -526,6 +533,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
                     std.Malformed { .. } => false
                 }
                 hip_ok(Graph.hipStreamEndCapture(st, slot), 94)?
+                Dk.prefetch_enable(1i32)
                 if !captured {
                     fail std.Malformed { at: 92u64 }
                 }
@@ -542,6 +550,11 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
             decode_all(d, ws[..], staged[..], h)?
             sync()?
             step_ns.push(std.sys.Clock.now() - a)
+        }
+        // warm layer 0's mixer and input projection while the host samples
+        // and prepares the next token (GPU otherwise idle ~3 ms)
+        if j + 1 < k {
+            Dk.prefetch3(ws[0].attn_down, 2228224u64, ws[0].attn_up, 2228224u64, if ws[0].linear { ws[0].ssm_in } else { ws[0].qkv }, 16777216u64)
         }
         let (g, _) = argmax_dev(d.logits)?
         push_u32(mut seq, g.to_u32())

@@ -83,8 +83,16 @@ Out of scope for the first loop: sparse attention past 2,048 context
       rows so ssm_out skips quantize. decode-check identical (KL 0.002245),
       tokens 16/16. 18.7-19.0 ms/token (52.7-53.5 t/s) with the training
       job at 50% GPU. Gufo 16.9 ms (59.2 t/s).
-- [ ] clean timing: the training job keeps the GPU busy ~50% during runs;
-      re-measure direct vs graph on an idle GPU.
+- [x] side-stream prefetch (Executor::Prefetch / PrefetchStep): after the
+      ssm_in/qkv projection, a fork event orders a prefetch kernel on a side
+      stream that reads hc_ffn.down (2.2 MB) and ssm_out/attn_out (8.9 MB)
+      while GDN/attention runs; after each synced step, layer 0's mixer
+      (hc_attn.down/up) and first projection (16 MB) are prefetched during
+      the host sampling/prep gap. Off during graph capture. Tokens 16/16.
+      18.30 ms/token graph (54.6 t/s), 18.66 direct, with the GPU 50% busy
+      from the eval job; host prep 0.3-3.0 ms.
+- [ ] clean timing: the eval job keeps the GPU busy ~50% during runs;
+      re-measure direct vs graph vs Gufo on an idle GPU.
 - [x] speed: 22.3-23.2 ms/token device time (43-45 t/s) vs Gufo 59.2
       (16.9 ms); 19.3 ms after the fused mixer. rocprofv3: ~19.5 ms of kernels per token (~85% busy),
       ~1,600 launches per token (unfused route: 405 quantize, 85 RMSNorm,
