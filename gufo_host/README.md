@@ -93,3 +93,46 @@ That is the q8_1-versus-q8-tiled activation quantisation, about 2e-4 relative,
 not a disagreement about the arithmetic. Still to bind for a decode step: the
 MoE vec kernel, the recurrent (GDN) vec kernel, the attention vec kernel, and
 persistent KV/recurrent state across steps.
+
+## Where a 4,096-token prefill pass goes
+
+`rocprofv3 --kernel-trace` on the resident runner, four timed passes, one
+`resident` invocation (steady state, no reference samples):
+
+| kernel | ms/pass | share | dispatches/pass |
+|---|---:|---:|---:|
+| DenseF16GEMMKernel | 416.3 | 34.3% | 283.2 |
+| RoutedPairF16Kernel (gate+up) | 173.1 | 14.2% | 40.0 |
+| HcCombineMoeF16Kernel | 124.9 | 10.3% | 40.0 |
+| RoutedDownF16Kernel | 120.1 | 9.9% | 40.0 |
+| GdnPrefillKernel | 105.2 | 8.7% | 30.0 |
+| W8A8BlockedWmmaGEMMKernel | 104.2 | 8.6% | 171.2 |
+| WmmaCausalAttentionKernel | 66.5 | 5.5% | 20.0 |
+| HcCombineVec4Kernel | 53.5 | 4.4% | 40.0 |
+| (compact/quantise group) | 29.5 | 2.4% | 247.8 |
+| RouterTopKKernel | 4.6 | 0.4% | 40.0 |
+| NarrowKernel, SelectMarkKernel | 7.2 | 0.6% | 113.8 |
+| **total** | **1,215** | | |
+
+Two things this settles:
+
+1. **The host is not the gap.** 1,215 ms of kernel busy inside a 1,242 ms timed
+   pass is about 98% occupancy, so Blood's own work between launches costs
+   roughly 2%. Against Gufo's 1,084 ms the remaining ~4% is inside the kernels'
+   configuration, not the language.
+2. **The routed down projection is the weakest large kernel.** Pair reaches
+   about 26 TF (2 x 512 x 2048 over 32,768 routed slots in 4.3 ms per layer);
+   down does about 18.5 TF (2048 x 512 in 3.0 ms per layer). Same slots, same
+   library - the shape, not the host, decides that.
+
+Tried and reverted: binding `qwen4exp_mmq_set_routed_tile_cols` and
+`set_routed_max_expert_rows` to Gufo's own rule
+(`routed_tile_cols_for_counts` on the host counts, as `Executor::RoutedHints`
+does). Logits were unchanged, and an interleaved A/B over four rounds measured
+no gain (best pass 1,164 ms without, 1,170 ms with; medians 1,188 against
+1,251 but the box was drifting under load 13). Not worth an extra host call per
+layer without evidence, so it is not in the tree.
+
+Tracing Gufo's own binary with the same profiler would give the direct
+per-kernel diff this is missing, but `rocprofv3`'s preload library breaks the
+container's shell (`libotf2.so.10`), so that comparison is still open.
