@@ -13,6 +13,26 @@ pub extern service Hip {
     fn hipGetLastError() -> i32 = "hipGetLastError";
 }
 
+/// HIP streams and graphs, and Gufo's decode C ABI called directly with an
+/// explicit stream (the gk_* wrappers use the legacy null stream, which a
+/// capture cannot record).
+pub extern service Graph {
+    fn hipStreamCreate(out: u64) -> i32 = "hipStreamCreate";
+    fn hipStreamDestroy(s: u64) -> i32 = "hipStreamDestroy";
+    fn hipStreamSynchronize(s: u64) -> i32 = "hipStreamSynchronize";
+    fn hipStreamBeginCapture(s: u64, mode: i32) -> i32 = "hipStreamBeginCapture";
+    fn hipStreamEndCapture(s: u64, graph_out: u64) -> i32 = "hipStreamEndCapture";
+    fn hipGraphInstantiate(exec_out: u64, graph: u64, error_node: u64, log: u64, log_bytes: u64) -> i32 = "hipGraphInstantiate";
+    fn hipGraphLaunch(exec: u64, s: u64) -> i32 = "hipGraphLaunch";
+    fn hipGraphDestroy(graph: u64) -> i32 = "hipGraphDestroy";
+    fn hipGraphExecDestroy(exec: u64) -> i32 = "hipGraphExecDestroy";
+    fn hipMemsetAsync(p: u64, v: i32, bytes: u64, s: u64) -> i32 = "hipMemsetAsync";
+    fn quantize_q8_1(x: u64, out: u64, n: i32, k: i32, s: u64) -> i32 = "qwen4exp_mmq_quantize_q8_1";
+    fn dense_vec(w: u64, w_gate: u64, xq: u64, out: u64, m: i32, n: i32, k: i32, s: u64) -> i32 = "qwen4exp_mmq_q8_0_dense_vec_preq";
+    fn moe_gated(ty: i32, gate: u64, up: u64, x: u64, ids: u64, out: u64, m: i32, k: i32, tokens: i32, experts: i32, used: i32, s: u64) -> i32 = "qwen4exp_mmq_moe_gated_vec";
+    fn moe_vec(ty: i32, w: u64, x: u64, ids: u64, out: u64, m: i32, k: i32, rows: i32, experts: i32, used: i32, s: u64, w_b: u64, out_b: u64) -> i32 = "qwen4exp_mmq_moe_vec";
+}
+
 pub extern service Gufo {
     fn q8_bytes(n: u64, k: u64) -> u64 = "gk_q8_bytes";
     fn quantize_q8(x: u64, out: u64, n: u64, k: u64) = "gk_quantize_q8";
@@ -451,6 +471,114 @@ priv fn chain_token(c: Chain) needs { Gufo } fails { std.Malformed } {
     }
 }
 
+/// chain_token on an explicit stream, calling Gufo's C ABI directly: the same
+/// 40 x (quantise, qkv GEMV, quantise, ssm_out GEMV, gated MoE, MoE down).
+priv fn chain_token_on(c: Chain, st: u64) needs { Graph } fails { std.Malformed } {
+    let l: u64 = 0
+    while l < 40 {
+        hip_ok(Graph.quantize_q8_1(c.x, c.xq, 1i32, 2048i32, st), 61)?
+        hip_ok(Graph.dense_vec(c.qkv, 0, c.xq, c.y, 12288i32, 1i32, 2048i32, st), 62)?
+        hip_ok(Graph.quantize_q8_1(c.y, c.xq, 1i32, 4096i32, st), 63)?
+        hip_ok(Graph.dense_vec(c.out_w, 0, c.xq, c.y2, 2048i32, 1i32, 4096i32, st), 64)?
+        hip_ok(Graph.moe_gated(12i32, c.gate, c.up, c.x, c.ids, c.gated, 512i32, 2048i32, 1i32, 256i32, 8i32, st), 65)?
+        hip_ok(Graph.moe_vec(13i32, c.down, c.gated, c.ids, c.mo, 2048i32, 512i32, 8i32, 256i32, 1i32, st, 0, 0), 66)?
+        l += 1
+    }
+}
+
+/// Hash of the chain's four output buffers (y, y2, gated, mo).
+priv fn chain_hash(c: Chain) -> u64 needs { std.Unsafe, CMem, Hip } fails { std.Malformed } {
+    let h: u64 = 0
+    for (p, words) in [(c.y, 12288u64), (c.y2, 2048u64), (c.gated, 4096u64), (c.mo, 16384u64)] {
+        let host = host_mem(words * 4)?
+        hip_ok(Hip.hipMemcpy(host, p, words * 4, 2i32), 67)?
+        h = ((h << 7u64) | (h >> 57u64)) ^ fnv(host, words)
+        CMem.free(std.ffi.Ptr<u8>.from_raw(host))
+    }
+    h
+}
+
+priv fn clear_outputs(c: Chain, st: u64) needs { Graph, Hip } fails { std.Malformed } {
+    for (p, bytes) in [(c.y, 12288u64 * 4), (c.y2, 2048u64 * 4), (c.gated, 4096u64 * 4), (c.mo, 16384u64 * 4)] {
+        hip_ok(Graph.hipMemsetAsync(p, 0i32, bytes, st), 68)?
+    }
+    hip_ok(Graph.hipStreamSynchronize(st), 69)?
+}
+
+/// The decode chain captured into a HIP graph from Blood and replayed, as
+/// Gufo replays its decode. Correctness: one replay must leave the outputs
+/// bit-identical to one direct-launch token on the same stream. Timing: synced
+/// ms per token, direct launches vs graph replay, interleaved per token.
+priv fn run_graph(c: Chain, tokens: u64) needs { std.Unsafe, CMem, Hip, Graph, std.sys.Clock, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let slot = host_mem(8)?
+    hip_ok(Graph.hipStreamCreate(slot), 70)?
+    let st = std.ffi.Ptr<u64>.from_raw(slot).read()
+    // warm up on this stream: Gufo's per-stream scratch arena grows here, so
+    // the capture records addresses that stay valid (qwen4exp_stack_pool)
+    let w: u64 = 0
+    while w < 3 {
+        chain_token_on(c, st)?
+        w += 1
+    }
+    hip_ok(Graph.hipStreamSynchronize(st), 71)?
+    clear_outputs(c, st)?
+    chain_token_on(c, st)?
+    hip_ok(Graph.hipStreamSynchronize(st), 72)?
+    let direct_hash = chain_hash(c)?
+
+    hip_ok(Graph.hipStreamBeginCapture(st, 1i32), 73)?
+    // a failed launch must still end the capture, or the stream stays capturing
+    let captured = try {
+        chain_token_on(c, st)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    hip_ok(Graph.hipStreamEndCapture(st, slot), 74)?
+    if !captured {
+        fail std.Malformed { at: 85u64 }
+    }
+    let graph = std.ffi.Ptr<u64>.from_raw(slot).read()
+    hip_ok(Graph.hipGraphInstantiate(slot, graph, 0, 0, 0), 75)?
+    let exec = std.ffi.Ptr<u64>.from_raw(slot).read()
+    hip_ok(Graph.hipGraphDestroy(graph), 76)?
+
+    clear_outputs(c, st)?
+    hip_ok(Graph.hipGraphLaunch(exec, st), 77)?
+    hip_ok(Graph.hipStreamSynchronize(st), 78)?
+    let graph_hash = chain_hash(c)?
+
+    let direct: Vec<u64> = Vec.new()
+    let replay: Vec<u64> = Vec.new()
+    let launch: Vec<u64> = Vec.new()
+    let k: u64 = 0
+    while k < tokens {
+        let a = std.sys.Clock.now()
+        chain_token_on(c, st)?
+        hip_ok(Graph.hipStreamSynchronize(st), 79)?
+        direct.push(std.sys.Clock.now() - a)
+        let b = std.sys.Clock.now()
+        hip_ok(Graph.hipGraphLaunch(exec, st), 80)?
+        let b1 = std.sys.Clock.now()
+        hip_ok(Graph.hipStreamSynchronize(st), 81)?
+        replay.push(std.sys.Clock.now() - b)
+        launch.push(b1 - b)
+        k += 1
+    }
+    hip_ok(Graph.hipGraphExecDestroy(exec), 82)?
+    hip_ok(Graph.hipStreamDestroy(st), 83)?
+    CMem.free(std.ffi.Ptr<u8>.from_raw(slot))
+    let same = if direct_hash == graph_hash { "IDENTICAL" } else { "DIFFERENT" }
+    let d = median(direct) / 1000000.0
+    let g = median(replay) / 1000000.0
+    let l = median(launch) / 1000.0
+    let o = "blood decode-graph: outputs $same (direct $direct_hash, graph $graph_hash) tokens $tokens direct_ms/token $d graph_ms/token $g graph_launch_us $l\n"
+    std.sys.Stdio.write_out(o)?
+    if direct_hash != graph_hash {
+        fail std.Malformed { at: 84u64 }
+    }
+}
+
 /// The per-token launch stream of decode, without graph capture: for each of
 /// 40 layers, quantize x -> qkv GEMV (12288 x 2048) -> quantize -> ssm_out GEMV
 /// (2048 x 4096) -> MoE (gated, then down). Layer 0's weights for every layer,
@@ -458,7 +586,7 @@ priv fn chain_token(c: Chain) needs { Gufo } fails { std.Malformed } {
 /// than real decode, which makes host overhead easier to see, not harder.
 /// Prints, per token: host time to enqueue it, wall time with the host running
 /// ahead (tokens queued back to back), and wall time with a sync per token.
-priv fn run_chain(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+priv fn run_chain(path: str, tokens: u64, graph: bool) needs { std.Unsafe, CMem, Hip, Gufo, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     hip_ok(Gufo.mmq_init(0i32), 40)?
     let qkv = dev_from(load(path.clone(), "blk.0.attn_qkv_gate.weight")?)?
     let out_w = dev_from(load(path.clone(), "blk.0.ssm_out.weight")?)?
@@ -517,6 +645,9 @@ priv fn run_chain(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, s
     let one = median(synced) / 1000000.0
     let o = "blood decode-chain: tokens $tokens enqueue_us/token $enq queued_ms/token $queued synced_median_ms/token $one\n"
     std.sys.Stdio.write_out(o)?
+    if graph {
+        run_graph(c, tokens)?
+    }
 }
 
 /// blood-host MOE_SHARD DENSE_SHARD [tokens] [reps]
@@ -541,8 +672,8 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
     }
     if args.len() >= 3 && args[0] == "chain" {
         let tokens = std.num.parse_u64(args[2].clone()) ?? 50u64
-        provide { std.Unsafe, CMem, Hip, Gufo } {
-            run_chain(args[1].clone(), tokens)?
+        provide { std.Unsafe, CMem, Hip, Gufo, Graph } {
+            run_chain(args[1].clone(), tokens, args.len() >= 4 && args[3] == "graph")?
         }
         return ()
     }

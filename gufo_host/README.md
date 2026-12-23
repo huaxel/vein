@@ -286,6 +286,24 @@ for both: that is HIP blocking on a full queue, not host work.
 **Answer.** Decode on this hardware is GPU-bound with either host language;
 Blood's per-call cost matches C++'s, as it did for prefill (98% GPU-busy).
 With graph capture, as Gufo does, host cost leaves the token entirely. Not
-done: capturing the chain into a graph from Blood (the same C ABI, untested
-here), and a full 40-layer Blood decode with a logits check - whose speed
-would again be Gufo's kernels'.
+done: a full 40-layer Blood decode with a logits check - whose speed would
+again be Gufo's kernels'.
+
+**Graph replay from Blood (verified).** `blood-host chain SHARD1 N graph`
+replays the same chain the way Gufo replays decode: Gufo's `qwen4exp_mmq_*`
+C functions called directly from Blood on a Blood-created stream (the gk_*
+wrappers use the null stream, which cannot be captured), warm-up on that
+stream so Gufo's per-stream arena is grown before capture,
+`hipStreamBeginCapture(ThreadLocal)` as Gufo does, a capture that always ends
+even if a launch fails (Gufo's `CaptureScope`), instantiate, replay.
+
+| run | outputs (4 buffers, hashed) | direct ms/token | graph ms/token | host submit per token |
+|---|---|---:|---:|---|
+| 1 | identical | 9.757 | 9.748 | 337 us -> 14.0 us |
+| 2 | identical | 10.043 | 10.058 | -> 11.6 us |
+| 3 | identical | 10.025 | 10.052 | -> 9.0 us |
+
+Replay cuts Blood's host work per token ~30x (one `hipGraphLaunch`), with
+outputs bit-identical to direct launches; wall time is unchanged because the
+token was already GPU-bound. So Blood has the same decode mechanism Gufo
+relies on, not just the same per-call cost.
