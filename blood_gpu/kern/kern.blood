@@ -33,6 +33,29 @@ pub fn k_absmax8(x: simd<f32, 8>) -> f32 {
     std.simd.f32x8.reduce_max(std.simd.f32x8.abs(x))
 }
 
+/// Mandelbrot escape counts for 8 points at once, the loop from VectorWare's
+/// example: a lane-varying body with a group-uniform exit (`any`).
+pub fn k_escape8(cx: simd<f32, 8>, cy: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.splat(0.0f32)
+    let y = std.simd.f32x8.splat(0.0f32)
+    let counts = std.simd.f32x8.splat(0.0f32)
+    let it: u32 = 0
+    while it < 1000 {
+        let x2 = x * x
+        let y2 = y * y
+        let inside = x2 + y2 <= std.simd.f32x8.splat(4.0f32)
+        if !std.simd.boolx8.any(inside) {
+            break
+        }
+        counts = std.simd.f32x8.select(inside, counts + std.simd.f32x8.splat(1.0f32), counts)
+        let xy = x * y
+        x = x2 - y2 + cx
+        y = xy + xy + cy
+        it += 1
+    }
+    counts
+}
+
 pub fn main() {
     let v: Vec<f32> = [std.f32.black_box(1.0f32), 2.0f32, 3.0f32]
     let d = k_dot(v[..], v[..]) + k_saxpy(std.f32.black_box(2.0f32), 3.0f32, 4.0f32)
@@ -41,4 +64,6 @@ pub fn main() {
     let b = std.simd.f32x8.splat(std.f32.black_box(0.5f32))
     let y = k_rms8(a, b)
     let _ = std.f32.black_box(std.simd.f32x8.lane(y, 3) + k_absmax8(y))
+    let c = k_escape8(a, b)
+    let _ = std.f32.black_box(std.simd.f32x8.lane(c, 0))
 }

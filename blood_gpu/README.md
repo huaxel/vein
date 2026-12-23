@@ -61,29 +61,52 @@ lane, so a reduction becomes 8 reads combined in Blood's order in every lane.
 `lane_read` is `OpGroupNonUniformShuffle` on Vulkan (RADV turns it into DPP8)
 and `ds_bpermute_b32` on gfx1151.
 
-`./vein blood-simd8 OUT/simd8.spv [groups] [sum]` checks every output bit
-for bit against the same Blood source run on the CPU (x86 AVX2), 1,048,576
-elements with zero groups, huge and tiny lanes:
+Loops and branches: `lanes.py` also lowers blocks, `<8 x float>` phis
+and the group mask (`bitcast <8 x i1> to i8`, i.e. `boolx8.any`), which
+becomes 8 subgroup reads ORed together, so the whole 8-lane group takes the
+same branch. `k_escape8` is VectorWare's Mandelbrot loop in Blood: a
+lane-varying body, `select` on a lane mask, and an exit when no lane of the
+group is still inside. In a 64-wide RADV subgroup the 8 groups leave the
+loop at different iterations (8,035 of 16,384 subgroups do).
 
-| device (subgroup) | cross-lane sum | absmax8 | rms8 |
+Exact IEEE on Vulkan. Two things broke bit-exactness, both the driver's
+legal freedom rather than the lowering:
+- Mesa reassociates undecorated float ops: lavapipe computed
+  `(x*x - y*y) + cx` as `(x*x + cx) - y*y` (found by emulating candidate
+  rewrites in Python against the GPU's counts; that variant matched all
+  six mismatching points). `exact_spv.py` marks every float op
+  `NoContraction` (LLVM's SPIR-V backend never emits it).
+- Vulkan allows 2.5 ulp for f32 divide and sqrt via inverse sqrt (RADV:
+  `v_rcp_f32`, `v_rsq_f32`/`v_sqrt_f32`). `simd_shim.py` replaces Blood's
+  `/` and `sqrt` with correctly rounded versions: f64 estimate, then an
+  exact test against the neighbouring f32 midpoints (midpoint * f32 and
+  midpoint^2 are exact in f64). Checked on the CPU against IEEE: 0
+  mismatches over 20M random divide pairs (incl. subnormals and close
+  exponents) and over every one of the 2,139,095,041 non-negative f32 for
+  sqrt.
+
+`./vein blood-simd8 OUT/simd8.spv [groups] [sum]` and
+`./vein blood-escape8 OUT/escape8.spv [side]` check every output bit for bit
+against the same Blood source run on the CPU (x86 AVX2):
+
+| device (subgroup) | rms8 (1M) | absmax8 | escape8 (1M points, 260M iterations) |
 |---|---|---|---|
 | lavapipe (8) | exact | exact | exact |
-| RADV gfx1151 (64: 8 groups per subgroup, so `base` is exercised) | exact | exact | 256,423 / 1,048,576 differ, max 4 ulp |
+| RADV gfx1151 (64) | exact | exact | exact |
 
-The rms8 difference is not the lowering: RADV compiles `1 / sqrt(r)` to
-`v_rsq_f32`, an approximation Vulkan permits (sqrt via inverse sqrt, divide
-within 2.5 ulp); the cross-lane sum alone (`sum`) is exact on the same GPU.
-Blood promises IEEE `/` and `sqrt`, so a Vulkan backend would need
-correctly-rounded software div/sqrt to keep Blood's semantics. The native
-gfx1151 build of the same lowering emits `v_div_scale/fmas/fixup` and
-`v_sqrt_f32` with correction (compiled, not run).
+Before the two fixes: rms8 on RADV had 256,423 values off by <= 4 ulp,
+escape8 had 796 (lavapipe) and 3,296 (RADV) wrong counts.
 
 Mutants: an off-by-one lane read fails (907,612 rms8 and 16,140 absmax8
 mismatches on RADV), a reassociated sum fails, a lane id masked to 4 lanes
-fails; `ogt` -> `oge` in absmax is equivalent (|x| ties are bit-equal).
+fails; `ogt` -> `oge` in absmax is equivalent (|x| ties are bit-equal);
+a group mask reading lane 8 instead of 7 fails on lavapipe (3,664) and
+RADV (954).
 
-Limits: straight-line functions over <8 x float> only (no loops, branches
-or integer vectors yet), a group must be 8 aligned lanes of one subgroup,
+Limits: f32 and mask vectors only (no integer vectors yet), branches must
+be group-uniform (true for Blood: vector code branches only on `any`/`all`
+style masks), a group must be 8 aligned lanes of one subgroup, the exact
+divide/sqrt need f64 on the device,
 Blood's std scalarises some ops (`abs`), so absmax8 computes |x| 8x
 redundantly per lane, and there is still no Blood access to shared memory
 or the matrix units, which a GEMM needs.

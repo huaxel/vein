@@ -175,3 +175,134 @@ pub fn run_blood_simd8(spv: str, groups: u64, placement: u64, sum_only: bool) ->
     out.push(if bad_y == 0 && bad_m == 0 { " PASS\n" } else { " FAIL\n" })
     out
 }
+
+/// Same source as blood_gpu/kern/kern.blood's k_escape8.
+pub fn k_escape8(cx: simd<f32, 8>, cy: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.splat(0.0f32)
+    let y = std.simd.f32x8.splat(0.0f32)
+    let counts = std.simd.f32x8.splat(0.0f32)
+    let it: u32 = 0
+    while it < 1000 {
+        let x2 = x * x
+        let y2 = y * y
+        let inside = x2 + y2 <= std.simd.f32x8.splat(4.0f32)
+        if !std.simd.boolx8.any(inside) {
+            break
+        }
+        counts = std.simd.f32x8.select(inside, counts + std.simd.f32x8.splat(1.0f32), counts)
+        let xy = x * y
+        x = x2 - y2 + cx
+        y = xy + xy + cy
+        it += 1
+    }
+    counts
+}
+
+/// Runs blood_gpu's escape8.spv: a Blood SIMD loop, lane per GPU lane, over a
+/// side x side grid of [-2, 0.5] x [-1.25, 1.25] (8 consecutive points = one
+/// simd value). Neighbouring groups leave the loop at different iterations.
+/// Checks every count bit for bit against k_escape8 on the CPU.
+pub fn run_blood_escape8(spv: str, side: u64, placement: u64) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let n = side * side
+    let ctx = vk_ctx_new_placed(placement)?
+    let xb = vk_buf(ctx, n * 4, 430)?
+    let wb = vk_buf(ctx, n * 4, 431)?
+    let yb = vk_buf(ctx, n * 4, 432)?
+    let mb = vk_buf(ctx, n / 8 * 4, 433)?
+    let xp = std.ffi.MutPtr<f32>.from_raw(xb.mapped)
+    let wp = std.ffi.MutPtr<f32>.from_raw(wb.mapped)
+    let scale = 2.5f32 / side.to_f32()
+    let i: u64 = 0
+    while i < n {
+        xp.write_at(i, -2.0f32 + (i % side).to_f32() * scale)
+        wp.write_at(i, -1.25f32 + (i / side).to_f32() * scale)
+        i += 1
+    }
+    let pipe = vk_pipe(ctx, spv, 4, 0u32, 0u64, 0u32)?
+    vk_pipe_bind(ctx, pipe, [xb, wb, yb, mb])?
+    let ns = vk_dispatch(ctx, pipe, 0u64, (n / 64).to_u32(), 1u32, 1u32)?
+    let xr = std.ffi.Ptr<f32>.from_raw(xb.mapped)
+    let wr = std.ffi.Ptr<f32>.from_raw(wb.mapped)
+    let yr = std.ffi.Ptr<f32>.from_raw(yb.mapped)
+    let bad: u64 = 0
+    let examples = ""
+    let total: f64 = 0.0
+    let iters: Vec<u64> = Vec.new()
+    let g: u64 = 0
+    while g < n / 8 {
+        let xs: Vec<f32> = Vec.with_capacity(8)
+        let ws: Vec<f32> = Vec.with_capacity(8)
+        let j: u64 = 0
+        while j < 8 {
+            xs.push(xr.read_at(g * 8 + j))
+            ws.push(wr.read_at(g * 8 + j))
+            j += 1
+        }
+        let c = k_escape8(std.simd.f32x8.load_slice(xs[..], 0), std.simd.f32x8.load_slice(ws[..], 0))
+        let most: f32 = 0.0f32
+        j = 0
+        while j < 8 {
+            let want = std.simd.f32x8.lane(c, j)
+            if yr.read_at(g * 8 + j).to_bits() != want.to_bits() {
+                bad += 1
+                if bad <= 6 {
+                    let e = g * 8 + j
+                    let gv = yr.read_at(e)
+                    let cxv = xs[j]
+                    let cyv = ws[j]
+                    examples.push(" [$e cx=$cxv cy=$cyv gpu=$gv cpu=$want]")
+                }
+            }
+            total = total + want.to_f64()
+            if want > most {
+                most = want
+            }
+            j += 1
+        }
+        iters.push(most.to_u64())
+        g += 1
+    }
+    // how differently do the 8 groups of a 64-lane subgroup exit?
+    let mixed: u64 = 0
+    let s: u64 = 0
+    while s + 8 <= iters.len() {
+        let lo = iters[s]
+        let hi = iters[s]
+        let k: u64 = 1
+        while k < 8 {
+            if iters[s + k] < lo {
+                lo = iters[s + k]
+            }
+            if iters[s + k] > hi {
+                hi = iters[s + k]
+            }
+            k += 1
+        }
+        if lo != hi {
+            mixed += 1
+        }
+        s += 8
+    }
+    vk_pipe_free(ctx, pipe)
+    vk_buf_free(ctx, xb)
+    vk_buf_free(ctx, wb)
+    vk_buf_free(ctx, yb)
+    vk_buf_free(ctx, mb)
+    vk_ctx_free(ctx)
+    let out = "blood-escape8 points="
+    out.push_u64(n)
+    out.push(" mismatches=")
+    out.push_u64(bad)
+    out.push(" total_iterations=")
+    std.text.push_f64(mut out, total, 0u8)
+    out.push(" subgroups_with_divergent_exits=")
+    out.push_u64(mixed)
+    out.push("/")
+    out.push_u64(iters.len() / 8)
+    out.push(" ms=")
+    std.text.push_f64(mut out, ns.to_f64() / 1.0e6, 3u8)
+    out.push(if bad == 0 { " PASS\n" } else { " FAIL\n" })
+    out.push(examples)
+    out.push("\n")
+    out
+}

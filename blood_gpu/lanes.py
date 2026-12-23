@@ -38,6 +38,7 @@ import sys
 VT = '<8 x float>'
 VB = '<8 x i1>'
 BINOPS = ('fadd', 'fsub', 'fmul', 'fdiv', 'frem')
+OPND = r'(%[\w.]+|<[^>]*>|splat \([^)]*\)|zeroinitializer|poison|undef)'
 FLAGS = r'(?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s+)*'
 
 
@@ -101,7 +102,11 @@ def main():
     for raw in body.split('\n'):
         line = re.sub(r', !(alias\.scope|noalias|tbaa|prof)\s+![0-9]+', '', raw).rstrip()
         s = line.strip()
-        if not s or s.endswith(':') or 'llvm.experimental.noalias.scope.decl' in s:
+        if not s or 'llvm.experimental.noalias.scope.decl' in s:
+            continue
+        lab = re.match(r'([\w.]+):', s)
+        if lab:
+            out.append(f'{lab.group(1)}:')
             continue
         if s == 'ret void':
             continue
@@ -138,12 +143,12 @@ def main():
             if all(is_uniform(o) for o in ops):
                 uniform.add(d)
             continue
-        r = re.match(r'(%[\w.]+) = fcmp ' + FLAGS + r'(\w+) ' + re.escape(VT) + r' (\S+), (\S+)$', s)
+        r = re.match(r'(%[\w.]+) = fcmp ' + FLAGS + r'(\w+) ' + re.escape(VT) + r' ' + OPND + r', ' + OPND + r'$', s)
         if r:
             d, cc, a, b = r.groups()
             out.append(f'  {d} = fcmp {cc} float {lane_val(a)}, {lane_val(b)}')
             continue
-        r = re.match(r'(%[\w.]+) = select ' + FLAGS + re.escape(VB) + r' (\S+), ' + re.escape(VT) + r' (\S+), ' + re.escape(VT) + r' (\S+)$', s)
+        r = re.match(r'(%[\w.]+) = select ' + FLAGS + re.escape(VB) + r' (%[\w.]+), ' + re.escape(VT) + r' ' + OPND + r', ' + re.escape(VT) + r' ' + OPND + r'$', s)
         if r:
             d, c, a, b = r.groups()
             out.append(f'  {d} = select i1 {c}, float {lane_val(a)}, float {lane_val(b)}')
@@ -177,6 +182,35 @@ def main():
                 read(d, v, 0)
             uniform.add(d)
             continue
+        r = re.match(r'(%[\w.]+) = phi ' + re.escape(VT) + r' (.*)$', s)
+        if r:
+            d, inc = r.groups()
+            pairs = re.findall(r'\[ ([^,]+), (%[\w.]+) \]', inc)
+            vals = []
+            for v, blk in pairs:
+                lv = lane_val(v)
+                if lv.startswith('%ln.'):
+                    fail('phi of a non-uniform constant vector', s)
+                vals.append(f'[ {lv}, {blk} ]')
+            out.append(f'  {d} = phi float ' + ', '.join(vals))
+            continue
+        r = re.match(r'(%[\w.]+) = bitcast ' + re.escape(VB) + r' (%[\w.]+) to i8$', s)
+        if r:
+            # the group's mask (movemask): bit i = lane i's predicate, read
+            # from every lane of the group, so the result is uniform in it
+            d, mk = r.groups()
+            z = fresh()
+            out.append(f'  {z} = zext i1 {mk} to i32')
+            acc = '0'
+            for i in range(8):
+                idx, b, sh, o = fresh(), fresh(), fresh(), fresh()
+                out.append(f'  {idx} = add i32 %base, {i}')
+                out.append(f'  {b} = call i32 @lane_read_i32(i32 {z}, i32 {idx})')
+                out.append(f'  {sh} = shl i32 {b}, {i}')
+                out.append(f'  {o} = or i32 {acc}, {sh}')
+                acc = o
+            out.append(f'  {d} = trunc i32 {acc} to i8')
+            continue
         if '<8 x' in s:
             fail('unhandled vector instruction', s)
         r = re.match(r'ret (float|i32|i1) (\S+)$', s)
@@ -189,7 +223,7 @@ def main():
         out.append('  ' + s.replace('tail call', 'call'))
 
     plist = ', '.join(f'float %p{i}' for i in range(len(vec_args)))
-    print(f'define hidden {ret_ty} @{out_name}({plist}, i32 %lane, i32 %base) #91 {{\nentry:')
+    print(f'define hidden {ret_ty} @{out_name}({plist}, i32 %lane, i32 %base) #91 {{')
     print('\n'.join(out))
     print('}')
 

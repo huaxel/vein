@@ -10,12 +10,155 @@ Buffers: X, W (n*8 floats in), Y (n*8 out) = k_rms8(x, w), M (n out) =
 k_absmax8(x), written by lane 0 of each group. Requires the subgroup size to
 be a multiple of 8 and every lane of a group active (n*8 invocations).
 """
+import re
 import sys
 
 ATTR = 'attributes #91 = { alwaysinline nounwind }'
+BUF = 'target("spirv.VulkanBuffer", [0 x float], 12, 1)'
+GP = '@llvm.spv.resource.getpointer.p11.tspirv.VulkanBuffer_a0f32_12_1t'
 
 
-def vulkan(lanes):
+# The kernel set: "norm" = Y = k_rms8(x, w), M = k_absmax8(x);
+# "escape" = Y = k_escape8(cx = x, cy = w) (a loop with a group-uniform exit:
+# 8-lane groups of one subgroup leave it at different iterations), M = 0.
+BODIES = {
+    'norm': ('''  %y = call float @rms8_lane(float %x, float %w, i32 %lane, i32 %base)
+  %py = {ptr_y}
+  store float %y, {as} %py
+  %m = call float @absmax8_lane(float %x, i32 %lane, i32 %base)'''),
+    'escape': ('''  %y = call float @escape8_lane(float %x, float %w, i32 %lane, i32 %base)
+  %py = {ptr_y}
+  store float %y, {as} %py
+  %m = fadd float 0.000000e+00, 0.000000e+00'''),
+}
+
+
+def body(kind, ptr_y, as_):
+    return BODIES[kind].replace('{ptr_y}', ptr_y).replace('{as}', as_)
+
+
+# Vulkan lets drivers compute f32 `/` and sqrt approximately (2.5 ulp, sqrt
+# via inverse sqrt); Blood promises IEEE results. These give correctly
+# rounded f32 results from an f64 estimate plus an exact test against the two
+# neighbouring midpoints (|f32 midpoint| has 25 significant bits, so
+# midpoint * f32 and midpoint^2 are exact in f64). Finite nonzero inputs only;
+# zeros, infinities and NaN take the f64 result, which is exact for them.
+EXACT = r'''
+declare float @llvm.fabs.f32(float)
+declare double @llvm.sqrt.f64(double)
+define internal float @blood_round_fix(float %q0, i1 %up, i1 %dn) #91 {
+  %qb = bitcast float %q0 to i32
+  %ub = add i32 %qb, 1
+  %db = sub i32 %qb, 1
+  %t = select i1 %dn, i32 %db, i32 %qb
+  %rb = select i1 %up, i32 %ub, i32 %t
+  %r = bitcast i32 %rb to float
+  ret float %r
+}
+define internal float @blood_fdiv(float %a, float %b) #91 {
+entry:
+  %da = fpext float %a to double
+  %db = fpext float %b to double
+  %dq = fdiv double %da, %db
+  %q0s = fptrunc double %dq to float
+  %aa = call float @llvm.fabs.f32(float %a)
+  %ab = call float @llvm.fabs.f32(float %b)
+  %aq = call float @llvm.fabs.f32(float %q0s)
+  %f1 = fcmp one float %aa, 0x7FF0000000000000
+  %f2 = fcmp one float %ab, 0x7FF0000000000000
+  %f3 = fcmp one float %aq, 0x7FF0000000000000
+  %z1 = fcmp one float %aa, 0.0
+  %z2 = fcmp one float %ab, 0.0
+  %z3 = fcmp one float %aq, 0.0
+  %k1 = and i1 %f1, %f2
+  %k2 = and i1 %f3, %z1
+  %k3 = and i1 %z2, %z3
+  %k4 = and i1 %k1, %k2
+  %ok = and i1 %k4, %k3
+  br i1 %ok, label %fix, label %done
+fix:
+  %qb = bitcast float %aq to i32
+  %ub = add i32 %qb, 1
+  %lb = sub i32 %qb, 1
+  %fu = bitcast i32 %ub to float
+  %fl = bitcast i32 %lb to float
+  %dqf = fpext float %aq to double
+  %dfu = fpext float %fu to double
+  %dfl = fpext float %fl to double
+  %sh = fadd double %dqf, %dfu
+  %sl = fadd double %dfl, %dqf
+  %mh = fmul double %sh, 5.000000e-01
+  %ml = fmul double %sl, 5.000000e-01
+  %daa = fpext float %aa to double
+  %dab = fpext float %ab to double
+  %ph = fmul double %mh, %dab
+  %pl = fmul double %ml, %dab
+  %odd = trunc i32 %qb to i1
+  %gt = fcmp ogt double %daa, %ph
+  %eh = fcmp oeq double %daa, %ph
+  %lt = fcmp olt double %daa, %pl
+  %el = fcmp oeq double %daa, %pl
+  %eho = and i1 %eh, %odd
+  %elo = and i1 %el, %odd
+  %up = or i1 %gt, %eho
+  %dn = or i1 %lt, %elo
+  %m = call float @blood_round_fix(float %aq, i1 %up, i1 %dn)
+  %mb = bitcast float %m to i32
+  %sa = bitcast float %a to i32
+  %sb = bitcast float %b to i32
+  %sx = xor i32 %sa, %sb
+  %sg = and i32 %sx, -2147483648
+  %rb = or i32 %mb, %sg
+  %rf = bitcast i32 %rb to float
+  br label %done
+done:
+  %res = phi float [ %q0s, %entry ], [ %rf, %fix ]
+  ret float %res
+}
+define internal float @blood_sqrt(float %a) #91 {
+entry:
+  %da = fpext float %a to double
+  %ds = call double @llvm.sqrt.f64(double %da)
+  %q0 = fptrunc double %ds to float
+  %pos = fcmp ogt float %a, 0.0
+  %fin = fcmp one float %a, 0x7FF0000000000000
+  %ok = and i1 %pos, %fin
+  br i1 %ok, label %fix, label %done
+fix:
+  %qb = bitcast float %q0 to i32
+  %ub = add i32 %qb, 1
+  %lb = sub i32 %qb, 1
+  %fu = bitcast i32 %ub to float
+  %fl = bitcast i32 %lb to float
+  %dqf = fpext float %q0 to double
+  %dfu = fpext float %fu to double
+  %dfl = fpext float %fl to double
+  %sh = fadd double %dqf, %dfu
+  %sl = fadd double %dfl, %dqf
+  %mh = fmul double %sh, 5.000000e-01
+  %ml = fmul double %sl, 5.000000e-01
+  %hh = fmul double %mh, %mh
+  %ll = fmul double %ml, %ml
+  %up = fcmp olt double %hh, %da
+  %dn = fcmp ogt double %ll, %da
+  %m = call float @blood_round_fix(float %q0, i1 %up, i1 %dn)
+  br label %done
+done:
+  %res = phi float [ %q0, %entry ], [ %m, %fix ]
+  ret float %res
+}
+'''
+
+
+def exact_ops(lanes):
+    """f32 `/` and sqrt in Blood code -> the correctly rounded helpers."""
+    lanes = re.sub(r'(%[\w.]+) = fdiv float ([^,]+), (\S+)$', r'\1 = call float @blood_fdiv(float \2, float \3)', lanes, flags=re.M)
+    return lanes.replace('@llvm.sqrt.f32(', '@blood_sqrt(')
+
+
+def vulkan(lanes, kind='norm'):
+    lanes = exact_ops(lanes) + EXACT
+    body_vk = body(kind, f'call ptr addrspace(11) {GP}({BUF} %hY, i32 %e)', 'ptr addrspace(11)')
     buf = 'target("spirv.VulkanBuffer", [0 x float], 12, 1)'
     hb = '@llvm.spv.resource.handlefrombinding.tspirv.VulkanBuffer_a0f32_12_1t'
     gp = '@llvm.spv.resource.getpointer.p11.tspirv.VulkanBuffer_a0f32_12_1t'
@@ -35,6 +178,11 @@ define internal float @lane_read(float %v, i32 %i) #91 {{
   %r = call float @llvm.spv.wave.readlane.f32(float %v, i32 %i)
   ret float %r
 }}
+declare i32 @llvm.spv.wave.readlane.i32(i32, i32)
+define internal i32 @lane_read_i32(i32 %v, i32 %i) #91 {{
+  %r = call i32 @llvm.spv.wave.readlane.i32(i32 %v, i32 %i)
+  ret i32 %r
+}}
 
 ; ---- entry ----
 declare i32 @llvm.spv.thread.id.i32(i32)
@@ -52,10 +200,7 @@ define void @main() #90 {{
   %pw = call ptr addrspace(11) {gp}({buf} %hW, i32 %e)
   %x = load float, ptr addrspace(11) %px
   %w = load float, ptr addrspace(11) %pw
-  %y = call float @rms8_lane(float %x, float %w, i32 %lane, i32 %base)
-  %py = call ptr addrspace(11) {gp}({buf} %hY, i32 %e)
-  store float %y, ptr addrspace(11) %py
-  %m = call float @absmax8_lane(float %x, i32 %lane, i32 %base)
+{body_vk}
   %first = icmp eq i32 %lane, 0
   br i1 %first, label %wm, label %done
 wm:
@@ -70,7 +215,8 @@ attributes #90 = {{ "hlsl.numthreads"="64,1,1" "hlsl.shader"="compute" }}
 '''
 
 
-def amdgcn(lanes, datalayout):
+def amdgcn(lanes, datalayout, kind='norm'):
+    body_amd = body(kind, 'getelementptr float, ptr addrspace(1) %Y, i32 %e', 'ptr addrspace(1)')
     return f'''source_filename = "blood_simd"
 target datalayout = "{datalayout}"
 target triple = "amdgcn-amd-amdhsa"
@@ -87,6 +233,11 @@ define internal float @lane_read(float %v, i32 %i) #91 {{
   %r = call i32 @llvm.amdgcn.ds.bpermute(i32 %a, i32 %b)
   %f = bitcast i32 %r to float
   ret float %f
+}}
+define internal i32 @lane_read_i32(i32 %v, i32 %i) #91 {{
+  %a = shl i32 %i, 2
+  %r = call i32 @llvm.amdgcn.ds.bpermute(i32 %a, i32 %v)
+  ret i32 %r
 }}
 
 ; ---- entry (wave32: lane id = mbcnt_lo) ----
@@ -105,10 +256,7 @@ define amdgpu_kernel void @blood_simd8(ptr addrspace(1) %X, ptr addrspace(1) %W,
   %pw = getelementptr float, ptr addrspace(1) %W, i32 %e
   %x = load float, ptr addrspace(1) %px
   %w = load float, ptr addrspace(1) %pw
-  %y = call float @rms8_lane(float %x, float %w, i32 %lane, i32 %base)
-  %py = getelementptr float, ptr addrspace(1) %Y, i32 %e
-  store float %y, ptr addrspace(1) %py
-  %m = call float @absmax8_lane(float %x, i32 %lane, i32 %base)
+{body_amd}
   %first = icmp eq i32 %lane, 0
   br i1 %first, label %wm, label %done
 wm:
@@ -124,8 +272,10 @@ attributes #92 = {{ "amdgpu-flat-work-group-size"="64,64" "target-features"="+wa
 
 
 if __name__ == '__main__':
+    # simd_shim.py vulkan|amdgcn[:KIND] LANES.ll [DATALAYOUT] OUT.ll
+    mode, _, kind = sys.argv[1].partition(':')
     lanes = open(sys.argv[2]).read()
-    if sys.argv[1] == 'vulkan':
-        open(sys.argv[3], 'w').write(vulkan(lanes))
+    if mode == 'vulkan':
+        open(sys.argv[3], 'w').write(vulkan(lanes, kind or 'norm'))
     else:
-        open(sys.argv[4], 'w').write(amdgcn(lanes, sys.argv[3]))
+        open(sys.argv[4], 'w').write(amdgcn(lanes, sys.argv[3], kind or 'norm'))

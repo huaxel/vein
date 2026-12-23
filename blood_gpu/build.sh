@@ -30,7 +30,8 @@ python3 -I "$here/retarget.py" amdgcn "$shard" "$dl" "$out/blood_amdgcn.ll"
 "$LLVM22/llvm-link" "$work"/ir/*.ll -S -o "$work/all.ll" 2>/dev/null
 rms=$(grep -oE 'blood\$kern_kern\.k_rms8\$[0-9a-f]+' "$work/all.ll" | head -1)
 amax=$(grep -oE 'blood\$kern_kern\.k_absmax8\$[0-9a-f]+' "$work/all.ll" | head -1)
-"$LLVM22/llvm-extract" --recursive --func="$rms" --func="$amax" "$work/all.ll" -S -o "$work/simd.ll"
+esc=$(grep -oE 'blood\$kern_kern\.k_escape8\$[0-9a-f]+' "$work/all.ll" | head -1)
+"$LLVM22/llvm-extract" --recursive --func="$rms" --func="$amax" --func="$esc" "$work/all.ll" -S -o "$work/simd.ll"
 # inline Blood's std.simd helpers (inlinehint -> alwaysinline), then SSA over <8 x float>
 sed -i -E 's/^(attributes #[0-9]+ = \{ )inlinehint/\1alwaysinline/' "$work/simd.ll"
 "$LLVM22/opt" -passes='always-inline,function(sroa,early-cse,instcombine,simplifycfg,dce)' "$work/simd.ll" -S -o "$work/simd.ssa.ll"
@@ -38,12 +39,24 @@ sed -i -E 's/^(attributes #[0-9]+ = \{ )inlinehint/\1alwaysinline/' "$work/simd.
   python3 -I "$here/lanes.py" "$work/simd.ssa.ll" k_absmax8 absmax8_lane; } > "$out/lanes.ll"
 python3 -I "$here/simd_shim.py" vulkan "$out/lanes.ll" "$out/simd_vk.ll"
 "$LLVM22/opt" -passes='always-inline,function(instcombine,early-cse,dce)' "$out/simd_vk.ll" -S -o "$out/simd_vk.opt.ll"
-"$LLVM22/llc" -O2 -filetype=obj "$out/simd_vk.opt.ll" -o "$out/simd8.spv"
-nix shell nixpkgs#spirv-tools -c spirv-val --target-env vulkan1.3 "$out/simd8.spv"
+"$LLVM22/llc" -O2 -filetype=obj "$out/simd_vk.opt.ll" -o "$out/simd8.raw.spv"
+# Blood float ops are exact IEEE ops: mark them NoContraction for the driver
+nix shell nixpkgs#spirv-tools -c sh -c "spirv-dis '$out/simd8.raw.spv' -o '$out/simd8.raw.spvasm' && python3 -I '$here/exact_spv.py' '$out/simd8.raw.spvasm' '$out/simd8.spvasm' && spirv-as --target-env vulkan1.3 '$out/simd8.spvasm' -o '$out/simd8.spv' && spirv-val --target-env vulkan1.3 '$out/simd8.spv'"
 python3 -I "$here/simd_shim.py" amdgcn "$out/lanes.ll" "$dl" "$out/simd_amd.ll"
 "$ROCM/opt" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 "$out/simd_amd.ll" -o "$out/simd_amd.bc"
 "$ROCM/llc" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$out/simd_amd.bc" -o "$out/simd8.o"
 "$ROCM/ld.lld" -shared "$out/simd8.o" -o "$out/simd8.hsaco"
 "$ROCM/llvm-objdump" -d --mcpu=gfx1151 "$out/simd8.hsaco" > "$out/simd8.gfx1151.s"
+# a loop with a group-uniform exit: Mandelbrot escape counts
+python3 -I "$here/lanes.py" "$work/simd.ssa.ll" k_escape8 escape8_lane > "$out/escape_lanes.ll"
+python3 -I "$here/simd_shim.py" vulkan:escape "$out/escape_lanes.ll" "$out/escape_vk.ll"
+"$LLVM22/opt" -passes='always-inline,function(instcombine,early-cse,dce)' "$out/escape_vk.ll" -S -o "$out/escape_vk.opt.ll"
+"$LLVM22/llc" -O2 -filetype=obj "$out/escape_vk.opt.ll" -o "$out/escape8.raw.spv"
+# Blood float ops are exact IEEE ops: mark them NoContraction for the driver
+nix shell nixpkgs#spirv-tools -c sh -c "spirv-dis '$out/escape8.raw.spv' -o '$out/escape8.raw.spvasm' && python3 -I '$here/exact_spv.py' '$out/escape8.raw.spvasm' '$out/escape8.spvasm' && spirv-as --target-env vulkan1.3 '$out/escape8.spvasm' -o '$out/escape8.spv' && spirv-val --target-env vulkan1.3 '$out/escape8.spv'"
+python3 -I "$here/simd_shim.py" amdgcn:escape "$out/escape_lanes.ll" "$dl" "$out/escape_amd.ll"
+"$ROCM/opt" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 "$out/escape_amd.ll" -o "$out/escape_amd.bc"
+"$ROCM/llc" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$out/escape_amd.bc" -o "$out/escape8.o"
+"$ROCM/ld.lld" -shared "$out/escape8.o" -o "$out/escape8.hsaco"
 rm -rf "$work"
 echo "built $out/saxpy_blood.spv $out/blood.hsaco $out/simd8.spv $out/simd8.hsaco"

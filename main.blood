@@ -389,6 +389,17 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         std.sys.Stdio.write_out(text)?
         return ()
     }
+    if args.len() >= 2 && args[0] == "blood-escape8" {
+        // blood-escape8 SPV [side]: a Blood SIMD loop mapped lane-per-lane onto the GPU
+        let side = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 1024u64 } else { 1024u64 }
+        let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
+        let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_blood_escape8(args[1].clone(), side, placement)? }
+        std.sys.Stdio.write_out(text.clone())?
+        if text.contains("FAIL") {
+            fail std.Malformed { at: 40_200u64 }
+        }
+        return ()
+    }
     if args.len() >= 2 && args[0] == "blood-simd8" {
         // blood-simd8 SPV [groups]: Blood simd<f32, 8> code mapped lane-per-lane onto the GPU
         let groups = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 131072u64 } else { 131072u64 }
