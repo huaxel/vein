@@ -5,7 +5,6 @@ Phase 0 measurement harness. The recorded evidence, logs, conclusions, and
 kill criteria live in the sibling experiment at
 `../ai-inference-bench/experiments/20261223-strix-halo-vulkan-phase0/`.
 
-
 ## What is here
 
 | File | Purpose |
@@ -228,9 +227,14 @@ device at a time so it needs under 2 GiB of GPU memory instead of 25. Every
 layer, and the logits of those positions against the same reference. At 1,088
 tokens the residual after layer 39 is off by 0.106 median (Gufo's own
 int8-rounding emulation: 0.129) and the logits by 0.0166 nats mean KL
-(emulation: 0.0369), top-1 agreeing 16/17 (emulation 14/17). Run it as
-`blood-host model stream SHARD1 SHARD2 TOKENS.i32 N F32_REF DECODE_REF [reps]`;
-`resident` keeps every layer on the device and times the pass end to end.
+(emulation: 0.0369), top-1 agreeing 16/17 (emulation 14/17); at 4,096 tokens,
+where every row past 2,048 reads the indexer's block mask, 4/4 samples agree on
+top-1 at 0.0196 mean KL. Run it as
+`blood-host model stream SHARD1 SHARD2 TOKENS.i32 N F32_REF DECODE_REF [reps] [stride]`;
+`resident` keeps every layer on the device (21.1 GB measured) and times the
+pass end to end, producing the same logits hash as `stream` at 4,096 tokens.
+Prefill speed against Gufo on the same kernels: 3,552 t/s (stream) and 3,540
+t/s (resident) against Gufo's 3,777 in one quiet window.
 
 Blood code on the GPU (`blood_gpu/`): Blood has no GPU target, but its
 LLVM IR function bodies retarget to Vulkan SPIR-V (scalar functions) and to
