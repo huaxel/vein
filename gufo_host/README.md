@@ -250,3 +250,42 @@ Every kernel type a decode step needs is now bound and checked: dense GEMV,
 GDN step with prefill state handover, attention input (`PrepareAttention`),
 attention over the cache, MoE. Not yet: the router/shared expert/combine at
 n = 1, the sparse attention route past 2,048 tokens, and the Blood loop.
+
+## Decode: does the host language matter? (2026-12-23)
+
+**Source facts that set the question.** Gufo replays decode as a captured HIP
+graph (`hipStreamBeginCapture` / `hipGraphLaunch`, executor_passes.cpp:64,107;
+switch `kNoDecodeGraphs`), so its steady-state decode host cost is near zero
+whatever its language. And a full Blood decode loop is not mostly reuse:
+the prefill HC mixer kernels refuse fewer than 96 rows (`HcDownF16Gemm`,
+`HcMixF16Gemm`), so it means porting Gufo's decode executor - about 20 more
+bindings. The language-relevant question is narrower: without graphs, can a
+host enqueue decode-sized kernels faster than the GPU consumes them?
+
+**Measurement.** `blood-host chain SHARD1 N` and `cpp-host ... chain N ...`
+run the same per-token stream from Blood and from C++: 40 layers of q8_1
+quantise -> qkv GEMV (12288 x 2048) -> quantise -> ssm_out GEMV (2048 x 4096)
+-> MoE (gated, down), 200 host calls (~280 kernel launches) per token, every
+kernel individually verified earlier, layer 0's weights throughout (part of
+it cache-hot, so GPU work is if anything lighter than real decode and host
+cost easier to see). Same shim symbols, same `hipDeviceSynchronize`. Rounds
+interleaved; rounds where the GPU looked busy before starting were skipped.
+
+| round | C++ ms/token | Blood ms/token | Blood / C++ |
+|---|---:|---:|---:|
+| 1 | 10.557 | 10.163 | 0.963 |
+| 3 | 10.307 | 10.242 | 0.994 |
+| 5 | 10.416 | 10.399 | 0.998 |
+
+(median of 50 tokens, enqueue then sync per token). Host enqueue for a whole
+token, measured without queue backpressure (20-token smoke runs): 0.369 ms
+C++, 0.349 ms Blood, i.e. ~1.8 us per host call, about 3% of the token, and
+it overlaps GPU work. Longer back-to-back runs report 1.2-2.3 ms "enqueue"
+for both: that is HIP blocking on a full queue, not host work.
+
+**Answer.** Decode on this hardware is GPU-bound with either host language;
+Blood's per-call cost matches C++'s, as it did for prefill (98% GPU-busy).
+With graph capture, as Gufo does, host cost leaves the token entirely. Not
+done: capturing the chain into a graph from Blood (the same C ABI, untested
+here), and a full 40-layer Blood decode with a logits check - whose speed
+would again be Gufo's kernels'.

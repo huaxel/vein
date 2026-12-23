@@ -29,6 +29,7 @@ std::int32_t gk_attn_in(const void*, const __half*, const float*, const float*, 
                         __half*, __half*, std::uint32_t, const std::uint32_t*, float);
 std::int32_t gk_attend(const float*, const float*, const __half*, const __half*,
                        const std::uint32_t*, std::uint32_t, float*, std::uint32_t);
+int qwen4exp_mmq_init(int);
 std::int32_t gk_moe_decode(int, const void*, const void*, int, const void*, const float*,
                            const std::int32_t*, float*, float*, std::uint32_t);
 std::int32_t gk_attn_prepare(const float*, const float*, const float*, float*, float*, __half*,
@@ -620,8 +621,74 @@ static void MoeStep(const char* path, const char* name, int gtype, const char* o
   for (void* q : {dg, du, dd, dx, dids, gated, out}) Ok(hipFree(q), "free");
 }
 
+// The decode launch chain run_chain runs from Blood, launch for launch: 40
+// layers of quantize -> qkv GEMV -> quantize -> ssm_out GEMV -> MoE, layer 0's
+// weights throughout, same symbols, same arguments, same timing protocol.
+static void Chain(const char* path, const char* off_qkv, const char* off_out, const char* off_g,
+                  const char* off_u, const char* off_d, u64 tokens) {
+  Ok(qwen4exp_mmq_init(0), "mmq init");
+  void* qkv = DevFrom(Load(path, off_qkv, 12288ull * 2048 / 32 * 34));
+  void* out_w = DevFrom(Load(path, off_out, 2048ull * 4096 / 32 * 34));
+  void* gate = DevFrom(Load(path, off_g, 256ull * 512 * 2048 / 256 * 144));
+  void* up = DevFrom(Load(path, off_u, 256ull * 512 * 2048 / 256 * 144));
+  void* down = DevFrom(Load(path, off_d, 256ull * 2048 * 512 / 256 * 176));
+  std::vector<float> xf(2048);
+  u64 seed = 0x5EED;
+  for (auto& v : xf) {
+    const u16 bits = Activation(Next(seed));
+    __half h;
+    std::memcpy(&h, &bits, 2);
+    v = __half2float(h);
+  }
+  const std::vector<std::int32_t> idv{3, 17, 40, 77, 101, 150, 199, 250};
+  void *x = DevFrom(xf), *ids = DevFrom(idv), *xq = Dev(gk_q8_1_bytes(1, 4096)),
+       *y = Dev(12288 * 4), *y2 = Dev(2048 * 4), *gated = Dev(8 * 512 * 4), *mo = Dev(8 * 2048 * 4);
+  const auto token = [&] {
+    for (int l = 0; l < 40; ++l) {
+      Ok(gk_quantize_q8_1(x, xq, 1, 2048), "q");
+      Ok(gk_dense_q8_vec(qkv, nullptr, xq, y, 12288, 1, 2048), "qkv");
+      Ok(gk_quantize_q8_1(y, xq, 1, 4096), "q");
+      Ok(gk_dense_q8_vec(out_w, nullptr, xq, y2, 2048, 1, 4096), "out");
+      Ok(gk_moe_decode(12, gate, up, 13, down, static_cast<const float*>(x),
+                       static_cast<const std::int32_t*>(ids), static_cast<float*>(gated),
+                       static_cast<float*>(mo), 8),
+         "moe");
+    }
+  };
+  using clk = std::chrono::steady_clock;
+  const auto ns = [](clk::duration d) {
+    return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+  };
+  for (int w = 0; w < 5; ++w) token();
+  Sync();
+  const auto t0 = clk::now();
+  for (u64 k = 0; k < tokens; ++k) token();
+  const auto t1 = clk::now();
+  Sync();
+  const auto t2 = clk::now();
+  std::vector<double> synced;
+  for (u64 k = 0; k < tokens; ++k) {
+    const auto a = clk::now();
+    token();
+    Sync();
+    synced.push_back(ns(clk::now() - a));
+  }
+  std::sort(synced.begin(), synced.end());
+  std::printf("cpp   decode-chain: tokens %llu enqueue_us/token %.1f queued_ms/token %.3f "
+              "synced_median_ms/token %.3f\n",
+              static_cast<unsigned long long>(tokens), ns(t1 - t0) / tokens / 1e3,
+              ns(t2 - t0) / tokens / 1e6, synced[synced.size() / 2] / 1e6);
+  for (void* q : {qkv, out_w, gate, up, down, x, ids, xq, y, y2, gated, mo}) Ok(hipFree(q), "free");
+}
+
 int main(int argc, char** argv) {
   if (argc < 7) return 2;
+  // argv 9 = "chain", 10 = tokens, 11..15 = qkv, ssm_out, gate, up, down offsets (shard 1)
+  if (argc > 15 && std::string(argv[9]) == "chain") {
+    Chain(argv[5], argv[11], argv[12], argv[13], argv[14], argv[15],
+          std::strtoull(argv[10], nullptr, 10));
+    return 0;
+  }
   // argv 9 = "moe", then triples per layer: name gate_type off_gate off_up down_type off_down
   if (argc > 9 && std::string(argv[9]) == "moe") {
     for (int i = 10; i + 5 < argc; i += 6)

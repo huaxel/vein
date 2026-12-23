@@ -20,6 +20,11 @@ pub extern service Gufo {
     fn compact_rows(slots: u64, experts: u64) -> u64 = "gk_compact_rows";
     fn compact(ids: u64, counts: u64, bounds: u64, cursors: u64, rows_token: u64, rows_slot: u64, tokens: u32, used: u32, experts: u32) = "gk_compact";
     fn moe_gated(gate: u64, up: u64, ty: u32, x: u64, tiles: u64, n_tiles: u32, bounds: u64, rows_token: u64, rows_slot: u64, out: u64, m: u64, k: u64) -> i32 = "gk_moe_gated";
+    fn q8_1_bytes(n: u64, k: u64) -> u64 = "gk_q8_1_bytes";
+    fn quantize_q8_1(x: u64, out: u64, n: u64, k: u64) -> i32 = "gk_quantize_q8_1";
+    fn dense_q8_vec(w: u64, w_gate: u64, xq: u64, y: u64, m: u64, n: u64, k: u64) -> i32 = "gk_dense_q8_vec";
+    fn moe_decode(gate_type: i32, gate: u64, up: u64, down_type: i32, down: u64, x: u64, ids: u64, gated: u64, out: u64, used: u32) -> i32 = "gk_moe_decode";
+    fn mmq_init(device: i32) -> i32 = "qwen4exp_mmq_init";
 }
 
 pub extern service CMem {
@@ -426,6 +431,94 @@ priv fn run_moe(path: str, layer: str, n: u64, reps: u64) needs { std.Unsafe, CM
     report(name, tm, 4.0 * m.to_f64() * k.to_f64() * slots.to_f64(), ok, 4096, worst, wrong, hash)?
 }
 
+@derive(Copy)
+priv struct Chain {
+    qkv: u64, out_w: u64, gate: u64, up: u64, down: u64,
+    x: u64, ids: u64, xq: u64, y: u64, y2: u64, gated: u64, mo: u64,
+}
+
+/// One token of the decode chain: 40 layers x 6 kernel launches, each a direct
+/// call from Blood.
+priv fn chain_token(c: Chain) needs { Gufo } fails { std.Malformed } {
+    let l: u64 = 0
+    while l < 40 {
+        hip_ok(Gufo.quantize_q8_1(c.x, c.xq, 1, 2048), 41)?
+        hip_ok(Gufo.dense_q8_vec(c.qkv, 0, c.xq, c.y, 12288, 1, 2048), 42)?
+        hip_ok(Gufo.quantize_q8_1(c.y, c.xq, 1, 4096), 43)?
+        hip_ok(Gufo.dense_q8_vec(c.out_w, 0, c.xq, c.y2, 2048, 1, 4096), 44)?
+        hip_ok(Gufo.moe_decode(12i32, c.gate, c.up, 13i32, c.down, c.x, c.ids, c.gated, c.mo, 8u32), 45)?
+        l += 1
+    }
+}
+
+/// The per-token launch stream of decode, without graph capture: for each of
+/// 40 layers, quantize x -> qkv GEMV (12288 x 2048) -> quantize -> ssm_out GEMV
+/// (2048 x 4096) -> MoE (gated, then down). Layer 0's weights for every layer,
+/// so part of each pass is cache-hot and the GPU side is if anything faster
+/// than real decode, which makes host overhead easier to see, not harder.
+/// Prints, per token: host time to enqueue it, wall time with the host running
+/// ahead (tokens queued back to back), and wall time with a sync per token.
+priv fn run_chain(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    hip_ok(Gufo.mmq_init(0i32), 40)?
+    let qkv = dev_from(load(path.clone(), "blk.0.attn_qkv_gate.weight")?)?
+    let out_w = dev_from(load(path.clone(), "blk.0.ssm_out.weight")?)?
+    let gate = dev_from(load(path.clone(), "blk.0.ffn_gate_exps.weight")?)?
+    let up = dev_from(load(path.clone(), "blk.0.ffn_up_exps.weight")?)?
+    let down = dev_from(load(path.clone(), "blk.0.ffn_down_exps.weight")?)?
+    let xb: Vec<u8> = Vec.new()
+    let seed = 0x5EEDu64
+    let i: u64 = 0
+    while i < 2048 {
+        let (s2, rnd) = splitmix64(seed)
+        seed = s2
+        push_u32(mut xb, half_to_f32_bits(activation_bits(rnd)))
+        i += 1
+    }
+    let x = dev_from(xb)?
+    let idb: Vec<u8> = Vec.new()
+    for e in [3u32, 17u32, 40u32, 77u32, 101u32, 150u32, 199u32, 250u32] {
+        push_u32(mut idb, e)
+    }
+    let ids = dev_from(idb)?
+    let xq = dev(Gufo.q8_1_bytes(1, 4096))?
+    let y = dev(12288 * 4)?
+    let y2 = dev(2048 * 4)?
+    let gated = dev(8 * 512 * 4)?
+    let mo = dev(8 * 2048 * 4)?
+    let c = Chain { qkv: qkv, out_w: out_w, gate: gate, up: up, down: down, x: x, ids: ids, xq: xq, y: y, y2: y2, gated: gated, mo: mo }
+    let w: u64 = 0
+    while w < 5 {
+        chain_token(c)?
+        w += 1
+    }
+    sync()?
+    // back to back: the host enqueues every token, then waits once
+    let t0 = std.sys.Clock.now()
+    let k: u64 = 0
+    while k < tokens {
+        chain_token(c)?
+        k += 1
+    }
+    let t1 = std.sys.Clock.now()
+    sync()?
+    let t2 = std.sys.Clock.now()
+    // one token at a time: enqueue, wait
+    let synced: Vec<u64> = Vec.new()
+    k = 0
+    while k < tokens {
+        let a = std.sys.Clock.now()
+        chain_token(c)?
+        sync()?
+        synced.push(std.sys.Clock.now() - a)
+        k += 1
+    }
+    let enq = (t1 - t0).to_f64() / tokens.to_f64() / 1000.0
+    let queued = (t2 - t0).to_f64() / tokens.to_f64() / 1000000.0
+    let one = median(synced) / 1000000.0
+    let o = "blood decode-chain: tokens $tokens enqueue_us/token $enq queued_ms/token $queued synced_median_ms/token $one\n"
+    std.sys.Stdio.write_out(o)?
+}
+
 /// blood-host MOE_SHARD DENSE_SHARD [tokens] [reps]
 pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
@@ -443,6 +536,13 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let stride = if args.len() >= 10 { std.num.parse_u64(args[9].clone()) ?? 64u64 } else { 64u64 }
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model } {
             run_model(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, args[6].clone(), args[7].clone(), reps, stride)?
+        }
+        return ()
+    }
+    if args.len() >= 3 && args[0] == "chain" {
+        let tokens = std.num.parse_u64(args[2].clone()) ?? 50u64
+        provide { std.Unsafe, CMem, Hip, Gufo } {
+            run_chain(args[1].clone(), tokens)?
         }
         return ()
     }
