@@ -727,16 +727,16 @@ priv fn ref_samples(prefix: str, samples: u64) -> u64 needs { std.sys.Fs } fails
 }
 
 /// Every 64th residual row (positions 63, 127, ...) copied together.
-priv fn gather(s: Bufs, samples: u64, dst: u64) needs { Hip } fails { std.Malformed } {
+priv fn gather(s: Bufs, samples: u64, stride: u64, dst: u64) needs { Hip } fails { std.Malformed } {
     let k: u64 = 0
     while k < samples {
-        hip_ok(Hip.hipMemcpy(dst + k * HC * 4, s.res + (k * 64 + 63) * HC * 4, HC * 4, 3i32), 9)?
+        hip_ok(Hip.hipMemcpy(dst + k * HC * 4, s.res + ((k + 1) * stride - 1) * HC * 4, HC * 4, 3i32), 9)?
         k += 1
     }
 }
 
 /// blood-host model stream|resident SHARD1 SHARD2 TOKENS.i32 N F32_REF DECODE_REF [reps]
-pub fn run_model(mode: str, path0: str, path1: str, tokens_path: str, n: u64, f32_ref: str, dec_ref: str, reps: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn run_model(mode: str, path0: str, path1: str, tokens_path: str, n: u64, f32_ref: str, dec_ref: str, reps: u64, stride: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     if n < 1024 || n > MAX_TOKENS {
         fail std.Malformed { at: 13u64 }
     }
@@ -748,7 +748,8 @@ pub fn run_model(mode: str, path0: str, path1: str, tokens_path: str, n: u64, f3
     let emb = ngram_embeddings(cat, tokens, n)?
     hip_ok(Hip.hipMemcpy(s.ple_emb, emb, n * HID * 4, 1i32), 3)?
     hip_ok(Hip.hipMemcpy(s.res, input, n * HC * 4, 1i32), 3)?
-    let samples = n / 64
+    // positions stride-1, 2*stride-1, ... match the reference dumper
+    let samples = n / stride
     let rows = dev(samples * HC * 4)?
     let rows_h = host_mem(samples * HC * 4)?
     let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
@@ -800,7 +801,7 @@ pub fn run_model(mode: str, path0: str, path1: str, tokens_path: str, n: u64, f3
                 rep += 1
             }
             total_ns = total_ns + median(times.clone())
-            gather(s, samples, rows)?
+            gather(s, samples, stride, rows)?
             hip_ok(Hip.hipMemcpy(rows_h, rows, samples * HC * 4, 2i32), 9)?
             let o = "layer "
             o.push_u64(il)
@@ -870,7 +871,7 @@ pub fn run_model(mode: str, path0: str, path1: str, tokens_path: str, n: u64, f3
             rep += 1
         }
         total_ns = median(times)
-        gather(s, samples, rows)?
+        gather(s, samples, stride, rows)?
         run_head(s, h, rows, samples, hq, logits)?
         sync()?
     }
@@ -918,19 +919,19 @@ pub fn run_model(mode: str, path0: str, path1: str, tokens_path: str, n: u64, f3
     o.push(" hash=")
     o.push_u64(fnv(last, VOCAB))
     o.push("\n")
-    std.sys.Stdio.write_out(o)?
     if nf == 0 {
         o.push("UNCHECKED\n")
-        std.sys.Stdio.write_out(o)?
+    }
+    std.sys.Stdio.write_out(o)?
+    if nf == 0 {
         return ()
     }
     let want = ref_part(joined(f32_ref, ".logits.f32"), 0, nf * VOCAB)?
     let (l1, _, _) = kl_line("gpu vs f32 reference:   ", logits_h, want, nf)
-    o.push(l1)
+    std.sys.Stdio.write_out(l1)?
     if both != 0 {
         let dec = ref_part(joined(dec_ref, ".logits.f32"), 0, both * VOCAB)?
         let (l2, _, _) = kl_line("decode vs f32 reference:", dec, want, both)
-        o.push(l2)
+        std.sys.Stdio.write_out(l2)?
     }
-    std.sys.Stdio.write_out(o)?
 }

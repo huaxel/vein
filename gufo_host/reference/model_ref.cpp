@@ -1,6 +1,6 @@
 // Residual after every layer, and the logits, from Gufo's scalar CPU reference,
-// for every 64th token (positions 63, 127, ...).
-// model_ref FIRST_SHARD TOKENS.i32 OUT_PREFIX [f32|decode] [layers]
+// for every `stride`-th token (positions stride-1, 2*stride-1, ...; default 64).
+// model_ref FIRST_SHARD TOKENS.i32 OUT_PREFIX [f32|decode] [layers] [stride]
 // OUT_PREFIX.res.f32:    [sample][layer 0..L][4 * hidden]; layer 0 is the input
 // OUT_PREFIX.logits.f32: [sample][vocab]
 // The model is causal, so a prefix of the tokens gives a prefix of the output.
@@ -43,6 +43,7 @@ int main(int argc, char** argv) {
   if (!w) Fail(error);
   auto& c = w->config;
   if (argc > 5) c.num_layers = static_cast<std::uint32_t>(std::atoi(argv[5]));
+  const std::uint32_t stride = argc > 6 ? static_cast<std::uint32_t>(std::atoi(argv[6])) : 64;
   const auto& t = w->ple_table;
   auto ngram = q::NgramTable::Open(reader->GetMappedRegions()[t.shard].file_descriptor, t.file_offset,
                                    t.rows, c.ple_head_dim, t.type, &error);
@@ -64,7 +65,7 @@ int main(int argc, char** argv) {
   const std::size_t hid = c.hidden_size, hc = c.HcDim();
   std::vector<float> res(hc), mixed(hid), inject(c.hc_count), block(hid), logits(c.vocab_size), other(hc);
   for (std::uint32_t pos = 0; pos < n; ++pos) {
-    const bool sample = check || pos % 64 == 63;
+    const bool sample = check || pos % stride == stride - 1;
     q::cpu::DequantizeRow(w->token_embd, 0, static_cast<std::uint64_t>(tokens[pos]), res.data());
     for (std::uint32_t s = 1; s < c.hc_count; ++s) std::copy_n(res.begin(), hid, res.begin() + s * hid);
     const auto dump = [&](std::ofstream& o, const std::vector<float>& v) {
@@ -94,7 +95,7 @@ int main(int argc, char** argv) {
       if (!step->Step(tokens[pos], l2, other, &error)) Fail(error);
       if (other != res || l2 != logits) Fail("walk differs from Step at " + std::to_string(pos));
     }
-    if (pos % 64 == 63) { std::printf("%u\n", pos + 1); std::fflush(stdout); }
+    if (pos % stride == stride - 1) { std::printf("%u\n", pos + 1); std::fflush(stdout); }
   }
   if (!res_out || !logit_out) Fail("write");
   std::printf("done%s\n", check ? " (walk equals Step)" : "");

@@ -440,8 +440,9 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
     if args.len() >= 8 && args[0] == "model" {
         let count = std.num.parse_u64(args[5].clone()) ?? 0u64
         let reps = if args.len() >= 9 { std.num.parse_u64(args[8].clone()) ?? 3u64 } else { 3u64 }
+        let stride = if args.len() >= 10 { std.num.parse_u64(args[9].clone()) ?? 64u64 } else { 64u64 }
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model } {
-            run_model(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, args[6].clone(), args[7].clone(), reps)?
+            run_model(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, args[6].clone(), args[7].clone(), reps, stride)?
         }
         return ()
     }
