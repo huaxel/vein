@@ -20,6 +20,10 @@ std::int32_t gk_dense_q8(const void*, const void*, void*, std::uint64_t, std::ui
 std::uint64_t gk_compact_rows(std::uint64_t, std::uint64_t);
 void gk_compact(const void*, const void*, void*, void*, void*, void*, std::uint32_t, std::uint32_t,
                 std::uint32_t);
+std::uint64_t gk_q8_1_bytes(std::uint64_t, std::uint64_t);
+std::int32_t gk_quantize_q8_1(const void*, void*, std::uint64_t, std::uint64_t);
+std::int32_t gk_dense_q8_vec(const void*, const void*, const void*, void*, std::uint64_t,
+                             std::uint64_t, std::uint64_t);
 std::int32_t gk_moe_gated(const void*, const void*, std::uint32_t, const void*, const void*,
                           std::uint32_t, const void*, const void*, const void*, void*, std::uint64_t,
                           std::uint64_t);
@@ -148,11 +152,58 @@ static void Moe(char** a, u64 n, u64 reps) {
   for (void* p : {dg, du, dx, di, dc, dt, db, dcur, drt, drs, dy}) Ok(hipFree(p), "free");
 }
 
+// The decode GEMV against the prefill GEMM on the same real weights and the same
+// activation row: the decode path is a different kernel, so this is the check
+// that it computes the same thing.
+static void Gemv(const char* path, const char* off, const char* name, u64 m, u64 k) {
+  const auto w = Load(path, off, m * k / 32 * 34);
+  std::vector<u32> x(k);
+  u64 s = 0x5EED;
+  for (auto& v : x) {
+    const u32 h = Activation(Next(s));
+    v = ((h & 0x8000u) << 16) | ((((h >> 10) & 31u) + 112u) << 23) | ((h & 1023u) << 13);
+  }
+  // prefill path: 128 rows, row 0 is the token under test
+  std::vector<u32> xt(128 * k, 0u);
+  std::copy(x.begin(), x.end(), xt.begin());
+  for (u64 r = 1; r < 128; ++r)
+    for (u64 j = 0; j < k; ++j) xt[r * k + j] = 0x3F800000u + u32(r * 7 + j);  // nonzero junk
+  void* dw = DevFrom(w);
+  void* dxt = DevFrom(xt);
+  void* dqt = Dev(gk_q8_bytes(128, k));
+  void* dpt = Dev(128 * m * 4);
+  gk_quantize_q8(dxt, dqt, 128, k);
+  Ok(gk_dense_q8(dw, dqt, dpt, 128, m, k), "prefill gemm");
+  // decode path: one row, q8_1 layout
+  void* dx1 = DevFrom(x);
+  void* dq1 = Dev(gk_q8_1_bytes(1, k));
+  void* dv = Dev(m * 4);
+  Ok(gk_quantize_q8_1(dx1, dq1, 1, k), "quantize q8_1");
+  Ok(gk_dense_q8_vec(dw, nullptr, dq1, dv, m, 1, k), "decode gemv");
+  Sync();
+  std::vector<float> pv(m), vv(m);
+  Ok(hipMemcpy(pv.data(), dpt, m * 4, hipMemcpyDeviceToHost), "copy");
+  Ok(hipMemcpy(vv.data(), dv, m * 4, hipMemcpyDeviceToHost), "copy");
+  double worst = 0.0, mag = 0.0;
+  u64 bad = 0;
+  for (u64 i = 0; i < m; ++i) {
+    const double d = std::fabs(pv[i] - vv[i]), a = std::fabs(pv[i]);
+    if (a > mag) mag = a;
+    if (d > worst) worst = d;
+    if (d > 1e-3 * (a > 1.0 ? a : 1.0)) ++bad;
+  }
+  std::printf("%-34s decode-vs-prefill worst %.3e of peak %.3f (%llu/%llu rows off)\n", name, worst,
+              mag, static_cast<unsigned long long>(bad), static_cast<unsigned long long>(m));
+  for (void* p : {dw, dxt, dqt, dpt, dx1, dq1, dv}) Ok(hipFree(p), "free");
+}
+
 int main(int argc, char** argv) {
   if (argc < 7) return 2;
   const u64 n = argc > 7 ? std::strtoull(argv[7], nullptr, 10) : 2048;
   const u64 reps = argc > 8 ? std::strtoull(argv[8], nullptr, 10) : 50;
   Moe(argv, n, reps);
-  Dense(argv[6], argv[3], "blk.0.attn_qkv_gate.weight", 12288, 2048, n, reps);
-  Dense(argv[6], argv[4], "blk.0.ssm_out.weight", 2048, 4096, n, reps);
+  Dense(argv[5], argv[3], "blk.0.attn_qkv_gate.weight", 12288, 2048, n, reps);
+  Dense(argv[5], argv[4], "blk.0.ssm_out.weight", 2048, 4096, n, reps);
+  Gemv(argv[5], argv[3], "blk.0.attn_qkv_gate.weight", 12288, 2048);
+  Gemv(argv[5], argv[4], "blk.0.ssm_out.weight", 2048, 4096);
 }

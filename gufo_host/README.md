@@ -67,3 +67,29 @@ arithmetic moves the answer less than the kernels' own quantisation does.
 `parallel for` over matrix rows for its int8-rounding mode, which is otherwise
 single-threaded. Rows are independent, and the patched build was checked
 bit-identical against the original on a 64-token run.
+
+## Decode (one token at a time)
+
+Prefill kernels reject n = 1 and n = 2 (`blood failure: { at: 13 }`), so decode
+goes through Gufo's separate vec kernels in the `qwen4exp_mmq` C ABI. The shim
+now binds the Q8_0 dense GEMV and its activation quantiser:
+
+| shim | Gufo |
+|---|---|
+| `gk_q8_1_bytes` | `qwen4exp_mmq_q8_1_bytes` |
+| `gk_quantize_q8_1` | `qwen4exp_mmq_quantize_q8_1` |
+| `gk_dense_q8_vec` | `qwen4exp_mmq_q8_0_dense_vec_preq` |
+
+Checked by `cpp-host` on real weights: one activation row through the decode
+GEMV against the same row through the prefill GEMM (row 0 of a 128-row batch,
+padding rows nonzero so the two cannot agree by accident).
+
+| tensor | shape | worst difference | peak | rows off |
+|---|---|---:|---:|---:|
+| `blk.0.attn_qkv_gate.weight` | 12288 x 2048 | 4.93e-04 | 2.246 | 0 / 12288 |
+| `blk.0.ssm_out.weight` | 2048 x 4096 | 3.78e-04 | 1.996 | 0 / 2048 |
+
+That is the q8_1-versus-q8-tiled activation quantisation, about 2e-4 relative,
+not a disagreement about the arithmetic. Still to bind for a decode step: the
+MoE vec kernel, the recurrent (GDN) vec kernel, the attention vec kernel, and
+persistent KV/recurrent state across steps.

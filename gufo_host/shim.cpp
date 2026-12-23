@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 
 namespace q = gufo::models::qwen4exp::rocm;
 
@@ -19,6 +20,21 @@ std::int32_t gk_dense_q8(const void* w, const void* xq, void* y, std::uint64_t n
                          std::uint64_t k) {
   return q::W8A8Gemm(w, xq, static_cast<float*>(y), n, m, k, nullptr) ? 0 : -1;
 }
+// ---- decode (one to eight tokens): the vec kernels, not the prefill tiles ----
+std::uint64_t gk_q8_1_bytes(std::uint64_t n, std::uint64_t k) {
+  return qwen4exp_mmq_q8_1_bytes(static_cast<int>(n), static_cast<int>(k));
+}
+std::int32_t gk_quantize_q8_1(const void* x, void* out, std::uint64_t n, std::uint64_t k) {
+  return qwen4exp_mmq_quantize_q8_1(static_cast<const float*>(x), out, static_cast<int>(n),
+                                    static_cast<int>(k), nullptr);
+}
+std::int32_t gk_dense_q8_vec(const void* w, const void* w_gate, const void* xq, void* y,
+                             std::uint64_t m, std::uint64_t n, std::uint64_t k) {
+  return qwen4exp_mmq_q8_0_dense_vec_preq(w, w_gate, xq, static_cast<float*>(y),
+                                          static_cast<int>(m), static_cast<int>(n),
+                                          static_cast<int>(k), nullptr);
+}
+
 std::uint64_t gk_compact_rows(std::uint64_t slots, std::uint64_t experts) {
   return q::RoutedCompactRows(slots, experts);
 }
