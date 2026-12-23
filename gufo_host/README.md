@@ -136,3 +136,20 @@ layer without evidence, so it is not in the tree.
 Tracing Gufo's own binary with the same profiler would give the direct
 per-kernel diff this is missing, but `rocprofv3`'s preload library breaks the
 container's shell (`libotf2.so.10`), so that comparison is still open.
+
+## Decode GDN: bound, and the way it hung the GPU
+
+`gk_gdn_decode` fills one `GdnBatchItem` (one request, no ring, no rollback)
+and calls `GatedDeltaNetBatch`. Its token count is capped at
+`kSsmConvTokensPerThread`, so the decode route cannot be compared with the
+prefill route on one long call; the check in `cpp-host` instead prefills 1,088
+tokens, takes one decode step from that state with the 1,089th token, and
+compares against the last row and state of a 1,089-token prefill.
+
+**First attempt hung the GPU.** `amdgpu` reported `GPU reset(9) succeeded`
+on 2026-12-23 18:49. Cause: the batch route's prep kernel writes `qn` and `kn`,
+and the call passed `nullptr` for both. Any other session's GPU work in flight
+loses its context to that reset, so this is not a cheap mistake to repeat: when
+binding a kernel, every pointer in its write set must be a real buffer, even
+when the check never reads it. The control now allocates both, and the check
+has not been rerun since.

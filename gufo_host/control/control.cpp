@@ -2,6 +2,7 @@
 // timing. Output hashes must equal the Blood host's.
 // cpp-host MOE_GATE_OFF MOE_UP_OFF QKV_OFF SSM_OFF SHARD1 SHARD2 [tokens] [reps]
 // (tensor offsets come from `vein tensors`, so no GGUF parser is needed here).
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -22,6 +23,12 @@ void gk_compact(const void*, const void*, void*, void*, void*, void*, std::uint3
                 std::uint32_t);
 std::uint64_t gk_q8_1_bytes(std::uint64_t, std::uint64_t);
 std::int32_t gk_quantize_q8_1(const void*, void*, std::uint64_t, std::uint64_t);
+std::int32_t gk_gdn(const float*, const float*, const float*, const float*, const float*,
+                    const float*, float*, float*, float*, float*, void*, std::uint32_t, float,
+                    std::uint32_t);
+std::int32_t gk_gdn_decode(const float*, const float*, const float*, const float*, const float*,
+                           const float*, const float*, float*, float*, float*, float*, float*,
+                           float*, float*, std::uint32_t, float, std::uint32_t, std::uint32_t);
 std::int32_t gk_dense_q8_vec(const void*, const void*, const void*, void*, std::uint64_t,
                              std::uint64_t, std::uint64_t);
 std::int32_t gk_moe_gated(const void*, const void*, std::uint32_t, const void*, const void*,
@@ -197,6 +204,99 @@ static void Gemv(const char* path, const char* off, const char* name, u64 m, u64
   for (void* p : {dw, dxt, dqt, dpt, dx1, dq1, dv}) Ok(hipFree(p), "free");
 }
 
+// The recurrent step on both routes. The batch (decode) route caps its token
+// count at kSsmConvTokensPerThread, so the two cannot be compared on one long
+// call: instead prefill 1088 tokens, take one decode step from that state with
+// the 1089th token, and compare against the last row (and state) of a 1089-token
+// prefill. Same inputs, same arithmetic, two kernels.
+static void GdnStep(const char* path, const char* off_conv, const char* off_a, const char* off_dt,
+                    const char* off_norm, u64 n) {
+  constexpr u64 kRows = 12288, kChannels = 8192, kV = 4096, kHd = 128;
+  const auto conv = Load(path, off_conv, 4 * kChannels * 4);
+  const auto a_w = Load(path, off_a, 32 * 4);
+  const auto dt_w = Load(path, off_dt, 32 * 4);
+  const auto norm = Load(path, off_norm, kHd * 4);
+  u64 seed = 0x1234;
+  std::vector<float> qkv((n + 1) * kRows), ab((n + 1) * 64);
+  for (auto& v : qkv) v = Activation(Next(seed)) / 2147483648.0f - 1.0f;
+  for (auto& v : ab) v = Activation(Next(seed)) / 2147483648.0f * 0.5f;
+  const u64 conv_bytes = 3 * kChannels * 4, state_bytes = 32 * kHd * kHd * 4,
+            scratch = (n + 5) * kChannels * 4;
+  void *dqkv = DevFrom(qkv), *dab = DevFrom(ab), *dconv = DevFrom(conv), *da = DevFrom(a_w),
+       *ddt = DevFrom(dt_w), *dnorm = DevFrom(norm);
+  struct Side {
+    void *conv_state, *conv_scratch, *raw, *state, *out;
+  };
+  auto make = [&](u64 rows) {
+    Side x{Dev(conv_bytes), Dev(scratch), Dev(rows * kV * 4), Dev(state_bytes),
+           Dev(rows * kV * 4)};
+    Ok(hipMemset(x.conv_state, 0, conv_bytes), "memset");
+    Ok(hipMemset(x.state, 0, state_bytes), "memset");
+    return x;
+  };
+  const auto prefill = [&](Side& x, u64 rows) {
+    return gk_gdn(static_cast<const float*>(dqkv), static_cast<const float*>(dab),
+                  static_cast<const float*>(dconv), static_cast<const float*>(da),
+                  static_cast<const float*>(ddt), static_cast<const float*>(dnorm),
+                  static_cast<float*>(x.conv_state), static_cast<float*>(x.conv_scratch),
+                  static_cast<float*>(x.raw), static_cast<float*>(x.state),
+                  reinterpret_cast<__half*>(x.out), static_cast<std::uint32_t>(rows), 1e-06f, kV);
+  };
+  Side short_run = make(n), long_run = make(n + 1), step = make(1);
+  Ok(prefill(short_run, n), "prefill 1088");
+  Ok(hipMemcpy(step.conv_state, short_run.conv_state, conv_bytes, hipMemcpyDeviceToDevice), "state");
+  Ok(hipMemcpy(step.state, short_run.state, state_bytes, hipMemcpyDeviceToDevice), "state");
+  Ok(prefill(long_run, n + 1), "prefill 1089");
+  // the decode route starts from the 1088-token state and sees the 1089th token
+  // qn and kn are written by the batch route's prep kernel: passing nullptr
+  // here hangs the GPU (observed 2026-12-23, amdgpu reset(9)), so they are
+  // allocated even though this check never reads them.
+  void* dqn = Dev(kRows * 4);
+  void* dkn = Dev(kRows * 4);
+  Ok(gk_gdn_decode(static_cast<const float*>(dqkv) + n * kRows,
+                   static_cast<const float*>(dqkv) + n * kRows + kChannels,
+                   static_cast<const float*>(dab), static_cast<const float*>(dconv),
+                   static_cast<const float*>(da), static_cast<const float*>(ddt),
+                   static_cast<const float*>(dnorm), static_cast<float*>(step.conv_state),
+                   static_cast<float*>(step.conv_scratch), static_cast<float*>(dqn),
+                   static_cast<float*>(dkn), static_cast<float*>(step.raw),
+                   static_cast<float*>(step.state), static_cast<float*>(step.out), 1, 1e-06f, kRows,
+                   kRows),
+     "decode gdn");
+  Ok(hipFree(dqn), "free");
+  Ok(hipFree(dkn), "free");
+  Sync();
+  std::vector<__half> pet(kV);
+  std::vector<float> step_out(kV);
+  Ok(hipMemcpy(pet.data(), static_cast<const char*>(long_run.out) + n * kV * 2, kV * 2,
+               hipMemcpyDeviceToHost),
+     "copy");
+  Ok(hipMemcpy(step_out.data(), step.out, kV * 4, hipMemcpyDeviceToHost), "copy");
+  std::vector<float> pl(state_bytes / 4), sl(state_bytes / 4);
+  Ok(hipMemcpy(pl.data(), long_run.state, state_bytes, hipMemcpyDeviceToHost), "copy");
+  Ok(hipMemcpy(sl.data(), step.state, state_bytes, hipMemcpyDeviceToHost), "copy");
+  double worst = 0.0, peak = 0.0, sworst = 0.0, speak = 0.0;
+  u64 off = 0;
+  for (u64 i = 0; i < kV; ++i) {
+    const double e = __half2float(pet[i]), g = step_out[i];
+    if (std::fabs(e) > peak) peak = std::fabs(e);
+    if (std::fabs(e - g) > worst) worst = std::fabs(e - g);
+    if (std::fabs(e - g) > 1e-3 * (std::fabs(e) > 1.0 ? std::fabs(e) : 1.0)) ++off;
+  }
+  for (std::size_t i = 0; i < pl.size(); ++i) {
+    if (std::fabs(pl[i]) > speak) speak = std::fabs(pl[i]);
+    if (std::fabs(pl[i] - sl[i]) > sworst) sworst = std::fabs(pl[i] - sl[i]);
+  }
+  std::printf("gdn step after %llu tokens: row worst %.3e of peak %.3f (%llu/%llu off), state "
+              "worst %.3e of %.3f\n",
+              static_cast<unsigned long long>(n), worst, peak,
+              static_cast<unsigned long long>(off), static_cast<unsigned long long>(kV), sworst,
+              speak);
+  for (auto* q : {dqkv, dab, dconv, da, ddt, dnorm}) Ok(hipFree(q), "free");
+  for (auto& x : {short_run, long_run, step})
+    for (void* q : {x.conv_state, x.conv_scratch, x.raw, x.state, x.out}) Ok(hipFree(q), "free");
+}
+
 int main(int argc, char** argv) {
   if (argc < 7) return 2;
   const u64 n = argc > 7 ? std::strtoull(argv[7], nullptr, 10) : 2048;
@@ -204,6 +304,7 @@ int main(int argc, char** argv) {
   Moe(argv, n, reps);
   Dense(argv[5], argv[3], "blk.0.attn_qkv_gate.weight", 12288, 2048, n, reps);
   Dense(argv[5], argv[4], "blk.0.ssm_out.weight", 2048, 4096, n, reps);
+  if (argc > 9) GdnStep(argv[5], argv[9], argv[10], argv[11], argv[12], 1088);
   Gemv(argv[5], argv[3], "blk.0.attn_qkv_gate.weight", 12288, 2048);
   Gemv(argv[5], argv[4], "blk.0.ssm_out.weight", 2048, 4096);
 }

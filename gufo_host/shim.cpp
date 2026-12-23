@@ -106,6 +106,31 @@ std::int32_t gk_gdn(const F* qkvz, const F* alpha_beta, const F* conv_w, const F
              ? 0
              : -1;
 }
+// The decode route of the same recurrent step: one request in a batch of one,
+// no ring, no rollback. `n` is the token count of the request, so the same call
+// at n = 1088 can be compared against the prefill kernel above.
+std::int32_t gk_gdn_decode(const F* qkv, const F* z, const F* alpha_beta, const F* conv_w,
+                           const F* a, const F* dt, const F* norm_w, F* conv_state,
+                           F* conv_scratch, F* qn, F* kn, F* raw, F* state, F* out, std::uint32_t n,
+                           F eps, std::uint32_t qkv_stride, std::uint32_t z_stride) {
+  q::GdnBatchItem item{};
+  item.qkv = qkv;
+  item.z = z;
+  item.alpha_beta = alpha_beta;
+  item.conv_state = conv_state;
+  item.conv_scratch = conv_scratch;
+  item.qn = qn;
+  item.kn = kn;
+  item.raw = raw;
+  item.state = state;
+  item.out = out;
+  item.n_tokens = n;
+  return q::GatedDeltaNetBatch(&item, 1, n, 1, qkv_stride, z_stride, conv_w, a, dt, norm_w, 16, 32,
+                               eps, nullptr)
+             ? 0
+             : -1;
+}
+
 // Reads res and the mixer output; writes the next norm (F16 and tiled Q8), the
 // deferred stream weights and the next inject partials. 0 when deferred.
 std::int32_t gk_combine_mixer(F* res, const F* block_out, F* inject, const F* gamma, H* xn,
