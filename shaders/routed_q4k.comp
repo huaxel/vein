@@ -1,0 +1,136 @@
+#version 450
+// Routed MoE GEMM, Q4_K weights x f16 activations -> f32, v1 (correctness first).
+//
+// Layout (see q4k.blood `make_routes`): token rows are compacted by expert into
+// tiles of BN = 64 rows; an expert's last tile is padded (rows_in = -1), so a
+// tile never straddles experts (Gufo's routed-GEMM idea, 64-row tiles here).
+//
+// Workgroup = one tile (64 tokens) x BM = 64 output features of that tile's
+// expert. Per K stage of BK = 32 (one Q4_K sub-block, one shared scale/min):
+// every invocation dequantizes 8 weights into shared A and gathers 8
+// activations into shared B, then the subgroups run 16x16x16 coopmat MMAs over
+// the 4x4 grid of output tiles (4 per wave64 subgroup, 2 per wave32).
+//
+// Y is in compact-row order: Y[(tile*64 + n) * M + m]; the caller scatters
+// rows back to (token, slot) with rows_in.
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform Params {
+    uint M;              // features per expert
+    uint K;              // input width, multiple of 256
+    uint expert_stride;  // bytes per expert  (M * K / 256 * 144)
+    uint row_stride;     // bytes per weight row (K / 256 * 144)
+} p;
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer X { float16_t x[]; };
+layout(binding = 2) readonly buffer TileExpert { uint tile_expert[]; };
+layout(binding = 3) readonly buffer RowsIn { int rows_in[]; };
+layout(binding = 4) writeonly buffer Y { float y[]; };
+
+const uint BM = 64;
+const uint BN = 64;
+const uint BK = 32;
+const uint LDS = BK + 8; // f16 row pitch; +8 breaks bank conflicts on column loads
+
+shared float16_t As[BM * LDS];
+shared float16_t Bs[BN * LDS];
+
+uint wbyte(uint idx) {
+    return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+float wf16(uint idx) {
+    return unpackHalf2x16(wbyte(idx) | (wbyte(idx + 1u) << 8)).x;
+}
+
+void main() {
+    const uint tile = gl_WorkGroupID.y;
+    const uint m0 = gl_WorkGroupID.x * BM;
+    const uint e = tile_expert[tile];
+    const uint t = gl_LocalInvocationIndex;
+    const uint r = t >> 2;          // row 0..63 (feature for A, token for B)
+    const uint l0 = (t & 3u) * 8u;  // first of this invocation's 8 k values
+
+    const uint row_base = e * p.expert_stride + (m0 + r) * p.row_stride;
+    const int tok = rows_in[tile * BN + r];
+
+    const uint nsg = gl_NumSubgroups;
+    const uint sg = gl_SubgroupID;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        acc[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        // ---- A: dequantize 8 weights of sub-block j of block b ----
+        const uint blk = row_base + (k0 >> 8) * 144u;
+        const uint j = (k0 & 255u) >> 5;
+        const float d = wf16(blk);
+        const float dmin = wf16(blk + 2u);
+        const uint sb = blk + 4u;
+        uint sc;
+        uint mn;
+        if (j < 4u) {
+            sc = wbyte(sb + j) & 63u;
+            mn = wbyte(sb + j + 4u) & 63u;
+        } else {
+            sc = (wbyte(sb + j + 4u) & 15u) | ((wbyte(sb + j - 4u) >> 6) << 4);
+            mn = (wbyte(sb + j + 4u) >> 4) | ((wbyte(sb + j) >> 6) << 4);
+        }
+        const float dl = d * float(sc);
+        const float ml = dmin * float(mn);
+        const uint qbase = blk + 16u + 32u * (j >> 1);
+        const uint shift = (j & 1u) * 4u;
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            const uint l = l0 + i;
+            const uint q = (wbyte(qbase + l) >> shift) & 15u;
+            As[r * LDS + l] = float16_t(dl * float(q) - ml);
+        }
+
+        // ---- B: gather 8 activations of routed token `tok` ----
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            const uint l = l0 + i;
+            Bs[r * LDS + l] = tok >= 0 ? x[uint(tok) * p.K + k0 + l] : float16_t(0.0);
+        }
+        barrier();
+
+        // ---- MMA over the 4x4 grid of 16x16 output tiles ----
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const uint tt = sg + i * nsg;
+            if (tt < 16u) {
+                const uint tm = tt & 3u;
+                const uint tn = tt >> 2;
+                [[unroll]] for (uint kk = 0; kk < BK; kk += 16) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                    // A(feature, k) row-major; B(k, token) stored token-major -> column-major.
+                    coopMatLoad(a, As, tm * 16u * LDS + kk, LDS, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b, Bs, tn * 16u * LDS + kk, LDS, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[i] = coopMatMulAdd(a, b, acc[i]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // C(feature, token) column-major: element (i, j) -> Y[(row j) * M + m0 + tm*16 + i]
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint tt = sg + i * nsg;
+        if (tt < 16u) {
+            const uint tm = tt & 3u;
+            const uint tn = tt >> 2;
+            coopMatStore(acc[i], y, (tile * BN + tn * 16u) * p.M + m0 + tm * 16u, p.M,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+        }
+    }
+}

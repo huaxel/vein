@@ -1,0 +1,108 @@
+/// Read-bandwidth probe for the routed kernel's main memory risk: v2 re-reads
+/// each group's activations once per feature block (about 1.14 GB per GEMM
+/// at BM=64, 0.29 GB at BM=256), from a 16.8 MB activation matrix that fits
+/// the 32 MB Infinity Cache. This measures what re-reads of buffers of a
+/// given size actually return, with fixed submit overhead removed by timing
+/// two pass counts and taking the slope.
+namespace phase0
+
+pub struct ReadBwPoint {
+    pub mib: u64,
+    pub gbps_slope: f64,
+    pub gbps_long: f64,
+    pub checked: bool,
+}
+
+/// Times `passes_lo` and `passes_hi` re-reads of a `mib` MiB buffer (median
+/// of `reps` each) and verifies the device sum on the long run.
+pub fn read_bw_point(ctx: VkCtx, pipe: VkPipe, mib: u64, passes_lo: u64, passes_hi: u64, reps: u64) -> ReadBwPoint needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock } fails { std.Malformed } {
+    let bytes = mib * 1_048_576
+    let n_vec4 = bytes / 16
+    let groups = if (n_vec4 + 255) / 256 < 2048 { (n_vec4 + 255) / 256 } else { 2048u64 }
+    let threads = groups * 256
+    let db = vk_buf(ctx, bytes, 300)?
+    let ob = vk_buf(ctx, threads * 4, 310)?
+    let d32 = std.ffi.MutPtr<u32>.from_raw(db.mapped)
+    let sum32: u64 = 0
+    let i: u64 = 0
+    while i < bytes / 4 {
+        let v = ((i * 2_654_435_761u64) >> 7) & 0xFFFF_FFFFu64
+        d32.write_at(i, v.to_u32())
+        sum32 = (sum32 + v) & 0xFFFF_FFFFu64
+        i += 1
+    }
+    vk_pipe_bind(ctx, pipe, [db, ob])?
+    let push = blob(8)?
+    put32(push, 0, n_vec4.to_u32())
+    let lo: Vec<f64> = Vec.new()
+    let hi: Vec<f64> = Vec.new()
+    let rep: u64 = 0
+    while rep < reps + 1 {
+        put32(push, 4, passes_lo.to_u32())
+        let a = vk_dispatch(ctx, pipe, push, groups.to_u32(), 1u32, 1u32)?
+        put32(push, 4, passes_hi.to_u32())
+        let b = vk_dispatch(ctx, pipe, push, groups.to_u32(), 1u32, 1u32)?
+        if rep >= 1 {
+            lo.push(a.to_f64())
+            hi.push(b.to_f64())
+        }
+        rep += 1
+    }
+    // the last dispatch ran passes_hi: sum(out) == passes_hi * sum(data) mod 2^32
+    let o32 = std.ffi.Ptr<u32>.from_raw(ob.mapped)
+    let got: u64 = 0
+    let t: u64 = 0
+    while t < threads {
+        got = (got + o32.read_at(t).to_u64()) & 0xFFFF_FFFFu64
+        t += 1
+    }
+    let want = (passes_hi % 0x1_0000_0000u64 * sum32) & 0xFFFF_FFFFu64
+    let ns_lo = median_f64(lo)
+    let ns_hi = median_f64(hi)
+    free_blob(push)
+    vk_buf_free(ctx, db)
+    vk_buf_free(ctx, ob)
+    let extra = (passes_hi - passes_lo).to_f64() * bytes.to_f64()
+    ReadBwPoint {
+        mib,
+        gbps_slope: if ns_hi > ns_lo { extra / (ns_hi - ns_lo) } else { 0.0 },
+        gbps_long: passes_hi.to_f64() * bytes.to_f64() / ns_hi,
+        checked: got == want,
+    }
+}
+
+pub fn read_bw_text(sizes: [u64], spv: str, placement: u64, reps: u64) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let ctx = vk_ctx_new_placed(placement)?
+    let pipe = vk_pipe(ctx, spv, 2, 8u32, 0u64, 0u32)?
+    let out = "read-bw memory: type="
+    out.push_u64(ctx.mem_type.to_u64())
+    out.push(" heap=")
+    out.push_u64(ctx.mem_heap.to_u64())
+    out.push(" flags=")
+    out.push_u64(ctx.mem_flags.to_u64())
+    out.push("\n")
+    let all_ok = true
+    for mib in sizes {
+        // about 1 GiB read on the long run, at least 4 passes
+        let hi = if 1024 / mib > 4 { 1024 / mib } else { 4u64 }
+        let p = read_bw_point(ctx, pipe, mib, hi / 4, hi, reps)?
+        out.push("size_MiB=")
+        out.push_u64(p.mib)
+        out.push(" passes=")
+        out.push_u64(hi / 4)
+        out.push("/")
+        out.push_u64(hi)
+        out.push(" GBps_slope=")
+        std.text.push_f64(mut out, p.gbps_slope, 1u8)
+        out.push(" GBps_long=")
+        std.text.push_f64(mut out, p.gbps_long, 1u8)
+        out.push(if p.checked { " check=PASS\n" } else { " check=FAIL\n" })
+        all_ok = all_ok && p.checked
+    }
+    vk_pipe_free(ctx, pipe)
+    vk_ctx_free(ctx)
+    if !all_ok {
+        fail std.Malformed { at: 30_000u64 }
+    }
+    out
+}

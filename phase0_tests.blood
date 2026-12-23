@@ -69,3 +69,330 @@ test "shared fraction arithmetic matches recorded multi-session formula" {
     let one = shared_fraction(1, 12975, 4860, 92430)
     assert one > 0.807 && one < 0.808
 }
+
+test "trace small-op sum is compensated like Python sum" {
+    // Naive left-to-right f64 addition gives 16.064999999999998 here.
+    let text = "A: 1 x 4.221 us = 4.221 us\nB: 1 x 0.29 us = 0.29 us\nC: 1 x 2.217 us = 2.217 us\nD: 1 x 4.379 us = 4.379 us\nE: 1 x 4.958 us = 4.958 us\nTotal time: 100.0 us\n"
+    let tr = parse_trace_text(text)?
+    assert tr.small_le6_us == 16.065
+    assert tr.small_le6_calls == 5
+}
+
+test "merge_geometry sums split shards and keeps first-shard metadata" {
+    let a = ModelGeom { arch: "qwen4exp", block_count: 41, expert_count: .Some(256), expert_used_count: .Some(8), total_params_B: 35.0, active_params_B: 3.4, total_bytes_GB: 24.7, active_bytes_GB: 3.16, file_size: 100 }
+    let b = ModelGeom { arch: "", block_count: 0, expert_count: .None, expert_used_count: .None, total_params_B: 20.5, active_params_B: 0.0, total_bytes_GB: 11.5, active_bytes_GB: 0.0, file_size: 50 }
+    let m = merge_geometry(a, b)
+    assert m.arch == "qwen4exp" && m.block_count == 41
+    assert m.expert_count == .Some(256)
+    assert m.total_params_B == 55.5 && m.active_params_B == 3.4
+    assert m.file_size == 150
+}
+
+test "f16_value decodes normals, subnormals and signs" {
+    assert f16_value(0x3C00u32)? == 1.0
+    assert f16_value(0xC000u32)? == -2.0
+    assert f16_value(0x3800u32)? == 0.5
+    assert f16_value(0x0001u32)? == 0.000000059604644775390625
+    assert f16_value(0x3555u32)? == 0.333251953125
+}
+
+test "q4k_scale_min unpacks low and high sub-block scales like ggml" {
+    // j<4: low 6 bits of scales[j] / scales[j+4]; j>=4: nibbles of scales[j+4] plus top 2 bits.
+    let s: [u8; 12] = [0xC5u8, 2u8, 3u8, 4u8, 0x47u8, 6u8, 7u8, 8u8, 0xA9u8, 0x10u8, 0x11u8, 0x12u8]
+    let (d0, m0) = q4k_scale_min(s[..], 0)
+    assert d0 == 5u32 && m0 == 7u32
+    let (d4, m4) = q4k_scale_min(s[..], 4)
+    // d = (0xA9 & 15) | ((0xC5 >> 6) << 4) = 9 | 48 = 57; m = (0xA9 >> 4) | ((0x47 >> 6) << 4) = 10 | 16 = 26
+    assert d4 == 57u32 && m4 == 26u32
+}
+
+test "q4k_dequant matches hand-computed block values" {
+    let blk: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < 144 {
+        blk.push(0u8)
+        i += 1
+    }
+    // d = 0.5 (0x3800), dmin = 0.25 (0x3400)
+    blk[0] = 0x00u8
+    blk[1] = 0x38u8
+    blk[2] = 0x00u8
+    blk[3] = 0x34u8
+    // sub-block 0: scale 3, min 2; sub-block 1: scale 4, min 1
+    blk[4] = 3u8
+    blk[8] = 2u8
+    blk[5] = 4u8
+    blk[9] = 1u8
+    // qs[0] = 0x7A: element 0 of sub-block 0 is 0xA, element 0 of sub-block 1 is 0x7
+    blk[16] = 0x7Au8
+    assert q4k_dequant(blk[..], 0)? == 0.5 * 3.0 * 10.0 - 0.25 * 2.0
+    assert q4k_dequant(blk[..], 32)? == 0.5 * 4.0 * 7.0 - 0.25 * 1.0
+    assert q4k_dequant(blk[..], 1)? == 0.0 - 0.25 * 2.0
+}
+
+test "make_routes compacts top-k distinct experts into padded tiles" {
+    let r = make_routes(100, 8, 3, 42, 64)
+    assert r.real_rows == 300
+    assert r.rows_in.len() == r.tile_expert.len() * 64
+    let real: u64 = 0
+    for v in r.rows_in.clone() {
+        if v >= 0i32 {
+            real += 1
+        }
+    }
+    assert real == 300
+    // deterministic for a fixed seed
+    let r2 = make_routes(100, 8, 3, 42, 64)
+    assert r2.tile_expert == r.tile_expert && r2.rows_in == r.rows_in
+}
+
+test "activation_bits stays finite and below one in magnitude" {
+    let s = 7u64
+    let i: u64 = 0
+    while i < 1000 {
+        let (s2, r) = splitmix64(s)
+        s = s2
+        let v = f16_value(activation_bits(r).to_u32())?
+        assert v < 1.0 && v > -1.0 && v != 0.0
+        i += 1
+    }
+}
+
+test "routed_ok accepts f16-rounding error and rejects real mismatches" {
+    assert routed_ok(1.0005, 1.0, 1.0)
+    assert !routed_ok(1.01, 1.0, 1.0)
+    assert routed_ok(0.0, 0.0, 0.0)
+}
+
+test "make_groups splits same-expert tile runs at max_tiles and covers every tile once" {
+    // expert 0 has 3 tiles, expert 1 has 1, expert 2 has 5
+    let te: Vec<u32> = [0u32, 0u32, 0u32, 1u32, 2u32, 2u32, 2u32, 2u32, 2u32]
+    let g = make_groups(te, 2)
+    assert g == [0u32, 0u32, 2u32, 0u32, 2u32, 1u32, 1u32, 3u32, 1u32, 2u32, 4u32, 2u32, 2u32, 6u32, 2u32, 2u32, 8u32, 1u32]
+    let r = make_routes(4096, 256, 8, 9, 16)
+    let groups = make_groups(r.tile_expert.clone(), 8)
+    let covered: u64 = 0
+    let i: u64 = 0
+    while i < groups.len() {
+        assert groups[i + 2] >= 1u32 && groups[i + 2] <= 8u32
+        let t: u32 = 0u32
+        while t < groups[i + 2] {
+            assert r.tile_expert[(groups[i + 1] + t).to_u64()] == groups[i]
+            t += 1u32
+        }
+        covered += groups[i + 2].to_u64()
+        i += 3
+    }
+    assert covered == r.tile_expert.len()
+}
+
+test "routed_traffic counts weight streams and activation re-reads per feature block" {
+    // two groups of 32 and 16 padded rows, M=128, K=256, BM=64 -> 2 feature blocks
+    let (w, x) = routed_traffic([32u64, 16u64], 128, 256, 64)
+    assert w == 2.0 * 2.0 * 64.0 * 144.0
+    assert x == 2.0 * (32.0 + 16.0) * 256.0 * 2.0
+}
+
+test "routed v2 tile ownership covers each (feature, token) tile exactly once" {
+    // Mirrors routed_q4k_v2.comp: FT = BM/16, RMAX = FT/4, MAX_TILES = 8.
+    // nsg 4 = RADV wave64, 8 = RADV wave32, 32 = llvmpipe (subgroup size 8).
+    for nsg in [4u64, 8u64, 32u64] {
+        for bm in [64u64, 128u64, 256u64] {
+            let ft = bm / 16
+            let rmax = ft / 4
+            let wide = nsg >= ft
+            let rows_per_sg = if wide { 1u64 } else { ft / nsg }
+            let tn0_div = ft
+            let n_tiles: u64 = 1
+            while n_tiles <= 8 {
+                let seen: Vec<u64> = Vec.new()
+                let c: u64 = 0
+                while c < ft * n_tiles {
+                    seen.push(0)
+                    c += 1
+                }
+                let sg: u64 = 0
+                while sg < nsg {
+                    let tn0 = if wide { sg / tn0_div } else { 0u64 }
+                    let tstep = if wide { nsg / ft } else { 1u64 }
+                    let r: u64 = 0
+                    while r < rmax {
+                        if r < rows_per_sg {
+                            let tm = if wide { sg % ft } else { sg + nsg * r }
+                            assert tm < ft
+                            let i: u64 = 0
+                            while i < 8 {
+                                let tn = tn0 + i * tstep
+                                if tn < n_tiles {
+                                    assert r * 8 + i < rmax * 8
+                                    seen[tm * n_tiles + tn] += 1
+                                }
+                                i += 1
+                            }
+                        }
+                        r += 1
+                    }
+                    sg += 1
+                }
+                for v in seen {
+                    assert v == 1
+                }
+                n_tiles += 1
+            }
+        }
+    }
+}
+
+test "isa_hot_loop picks the widest back-edge and reads RADV shader stats" {
+    let dump = "disasm:\nBB0:\n\ts_mov_b32 s0, 0\nBB1:\n\tv_wmma_f32_16x16x16_f16 v[0:3], v[4:11], v[12:19], v[0:3]\n\tv_add_f32 v1, v2, v3\n\tds_load_b128 v[4:7], v8\nBB2:\n\tv_cndmask_b32_e32 v0, -1, v128, vcc\n\ts_cbranch_scc1 BB2\n\ts_cbranch_scc0 BB1\nBB3:\n\ts_endpgm\n\nVGPRs: 96\nSpilled VGPRs: 0\nSubgroups per SIMD: 12\n"
+    let l = isa_hot_loop(dump)?
+    assert l.header == "BB1"
+    assert l.wmma == 1 && l.valu == 2 && l.lds == 1 && l.salu == 2
+    assert l.vgprs == 96 && l.spilled_vgprs == 0 && l.subgroups_per_simd == 12
+}
+
+test "prefill_classify separates routed, dense, head, MTP, vectors and lookups" {
+    let g = PrefillGeom { routed_params: 0.0, dense_params: 0.0, head_params: 0.0, mtp_params: 0.0, vector_params: 0.0, lookup_params: 0.0 }
+    let f = 8.0 / 256.0
+    prefill_classify("blk.0.ffn_gate_exps.weight", [2048u64, 512u64, 256u64], f, mut g)
+    prefill_classify("blk.0.attn_qkv_gate.weight", [2048u64, 12288u64], f, mut g)
+    prefill_classify("output.weight", [2048u64, 248320u64], f, mut g)
+    prefill_classify("blk.40.nextn.eh_proj.weight", [4096u64, 2048u64], f, mut g)
+    prefill_classify("blk.0.hc_attn_norm.weight", [8192u64], f, mut g)
+    prefill_classify("blk.0.ssm_conv1d.weight", [4u64, 8192u64], f, mut g)
+    prefill_classify("per_layer_token_embd.weight", [10u64, 20u64], f, mut g)
+    assert g.routed_params == 2048.0 * 512.0 * 8.0
+    assert g.dense_params == 2048.0 * 12288.0
+    assert g.head_params == 2048.0 * 248320.0
+    assert g.mtp_params == 4096.0 * 2048.0
+    assert g.vector_params == 8192.0 + 4.0 * 8192.0
+    assert g.lookup_params == 200.0
+}
+
+test "q8_0 dequant and reference dot match hand-computed values" {
+    // two rows, K=64: 2 blocks per row
+    let w: Vec<u8> = Vec.new()
+    let r: u64 = 0
+    while r < 2 {
+        let b: u64 = 0
+        while b < 2 {
+            // d = 0.5 (row 0) or 2.0 (row 1)
+            w.push(0x00u8)
+            w.push(if r == 0 { 0x38u8 } else { 0x40u8 })
+            let i: u64 = 0
+            while i < 32 {
+                // codes: i - 16 + b, as two's complement bytes
+                let v = i.to_i64() - 16 + b.to_i64()
+                w.push((if v < 0 { v + 256 } else { v }).to_u8())
+                i += 1
+            }
+            b += 1
+        }
+        r += 1
+    }
+    assert q8_0_dequant(w[0..34], 0)? == 0.5 * -16.0
+    assert q8_0_dequant(w[102..136], 31)? == 2.0 * 16.0
+    let x: Vec<u16> = Vec.new()
+    let i: u64 = 0
+    while i < 64 {
+        x.push(0x3C00u16) // 1.0
+        i += 1
+    }
+    // row 0: block sums are sum(i-16) = -16 and sum(i-15) = +16, so the dot is 0;
+    // sum |w x| = 0.5 * (256 + 256) = 256. Row 1 (d = 2): same codes, dot 0, mag 1024.
+    let (dot, mag) = q8_0_row_dot_abs(w[..], 0, x[..], 0, 64)?
+    assert dot == 0.0 && mag == 256.0
+    let (dot1, mag1) = q8_0_row_dot_abs(w[..], 68, x[..], 0, 64)?
+    assert dot1 == 0.0 && mag1 == 1024.0
+}
+
+
+priv fn greedy_reference(row: [f32], c: SamplerConfig, pens: [Penalty]) -> u32 {
+    // Plain scan in f64: first token with the largest penalized finite logit.
+    let best = -1.0 / 0.0
+    let tok: u32 = 0u32
+    let found = false
+    let i: u64 = 0
+    while i < row.len {
+        let v = row[i].to_f64()
+        for p in pens {
+            if p.token.to_u64() == i {
+                v = penalize(v, c, p)
+            }
+        }
+        if !found || v > best {
+            best = v
+            tok = i.to_u32()
+            found = true
+        }
+        i += 1
+    }
+    tok
+}
+
+test "greedy matches a plain scan on ties, partial blocks and f32-rounding edges" {
+    let c = SamplerConfig { repeat_penalty: 1.3f32, frequency_penalty: 0.2f32, presence_penalty: 0.3f32 }
+    let state = 99u64
+    let case: u64 = 0
+    while case < 60 {
+        let n = 64 * (1 + case % 5) + case % 7 // full and partial final blocks
+        let row: Vec<f32> = Vec.new()
+        let i: u64 = 0
+        while i < n {
+            let (s2, r) = splitmix64(state)
+            state = s2
+            // coarse values make exact ties across blocks common
+            row.push(((r % 9).to_f64() - 4.0).to_f32())
+            i += 1
+        }
+        // penalized values that land between f32 neighbours of a block maximum
+        let pens: Vec<Penalty> = Vec.new()
+        let t: u64 = case % 3
+        while t < n {
+            pens.push(Penalty { token: t.to_u32(), generated_count: (t % 3).to_u32(), repeated: (t % 2).to_u32() })
+            t += 17
+        }
+        assert greedy(row[..], c, pens[..])? == greedy_reference(row[..], c, pens[..])
+        let none: Vec<Penalty> = Vec.new()
+        assert greedy(row[..], c, none[..])? == greedy_reference(row[..], c, none[..])
+        case += 1
+    }
+}
+
+test "both block-maximum selections equal the k-th element of a sort" {
+    let state = 7u64
+    let trial: u64 = 0
+    while trial < 12 {
+        let n = 1 + trial * 13 % 41
+        let v: Vec<f64> = Vec.new()
+        let i: u64 = 0
+        while i < n {
+            let (s2, r) = splitmix64(state)
+            state = s2
+            // coarse values: many duplicates; some -inf blocks
+            v.push(if r % 11 == 0 { -1.0 / 0.0 } else { (r % 7).to_f64() - 3.0 })
+            i += 1
+        }
+        let sorted = v.clone()
+        sorted.sort_by { a, b => if a > b { std.Ordering.Less } else if a < b { std.Ordering.Greater } else { std.Ordering.Equal } }
+        let k: u64 = 0
+        while k < n {
+            let copy = v.clone()
+            assert nth_largest(mut copy, k) == sorted[k]
+            assert nth_largest_small(v[..], k) == sorted[k]
+            k += 1
+        }
+        trial += 1
+    }
+}
+
+test "memory placement picks device-local UMA or host-only types as specified" {
+    // Strix Halo RADV type flags (vulkaninfo): types 0..10
+    let radv: Vec<u32> = [0x1u32, 0x1u32, 0x6u32, 0x7u32, 0x7u32, 0xEu32, 0xEu32, 0xC1u32, 0xC6u32, 0xC7u32, 0xCEu32]
+    assert (pick_mem_type(radv[..], MEM_DEVICE) ?? 99u64) == 3
+    assert (pick_mem_type(radv[..], MEM_HOST) ?? 99u64) == 2
+    // lavapipe: a single all-flags type; no host-only type exists
+    let lvp: Vec<u32> = [0xFu32]
+    assert (pick_mem_type(lvp[..], MEM_DEVICE) ?? 99u64) == 0
+    assert pick_mem_type(lvp[..], MEM_HOST).is_none()
+}

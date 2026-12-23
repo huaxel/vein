@@ -220,6 +220,263 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         std.sys.Stdio.write_out("\n")?
         return ()
     }
+    if args.len() >= 2 && args[0] == "prefill-geom" {
+        // prefill-geom SHARD...: per-prompt-token matmul params by kernel family
+        let g0 = read_geometry(args[1].clone())?
+        let n_exp = g0.expert_count ?? 1u64
+        let n_used = g0.expert_used_count ?? 1u64
+        let frac = n_used.to_f64() / n_exp.to_f64()
+        let g = PrefillGeom { routed_params: 0.0, dense_params: 0.0, head_params: 0.0, mtp_params: 0.0, vector_params: 0.0, lookup_params: 0.0 }
+        let i: u64 = 1
+        while i < args.len() {
+            for t in read_tensors(args[i].clone())? {
+                prefill_classify(t.name.clone(), t.dims.clone(), frac, mut g)
+            }
+            i += 1
+        }
+        let mm = g.routed_params + g.dense_params
+        let out = "per prompt token (B params): routed="
+        std.text.push_f64(mut out, g.routed_params / 1.0e9, 4u8)
+        out.push(" dense=")
+        std.text.push_f64(mut out, g.dense_params / 1.0e9, 4u8)
+        out.push(" matmul_total=")
+        std.text.push_f64(mut out, mm / 1.0e9, 4u8)
+        out.push(" routed_share=")
+        std.text.push_f64(mut out, g.routed_params / mm, 3u8)
+        out.push("\nlast-token only: head=")
+        std.text.push_f64(mut out, g.head_params / 1.0e9, 4u8)
+        out.push(" mtp=")
+        std.text.push_f64(mut out, g.mtp_params / 1.0e9, 4u8)
+        out.push(" | vector=")
+        std.text.push_f64(mut out, g.vector_params / 1.0e9, 4u8)
+        out.push(" lookup=")
+        std.text.push_f64(mut out, g.lookup_params / 1.0e9, 4u8)
+        out.push("\nmatmul GFLOP per prompt token=")
+        std.text.push_f64(mut out, 2.0 * mm / 1.0e9, 4u8)
+        out.push(" (attention-score and recurrent-scan FLOPs not included)\n")
+        std.sys.Stdio.write_out(out)?
+        return ()
+    }
+    if args.len() >= 3 && args[0] == "gen-logits" {
+        // gen-logits DIR [rows] [vocab]: DIR/rows.f32 and DIR/penalties.u32 shared with the Rust control
+        let rows = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 64u64 } else { 64u64 }
+        let vocab = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 248320u64 } else { 248320u64 }
+        let rows_path = path_join2(args[1].clone(), "rows.f32")
+        provide { std.Unsafe, CRt } {
+            write_logit_rows(rows_path.clone(), vocab, rows, 0x10617u64)?
+        }
+        let data = provide { std.Unsafe, CRt } { f32s_from_bytes(std.sys.Fs.read(rows_path)?)? }
+        let pens = decisive_penalties(data[..], vocab, 64, 0xBEEFu64)?
+        std.sys.Fs.write(path_join2(args[1].clone(), "penalties.u32"), penalties_bytes(pens[..]))?
+        std.sys.Stdio.write_out("wrote rows.f32 and penalties.u32\n")?
+        return ()
+    }
+    if args.len() >= 2 && args[0] == "topk-bench" {
+        // topk-bench DIR [vocab] [reps] [tuned]: Gufo's Qwen4 top-k/top-p path + draw; writes DIR/topk.blood.bin
+        let vocab = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 248320u64 } else { 248320u64 }
+        let reps = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 15u64 } else { 15u64 }
+        let rows = provide { std.Unsafe, CRt } { f32s_from_bytes(std.sys.Fs.read(path_join2(args[1].clone(), "rows.f32"))?)? }
+        let pens = penalties_from_bytes(std.sys.Fs.read(path_join2(args[1].clone(), "penalties.u32"))?)?
+        let digest: Vec<u8> = Vec.new()
+        let tuned = args.len() >= 5 && args[4] == "tuned"
+        let text = provide { LibM } { topk_bench(rows[..], vocab, pens[..], reps, 0x5EEDu64, tuned, mut digest)? }
+        std.sys.Fs.write(path_join2(args[1].clone(), "topk.blood.bin"), digest)?
+        std.sys.Stdio.write_out(text)?
+        return ()
+    }
+    if args.len() >= 2 && args[0] == "sampler-bench" {
+        // sampler-bench DIR [vocab] [reps]: writes DIR/tokens.blood.u32
+        let vocab = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 248320u64 } else { 248320u64 }
+        let reps = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 15u64 } else { 15u64 }
+        let rows = provide { std.Unsafe, CRt } { f32s_from_bytes(std.sys.Fs.read(path_join2(args[1].clone(), "rows.f32"))?)? }
+        let pens = penalties_from_bytes(std.sys.Fs.read(path_join2(args[1].clone(), "penalties.u32"))?)?
+        let tokens: Vec<u8> = Vec.new()
+        let text = sampler_bench(rows[..], vocab, pens[..], reps, mut tokens)?
+        std.sys.Fs.write(path_join2(args[1].clone(), "tokens.blood.u32"), tokens)?
+        std.sys.Stdio.write_out(text)?
+        return ()
+    }
+    if args.len() >= 2 && args[0] == "geom" {
+        // geom SHARD [SHARD...]: active geometry summed over split-GGUF shards.
+        let g = read_geometry(args[1].clone())?
+        let i: u64 = 2
+        while i < args.len() {
+            g = merge_geometry(g, read_geometry(args[i].clone())?)
+            i += 1
+        }
+        let out = "{\"arch\":"
+        out.push(jstr(g.arch.clone()))
+        out.push(",\"block_count\":")
+        out.push(ju(g.block_count))
+        out.push(",\"expert_count\":")
+        out.push(jopt_u64(g.expert_count))
+        out.push(",\"expert_used_count\":")
+        out.push(jopt_u64(g.expert_used_count))
+        out.push(",\"total_params_B\":")
+        out.push(jf(g.total_params_B))
+        out.push(",\"active_params_B\":")
+        out.push(jf(g.active_params_B))
+        out.push(",\"total_bytes_GB\":")
+        out.push(jf(g.total_bytes_GB))
+        out.push(",\"active_bytes_GB\":")
+        out.push(jf(g.active_bytes_GB))
+        out.push(",\"file_size\":")
+        out.push(ju(g.file_size))
+        out.push("}\n")
+        std.sys.Stdio.write_out(out)?
+        return ()
+    }
+    if args.len() >= 2 && args[0] == "tensors" {
+        // tensors FILE [SUBSTRING]: name, ggml type, dims, absolute offset, bytes
+        let filter = if args.len() >= 3 { args[2].clone() } else { "".clone() }
+        let out = ""
+        for t in read_tensors(args[1].clone())? {
+            if filter.len() > 0 && !t.name.contains(filter.clone()) {
+                continue
+            }
+            out.push(t.name.clone())
+            out.push(" type=")
+            out.push_u64(t.ggml_type.to_u64())
+            out.push(" dims=")
+            let first = true
+            for d in t.dims.clone() {
+                if !first {
+                    out.push("x")
+                }
+                out.push_u64(d)
+                first = false
+            }
+            out.push(" offset=")
+            out.push_u64(t.offset)
+            out.push(" bytes=")
+            out.push_u64(t.nbytes)
+            out.push("\n")
+        }
+        std.sys.Stdio.write_out(out)?
+        return ()
+    }
+    if args.len() >= 3 && args[0] == "q4k-check" {
+        // q4k-check GGUF TENSOR: block-header sanity of a Q4_K tensor at its parsed offset
+        for t in read_tensors(args[1].clone())? {
+            if t.name == args[2] {
+                let fd = std.sys.Fs.open(args[1].clone(), std.sys.OpenHow.ReadNonBlock)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let data = std.sys.Fs.read_exact_at(fd, t.offset, t.nbytes)?
+                let (blocks, bad, max_d, max_m) = q4k_scan(data)
+                let out = t.name.clone()
+                out.push(" type=")
+                out.push_u64(t.ggml_type.to_u64())
+                out.push(" blocks=")
+                out.push_u64(blocks)
+                out.push(" nonfinite=")
+                out.push_u64(bad)
+                out.push(" max_d=")
+                std.text.push_f64(mut out, max_d, 6u8)
+                out.push(" max_dmin=")
+                std.text.push_f64(mut out, max_m, 6u8)
+                out.push("\n")
+                std.sys.Stdio.write_out(out)?
+                return ()
+            }
+        }
+        fail std.Malformed { at: 20_200u64 }
+    }
+    if args.len() >= 2 && args[0] == "blood-saxpy" {
+        // blood-saxpy SPV [n]: run a Blood-compiled SPIR-V kernel and check every element
+        let n = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 1048576u64 } else { 1048576u64 }
+        let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
+        let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_blood_saxpy(args[1].clone(), n, placement)? }
+        std.sys.Stdio.write_out(text)?
+        return ()
+    }
+    if args.len() >= 1 && args[0] == "read-bw" {
+        // read-bw [reps] [spv]: re-read bandwidth at 4, 16, 64, 1024 MiB (VEIN_VK_MEM=host for GTT)
+        let reps = if args.len() >= 2 { std.num.parse_u64(args[1].clone()) ?? 5u64 } else { 5u64 }
+        let spv = if args.len() >= 3 { args[2].clone() } else { "shaders/read_bw.spv".clone() }
+        let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
+        let sizes: Vec<u64> = [4u64, 16u64, 64u64, 1024u64]
+        let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { read_bw_text(sizes[..], spv, placement, reps)? }
+        std.sys.Stdio.write_out(text)?
+        return ()
+    }
+    if args.len() >= 2 && args[0] == "routed-probe" {
+        // routed-probe GGUF [TENSOR] [tokens] [top_k] [reps] [version 1|2] [BM 64|128|256] [spv]
+        let tensor = if args.len() >= 3 { args[2].clone() } else { "blk.0.ffn_gate_exps.weight".clone() }
+        let tokens = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 4096u64 } else { 4096u64 }
+        let top_k = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 8u64 } else { 8u64 }
+        let reps = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 5u64 } else { 5u64 }
+        let version = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 2u64 } else { 2u64 }
+        let bm = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 256u64 } else { if version == 2 { 256u64 } else { 64u64 } }
+        let spv = if args.len() >= 9 {
+            args[8].clone()
+        } else if version == 2 {
+            let n = "shaders/routed_q4k_v2_bm"
+            n.push_u64(bm)
+            n.push(".spv")
+            n
+        } else {
+            "shaders/routed_q4k.spv".clone()
+        }
+        // VEIN_VK_MEM=host: allocate from a non-DEVICE_LOCAL host-visible type (GTT)
+        let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
+        let report = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } {
+            run_routed_probe(args[1].clone(), tensor, tokens, top_k, 0x00C0_FFEEu64, reps, spv, version, bm, placement)?
+        }
+        let failed = report.failed
+        std.sys.Stdio.write_out(routed_report_text(report))?
+        if failed > 0 {
+            fail std.Malformed { at: 20_100u64 }
+        }
+        return ()
+    }
+    if args.len() >= 2 && args[0] == "isa-stats" {
+        // isa-stats DUMP...: hot-loop issue mix of RADV_DEBUG=shaders dumps
+        let out = ""
+        let i: u64 = 1
+        while i < args.len() {
+            let l = isa_hot_loop(std.sys.Fs.read_text(args[i].clone())?)?
+            out.push(isa_loop_text(args[i].clone(), l))
+            i += 1
+        }
+        std.sys.Stdio.write_out(out)?
+        return ()
+    }
+    if args.len() >= 4 && args[0] == "vk-compile" {
+        // vk-compile SPV N_BINDINGS PUSH_BYTES: create the pipeline only (no buffers,
+        // no dispatch). With RADV_FORCE_FAMILY=gfx1151 RADV_DEBUG=shaders this
+        // dumps the compiled ISA on a null device, without touching the GPU.
+        let nb = std.num.parse_u64(args[2].clone()) ?? 5u64
+        let ps = std.num.parse_u64(args[3].clone()) ?? 16u64
+        provide { std.Unsafe, VkSys, VkCompute, CRt } {
+            let ctx = vk_ctx_new()?
+            let pipe = vk_pipe(ctx, args[1].clone(), nb, ps.to_u32(), 0u64, 0u32)?
+            vk_pipe_free(ctx, pipe)
+            vk_ctx_free(ctx)
+        }
+        std.sys.Stdio.write_out("compiled\n")?
+        return ()
+    }
+    if args.len() >= 1 && args[0] == "coop-probe" {
+        // coop-probe [workgroups] [local_size] [iters] [required_subgroup 0|32|64] [reps] [spv_dir]
+        let wgs = if args.len() >= 2 { std.num.parse_u64(args[1].clone()) ?? 2560u64 } else { 2560u64 }
+        let ls = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 256u64 } else { 256u64 }
+        let iters = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 2048u64 } else { 2048u64 }
+        let sg = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 0u64 } else { 0u64 }
+        let reps = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 5u64 } else { 5u64 }
+        let dir = if args.len() >= 7 { args[6].clone() } else { "shaders".clone() }
+        let variants: Vec<CoopVariant> = Vec.new()
+        for name in ["f16_f32", "f16_f16", "i8_i32"] {
+            let spv = path_join2(dir.clone(), "coopmat_peak_")
+            spv.push(name)
+            spv.push(".spv")
+            variants.push(CoopVariant { name: name.clone(), spv, in_bytes: 0, acc_bytes: 0 })
+        }
+        let results = provide { std.Unsafe, VkSys, VkCompute, CRt } {
+            coopmat_probe(variants, wgs.to_u32(), ls.to_u32(), iters.to_u32(), sg.to_u32(), reps)?
+        }
+        std.sys.Stdio.write_out(coop_results_text(results))?
+        return ()
+    }
     if args.len() >= 1 && args[0] == "vk-probe" {
         let size_mib = if args.len() >= 2 { std.num.parse_u64(args[1].clone()) ?? 512u64 } else { 512u64 }
         let reps = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 12u64 } else { 12u64 }
@@ -378,13 +635,29 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
     ledger.push("{\"prefix_probe\":")
     ledger.push(probe_body.clone())
     ledger.push("}\n")
-    let pp38_path = path_join2(runs.clone(), "prefix-concurrency-probe-qwen38.json")
-    let probe38_body = ""
-    if std.sys.Fs.exists(pp38_path.clone())? {
-        probe38_body = prefix_probe_json(pp38_path)?
-        ledger.push("{\"prefix_probe_qwen38\":")
-        ledger.push(probe38_body.clone())
-        ledger.push("}\n")
+    // Per-model replications; a missing or empty (aborted) probe file is skipped.
+    let extra_keys: Vec<str> = Vec.new()
+    let extra_bodies: Vec<str> = Vec.new()
+    for tag in ["qwen38", "qwen36"] {
+        let name = "prefix-concurrency-probe-"
+        name.push(tag)
+        name.push(".json")
+        let pp_path = path_join2(runs.clone(), name)
+        if std.sys.Fs.exists(pp_path.clone())? {
+            let text = std.sys.Fs.read_text(pp_path.clone())?
+            if text.trim().len() > 0 {
+                let body = prefix_probe_json(pp_path)?
+                let key = "prefix_probe_"
+                key.push(tag)
+                ledger.push("{\"")
+                ledger.push(key.clone())
+                ledger.push("\":")
+                ledger.push(body.clone())
+                ledger.push("}\n")
+                extra_keys.push(key)
+                extra_bodies.push(body)
+            }
+        }
     }
     ledger.push("{\"practical_coopmat_tflops\":")
     ledger.push(jf(peak))
@@ -403,9 +676,13 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
     analysis.push(ops_body)
     analysis.push(",\"prefix_probe\":")
     analysis.push(probe_body)
-    if probe38_body.len() > 0 {
-        analysis.push(",\"prefix_probe_qwen38\":")
-        analysis.push(probe38_body)
+    let i: u64 = 0
+    while i < extra_keys.len() {
+        analysis.push(",\"")
+        analysis.push(extra_keys[i].clone())
+        analysis.push("\":")
+        analysis.push(extra_bodies[i].clone())
+        i += 1
     }
     analysis.push(",\"practical_coopmat_tflops\":")
     analysis.push(jf(peak))

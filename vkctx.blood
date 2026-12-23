@@ -1,0 +1,448 @@
+/// Shared Vulkan compute plumbing for the Blood probes: one device with
+/// cooperative matrix + f16/int8 + memory model + subgroup size control, UMA
+/// buffers mapped persistently, storage-buffer pipelines with push constants and
+/// specialization, and wall-clock timed dispatches.
+///
+/// Structs are zeroed blobs written at explicit x86-64 C offsets (see the
+/// comment on each), using the blob helpers in coopmat_probe.blood.
+namespace phase0
+
+pub extern service VkPush {
+    fn vkCmdPushConstants(cb: u64, layout: u64, stages: u32, offset: u32, size: u32, values: u64) = "vkCmdPushConstants";
+}
+
+@derive(Copy)
+pub struct VkCtx {
+    pub instance: u64,
+    pub device: u64,
+    pub queue: u64,
+    pub mem_type: u32,
+    /// Heap index and property flags of `mem_type` (reported with results).
+    pub mem_heap: u32,
+    pub mem_flags: u32,
+    pub cpool: u64,
+    pub cb: u64,
+    /// One-element arrays holding the command buffer / fence handle.
+    pub cb_arr: u64,
+    pub fence: u64,
+    pub fence_arr: u64,
+    pub begin_info: u64,
+    pub submit_info: u64,
+}
+
+@derive(Copy)
+pub struct VkBuf {
+    pub buffer: u64,
+    pub memory: u64,
+    pub mapped: u64,
+    pub size: u64,
+}
+
+@derive(Copy)
+pub struct VkPipe {
+    pub dsl: u64,
+    pub dsl_arr: u64,
+    pub layout: u64,
+    pub module: u64,
+    pub pipeline: u64,
+    pub dpool: u64,
+    pub set_arr: u64,
+    pub n_bindings: u64,
+    pub push_size: u32,
+}
+
+pub fn vk_ctx_new() -> VkCtx needs { std.Unsafe, CRt, VkSys } fails { std.Malformed } {
+    vk_ctx_new_placed(MEM_DEVICE)?
+}
+
+/// Buffer placement: MEM_DEVICE takes the first DEVICE_LOCAL | HOST_VISIBLE |
+/// HOST_COHERENT type (on Strix Halo RADV that is type 3, heap 1, which the
+/// kernel may back with the 512 MiB VRAM carveout for small buffers);
+/// MEM_HOST takes the first HOST_VISIBLE | HOST_COHERENT type without
+/// DEVICE_LOCAL (system memory / GTT, where real model weights live; the
+/// analogue of GGML_VK_PREFER_HOST_MEMORY=1).
+pub const MEM_DEVICE: u64 = 0
+pub const MEM_HOST: u64 = 1
+
+/// Index of the memory type `placement` selects from (flags per type), or
+/// None. Pure, so the selection rule is unit-tested.
+pub fn pick_mem_type(flags: [u32], placement: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < flags.len {
+        let f = flags[i]
+        let ok = if placement == MEM_HOST { (f & 6u32) == 6u32 && (f & 1u32) == 0u32 } else { (f & 7u32) == 7u32 }
+        if ok {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn vk_ctx_new_placed(placement: u64) -> VkCtx needs { std.Unsafe, CRt, VkSys } fails { std.Malformed } {
+    // VkApplicationInfo: sType@0 pNext@8 pAppName@16 appVer@24 pEngine@32 engVer@40 apiVer@44 (48)
+    let app = blob(48)?
+    put32(app, 44, 4_206_592u32) // 1.3
+    // VkInstanceCreateInfo: sType@0 pNext@8 flags@16 pAppInfo@24 layers@32/40 exts@48/56 (64)
+    let ici = blob(64)?
+    put32(ici, 0, 1u32)
+    put64(ici, 24, app)
+    let inst_out = blob(8)?
+    cm_ok(VkSys.vkCreateInstance(ici, 0u64, inst_out), 1)?
+    let instance = get64(inst_out, 0)
+
+    let count = blob(8)?
+    cm_ok(VkSys.vkEnumeratePhysicalDevices(instance, count, 0u64), 2)?
+    if get32(count, 0) == 0u32 {
+        fail std.Malformed { at: 10_003u64 }
+    }
+    let pds = blob(get32(count, 0).to_u64() * 8)?
+    cm_ok(VkSys.vkEnumeratePhysicalDevices(instance, count, pds), 4)?
+    let physical = get64(pds, 0)
+
+    // Queue family with COMPUTE (VkQueueFamilyProperties is 24 bytes, flags@0).
+    let qcount = blob(8)?
+    VkSys.vkGetPhysicalDeviceQueueFamilyProperties(physical, qcount, 0u64)
+    let nq = get32(qcount, 0).to_u64()
+    let qprops = blob(nq * 24 + 8)?
+    VkSys.vkGetPhysicalDeviceQueueFamilyProperties(physical, qcount, qprops)
+    let qfam: u32 = 0u32
+    let found = false
+    let qi: u64 = 0
+    while qi < nq {
+        if (get32(qprops, qi * 24) & 2u32) != 0u32 {
+            qfam = qi.to_u32()
+            found = true
+            break
+        }
+        qi += 1
+    }
+    if !found {
+        fail std.Malformed { at: 10_005u64 }
+    }
+
+    // VkPhysicalDeviceVulkan13Features (sType 53): subgroupSizeControl idx7 @44, computeFullSubgroups idx8 @48 (80)
+    let f13 = blob(80)?
+    put32(f13, 0, 53u32)
+    put32(f13, 44, 1u32)
+    put32(f13, 48, 1u32)
+    // VkPhysicalDeviceVulkan12Features (sType 51): storageBuffer8BitAccess idx2 @24, shaderFloat16 idx7 @44,
+    // shaderInt8 idx8 @48, vulkanMemoryModel idx41 @180, vulkanMemoryModelDeviceScope idx42 @184 (208)
+    let f12 = blob(208)?
+    put32(f12, 0, 51u32)
+    put64(f12, 8, f13)
+    put32(f12, 24, 1u32)
+    put32(f12, 44, 1u32)
+    put32(f12, 48, 1u32)
+    put32(f12, 180, 1u32)
+    put32(f12, 184, 1u32)
+    // VkPhysicalDeviceVulkan11Features (sType 49): storageBuffer16BitAccess idx0 @16 (64)
+    let f11 = blob(64)?
+    put32(f11, 0, 49u32)
+    put64(f11, 8, f12)
+    put32(f11, 16, 1u32)
+    // VkPhysicalDeviceCooperativeMatrixFeaturesKHR (sType 1000506000): cooperativeMatrix @16 (24)
+    let fcm = blob(24)?
+    put32(fcm, 0, 1_000_506_000u32)
+    put64(fcm, 8, f11)
+    put32(fcm, 16, 1u32)
+
+    let prio = blob(8)?
+    std.ffi.MutPtr<f32>.from_raw(prio).write(1.0f32)
+    // VkDeviceQueueCreateInfo: sType@0 pNext@8 flags@16 qfi@20 count@24 pPrio@32 (40)
+    let qci = blob(40)?
+    put32(qci, 0, 2u32)
+    put32(qci, 20, qfam)
+    put32(qci, 24, 1u32)
+    put64(qci, 32, prio)
+    let ext_name = cstr("VK_KHR_cooperative_matrix")?
+    let ext_arr = blob(8)?
+    put64(ext_arr, 0, ext_name)
+    // VkDeviceCreateInfo: sType@0 pNext@8 flags@16 qciCount@20 pQci@24 layers@32/40 extCount@48 ppExt@56 pFeatures@64 (72)
+    let dci = blob(72)?
+    put32(dci, 0, 3u32)
+    put64(dci, 8, fcm)
+    put32(dci, 20, 1u32)
+    put64(dci, 24, qci)
+    put32(dci, 48, 1u32)
+    put64(dci, 56, ext_arr)
+    let dev_out = blob(8)?
+    cm_ok(VkSys.vkCreateDevice(physical, dci, 0u64, dev_out), 9)?
+    let device = get64(dev_out, 0)
+    let q_out = blob(8)?
+    VkSys.vkGetDeviceQueue(device, qfam, 0u32, q_out)
+    let queue = get64(q_out, 0)
+
+    // Memory type DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (UMA).
+    // VkPhysicalDeviceMemoryProperties: typeCount@0, types[32]{flags,heap}@4 (520 bytes)
+    let mprops = blob(1024)?
+    VkSys.vkGetPhysicalDeviceMemoryProperties(physical, mprops)
+    let ntypes = get32(mprops, 0)
+    let type_flags: Vec<u32> = Vec.new()
+    let mi: u32 = 0u32
+    while mi < ntypes {
+        type_flags.push(get32(mprops, 4 + 8 * mi.to_u64()))
+        mi += 1u32
+    }
+    let picked = pick_mem_type(type_flags[..], placement)
+    if picked.is_none() {
+        // 10_011: no type for the requested placement (e.g. MEM_HOST on lavapipe)
+        fail std.Malformed { at: 10_011u64 + placement }
+    }
+    let mem_type = (picked ?? 0u64).to_u32()
+    let mem_heap = get32(mprops, 8 + 8 * mem_type.to_u64())
+    let mem_flags = type_flags[mem_type.to_u64()]
+
+    // VkCommandPoolCreateInfo: sType@0 pNext@8 flags@16 qfi@20 (24)
+    let cpci = blob(24)?
+    put32(cpci, 0, 39u32)
+    put32(cpci, 16, 2u32)
+    put32(cpci, 20, qfam)
+    let cp_out = blob(8)?
+    cm_ok(VkSys.vkCreateCommandPool(device, cpci, 0u64, cp_out), 70)?
+    let cpool = get64(cp_out, 0)
+    // VkCommandBufferAllocateInfo: sType@0 pNext@8 pool@16 level@24 count@28 (32)
+    let cbai = blob(32)?
+    put32(cbai, 0, 40u32)
+    put64(cbai, 16, cpool)
+    put32(cbai, 28, 1u32)
+    let cb_arr = blob(8)?
+    cm_ok(VkSys.vkAllocateCommandBuffers(device, cbai, cb_arr), 71)?
+    // VkFenceCreateInfo: sType@0 pNext@8 flags@16 (24)
+    let fci = blob(24)?
+    put32(fci, 0, 8u32)
+    let fence_arr = blob(8)?
+    cm_ok(VkSys.vkCreateFence(device, fci, 0u64, fence_arr), 72)?
+    // VkCommandBufferBeginInfo: sType@0 pNext@8 flags@16 pInherit@24 (32)
+    let cbbi = blob(32)?
+    put32(cbbi, 0, 42u32)
+    put32(cbbi, 16, 1u32)
+    // VkSubmitInfo: sType@0 pNext@8 waitCount@16 pWait@24 pMask@32 cbCount@40 pCbs@48 sigCount@56 pSig@64 (72)
+    let submit = blob(72)?
+    put32(submit, 0, 4u32)
+    put32(submit, 40, 1u32)
+    put64(submit, 48, cb_arr)
+
+    for b in [app, ici, inst_out, count, pds, qcount, qprops, f13, f12, f11, fcm, prio, qci, ext_name, ext_arr, dci, dev_out, q_out, mprops, cpci, cp_out, cbai, fci] {
+        free_blob(b)
+    }
+    VkCtx {
+        instance,
+        device,
+        queue,
+        mem_type,
+        mem_heap,
+        mem_flags,
+        cpool,
+        cb: get64(cb_arr, 0),
+        cb_arr,
+        fence: get64(fence_arr, 0),
+        fence_arr,
+        begin_info: cbbi,
+        submit_info: submit,
+    }
+}
+
+pub fn vk_ctx_free(ctx: VkCtx) needs { std.Unsafe, CRt, VkSys } {
+    VkSys.vkDestroyFence(ctx.device, ctx.fence, 0u64)
+    VkSys.vkDestroyCommandPool(ctx.device, ctx.cpool, 0u64)
+    VkSys.vkDestroyDevice(ctx.device, 0u64)
+    VkSys.vkDestroyInstance(ctx.instance, 0u64)
+    free_blob(ctx.cb_arr)
+    free_blob(ctx.fence_arr)
+    free_blob(ctx.begin_info)
+    free_blob(ctx.submit_info)
+}
+
+/// Storage buffer bound to persistently mapped UMA memory.
+pub fn vk_buf(ctx: VkCtx, size: u64, site: u64) -> VkBuf needs { std.Unsafe, CRt, VkSys, VkCompute } fails { std.Malformed } {
+    let (buffer, memory, mapped) = cm_buffer(ctx.device, size, ctx.mem_type, site)?
+    VkBuf { buffer, memory, mapped, size }
+}
+
+pub fn vk_buf_free(ctx: VkCtx, b: VkBuf) needs { VkSys, VkCompute } {
+    VkCompute.vkUnmapMemory(ctx.device, b.memory)
+    VkSys.vkDestroyBuffer(ctx.device, b.buffer, 0u64)
+    VkSys.vkFreeMemory(ctx.device, b.memory, 0u64)
+}
+
+/// Compute pipeline over `n_bindings` storage buffers (bindings 0..n-1) with a
+/// `push_size`-byte push-constant block. `spec` is a VkSpecializationInfo blob
+/// or 0; `required_sg` 0 keeps the driver's subgroup size, else pins it.
+pub fn vk_pipe(ctx: VkCtx, spv: str, n_bindings: u64, push_size: u32, spec: u64, required_sg: u32) -> VkPipe needs { std.Unsafe, CRt, VkCompute, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let device = ctx.device
+    // VkDescriptorSetLayoutBinding: binding@0 type@4 count@8 stages@12 pImmutable@16 (24)
+    let bindings = blob(24 * n_bindings)?
+    let bi: u64 = 0
+    while bi < n_bindings {
+        put32(bindings, bi * 24, bi.to_u32())
+        put32(bindings, bi * 24 + 4, 7u32)
+        put32(bindings, bi * 24 + 8, 1u32)
+        put32(bindings, bi * 24 + 12, 0x20u32)
+        bi += 1
+    }
+    // VkDescriptorSetLayoutCreateInfo: sType@0 pNext@8 flags@16 count@20 pBindings@24 (32)
+    let dslci = blob(32)?
+    put32(dslci, 0, 32u32)
+    put32(dslci, 20, n_bindings.to_u32())
+    put64(dslci, 24, bindings)
+    let dsl_arr = blob(8)?
+    cm_ok(VkCompute.vkCreateDescriptorSetLayout(device, dslci, 0u64, dsl_arr), 20)?
+    // VkPushConstantRange: stages@0 offset@4 size@8 (12)
+    let pcr = blob(16)?
+    put32(pcr, 0, 0x20u32)
+    put32(pcr, 8, push_size)
+    // VkPipelineLayoutCreateInfo: sType@0 pNext@8 flags@16 setCount@20 pSets@24 pcrCount@32 pPcr@40 (48)
+    let plci = blob(48)?
+    put32(plci, 0, 30u32)
+    put32(plci, 20, 1u32)
+    put64(plci, 24, dsl_arr)
+    if push_size > 0u32 {
+        put32(plci, 32, 1u32)
+        put64(plci, 40, pcr)
+    }
+    let pl_out = blob(8)?
+    cm_ok(VkCompute.vkCreatePipelineLayout(device, plci, 0u64, pl_out), 21)?
+    let layout = get64(pl_out, 0)
+
+    let code = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(spv, mut code)?
+    let n = code.len()
+    if n == 0 || n % 4 != 0 {
+        fail std.Malformed { at: 10_080u64 }
+    }
+    let code_blob = blob(n)?
+    let cw = std.ffi.MutPtr<u8>.from_raw(code_blob)
+    let view = code.view_of()
+    let ci: u64 = 0
+    while ci < n {
+        cw.write_at(ci, view[ci])
+        ci += 1
+    }
+    // VkShaderModuleCreateInfo: sType@0 pNext@8 flags@16 codeSize@24 pCode@32 (40)
+    let smci = blob(40)?
+    put32(smci, 0, 16u32)
+    put64(smci, 24, n)
+    put64(smci, 32, code_blob)
+    let sm_out = blob(8)?
+    cm_ok(VkCompute.vkCreateShaderModule(device, smci, 0u64, sm_out), 81)?
+    let module = get64(sm_out, 0)
+    // VkPipelineShaderStageRequiredSubgroupSizeCreateInfo (sType 1000225001): size@16 (24)
+    let rsg = blob(24)?
+    put32(rsg, 0, 1_000_225_001u32)
+    put32(rsg, 16, required_sg)
+    let entry = cstr("main")?
+    // VkComputePipelineCreateInfo: sType@0 pNext@8 flags@16 stage@24..72 layout@72 base@80 baseIdx@88 (96)
+    // embedded VkPipelineShaderStageCreateInfo: sType@0 pNext@8 flags@16 stage@20 module@24 pName@32 pSpec@40 (48)
+    let cpi = blob(96)?
+    put32(cpi, 0, 29u32)
+    put32(cpi, 24, 18u32)
+    if required_sg != 0u32 {
+        put64(cpi, 32, rsg)
+        put32(cpi, 40, 2u32) // REQUIRE_FULL_SUBGROUPS
+    }
+    put32(cpi, 44, 0x20u32)
+    put64(cpi, 48, module)
+    put64(cpi, 56, entry)
+    put64(cpi, 64, spec)
+    put64(cpi, 72, layout)
+    put32(cpi, 88, 0xFFFF_FFFFu32)
+    let pipe_out = blob(8)?
+    cm_ok(VkCompute.vkCreateComputePipelines(device, 0u64, 1u32, cpi, 0u64, pipe_out), 82)?
+    let pipeline = get64(pipe_out, 0)
+
+    // VkDescriptorPoolSize: type@0 count@4 (8); VkDescriptorPoolCreateInfo: sType@0 pNext@8 flags@16 maxSets@20 sizeCount@24 pSizes@32 (40)
+    let psize = blob(8)?
+    put32(psize, 0, 7u32)
+    put32(psize, 4, n_bindings.to_u32())
+    let dpci = blob(40)?
+    put32(dpci, 0, 33u32)
+    put32(dpci, 20, 1u32)
+    put32(dpci, 24, 1u32)
+    put64(dpci, 32, psize)
+    let dp_out = blob(8)?
+    cm_ok(VkCompute.vkCreateDescriptorPool(device, dpci, 0u64, dp_out), 60)?
+    let dpool = get64(dp_out, 0)
+    // VkDescriptorSetAllocateInfo: sType@0 pNext@8 pool@16 count@24 pLayouts@32 (40)
+    let dsai = blob(40)?
+    put32(dsai, 0, 34u32)
+    put64(dsai, 16, dpool)
+    put32(dsai, 24, 1u32)
+    put64(dsai, 32, dsl_arr)
+    let set_arr = blob(8)?
+    cm_ok(VkCompute.vkAllocateDescriptorSets(device, dsai, set_arr), 61)?
+
+    for b in [bindings, dslci, pcr, plci, pl_out, code_blob, smci, sm_out, rsg, entry, cpi, pipe_out, psize, dpci, dp_out, dsai] {
+        free_blob(b)
+    }
+    VkPipe {
+        dsl: get64(dsl_arr, 0),
+        dsl_arr,
+        layout,
+        module,
+        pipeline,
+        dpool,
+        set_arr,
+        n_bindings,
+        push_size,
+    }
+}
+
+/// Points binding i at the whole of buffer i.
+pub fn vk_pipe_bind(ctx: VkCtx, pipe: VkPipe, bufs: Vec<VkBuf>) needs { std.Unsafe, CRt, VkCompute } fails { std.Malformed } {
+    if bufs.len() != pipe.n_bindings {
+        fail std.Malformed { at: 10_090u64 }
+    }
+    let n = bufs.len()
+    // VkDescriptorBufferInfo: buffer@0 offset@8 range@16 (24)
+    let binfo = blob(24 * n)?
+    // VkWriteDescriptorSet: sType@0 pNext@8 dstSet@16 binding@24 arrayElem@28 count@32 type@36 pImage@40 pBuffer@48 pTexel@56 (64)
+    let writes = blob(64 * n)?
+    let dset = get64(pipe.set_arr, 0)
+    let i: u64 = 0
+    while i < n {
+        put64(binfo, i * 24, bufs[i].buffer)
+        put64(binfo, i * 24 + 16, 18_446_744_073_709_551_615u64)
+        let w = writes + i * 64
+        put32(w, 0, 35u32)
+        put64(w, 16, dset)
+        put32(w, 24, i.to_u32())
+        put32(w, 32, 1u32)
+        put32(w, 36, 7u32)
+        put64(w, 48, binfo + i * 24)
+        i += 1
+    }
+    VkCompute.vkUpdateDescriptorSets(ctx.device, n.to_u32(), writes, 0u32, 0u64)
+    free_blob(binfo)
+    free_blob(writes)
+}
+
+/// Records, submits and waits for one dispatch; returns wall nanoseconds.
+/// `push` is a blob of `pipe.push_size` bytes (or 0 when the size is 0).
+pub fn vk_dispatch(ctx: VkCtx, pipe: VkPipe, push: u64, gx: u32, gy: u32, gz: u32) -> u64 needs { std.Unsafe, VkSys, VkCompute, VkPush, std.sys.Clock } fails { std.Malformed } {
+    cm_ok(VkSys.vkResetCommandBuffer(ctx.cb, 0u32), 90)?
+    cm_ok(VkSys.vkResetFences(ctx.device, 1u32, ctx.fence_arr), 91)?
+    cm_ok(VkSys.vkBeginCommandBuffer(ctx.cb, ctx.begin_info), 92)?
+    VkCompute.vkCmdBindPipeline(ctx.cb, 1u32, pipe.pipeline)
+    VkCompute.vkCmdBindDescriptorSets(ctx.cb, 1u32, pipe.layout, 0u32, 1u32, pipe.set_arr, 0u32, 0u64)
+    if pipe.push_size > 0u32 {
+        VkPush.vkCmdPushConstants(ctx.cb, pipe.layout, 0x20u32, 0u32, pipe.push_size, push)
+    }
+    VkCompute.vkCmdDispatch(ctx.cb, gx, gy, gz)
+    cm_ok(VkSys.vkEndCommandBuffer(ctx.cb), 93)?
+    let t0 = std.sys.Clock.now()
+    cm_ok(VkSys.vkQueueSubmit(ctx.queue, 1u32, ctx.submit_info, ctx.fence), 94)?
+    cm_ok(VkSys.vkWaitForFences(ctx.device, 1u32, ctx.fence_arr, 1u32, 18_446_744_073_709_551_615u64), 95)?
+    let t1 = std.sys.Clock.now()
+    if t1 > t0 { t1 - t0 } else { 1u64 }
+}
+
+pub fn vk_pipe_free(ctx: VkCtx, pipe: VkPipe) needs { std.Unsafe, CRt, VkCompute } {
+    VkCompute.vkDestroyPipeline(ctx.device, pipe.pipeline, 0u64)
+    VkCompute.vkDestroyShaderModule(ctx.device, pipe.module, 0u64)
+    VkCompute.vkDestroyDescriptorPool(ctx.device, pipe.dpool, 0u64)
+    VkCompute.vkDestroyPipelineLayout(ctx.device, pipe.layout, 0u64)
+    VkCompute.vkDestroyDescriptorSetLayout(ctx.device, pipe.dsl, 0u64)
+    free_blob(pipe.dsl_arr)
+    free_blob(pipe.set_arr)
+}

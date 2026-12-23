@@ -1,0 +1,22 @@
+#version 450
+// Read-bandwidth probe: every invocation sums the uvec4s it reads in a
+// grid-stride loop over `n_vec4`, `passes` times, and writes its sum. The
+// host checks sum(out) == passes * sum(data) (mod 2^32), so every element
+// must really be read. Re-reading a buffer smaller than the 32 MB Infinity
+// Cache measures the cache's re-read bandwidth; a large one measures DRAM.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint n_vec4; uint passes; } pc;
+layout(std430, binding = 0) readonly buffer D { uvec4 data[]; };
+layout(std430, binding = 1) writeonly buffer O { uint outv[]; };
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uint acc = 0u;
+    for (uint p = 0u; p < pc.passes; ++p) {
+        for (uint i = gid; i < pc.n_vec4; i += stride) {
+            const uvec4 v = data[i];
+            acc += v.x + v.y + v.z + v.w;
+        }
+    }
+    outv[gid] = acc;
+}

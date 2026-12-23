@@ -1,0 +1,25 @@
+namespace kern
+
+/// Pure scalar body: one element of y = a*x + y.
+@export("k_saxpy")
+pub fn k_saxpy(a: f32, x: f32, y: f32) -> f32 {
+    a * x + y
+}
+
+/// A loop over two slices: dot product (bounds-checked indexing).
+@export("k_dot")
+pub fn k_dot(x: [f32], y: [f32]) -> f32 {
+    let s = 0.0f32
+    let i: u64 = 0
+    while i < x.len() {
+        s = s + x[i] * y[i]
+        i += 1
+    }
+    s
+}
+
+pub fn main() {
+    let v: Vec<f32> = [std.f32.black_box(1.0f32), 2.0f32, 3.0f32]
+    let d = k_dot(v[..], v[..]) + k_saxpy(std.f32.black_box(2.0f32), 3.0f32, 4.0f32)
+    let _ = std.f32.black_box(d)
+}

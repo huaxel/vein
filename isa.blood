@@ -1,0 +1,173 @@
+/// Static instruction-mix analysis of a RADV `RADV_DEBUG=shaders` dump.
+///
+/// Takes the final `disasm:` section, finds the hottest loop (the backward
+/// branch with the widest span, i.e. the outer K loop), and classifies every
+/// instruction in it by issue unit. With RADV_FORCE_FAMILY this needs no GPU.
+///
+/// Issue model for gfx11 (RDNA 3/3.5): v_wmma and VALU share the SIMD issue
+/// port; one 16x16x16 f16 WMMA is 8,192 FLOP at 256 FLOP/clk/SIMD = 32 cycles
+/// (consistent with the measured 54.5 TF coopmat ceiling); a wave64 VALU op is
+/// 1 to 2 cycles. `wmma_share_lo/hi` bound the fraction of SIMD issue cycles
+/// spent in WMMA, ignoring memory latency, so they are upper bounds.
+/// Register and occupancy figures need RADV_DEBUG=shaderstats in the dump.
+namespace phase0
+
+pub struct IsaLoop {
+    pub header: str,
+    pub lines: u64,
+    pub wmma: u64,
+    pub valu: u64,
+    pub lds: u64,
+    pub vmem: u64,
+    pub smem: u64,
+    pub salu: u64,
+    pub wait: u64,
+    /// From RADV_DEBUG=shaderstats (0 when the dump has no stats block).
+    pub vgprs: u64,
+    pub spilled_vgprs: u64,
+    pub subgroups_per_simd: u64,
+}
+
+/// Last `key: <u64>` value in RADV's `shaderstats` block, or 0 if absent.
+priv fn stat_u64(lines: Vec<str>, key: str) -> u64 {
+    let v: u64 = 0
+    for l in lines {
+        let t = l.trim()
+        if t.starts_with(key.clone()) {
+            let rest = t[key.len()..t.len()].trim()
+            v = std.num.parse_u64(rest.clone()) ?? v
+        }
+    }
+    v
+}
+
+pub fn isa_hot_loop(text: str) -> IsaLoop fails { std.Malformed } {
+    let all = text.lines()
+    // last disasm section
+    let start: u64 = all.len()
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].trim() == "disasm:" {
+            start = i + 1
+        }
+        i += 1
+    }
+    if start >= all.len() {
+        fail std.Malformed { at: 0 }
+    }
+    let body: Vec<str> = Vec.new()
+    let k = start
+    while k < all.len() {
+        let t = all[k].clone()
+        if t.trim().len() == 0 || t.starts_with("MEM_ORDERED") {
+            break
+        }
+        body.push(t)
+        k += 1
+    }
+    // label positions
+    let labels: Vec<str> = Vec.new()
+    let label_at: Vec<u64> = Vec.new()
+    let li: u64 = 0
+    while li < body.len() {
+        let t = body[li].trim()
+        if t.starts_with("BB") && t.ends_with(":") {
+            labels.push(t[0..t.len() - 1].clone())
+            label_at.push(li)
+        }
+        li += 1
+    }
+    // widest backward branch
+    let best_from: u64 = 0
+    let best_to: u64 = 0
+    let best_label = ""
+    let bi: u64 = 0
+    while bi < body.len() {
+        let t = body[bi].trim()
+        if t.starts_with("s_branch ") || t.starts_with("s_cbranch_") {
+            let toks = t.split_whitespace()
+            if toks.len() >= 2 {
+                let target = toks[1].clone()
+                let x: u64 = 0
+                while x < labels.len() {
+                    if labels[x] == target && label_at[x] < bi && bi - label_at[x] > best_to - best_from {
+                        best_from = label_at[x]
+                        best_to = bi
+                        best_label = target.clone()
+                    }
+                    x += 1
+                }
+            }
+        }
+        bi += 1
+    }
+    if best_to == 0 {
+        fail std.Malformed { at: 1 }
+    }
+    let out = IsaLoop { header: best_label, lines: 0, wmma: 0, valu: 0, lds: 0, vmem: 0, smem: 0, salu: 0, wait: 0, vgprs: stat_u64(all.clone(), "VGPRs:"), spilled_vgprs: stat_u64(all.clone(), "Spilled VGPRs:"), subgroups_per_simd: stat_u64(all.clone(), "Subgroups per SIMD:") }
+    let n = best_from + 1
+    while n <= best_to {
+        let t = body[n].trim()
+        if !(t.starts_with("BB") && t.ends_with(":")) && t.len() > 0 && !t.starts_with("(invalid") {
+            out.lines += 1
+            if t.starts_with("v_wmma") {
+                out.wmma += 1
+            } else if t.starts_with("ds_") {
+                out.lds += 1
+            } else if t.starts_with("buffer_") || t.starts_with("global_") || t.starts_with("scratch_") {
+                out.vmem += 1
+            } else if t.starts_with("s_load") || t.starts_with("s_buffer_load") {
+                out.smem += 1
+            } else if t.starts_with("s_waitcnt") || t.starts_with("s_barrier") || t.starts_with("s_delay_alu") || t.starts_with("s_nop") || t.starts_with("s_clause") {
+                out.wait += 1
+            } else if t.starts_with("s_") {
+                out.salu += 1
+            } else if t.starts_with("v_") {
+                out.valu += 1
+            }
+        }
+        n += 1
+    }
+    out
+}
+
+/// Upper bound on the WMMA share of SIMD issue cycles for VALU cost `valu_cycles`.
+pub fn wmma_share(l: IsaLoop, valu_cycles: f64) -> f64 {
+    let w = l.wmma.to_f64() * 32.0
+    let v = l.valu.to_f64() * valu_cycles
+    if w + v == 0.0 { 0.0 } else { w / (w + v) }
+}
+
+pub fn isa_loop_text(name: str, l: IsaLoop) -> str {
+    let out = name.clone()
+    out.push(" loop@")
+    out.push(l.header.clone())
+    out.push(" instrs=")
+    out.push_u64(l.lines)
+    out.push(" wmma=")
+    out.push_u64(l.wmma)
+    out.push(" valu=")
+    out.push_u64(l.valu)
+    out.push(" lds=")
+    out.push_u64(l.lds)
+    out.push(" vmem=")
+    out.push_u64(l.vmem)
+    out.push(" smem=")
+    out.push_u64(l.smem)
+    out.push(" salu=")
+    out.push_u64(l.salu)
+    out.push(" wait=")
+    out.push_u64(l.wait)
+    out.push(" vgprs=")
+    out.push_u64(l.vgprs)
+    out.push(" spilled=")
+    out.push_u64(l.spilled_vgprs)
+    out.push(" subgroups/simd=")
+    out.push_u64(l.subgroups_per_simd)
+    out.push(" wmma_share_upper=")
+    std.text.push_f64(mut out, wmma_share(l, 2.0), 3u8)
+    out.push("..")
+    std.text.push_f64(mut out, wmma_share(l, 1.0), 3u8)
+    out.push("\n")
+    out
+}

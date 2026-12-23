@@ -1,0 +1,388 @@
+/// Blood port of the stochastic path Gufo runs for Qwen4 by default
+/// (`PresetDefaults(kQwen38)`: top_k 20, top_p 0.95, temperature 1.0 with
+/// thinking; top_p 0.8, temperature 0.7, presence 1.5 without), from
+/// `gufo-logit-sampler` at gufo 072d5398:
+///   row.rs      LogitRow::new (per-block maxima) and collect (top-k branch:
+///               threshold = limit-th largest block maximum)
+///   selected.rs select_row (top_k > 0), filter (top-p, min-p), normalize_selected
+///   draw.rs     normalize_total, sample; rng.rs xorshift64* uniform
+///
+/// Exact semantics kept: f64 penalties and softmax terms, sums in best-first
+/// order, the `better` order (value desc, then token asc), and the draw. f64
+/// `exp` is the platform libm's, as Rust's `f64::exp` is, so outputs can be
+/// compared bit for bit. As in greedy, inputs are NaN-free (the block maximum
+/// does not skip NaN the way the Rust AVX path does).
+namespace phase0
+
+pub extern service LibM {
+    fn exp(x: f64) -> f64 = "exp";
+}
+
+@derive(Copy)
+pub struct Cand {
+    pub token: u32,
+    pub value: f64,
+}
+
+pub struct TopKConfig {
+    pub temperature: f32,
+    pub top_k: u64,
+    pub top_p: f32,
+    pub min_keep: u64,
+    pub pen: SamplerConfig,
+}
+
+/// `better`: larger value first, then smaller token.
+priv fn better(a: Cand, b: Cand) -> std.Ordering {
+    if a.value == b.value {
+        if a.token < b.token { std.Ordering.Less } else if a.token > b.token { std.Ordering.Greater } else { std.Ordering.Equal }
+    } else if a.value > b.value {
+        std.Ordering.Less
+    } else {
+        std.Ordering.Greater
+    }
+}
+
+/// k-th largest (0-based) of `v`, reordering `v`: quickselect with a
+/// median-of-three pivot and a branchless Lomuto partition, the scheme Rust's
+/// `select_nth_unstable_by` uses for small types (core::slice::sort, branchless
+/// Lomuto). `v` is non-empty, `k < v.len()`.
+priv fn nth_largest(mut v: Vec<f64>, k: u64) -> f64 {
+    let lo: u64 = 0
+    let hi: u64 = v.len() // exclusive
+    while hi - lo > 1 {
+        let last = hi - 1
+        let mid = lo + (hi - lo) / 2
+        // median of three moved to `last` as pivot
+        let a = v[lo]
+        let b = v[mid]
+        let c = v[last]
+        let p = if a > b { if b > c { mid } else if a > c { last } else { lo } } else { if a > c { lo } else if b > c { last } else { mid } }
+        v.swap(p, last)
+        let pivot = v[last]
+        // [lo, gt) > pivot after the loop
+        let gt = lo
+        let i = lo
+        while i < last {
+            let x = v[i]
+            v[i] = v[gt]
+            v[gt] = x
+            gt += if x > pivot { 1u64 } else { 0u64 }
+            i += 1
+        }
+        v.swap(gt, last)
+        // [lo, gt) > pivot, v[gt] == pivot, (gt, hi) <= pivot
+        if k < gt {
+            hi = gt
+        } else if k > gt {
+            lo = gt + 1
+        } else {
+            return pivot
+        }
+    }
+    v[k]
+}
+
+/// k-th largest (0-based) by keeping the k+1 largest in a sorted buffer: one
+/// compare per value against the buffer's smallest, insertion only for the
+/// few that beat it. Same result as `nth_largest`; a different algorithm
+/// Rust could use as well (the "tuned" variant).
+priv fn nth_largest_small(v: [f64], k: u64) -> f64 {
+    let buf: Vec<f64> = Vec.with_capacity(k + 1) // descending
+    for x in v {
+        if buf.len() <= k {
+            buf.push(x)
+            let j = buf.len() - 1
+            while j > 0 && buf[j - 1] < buf[j] {
+                buf.swap(j - 1, j)
+                j -= 1
+            }
+        } else if x > buf[k] {
+            buf[k] = x
+            let j = k
+            while j > 0 && buf[j - 1] < buf[j] {
+                buf.swap(j - 1, j)
+                j -= 1
+            }
+        }
+    }
+    buf[k]
+}
+
+/// Per-block maxima of the penalized row; returns (block_max, finite_blocks).
+priv fn block_maxima(row: [f32], c: SamplerConfig, pens: [Penalty]) -> (Vec<f64>, u64) fails { std.Malformed } {
+    let n = row.len
+    let out: Vec<f64> = Vec.with_capacity((n + SKIP_BLOCK - 1) / SKIP_BLOCK)
+    let finite: u64 = 0
+    let next: u64 = 0
+    let begin: u64 = 0
+    while begin < n {
+        let end = if begin + SKIP_BLOCK < n { begin + SKIP_BLOCK } else { n }
+        while next < pens.len && pens[next].token.to_u64() < begin {
+            next += 1
+        }
+        let has_pen = next < pens.len && pens[next].token.to_u64() < end
+        let m = -1.0 / 0.0
+        let done = false
+        if !has_pen {
+            let mf = if end - begin == SKIP_BLOCK { block_max64(row, begin) } else { scalar_max(row, begin, end) }
+            if mf != 1.0f32 / 0.0f32 {
+                m = mf.to_f64()
+                done = true
+            }
+        }
+        if !done {
+            let pi = next
+            let i = begin
+            while i < end {
+                while pi < pens.len && pens[pi].token.to_u64() < i {
+                    pi += 1
+                }
+                let lv = row[i]
+                if lv == lv && lv != 1.0f32 / 0.0f32 && lv != -1.0f32 / 0.0f32 {
+                    let v = lv.to_f64()
+                    if pi < pens.len && pens[pi].token.to_u64() == i {
+                        v = penalize(v, c, pens[pi])
+                        if v != v || v == 1.0 / 0.0 || v == -1.0 / 0.0 {
+                            fail std.Malformed { at: i }
+                        }
+                    }
+                    if m < v {
+                        m = v
+                    }
+                }
+                i += 1
+            }
+        }
+        if m != -1.0 / 0.0 {
+            finite += 1
+        }
+        out.push(m)
+        begin += SKIP_BLOCK
+    }
+    if finite == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    (out, finite)
+}
+
+/// The `limit` best candidates, sorted best first (row.rs collect, top-k branch).
+priv fn collect_top(row: [f32], c: SamplerConfig, pens: [Penalty], maxima: [f64], finite_blocks: u64, limit: u64, tuned: bool, mut out: Vec<Cand>) fails { std.Malformed } {
+    out.clear()
+    let threshold = -1.0 / 0.0
+    if limit < finite_blocks && tuned {
+        threshold = nth_largest_small(maxima, limit - 1)
+    } else if limit < finite_blocks {
+        let copy: Vec<f64> = Vec.with_capacity(maxima.len)
+        for m in maxima {
+            copy.push(m)
+        }
+        threshold = nth_largest(mut copy, limit - 1)
+    }
+    let n = row.len
+    let next: u64 = 0
+    let b: u64 = 0
+    while b < maxima.len {
+        let bm = maxima[b]
+        if bm >= threshold && bm != -1.0 / 0.0 {
+            let begin = b * SKIP_BLOCK
+            let end = if begin + SKIP_BLOCK < n { begin + SKIP_BLOCK } else { n }
+            let i = begin
+            while i < end {
+                let lv = row[i]
+                if lv == lv && lv != 1.0f32 / 0.0f32 && lv != -1.0f32 / 0.0f32 {
+                    while next < pens.len && pens[next].token.to_u64() < i {
+                        next += 1
+                    }
+                    let v = lv.to_f64()
+                    if next < pens.len && pens[next].token.to_u64() == i {
+                        v = penalize(v, c, pens[next])
+                        if v != v || v == 1.0 / 0.0 || v == -1.0 / 0.0 {
+                            fail std.Malformed { at: i }
+                        }
+                    }
+                    if v >= threshold {
+                        out.push(Cand { token: i.to_u32(), value: v })
+                    }
+                }
+                i += 1
+            }
+        }
+        b += 1
+    }
+    // Rust: select_nth_unstable_by(limit) + truncate + sort; the same set and
+    // order (better is a total order on distinct tokens).
+    out.sort_unstable_by { x, y => better(x, y) }
+    if out.len() > limit {
+        out.truncate(limit)
+    }
+}
+
+/// selected.rs: select_row (top_k > 0) + filter + normalize_selected.
+pub fn topk_distribution(row: [f32], cfg: TopKConfig, pens: [Penalty], tuned: bool, mut out: Vec<Cand>) needs { LibM } fails { std.Malformed } {
+    let (maxima, finite_blocks) = block_maxima(row, cfg.pen, pens)?
+    let minimum_keep = if cfg.min_keep > 1 { cfg.min_keep } else { 1u64 }
+    let limit = if cfg.top_k > minimum_keep { cfg.top_k } else { minimum_keep }
+    let limit2 = if row.len < limit { row.len } else { limit }
+    collect_top(row, cfg.pen, pens, maxima[..], finite_blocks, limit2, tuned, mut out)?
+    let t = cfg.temperature.to_f64()
+    let keep = out.len()
+    let minimum = if keep < minimum_keep { keep } else { minimum_keep }
+    if cfg.top_p < 1.0f32 && keep > 1 {
+        let maximum = out[0].value
+        let sum = 0.0
+        for x in out.clone() {
+            sum += LibM.exp((x.value - maximum) / t)
+        }
+        let target = cfg.top_p.to_f64() * sum
+        let cumulative = 0.0
+        let k: u64 = 0
+        while k < out.len() {
+            cumulative += LibM.exp((out[k].value - maximum) / t)
+            k += 1
+            if k >= minimum && cumulative >= target {
+                break
+            }
+        }
+        keep = k
+    }
+    out.truncate(keep)
+    if out.len() == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    // normalize_selected
+    let maximum = out[0].value
+    let total = 0.0
+    let i: u64 = 0
+    while i < out.len() {
+        let w = LibM.exp((out[i].value - maximum) / t)
+        out[i] = Cand { token: out[i].token, value: w }
+        total += w
+        i += 1
+    }
+    if !(total > 0.0) || total == 1.0 / 0.0 {
+        fail std.Malformed { at: 1 }
+    }
+    let kept: u64 = 0
+    let j: u64 = 0
+    while j < out.len() {
+        let v = out[j].value / total
+        if v != 0.0 {
+            out[kept] = Cand { token: out[j].token, value: v }
+            kept += 1
+        }
+        j += 1
+    }
+    out.truncate(kept)
+}
+
+/// rng.rs xorshift64*: (next_state, value).
+@overflow(wrap)
+pub fn xorshift_next(state: u64) -> (u64, u64) {
+    let v = if state == 0 { 0x9e37_79b9_7f4a_7c15u64 } else { state }
+    v = v ^ (v >> 12)
+    v = v ^ (v << 25)
+    v = v ^ (v >> 27)
+    (v, v * 0x2545_f491_4f6c_dd1du64)
+}
+
+/// draw.rs sample with rng.rs uniform: (next_state, token).
+pub fn draw_token(entries: [Cand], state: u64) -> (u64, u32) fails { std.Malformed } {
+    if entries.len == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    if entries.len == 1 {
+        return (state, entries[0].token)
+    }
+    let (s2, r) = xorshift_next(state)
+    let sample = (r >> 11).to_f64() * (1.0 / 9_007_199_254_740_992.0)
+    for e in entries {
+        sample -= e.value
+        if sample < 0.0 {
+            return (s2, e.token)
+        }
+    }
+    (s2, entries[entries.len - 1].token)
+}
+
+pub struct TopKCase {
+    pub name: str,
+    pub config: TopKConfig,
+    pub use_penalties: bool,
+}
+
+/// Gufo's Qwen4 presets (thinking on / off), same order in the Rust control.
+pub fn topk_cases() -> Vec<TopKCase> {
+    [
+        TopKCase { name: "qwen-thinking", config: TopKConfig { temperature: 1.0f32, top_k: 20, top_p: 0.95f32, min_keep: 0, pen: SamplerConfig { repeat_penalty: 1.0f32, frequency_penalty: 0.0f32, presence_penalty: 0.0f32 } }, use_penalties: false },
+        TopKCase { name: "qwen-nothink", config: TopKConfig { temperature: 0.7f32, top_k: 20, top_p: 0.8f32, min_keep: 0, pen: SamplerConfig { repeat_penalty: 1.0f32, frequency_penalty: 0.0f32, presence_penalty: 1.5f32 } }, use_penalties: true },
+    ]
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        out.push(((v >> (8 * i)) & 255u64).to_u8())
+        i += 1
+    }
+}
+
+/// Times `reps` passes (RNG reset to `seed` each pass) of distribution +
+/// draw over every row per case. Appends, for the last pass, each row's drawn
+/// token, entry count and (token, f64 bits) entries to `digest`.
+pub fn topk_bench(rows: [f32], vocab: u64, pens: [Penalty], reps: u64, seed: u64, tuned: bool, mut digest: Vec<u8>) -> str needs { std.sys.Clock, LibM } fails { std.Malformed } {
+    let n_rows = rows.len / vocab
+    let text = ""
+    let none: Vec<Penalty> = Vec.new()
+    let dist: Vec<Cand> = Vec.with_capacity(256)
+    for case in topk_cases() {
+        let times: Vec<f64> = Vec.new()
+        let rep: u64 = 0
+        let tok_sum: u64 = 0
+        while rep < reps {
+            let last = rep + 1 == reps
+            let state = seed
+            tok_sum = 0
+            let t0 = std.sys.Clock.now()
+            let r: u64 = 0
+            while r < n_rows {
+                let row = rows[r * vocab..(r + 1) * vocab]
+                if case.use_penalties {
+                    topk_distribution(row, case.config, pens, tuned, mut dist)?
+                } else {
+                    topk_distribution(row, case.config, none[..], tuned, mut dist)?
+                }
+                let (s2, tok) = draw_token(dist[..], state)?
+                state = s2
+                tok_sum += tok.to_u64()
+                if last {
+                    push_u32_le(mut digest, tok)
+                    push_u32_le(mut digest, dist.len().to_u32())
+                    for e in dist.clone() {
+                        push_u32_le(mut digest, e.token)
+                        push_u64_le(mut digest, e.value.to_bits())
+                    }
+                }
+                r += 1
+            }
+            let t1 = std.sys.Clock.now()
+            times.push((t1 - t0).to_f64() / n_rows.to_f64())
+            rep += 1
+        }
+        times.sort_by { a, b => a.cmp(b) }
+        text.push(if tuned { "blood-tuned topk case=" } else { "blood topk case=" })
+        text.push(case.name.clone())
+        text.push(" rows=")
+        text.push_u64(n_rows)
+        text.push(" reps=")
+        text.push_u64(reps)
+        text.push(" median_ns_per_token=")
+        std.text.push_f64(mut text, times[times.len() / 2], 0u8)
+        text.push(" min_ns_per_token=")
+        std.text.push_f64(mut text, times[0], 0u8)
+        text.push(" token_sum=")
+        text.push_u64(tok_sum)
+        text.push("\n")
+    }
+    text
+}

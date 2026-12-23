@@ -220,12 +220,35 @@ pub fn parse_read_probe_file(path: str) -> f64 needs { std.sys.Fs } fails { std.
     parse_read_probe_text(text)?
 }
 
+/// Neumaier compensated summation (same algorithm as Python >= 3.12 `sum`),
+/// so op-time totals are order-robust and reproduce the recorded ledger.
+pub struct NeumaierSum {
+    pub sum: f64,
+    pub comp: f64,
+}
+
+pub fn neumaier_new() -> NeumaierSum {
+    NeumaierSum { sum: 0.0, comp: 0.0 }
+}
+
+pub fn neumaier_add(acc: NeumaierSum, x: f64) -> NeumaierSum {
+    let t = acc.sum + x
+    let a_abs = if acc.sum < 0.0 { 0.0 - acc.sum } else { acc.sum }
+    let x_abs = if x < 0.0 { 0.0 - x } else { x }
+    let c = if a_abs >= x_abs { acc.comp + ((acc.sum - t) + x) } else { acc.comp + ((x - t) + acc.sum) }
+    NeumaierSum { sum: t, comp: c }
+}
+
+pub fn neumaier_value(acc: NeumaierSum) -> f64 {
+    acc.sum + acc.comp
+}
+
 pub fn parse_trace_text(text: str) -> TraceSummary fails { std.Malformed } {
     let blocks: Vec<f64> = Vec.new()
     let calls: u64 = 0
     let groups: u64 = 0
     let small_calls: u64 = 0
-    let small_us: f64 = 0.0
+    let small_us = neumaier_new()
     let min_avg: f64 = 1.0e300
     let last_total: f64 = 0.0
     let last_calls: u64 = 0
@@ -244,12 +267,12 @@ pub fn parse_trace_text(text: str) -> TraceSummary fails { std.Malformed } {
                 last_calls = calls
                 last_groups = groups
                 last_small_calls = small_calls
-                last_small_us = small_us
+                last_small_us = neumaier_value(small_us)
                 last_min_avg = if groups > 0 { min_avg } else { 0.0 }
                 calls = 0
                 groups = 0
                 small_calls = 0
-                small_us = 0.0
+                small_us = neumaier_new()
                 min_avg = 1.0e300
             }
         } else if line.contains(" x ") && line.contains(" us = ") {
@@ -267,7 +290,7 @@ pub fn parse_trace_text(text: str) -> TraceSummary fails { std.Malformed } {
                         groups += 1
                         if per <= 6.0 {
                             small_calls += cnt
-                            small_us += tot
+                            small_us = neumaier_add(small_us, tot)
                         }
                         if per < min_avg {
                             min_avg = per
@@ -462,7 +485,7 @@ pub fn parse_ops_text(text: str) -> Vec<OpRow> {
             shape.push(ju(bs))
         }
         let total = wbytes + extra
-        let flops_gflop = if flops_unit.starts_with("GFLOP") { flops } else { flops / 1000.0 }
+        let flops_gflop = if flops_unit.starts_with("GFLOP") { flops } else { flops * 1.0e-3 }
         let tf = if perf_unit.starts_with("TFLOPS") { perf } else { perf / 1000.0 }
         let label: Option<str> = if inner.starts_with("type_a=f16,type_b=f16") {
             .Some("coopmat_f16_f16_peak".clone())

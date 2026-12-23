@@ -1,0 +1,17 @@
+# Rust control for vein's Blood sampler port: calls Gufo's own
+# gufo-logit-sampler (gufo 072d5398) on the same input files.
+[package]
+name = "gufo-sampler-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gufo-logit-sampler = { path = "../../../gufo/src/runtime/sampling/logit_sampler" }
+
+[profile.release]
+# Same as gufo/Cargo.toml [profile.release]: default opt-level 3, debug = 1,
+# no target-cpu (the crate picks AVX at run time).
+debug = 1
+
+[workspace]

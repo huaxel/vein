@@ -15,6 +15,11 @@ kill criteria live in the sibling experiment at
 | `probe.blood` | Typed codec for the baseline prefix-concurrency probe JSON |
 | `prefix_probe.blood` | Blood prefix-cache concurrency probe: spawns the pinned llama-server alone, drives concurrent loopback HTTP completions, emits timing JSON |
 | `vulkan_probe.blood` | Blood FFI `vkCmdCopyBuffer` bandwidth probe reporting effective read+write GB/s |
+| `coopmat_probe.blood` | Blood FFI Vulkan compute host: cooperative-matrix (WMMA) arithmetic ceiling for f16/f32, f16/f16 and int8/int32 |
+| `shaders/coopmat_peak.comp` | Register-resident `coopMatMulAdd` kernel; compiled `.spv` files sit next to it |
+| `vkctx.blood` | Shared Vulkan compute context: device features, mapped UMA buffers, N-binding pipelines with push constants, timed dispatch |
+| `q4k.blood` | Pure reference math: f16 decode, ggml Q4_K dequant, deterministic routes compacted into 64-row expert tiles |
+| `routed_probe.blood` + `shaders/routed_q4k.comp` | Routed MoE Q4_K GEMM (v1, correctness first) on real GGUF expert weights, timed and checked against the reference |
 | `jsonout.blood` | Deterministic JSON/float serialization helpers |
 | `main.blood` | Subcommands: ledger/analysis build, `vk-probe`, `prefix-probe` |
 | `phase0_tests.blood` | Unit tests for parsers, JSON helpers, and prefix arithmetic |
@@ -54,6 +59,177 @@ arguments.
 # Copy bandwidth ceiling (one transfer size per invocation; 128/256/512 MiB used)
 blood run phase0.main -- vk-probe 512 12
 
+# Active geometry of any GGUF; pass every shard of a split model
+# (beware `*00002*` also matching `-00001-of-00002`)
+blood run phase0.main -- geom M-00001-of-00002.gguf M-00002-of-00002.gguf
+
+# Coopmat ceiling: workgroups, local size, iterations, required subgroup
+# (0 = driver default, 32, 64), reps. Measured ~54.5 TF on gfx1151.
+blood run phase0.main -- coop-probe 2560 256 4096 0 5
+
+# Tensor table and Q4_K block sanity (CPU only)
+blood run phase0.main -- tensors MODEL.gguf _exps
+blood run phase0.main -- q4k-check MODEL.gguf blk.0.ffn_gate_exps.weight
+
+# Routed Q4_K MoE GEMM on one layer's experts: GGUF [tensor] [tokens] [top_k] [reps]
+# Prints useful TFLOPS (padding excluded) and fails unless all 512 sampled
+# outputs match the CPU reference.
+blood run phase0.main -- routed-probe MODEL-00001-of-00002.gguf blk.0.ffn_gate_exps.weight 4096 8 5
+```
+
+Correctness without the GPU: run the same SPIR-V on Mesa's CPU Vulkan driver
+(llvmpipe/lavapipe, which also exposes `VK_KHR_cooperative_matrix`) by
+restricting the loader to it. Timings there are meaningless; the check is not.
+
+```sh
+VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/lvp_icd.x86_64.json \
+  ./vein routed-probe MODEL-00001-of-00002.gguf blk.23.ffn_up_exps.weight 4096 8 1
+```
+
+Verified 2026-12-23 on lavapipe: layer 0 gate (256 tokens) and layer 23 up
+(4,096 tokens, 641 tiles) both 512/512 within tolerance, worst error
+3.1e-5 of sum |w x|. Three injected shader bugs (swapped Q4_K nibbles,
+row-major result store, wrong scale/min unpacking for sub-blocks 4..7) each
+fail the check (12, 48 and 23 of 512 within tolerance), so the check catches
+layout and dequant errors.
+
+Static ISA analysis (no GPU): `RADV_FORCE_FAMILY=gfx1151` gives RADV a null
+device that compiles for Strix Halo without hardware, and `RADV_DEBUG=shaders`
+dumps ACO's code. `vein isa-stats` classifies the hottest loop:
+
+```sh
+VK_DRIVER_FILES=/run/opengl-driver/share/vulkan/icd.d/radeon_icd.x86_64.json \
+RADV_FORCE_FAMILY=gfx1151 RADV_DEBUG=shaders,nocache \
+  ./vein vk-compile shaders/routed_q4k_v2_bm256.spv 5 16 2> v2.isa
+./vein isa-stats v2.isa
+```
+
+| kernel | WMMA | VALU | LDS | VMEM | WMMA issue share (upper) |
+|---|---:|---:|---:|---:|---:|
+| coopmat_peak (calibration) | 4 | 0 | 0 | 0 | 1.00 |
+| routed v1 (64x64 tiles, byte loads) | 8 | 184 | 73 | 21 | 0.41..0.58 |
+| routed v2 (16-row tiles, <=8 per group, word/uvec4 loads), full group | 16 | 83 | 75 | 4 | 0.76..0.86 |
+
+Per extra token tile v2 adds 1 WMMA + ~1 VALU + 4 LDS loads; at the measured
+pp4096 fill (5.66 tiles per group) the share is ~0.70..0.82, i.e. an
+issue-bound ceiling of ~36..42 TF after 5.8% padding (v1: ~18..25 TF).
+VALU at 1..2 cycles per wave64 op and 32 cycles per WMMA; latency, barriers
+and memory are ignored, so these are upper bounds.
+
+Memory is the bigger risk: `routed-probe` also prints a no-cache traffic
+model. Every feature-block workgroup re-reads its group's activations, so at
+pp4096 v2 moves 0.23 GB of weights and 1.14 GB of activations per GEMM;
+38.7 TF needs ~770 GB/s, while DRAM gives 222.7 GB/s (~11 TF if nothing is
+cached). The 16.8 MB activation matrix fits in the 32 MB Infinity Cache, so the
+outcome hinges on its re-read bandwidth, which is not yet measured. A wider
+feature tile cuts re-reads by BM/64 (BM=512 brings the no-cache need to
+~207 GB/s), at the cost of accumulator registers.
+
+v2 takes the feature-tile width BM as a compile-time define (Gufo's routed
+kernel uses 128/256 and halo-box's fused MoE kernel 128 features per
+workgroup). `routed-probe ... 2 BM` picks `shaders/routed_q4k_v2_bm{BM}.spv`;
+the default is BM=256. Static gfx1151 results (RADV shaderstats, no GPU):
+
+| kernel | VGPRs | spills | waves/SIMD | WMMA share, full group | issue-bound TF at 5.66 tiles/group | no-cache GB/s at 38.7 TF |
+|---|---:|---:|---:|---:|---:|---:|
+| v1 | 60 | 0 | 24 | 0.41..0.58 | ~18..25 | 970 |
+| v2 BM=64 | 72 | 0 | 16 | 0.75..0.86 | 35.6..42.0 | 770 |
+| v2 BM=128 | 96 | 0 | 12 | 0.80..0.89 | 38.8..44.2 | 449 |
+| v2 BM=256 | 168 | 0 | 8 | 0.82..0.90 | 39.6..44.7 | 288 |
+
+All BM variants pass 512/512 on llvmpipe. llvmpipe runs 32 subgroups per
+workgroup, which only exercises the "wide" tile-ownership branch; building
+with `-DLOGICAL_NSG=4` makes it run the wave64 "narrow" branch used by BM=128
+and BM=256 on RADV (all three pass; a mutated row mapping fails 325/512), and
+a VM test checks that every tile is owned exactly once for 4, 8 and 32
+subgroups.
+
+Prefill work split (`vein prefill-geom SHARD...`): per prompt token, routed
+experts are 1.03 B params and dense projections 1.85 B (35.8% / 64.2% of
+5.76 GFLOP matmul work); the 0.51 B output head runs only for the last token.
+So a routed-MoE kernel alone bounds the end-to-end prefill gain at about
+1.56x even if infinitely fast (about 1.19x at 40 TF against Gufo's 21.8 TF
+average); a 1.5x win also needs faster dense Q8_0 projections. Earlier TF
+numbers that used 2 x 3.40 B per token overstate prefill work by 15%.
+
+Dense path (not built yet): Gufo runs the Q8_0 dense projections with its own
+W8A8 int8 WMMA kernel (`W8A8BlockedWmmaGEMMKernel`, 128x128 tiles, 8 waves,
+activations quantized to Q8, per-32 scales applied to int32 partials, grouped
+raster so activation tiles stay cached; `kernels_gemm.hip.cpp`). On Vulkan
+the per-element rescale needs `VK_NV_cooperative_matrix2` per-element
+operations (RADV reports `cooperativeMatrixPerElementOperations`); the
+alternatives are f16 dequant (as routed v2) or a load-time f16 weight copy
+(2x the 1.85 GB/token-class weights' memory). Choose after the GPU
+measurements; `q8_0_dequant`/`q8_0_row_dot_abs` are the reference for any of
+them.
+
+Blood vs Rust on the engines' own Rust (CPU, no GPU): in Gufo and Crucible
+Rust is the serving layer (Gufo: CLI, HTTP, protocols and the per-token CPU
+sampler `gufo-logit-sampler`; Crucible: server and tokenizers); the forward
+pass is C++/HIP. `sampler.blood` ports Gufo's greedy sampler and
+`controls/gufo-sampler-bench` runs Gufo's own crate on the same files:
+
+```sh
+D=$(mktemp -d); ./vein gen-logits $D 64      # 64 x 248,320 rows + penalties
+<control>/gufo-sampler-bench $D 248320 15
+./vein sampler-bench $D 248320 15
+cmp $D/tokens.rust.u32 $D/tokens.blood.u32   # must be identical
+```
+
+Gufo's production Qwen4 path (top_k 20 + top_p + draw) is `topk-bench`
+(`<control> $D 248320 15 topk`, `./vein topk-bench $D 248320 15 [tuned]`,
+`cmp $D/topk.rust.bin $D/topk.blood.bin`): bit-identical distributions and
+draws; Blood 1.02-1.03x of Rust with Rust's selection scheme, about 1.00x
+with an insertion top-20. A Hoare quickselect first measured 1.45x, an
+algorithm difference, not a language one.
+
+Greedy result (5 interleaved rounds): Blood within 0.995x..1.022x of Rust after
+removing a per-block horizontal reduction (ranges include 1.0); about 1.05x
+for the faithful port. Tokens byte-identical. Details and raw runs in the
+phase-1 experiment README.
+
+Blood code on the GPU (`blood_gpu/`): Blood has no GPU target, but its
+LLVM IR function bodies retarget to Vulkan SPIR-V (scalar functions) and to
+gfx1151 (scalars and slices). `blood_gpu/build.sh OUT` builds both;
+`./vein blood-saxpy OUT/saxpy_blood.spv` checks the Vulkan kernel bit for
+bit (lavapipe: 1,048,576 elements identical). Limits in `blood_gpu/README.md`.
+
+Cache re-read bandwidth (`read_bw.blood`, `shaders/read_bw.comp`):
+`./vein read-bw [reps]` re-reads 4, 16, 64 and 1024 MiB buffers, timing two
+pass counts and reporting the slope (fixed submit overhead removed). Each
+invocation sums what it reads and the host checks sum(out) == passes *
+sum(data) mod 2^32, so a kernel that skips data fails (a mutant reading every
+other element fails with `at: 30000`). 16 MiB is the v2 activation matrix
+size (fits the 32 MB Infinity Cache); 1024 MiB is DRAM. Lavapipe run: all
+PASS. gfx1151 ISA (null device): one `buffer_load_dwordx4` per iteration, no
+spills; with 8,192+ waves in flight that should saturate, but treat a low
+number as a lower bound.
+
+Placement: `routed-probe` reports the memory type/heap it used;
+`VEIN_VK_MEM=host` puts every buffer in a host-visible, non-device-local type
+(GTT), the realistic case for model weights (small test buffers can land in
+the 512 MiB VRAM carveout and look faster than in-model).
+
+Design note for v2: with 4,096 tokens and top-8 of 256 experts, 64-row tiles
+pad 20% of rows (measured 0.201), which caps useful throughput at about
+43.7 TF of the 54.5 TF coopmat ceiling; 32-row tiles pad 11% (48.4 TF) and
+16-row tiles 5% (51.5 TF). A 1.5x-over-Gufo prefill needs about 38.7 TF
+end to end, so v2 should use 16- or 32-token tiles with a wider feature tile
+(weight streaming), not 64x64.
+
+Rebuild the SPIR-V after editing the shader (glslc is not on PATH here):
+
+```sh
+cd shaders && nix shell nixpkgs#shaderc -c glslc --target-env=vulkan1.3 -O routed_q4k.comp -o routed_q4k.spv
+for bm in 64 128 256; do nix shell nixpkgs#shaderc -c glslc --target-env=vulkan1.3 -O -DBM=$bm routed_q4k_v2.comp -o routed_q4k_v2_bm$bm.spv; done
+for v in F16_F32 F16_F16 I8_I32; do
+  nix shell nixpkgs#shaderc nixpkgs#spirv-tools -c bash -c \
+    "glslc --target-env=vulkan1.3 -O -D$v coopmat_peak.comp -o coopmat_peak_${v,,}.spv &&
+     spirv-val --target-env vulkan1.3 coopmat_peak_${v,,}.spv"
+done
+```
+
+```sh
 # Prefix-cache concurrency probe against a standalone pinned llama-server.
 # Load the release's own shared libraries into the child environment first:
 REL=/opt/halo-box/releases/4a0c3570777b-slim-20261222-173049

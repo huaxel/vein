@@ -1,0 +1,192 @@
+#version 450
+// Routed MoE GEMM, Q4_K weights x f16 activations -> f32, v2.
+//
+// Changes from v1, each aimed at a measured cost (static gfx1151 ISA: v1 hot
+// loop issues 8 WMMA vs 184 VALU per wave per K stage; 64-row tiles pad 20%):
+//  * 16-row tiles (5% padding at pp4096, top-8 of 256 experts).
+//  * One workgroup = one group of up to 8 same-expert tiles (<=128 rows) x
+//    64 features, so each dequantized weight feeds up to 128 tokens (v1: 64).
+//  * Word loads: d/dmin and scales come from 4 uint loads, the 8 quant bytes
+//    of an invocation from 2 uint loads; activations as uvec4 (8 halves).
+//  * Each subgroup owns one 16-feature row of tiles and reuses its A fragment
+//    across all token tiles of the group.
+//
+// Bindings: W (Q4_K bytes as uint), X (f16 activations as uvec4),
+// G (groups: expert, first_tile, n_tiles); BM (64/128/256) is a -D define, RowsIn (token per padded row, -1
+// = padding), Y (f32, padded-row order: Y[(tile*16 + n) * M + m]).
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint K;
+    uint expert_stride; // bytes
+    uint row_stride;    // bytes
+} p;
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer X { uvec4 x4[]; };
+layout(binding = 2) readonly buffer G { uint groups[]; };
+layout(binding = 3) readonly buffer RowsIn { int rows_in[]; };
+layout(binding = 4) writeonly buffer Y { float y[]; };
+
+#ifndef BM
+#define BM 64
+#endif
+const uint FT = BM / 16;        // feature tiles per workgroup (4, 8 or 16)
+const uint A_SLOTS = BM / 64;   // dequant slots (8 weights each) per invocation
+const uint RMAX = FT / 4;       // feature-tile rows per subgroup when nsg == 4
+const uint TILE = 16;
+const uint MAX_TILES = 8;
+const uint BN_MAX = TILE * MAX_TILES; // 128
+const uint BK = 32;
+const uint LDS = BK + 8;
+
+shared float16_t As[BM * LDS];
+shared float16_t Bs[BN_MAX * LDS];
+
+uint byte_of(uint word, uint i) {
+    return (word >> (i * 8u)) & 0xFFu;
+}
+
+void main() {
+    const uint gi = gl_WorkGroupID.y;
+    const uint e = groups[gi * 3u];
+    const uint first_tile = groups[gi * 3u + 1u];
+    const uint n_tiles = groups[gi * 3u + 2u];
+    const uint rows = n_tiles * TILE;
+    const uint m0 = gl_WorkGroupID.x * BM;
+    const uint t = gl_LocalInvocationIndex;
+
+    // A role: A_SLOTS x (feature row, 8 consecutive k).
+    uint a_row_word[A_SLOTS];
+    [[unroll]] for (uint s = 0; s < A_SLOTS; ++s) {
+        const uint slot = t + 256u * s;
+        a_row_word[s] = (e * p.expert_stride + (m0 + (slot >> 2)) * p.row_stride) >> 2;
+    }
+
+    // B role: up to 2 (row, 8-half part) slots per invocation.
+    int tok[2];
+    [[unroll]] for (uint s = 0; s < 2; ++s) {
+        const uint idx = t + 256u * s;
+        const uint rb = idx >> 2;
+        tok[s] = rb < rows ? rows_in[first_tile * TILE + rb] : -1;
+    }
+
+#ifdef LOGICAL_NSG
+    // Test only: behave as LOGICAL_NSG subgroups (e.g. 4 = RADV wave64) on a
+    // driver with more, so llvmpipe exercises the narrow ownership branch.
+    // Physical subgroups that share a logical id compute identical tiles.
+    const uint nsg = LOGICAL_NSG;
+    const uint sg = gl_SubgroupID % LOGICAL_NSG;
+#else
+    const uint nsg = gl_NumSubgroups; // 4 (wave64) or 8 (wave32)
+    const uint sg = gl_SubgroupID;
+#endif
+    // Tile ownership. nsg >= FT: one feature row per subgroup (tm = sg % FT),
+    // token tiles tn0, tn0+tstep, ...; nsg < FT: rows sg, sg+nsg, ... and all
+    // token tiles. Each subgroup loads its A fragment once per (row, kk).
+    const bool wide = nsg >= FT;
+    const uint rows_per_sg = wide ? 1u : FT / nsg;
+    const uint tn0 = wide ? sg / FT : 0u;
+    const uint tstep = wide ? nsg / FT : 1u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[RMAX * MAX_TILES];
+    [[unroll]] for (uint i = 0; i < RMAX * MAX_TILES; ++i) {
+        acc[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        // ---- A: dequantize A_SLOTS x 8 weights (sub-block j of block b) ----
+        const uint j = (k0 & 255u) >> 5;
+        [[unroll]] for (uint as_ = 0; as_ < A_SLOTS; ++as_) {
+        const uint slot = t + 256u * as_;
+        const uint ra = slot >> 2;
+        const uint la = (slot & 3u) * 8u;
+        const uint blk = a_row_word[as_] + (k0 >> 8) * 36u; // 144 bytes = 36 words
+        const vec2 dm = unpackHalf2x16(w[blk]);
+        const uint s0 = w[blk + 1u];
+        const uint s1 = w[blk + 2u];
+        const uint s2 = w[blk + 3u];
+        uint sc;
+        uint mn;
+        if (j < 4u) {
+            sc = byte_of(s0, j) & 63u;
+            mn = byte_of(s1, j) & 63u;
+        } else {
+            const uint hi = byte_of(s2, j - 4u);
+            sc = (hi & 15u) | ((byte_of(s0, j - 4u) >> 6) << 4);
+            mn = (hi >> 4) | ((byte_of(s1, j - 4u) >> 6) << 4);
+        }
+        const float dl = dm.x * float(sc);
+        const float ml = dm.y * float(mn);
+        const uint qw = blk + 4u + 8u * (j >> 1) + (la >> 2);
+        const uint shift = (j & 1u) * 4u;
+        const uint q0 = (w[qw] >> shift) & 0x0F0F0F0Fu;
+        const uint q1 = (w[qw + 1u] >> shift) & 0x0F0F0F0Fu;
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            As[ra * LDS + la + i] = float16_t(dl * float(byte_of(q0, i)) - ml);
+            As[ra * LDS + la + 4u + i] = float16_t(dl * float(byte_of(q1, i)) - ml);
+        }
+        }
+
+        // ---- B: gather 8 halves per slot with one 16-byte load ----
+        [[unroll]] for (uint s = 0; s < 2; ++s) {
+            const uint idx = t + 256u * s;
+            const uint rb = idx >> 2;
+            if (rb < rows) {
+                const uint part = (idx & 3u) * 8u;
+                uvec4 v = uvec4(0u);
+                if (tok[s] >= 0) {
+                    v = x4[(uint(tok[s]) * p.K + k0 + part) >> 3];
+                }
+                [[unroll]] for (uint c = 0; c < 4; ++c) {
+                    const f16vec2 h = unpackFloat2x16(v[c]);
+                    Bs[rb * LDS + part + 2u * c] = h.x;
+                    Bs[rb * LDS + part + 2u * c + 1u] = h.y;
+                }
+            }
+        }
+        barrier();
+
+        // ---- MMA ----
+        [[unroll]] for (uint kk = 0; kk < BK; kk += 16) {
+            [[unroll]] for (uint r = 0; r < RMAX; ++r) {
+                if (r < rows_per_sg) {
+                    const uint tm = wide ? sg % FT : sg + nsg * r;
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                    coopMatLoad(a, As, tm * 16u * LDS + kk, LDS, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint i = 0; i < MAX_TILES; ++i) {
+                        const uint tn = tn0 + i * tstep;
+                        if (tn < n_tiles) {
+                            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                            coopMatLoad(b, Bs, tn * 16u * LDS + kk, LDS, gl_CooperativeMatrixLayoutColumnMajor);
+                            acc[r * MAX_TILES + i] = coopMatMulAdd(a, b, acc[r * MAX_TILES + i]);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint r = 0; r < RMAX; ++r) {
+        if (r < rows_per_sg) {
+            const uint tm = wide ? sg % FT : sg + nsg * r;
+            [[unroll]] for (uint i = 0; i < MAX_TILES; ++i) {
+                const uint tn = tn0 + i * tstep;
+                if (tn < n_tiles) {
+                    coopMatStore(acc[r * MAX_TILES + i], y, ((first_tile + tn) * TILE) * p.M + m0 + tm * 16u, p.M,
+                                 gl_CooperativeMatrixLayoutColumnMajor);
+                }
+            }
+        }
+    }
+}

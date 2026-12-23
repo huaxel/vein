@@ -1,0 +1,368 @@
+/// Blood port of the greedy path of Gufo's Rust token sampler
+/// (`gufo-logit-sampler` at gufo 072d5398: penalty.rs, block.rs, greedy.rs),
+/// for a like-for-like Blood vs Rust comparison on identical inputs.
+///
+/// Semantics kept exactly: penalties are applied in f64 (repeat factor by
+/// sign, then frequency * count, then presence if generated); blocks of 64
+/// logits are skipped when their bound cannot beat the best value; the first
+/// token wins ties; non-finite logits are ignored. The block maximum uses
+/// 8-lane f32 SIMD like the Rust AVX path (max is exact, so lane order does
+/// not change the result; the inputs hold no NaN).
+namespace phase0
+
+pub const SKIP_BLOCK: u64 = 64
+
+pub struct SamplerConfig {
+    pub repeat_penalty: f32,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
+}
+
+/// Sorted by token, unique tokens (same contract as GufoSamplingPenalty).
+pub struct Penalty {
+    pub token: u32,
+    pub generated_count: u32,
+    pub repeated: u32,
+}
+
+@inline
+pub fn penalize(logit: f64, c: SamplerConfig, p: Penalty) -> f64 {
+    let v = logit
+    if p.repeated != 0u32 && c.repeat_penalty != 1.0f32 {
+        let factor = c.repeat_penalty.to_f64()
+        v = if v <= 0.0 { v * factor } else { v / factor }
+    }
+    v = v - c.frequency_penalty.to_f64() * p.generated_count.to_f64()
+    if p.generated_count != 0u32 {
+        v = v - c.presence_penalty.to_f64()
+    }
+    v
+}
+
+@inline
+priv fn is_finite_f32(x: f32) -> bool {
+    x == x && x != 1.0f32 / 0.0f32 && x != -1.0f32 / 0.0f32
+}
+
+/// Lane-wise maximum of a full 64-value block, still as 8 lanes.
+@inline
+priv fn block_lanes64(row: [f32], at: u64) -> simd<f32, 8> {
+    let a = std.simd.f32x8.load_slice(row, at)
+    let b = std.simd.f32x8.load_slice(row, at + 8)
+    let c = std.simd.f32x8.load_slice(row, at + 16)
+    let d = std.simd.f32x8.load_slice(row, at + 24)
+    a = std.simd.f32x8.max(a, std.simd.f32x8.load_slice(row, at + 32))
+    b = std.simd.f32x8.max(b, std.simd.f32x8.load_slice(row, at + 40))
+    c = std.simd.f32x8.max(c, std.simd.f32x8.load_slice(row, at + 48))
+    d = std.simd.f32x8.max(d, std.simd.f32x8.load_slice(row, at + 56))
+    std.simd.f32x8.max(std.simd.f32x8.max(a, b), std.simd.f32x8.max(c, d))
+}
+
+/// Largest of a full 64-value block (8 x f32x8 lanes), NaN-free input.
+@inline
+priv fn block_max64(row: [f32], at: u64) -> f32 {
+    let a = std.simd.f32x8.load_slice(row, at)
+    let b = std.simd.f32x8.load_slice(row, at + 8)
+    let c = std.simd.f32x8.load_slice(row, at + 16)
+    let d = std.simd.f32x8.load_slice(row, at + 24)
+    a = std.simd.f32x8.max(a, std.simd.f32x8.load_slice(row, at + 32))
+    b = std.simd.f32x8.max(b, std.simd.f32x8.load_slice(row, at + 40))
+    c = std.simd.f32x8.max(c, std.simd.f32x8.load_slice(row, at + 48))
+    d = std.simd.f32x8.max(d, std.simd.f32x8.load_slice(row, at + 56))
+    std.simd.f32x8.reduce_max(std.simd.f32x8.max(std.simd.f32x8.max(a, b), std.simd.f32x8.max(c, d)))
+}
+
+priv fn scalar_max(row: [f32], begin: u64, end: u64) -> f32 {
+    let m = -1.0f32 / 0.0f32
+    let i = begin
+    while i < end {
+        if row[i] > m {
+            m = row[i]
+        }
+        i += 1
+    }
+    m
+}
+
+/// First token with the largest penalized logit; fails when nothing is finite.
+pub fn greedy(row: [f32], c: SamplerConfig, pens: [Penalty]) -> u32 fails { std.Malformed } {
+    let n = row.len
+    let best = -1.0 / 0.0
+    let best_f32 = -1.0f32 / 0.0f32 // best rounded to f32; used only when <= best
+    let best_token: u32 = 0u32
+    let found = false
+    let next: u64 = 0 // penalty cursor
+    let begin: u64 = 0
+    while begin < n {
+        let end = if begin + SKIP_BLOCK < n { begin + SKIP_BLOCK } else { n }
+        while next < pens.len && pens[next].token.to_u64() < begin {
+            next += 1
+        }
+        let first_pen = next
+        let last_pen = next
+        while last_pen < pens.len && pens[last_pen].token.to_u64() < end {
+            last_pen += 1
+        }
+        if first_pen == last_pen {
+            if found {
+                let skip = false
+                if end - begin == SKIP_BLOCK && best_f32.to_f64() <= best {
+                    // no lane > best_f32 implies no lane > best (best_f32 <= best)
+                    skip = !(block_lanes64(row, begin) > std.simd.f32x8.splat(best_f32)).any()
+                } else {
+                    let m = if end - begin == SKIP_BLOCK { block_max64(row, begin) } else { scalar_max(row, begin, end) }
+                    skip = m.to_f64() <= best
+                }
+                if skip {
+                    begin += SKIP_BLOCK
+                    continue
+                }
+            }
+        } else {
+            // bound = max(unpenalized max, penalized values)
+            let bound = -1.0 / 0.0
+            let maximum = -1.0f32 / 0.0f32
+            let pi = first_pen
+            let i = begin
+            while i < end {
+                if pi < last_pen && pens[pi].token.to_u64() == i {
+                    let lv = row[i]
+                    if is_finite_f32(lv) {
+                        let v = penalize(lv.to_f64(), c, pens[pi])
+                        if v != v || v == 1.0 / 0.0 || v == -1.0 / 0.0 {
+                            fail std.Malformed { at: i }
+                        }
+                        if v > bound {
+                            bound = v
+                        }
+                    }
+                    pi += 1
+                } else if row[i] > maximum {
+                    maximum = row[i]
+                }
+                i += 1
+            }
+            let mx = maximum.to_f64()
+            if found && (if mx > bound { mx } else { bound }) <= best {
+                begin += SKIP_BLOCK
+                continue
+            }
+        }
+        // scan the block
+        let pi = first_pen
+        let i = begin
+        while i < end {
+            let lv = row[i]
+            let is_pen = pi < last_pen && pens[pi].token.to_u64() == i
+            if is_finite_f32(lv) {
+                let v = if is_pen { penalize(lv.to_f64(), c, pens[pi]) } else { lv.to_f64() }
+                if is_pen && (v != v || v == 1.0 / 0.0 || v == -1.0 / 0.0) {
+                    fail std.Malformed { at: i }
+                }
+                if !found || v > best {
+                    best = v
+                    best_f32 = v.to_f32()
+                    best_token = i.to_u32()
+                    found = true
+                }
+            }
+            if is_pen {
+                pi += 1
+            }
+            i += 1
+        }
+        begin += SKIP_BLOCK
+    }
+    if !found {
+        fail std.Malformed { at: 0 }
+    }
+    best_token
+}
+
+/// Deterministic penalty list shared with the Rust control: `count` sorted,
+/// unique tokens with mixed repeat / generated states.
+pub fn make_penalties(vocab: u64, count: u64, seed: u64) -> Vec<Penalty> {
+    let seen: Vec<bool> = Vec.new()
+    let i: u64 = 0
+    while i < vocab {
+        seen.push(false)
+        i += 1
+    }
+    let state = seed
+    let picked: u64 = 0
+    while picked < count {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        let t = r % vocab
+        if !seen[t] {
+            seen[t] = true
+            picked += 1
+        }
+    }
+    let out: Vec<Penalty> = Vec.new()
+    let k: u64 = 0
+    let t: u64 = 0
+    while t < vocab {
+        if seen[t] {
+            out.push(Penalty { token: t.to_u32(), generated_count: (k % 4).to_u32(), repeated: if k % 3 == 0 { 1u32 } else { 0u32 } })
+            k += 1
+        }
+        t += 1
+    }
+    out
+}
+
+/// Raw little-endian f32 bytes to values.
+pub fn f32s_from_bytes(bytes: Vec<u8>) -> Vec<f32> needs { std.Unsafe, CRt } fails { std.Malformed } {
+    if bytes.len() % 4 != 0 {
+        fail std.Malformed { at: bytes.len() }
+    }
+    let cell = blob(8)?
+    let w = std.ffi.MutPtr<u8>.from_raw(cell)
+    let r = std.ffi.Ptr<f32>.from_raw(cell)
+    let out: Vec<f32> = Vec.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        w.write_at(0, bytes[i])
+        w.write_at(1, bytes[i + 1])
+        w.write_at(2, bytes[i + 2])
+        w.write_at(3, bytes[i + 3])
+        out.push(r.read())
+        i += 4
+    }
+    free_blob(cell)
+    out
+}
+
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8) & 255u32).to_u8())
+    out.push(((v >> 16) & 255u32).to_u8())
+    out.push((v >> 24).to_u8())
+}
+
+/// Penalties as u32 triples (token, generated_count, repeated), LE.
+pub fn penalties_bytes(p: [Penalty]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for x in p {
+        push_u32_le(mut out, x.token)
+        push_u32_le(mut out, x.generated_count)
+        push_u32_le(mut out, x.repeated)
+    }
+    out
+}
+
+pub struct BenchCase {
+    pub name: str,
+    pub config: SamplerConfig,
+    pub use_penalties: bool,
+}
+
+/// The three cases both languages run, in this order.
+pub fn sampler_cases() -> Vec<BenchCase> {
+    [
+        BenchCase { name: "plain", config: SamplerConfig { repeat_penalty: 1.0f32, frequency_penalty: 0.0f32, presence_penalty: 0.0f32 }, use_penalties: false },
+        BenchCase { name: "qwen-presence", config: SamplerConfig { repeat_penalty: 1.0f32, frequency_penalty: 0.0f32, presence_penalty: 1.5f32 }, use_penalties: true },
+        BenchCase { name: "all-penalties", config: SamplerConfig { repeat_penalty: 1.3f32, frequency_penalty: 0.2f32, presence_penalty: 1.5f32 }, use_penalties: true },
+    ]
+}
+
+/// Times `reps` passes of greedy over every row per case; returns the report
+/// text and appends each case's chosen tokens (u32 LE, row order) to `tokens`.
+pub fn sampler_bench(rows: [f32], vocab: u64, pens: [Penalty], reps: u64, mut tokens: Vec<u8>) -> str needs { std.sys.Clock } fails { std.Malformed } {
+    let n_rows = rows.len / vocab
+    let out = ""
+    let none: Vec<Penalty> = Vec.new()
+    for case in sampler_cases() {
+        let times: Vec<f64> = Vec.new()
+        let chosen: Vec<u32> = Vec.new()
+        let rep: u64 = 0
+        while rep < reps {
+            chosen.clear()
+            let t0 = std.sys.Clock.now()
+            let r: u64 = 0
+            while r < n_rows {
+                let row = rows[r * vocab..(r + 1) * vocab]
+                let tok = if case.use_penalties { greedy(row, case.config, pens)? } else { greedy(row, case.config, none[..])? }
+                chosen.push(tok)
+                r += 1
+            }
+            let t1 = std.sys.Clock.now()
+            times.push((t1 - t0).to_f64() / n_rows.to_f64())
+            rep += 1
+        }
+        for t in chosen.clone() {
+            push_u32_le(mut tokens, t)
+        }
+        times.sort_by { a, b => a.cmp(b) }
+        let sum: u64 = 0
+        for t in chosen {
+            sum = sum + t.to_u64()
+        }
+        out.push("blood greedy case=")
+        out.push(case.name.clone())
+        out.push(" rows=")
+        out.push_u64(n_rows)
+        out.push(" reps=")
+        out.push_u64(reps)
+        out.push(" median_ns_per_token=")
+        std.text.push_f64(mut out, times[times.len() / 2], 0u8)
+        out.push(" min_ns_per_token=")
+        std.text.push_f64(mut out, times[0], 0u8)
+        out.push(" token_sum=")
+        out.push_u64(sum)
+        out.push("\n")
+    }
+    out
+}
+
+/// Penalty list for the benchmark: `make_penalties` plus every row's
+/// unpenalized greedy winner, so the penalized cases must change decisions.
+pub fn decisive_penalties(rows: [f32], vocab: u64, count: u64, seed: u64) -> Vec<Penalty> fails { std.Malformed } {
+    let base = make_penalties(vocab, count, seed)
+    let mark: Vec<u32> = Vec.new() // 0 = none, else index+1 into base or 0xFFFFFFFF for winners
+    let i: u64 = 0
+    while i < vocab {
+        mark.push(0u32)
+        i += 1
+    }
+    let none: Vec<Penalty> = Vec.new()
+    let plain = SamplerConfig { repeat_penalty: 1.0f32, frequency_penalty: 0.0f32, presence_penalty: 0.0f32 }
+    let r: u64 = 0
+    while r < rows.len / vocab {
+        let t = greedy(rows[r * vocab..(r + 1) * vocab], plain, none[..])?
+        mark[t.to_u64()] = 1u32
+        r += 1
+    }
+    for p in base {
+        mark[p.token.to_u64()] = 1u32
+    }
+    let out: Vec<Penalty> = Vec.new()
+    let k: u64 = 0
+    let t: u64 = 0
+    while t < vocab {
+        if mark[t] != 0u32 {
+            out.push(Penalty { token: t.to_u32(), generated_count: (k % 4 + 1).to_u32(), repeated: if k % 3 == 0 { 1u32 } else { 0u32 } })
+            k += 1
+        }
+        t += 1
+    }
+    out
+}
+
+pub fn penalties_from_bytes(b: Vec<u8>) -> Vec<Penalty> fails { std.Malformed } {
+    if b.len() % 12 != 0 {
+        fail std.Malformed { at: b.len() }
+    }
+    let out: Vec<Penalty> = Vec.new()
+    let i: u64 = 0
+    while i < b.len() {
+        out.push(Penalty {
+            token: std.bytes.load_u32_le(b, i),
+            generated_count: std.bytes.load_u32_le(b, i + 4),
+            repeated: std.bytes.load_u32_le(b, i + 8),
+        })
+        i += 12
+    }
+    out
+}

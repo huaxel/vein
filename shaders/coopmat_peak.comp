@@ -1,0 +1,72 @@
+#version 450
+// Cooperative-matrix arithmetic peak probe (no memory traffic in the loop).
+//
+// Each subgroup loads one A and one B 16x16 tile once, then runs CHAINS
+// independent accumulator chains of ITERS coopMatMulAdd each, and stores the
+// summed accumulator so nothing is dead-code eliminated.
+// FLOPs per subgroup = 2 * 16 * 16 * 16 * CHAINS * ITERS.
+//
+// Variants (compile-time):
+//   -DF16_F32  : f16 x f16 -> f32 accumulator
+//   -DF16_F16  : f16 x f16 -> f16 accumulator
+//   -DI8_I32   : int8 x int8 -> int32 accumulator
+// Word 0 of `info` records gl_SubgroupSize, word 1 gl_NumSubgroups (from
+// invocation 0 of workgroup 0), so the host derives the subgroup count.
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint ITERS = 4096;
+
+#define CHAINS 4
+
+#if defined(F16_F32)
+#define TA float16_t
+#define TC float
+#elif defined(F16_F16)
+#define TA float16_t
+#define TC float16_t
+#elif defined(I8_I32)
+#define TA int8_t
+#define TC int32_t
+#else
+#error "pick a variant"
+#endif
+
+layout(binding = 0) readonly buffer In { TA data_in[]; };
+layout(binding = 1) writeonly buffer Out { TC data_out[]; };
+layout(binding = 2) writeonly buffer Info { uint info[]; };
+
+void main() {
+    coopmat<TA, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopmat<TA, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopMatLoad(a, data_in, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, data_in, 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+
+    coopmat<TC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0 = coopmat<TC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(TC(0));
+    coopmat<TC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 = c0;
+    coopmat<TC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c2 = c0;
+    coopmat<TC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c3 = c0;
+
+    for (uint i = 0; i < ITERS; ++i) {
+        c0 = coopMatMulAdd(a, b, c0);
+        c1 = coopMatMulAdd(a, b, c1);
+        c2 = coopMatMulAdd(a, b, c2);
+        c3 = coopMatMulAdd(a, b, c3);
+    }
+
+    coopmat<TC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s = coopmat<TC, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(c0 + c1 + c2 + c3);
+    uint sg = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    coopMatStore(s, data_out, sg * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+
+    if (gl_WorkGroupID.x == 0 && gl_LocalInvocationIndex == 0) {
+        info[0] = gl_SubgroupSize;
+        info[1] = gl_NumSubgroups;
+    }
+}

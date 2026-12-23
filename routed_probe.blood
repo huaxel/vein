@@ -1,0 +1,279 @@
+/// Routed Q4_K MoE GEMM probe on real GGUF expert weights.
+///
+/// Loads one `ffn_{gate,up}_exps` Q4_K tensor (all experts of one layer),
+/// generates deterministic f16 activations and top-k routes, runs
+/// `shaders/routed_q4k.comp`, reports useful TFLOPS (padding excluded) and
+/// checks sampled outputs against the pure-Blood reference in q4k.blood.
+namespace phase0
+
+pub struct RoutedReport {
+    pub tensor: str,
+    /// Vulkan memory type, heap and flags every buffer was allocated from.
+    pub mem_type: u32,
+    pub mem_heap: u32,
+    pub mem_flags: u32,
+    pub m: u64,
+    pub k: u64,
+    pub experts: u64,
+    pub tokens: u64,
+    pub top_k: u64,
+    pub tiles: u64,
+    pub tile: u64,
+    pub version: u64,
+    pub bm: u64,
+    pub real_rows: u64,
+    pub ms: Vec<f64>,
+    pub tflops: Vec<f64>,
+    pub checked: u64,
+    pub failed: u64,
+    pub max_err_over_mag: f64,
+    pub w_bytes: f64,
+    pub x_bytes: f64,
+    pub flops: f64,
+}
+
+pub fn run_routed_probe(gguf: str, tensor_name: str, tokens: u64, top_k: u64, seed: u64, reps: u64, spv: str, version: u64, bm: u64, placement: u64) -> RoutedReport needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    // ---- locate and read the expert tensor ----
+    let all = read_tensors(gguf.clone())?
+    let found: Option<u64> = .None
+    let idx: u64 = 0
+    while idx < all.len() {
+        if all[idx].name == tensor_name {
+            found = .Some(idx)
+        }
+        idx += 1
+    }
+    let ti = all[found ?? fail std.Malformed { at: 20_001u64 }].clone()
+    if ti.ggml_type != 12u32 || ti.dims.len() != 3 {
+        fail std.Malformed { at: 20_002u64 }
+    }
+    let k = ti.dims[0]
+    let m = ti.dims[1]
+    let experts = ti.dims[2]
+    if k % 256 != 0 || bm % 64 != 0 || m % bm != 0 || (version == 1 && bm != 64) {
+        fail std.Malformed { at: 20_003u64 }
+    }
+    let row_stride = k / 256 * Q4K_BLOCK_BYTES
+    let expert_stride = m * row_stride
+    if expert_stride * experts != ti.nbytes {
+        fail std.Malformed { at: 20_004u64 }
+    }
+    let fd = std.sys.Fs.open(gguf, std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let weights = std.sys.Fs.read_exact_at(fd, ti.offset, ti.nbytes)?
+
+    // ---- activations and routes ----
+    let x_bits: Vec<u16> = Vec.new()
+    let state = seed
+    let i: u64 = 0
+    while i < tokens * k {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        x_bits.push(activation_bits(r))
+        i += 1
+    }
+    // v1: 64-row tiles, one workgroup per tile. v2: 16-row tiles grouped into
+    // runs of <= 8 same-expert tiles, one workgroup per group.
+    let tile: u64 = if version == 2 { 16 } else { ROUTE_TILE }
+    let routes = make_routes(tokens, experts, top_k, seed ^ 0x5EEDu64, tile)
+    let tiles = routes.tile_expert.len()
+    let table: Vec<u32> = if version == 2 { make_groups(routes.tile_expert.clone(), 8) } else { routes.tile_expert.clone() }
+    let grid_y: u64 = if version == 2 { table.len() / 3 } else { tiles }
+
+    // ---- device buffers ----
+    let ctx = vk_ctx_new_placed(placement)?
+    let wb = vk_buf(ctx, ti.nbytes, 100)?
+    let xb = vk_buf(ctx, tokens * k * 2, 110)?
+    let eb = vk_buf(ctx, table.len() * 4, 120)?
+    let rb = vk_buf(ctx, tiles * tile * 4, 130)?
+    let yb = vk_buf(ctx, tiles * tile * m * 4, 140)?
+
+    let w64 = std.ffi.MutPtr<u64>.from_raw(wb.mapped)
+    let wi: u64 = 0
+    while wi < ti.nbytes / 8 {
+        w64.write_at(wi, std.bytes.load_u64_le(weights, wi * 8))
+        wi += 1
+    }
+    let x16 = std.ffi.MutPtr<u16>.from_raw(xb.mapped)
+    let xi: u64 = 0
+    while xi < x_bits.len() {
+        x16.write_at(xi, x_bits[xi])
+        xi += 1
+    }
+    let e32 = std.ffi.MutPtr<u32>.from_raw(eb.mapped)
+    let ei: u64 = 0
+    while ei < table.len() {
+        e32.write_at(ei, table[ei])
+        ei += 1
+    }
+    let r32 = std.ffi.MutPtr<i32>.from_raw(rb.mapped)
+    let ri: u64 = 0
+    while ri < routes.rows_in.len() {
+        r32.write_at(ri, routes.rows_in[ri])
+        ri += 1
+    }
+
+    // ---- pipeline: 5 storage buffers, push {M, K, expert_stride, row_stride} ----
+    let pipe = vk_pipe(ctx, spv, 5, 16u32, 0u64, 0u32)?
+    vk_pipe_bind(ctx, pipe, [wb, xb, eb, rb, yb])?
+    let push = blob(16)?
+    put32(push, 0, m.to_u32())
+    put32(push, 4, k.to_u32())
+    put32(push, 8, expert_stride.to_u32())
+    put32(push, 12, row_stride.to_u32())
+
+    let flops = routed_flops(routes.real_rows, m, k)
+    let group_rows: Vec<u64> = Vec.new()
+    if version == 2 {
+        let gi: u64 = 0
+        while gi < table.len() {
+            group_rows.push(table[gi + 2].to_u64() * tile)
+            gi += 3
+        }
+    } else {
+        let ti2: u64 = 0
+        while ti2 < tiles {
+            group_rows.push(tile)
+            ti2 += 1
+        }
+    }
+    let (w_bytes, x_bytes) = routed_traffic(group_rows, m, k, bm)
+    let ms: Vec<f64> = Vec.new()
+    let tf: Vec<f64> = Vec.new()
+    let rep: u64 = 0
+    while rep < reps + 2 {
+        let ns = vk_dispatch(ctx, pipe, push, (m / bm).to_u32(), grid_y.to_u32(), 1u32)?
+        if rep >= 2 {
+            ms.push(ns.to_f64() / 1.0e6)
+            tf.push(flops / ns.to_f64() / 1000.0)
+        }
+        rep += 1
+    }
+
+    // ---- verify sampled outputs against the CPU reference ----
+    let y = std.ffi.Ptr<f32>.from_raw(yb.mapped)
+    let checked: u64 = 0
+    let failed: u64 = 0
+    let worst = 0.0
+    let vs = seed ^ 0xC4ECu64
+    while checked < 512 {
+        let (s2, r) = splitmix64(vs)
+        vs = s2
+        let c = r % (tiles * tile)
+        let tok = routes.rows_in[c]
+        if tok < 0i32 {
+            continue
+        }
+        let feat = (r >> 32) % m
+        let e = routes.tile_expert[c / tile].to_u64()
+        let (reference, mag) = q4k_row_dot_abs(weights, e * expert_stride + feat * row_stride, x_bits, tok.to_u64() * k, k)?
+        let gpu = y.read_at(c * m + feat).to_f64()
+        if !routed_ok(gpu, reference, mag) {
+            failed += 1
+        }
+        let err = if gpu > reference { gpu - reference } else { reference - gpu }
+        let rel = if mag > 0.0 { err / mag } else { err }
+        if rel > worst {
+            worst = rel
+        }
+        checked += 1
+    }
+
+    free_blob(push)
+    vk_pipe_free(ctx, pipe)
+    for b in [wb, xb, eb, rb, yb] {
+        vk_buf_free(ctx, b)
+    }
+    vk_ctx_free(ctx)
+    RoutedReport {
+        tensor: tensor_name.clone(),
+        mem_type: ctx.mem_type,
+        mem_heap: ctx.mem_heap,
+        mem_flags: ctx.mem_flags,
+        m,
+        k,
+        experts,
+        tokens,
+        top_k,
+        tiles,
+        tile,
+        version,
+        bm,
+        real_rows: routes.real_rows,
+        ms,
+        tflops: tf,
+        checked,
+        failed,
+        max_err_over_mag: worst,
+        w_bytes,
+        x_bytes,
+        flops,
+    }
+}
+
+pub fn median_f64(xs: Vec<f64>) -> f64 {
+    let v = xs.clone()
+    if v.len() == 0 {
+        return 0.0
+    }
+    v.sort_by { a, b => a.cmp(b) }
+    let mid = v.len() / 2
+    if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 }
+}
+
+pub fn routed_report_text(r: RoutedReport) -> str {
+    let out = "v"
+    out.push_u64(r.version)
+    out.push(" BM=")
+    out.push_u64(r.bm)
+    out.push(" ")
+    out.push(r.tensor.clone())
+    out.push(" M=")
+    out.push_u64(r.m)
+    out.push(" K=")
+    out.push_u64(r.k)
+    out.push(" experts=")
+    out.push_u64(r.experts)
+    out.push(" tokens=")
+    out.push_u64(r.tokens)
+    out.push(" top_k=")
+    out.push_u64(r.top_k)
+    out.push(" tiles=")
+    out.push_u64(r.tiles)
+    out.push("x")
+    out.push_u64(r.tile)
+    out.push(" real_rows=")
+    out.push_u64(r.real_rows)
+    out.push(" pad_frac=")
+    let padded = r.tiles * r.tile
+    std.text.push_f64(mut out, 1.0 - r.real_rows.to_f64() / padded.to_f64(), 3u8)
+    out.push("\nmemory: type=")
+    out.push_u64(r.mem_type.to_u64())
+    out.push(" heap=")
+    out.push_u64(r.mem_heap.to_u64())
+    out.push(" flags=")
+    out.push_u64(r.mem_flags.to_u64())
+    out.push(if (r.mem_flags & 1u32) != 0u32 { " (DEVICE_LOCAL: may sit in the 512 MiB carveout; rerun with VEIN_VK_MEM=host)" } else { " (host/GTT, realistic for model weights)" })
+    out.push("\nmedian_ms=")
+    std.text.push_f64(mut out, median_f64(r.ms.clone()), 3u8)
+    out.push(" median_tflops=")
+    std.text.push_f64(mut out, median_f64(r.tflops.clone()), 2u8)
+    out.push(" reps=")
+    out.push_u64(r.tflops.len())
+    out.push("\ntraffic model (no cache reuse): weights_GB=")
+    std.text.push_f64(mut out, r.w_bytes / 1.0e9, 3u8)
+    out.push(" activations_GB=")
+    std.text.push_f64(mut out, r.x_bytes / 1.0e9, 3u8)
+    out.push(" GBps_needed_at_38.7TF=")
+    let t_target = r.flops / 38.7e12
+    std.text.push_f64(mut out, (r.w_bytes + r.x_bytes) / t_target / 1.0e9, 0u8)
+    out.push(" (DRAM copy ceiling 222.7)")
+    out.push("\ncheck: ")
+    out.push_u64(r.checked - r.failed)
+    out.push("/")
+    out.push_u64(r.checked)
+    out.push(" within tolerance, max |err|/sum|wx| = ")
+    std.text.push_f64(mut out, r.max_err_over_mag, 8u8)
+    out.push(if r.failed == 0 { " PASS\n" } else { " FAIL\n" })
+    out
+}

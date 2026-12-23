@@ -126,6 +126,9 @@ pub fn parse_runs(root: str) -> PrefixSummary needs { std.sys.Fs } {
         }
     }
 
+    // Directory listing order is filesystem-dependent; sort for a stable ledger.
+    rels.sort()
+
     let cohorts: Vec<Cohort> = Vec.new()
     let sessions: Vec<PrefixSession> = Vec.new()
     let files_with_prefix_sha: u64 = 0

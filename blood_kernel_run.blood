@@ -1,0 +1,72 @@
+/// Runs a SPIR-V compute kernel whose arithmetic was compiled from Blood
+/// (see blood_gpu/README.md): binding 0 = X, binding 1 = Y (in/out),
+/// y[i] = a * x[i] + y[i] with a = 1.1. Checks every element bit for bit
+/// against the same Blood function run on the CPU (`k_saxpy` below, the
+/// source the kernel body was compiled from; both sides keep `*` and `+`
+/// as separate IEEE operations: Blood compiles with -ffp-contract=off).
+namespace phase0
+
+pub fn k_saxpy(a: f32, x: f32, y: f32) -> f32 {
+    a * x + y
+}
+
+pub fn run_blood_saxpy(spv: str, n: u64, placement: u64) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let ctx = vk_ctx_new_placed(placement)?
+    let xb = vk_buf(ctx, n * 4, 400)?
+    let yb = vk_buf(ctx, n * 4, 410)?
+    let xp = std.ffi.MutPtr<f32>.from_raw(xb.mapped)
+    let yp = std.ffi.MutPtr<f32>.from_raw(yb.mapped)
+    let x0: Vec<f32> = Vec.with_capacity(n)
+    let y0: Vec<f32> = Vec.with_capacity(n)
+    let state = 0xB100Du64
+    let i: u64 = 0
+    while i < n {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        // values with full mantissas so a fused multiply-add would differ
+        let xv = ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 8.0 - 4.0).to_f32()
+        let yv = (((r >> 3) & 0xFFFFFu64).to_f64() / 1_048_576.0 * 2.0 - 1.0).to_f32()
+        xp.write_at(i, xv)
+        yp.write_at(i, yv)
+        x0.push(xv)
+        y0.push(yv)
+        i += 1
+    }
+    let pipe = vk_pipe(ctx, spv, 2, 0u32, 0u64, 0u32)?
+    vk_pipe_bind(ctx, pipe, [xb, yb])?
+    let ns = vk_dispatch(ctx, pipe, 0u64, ((n + 255) / 256).to_u32(), 1u32, 1u32)?
+    let rp = std.ffi.Ptr<f32>.from_raw(yb.mapped)
+    let bad: u64 = 0
+    let fma_like: u64 = 0
+    let j: u64 = 0
+    while j < n {
+        let want = k_saxpy(1.1f32, x0[j], y0[j])
+        let got = rp.read_at(j)
+        if got.to_bits() != want.to_bits() {
+            bad += 1
+        }
+        // a fused a*x+y, rounded once, for contrast
+        let fused = (1.1f32.to_f64() * x0[j].to_f64() + y0[j].to_f64()).to_f32()
+        if fused.to_bits() != want.to_bits() {
+            fma_like += 1
+        }
+        j += 1
+    }
+    vk_pipe_free(ctx, pipe)
+    vk_buf_free(ctx, xb)
+    vk_buf_free(ctx, yb)
+    vk_ctx_free(ctx)
+    let out = "blood-saxpy n="
+    out.push_u64(n)
+    out.push(" mismatches=")
+    out.push_u64(bad)
+    out.push(" (elements where a fused multiply-add would differ: ")
+    out.push_u64(fma_like)
+    out.push(") ms=")
+    std.text.push_f64(mut out, ns.to_f64() / 1.0e6, 3u8)
+    out.push(if bad == 0 { " PASS\n" } else { " FAIL\n" })
+    if bad != 0 {
+        fail std.Malformed { at: 40_000u64 }
+    }
+    out
+}

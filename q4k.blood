@@ -1,0 +1,322 @@
+/// Pure reference math for the routed Q4_K MoE GEMM probe.
+///
+/// Everything here runs in the VM test engine: IEEE half decoding, ggml
+/// `block_q4_K` dequantization (same formulas as ggml's
+/// `dequantize_row_q4_K` / `get_scale_min_k4`), a deterministic routing
+/// generator, and the per-tile compaction the GPU kernel consumes.
+namespace phase0
+
+pub const Q4K_BLOCK_BYTES: u64 = 144
+pub const Q4K_BLOCK_ELEMS: u64 = 256
+/// Token rows per routed tile (the kernel's BN).
+pub const ROUTE_TILE: u64 = 64
+
+priv fn pow2(n: i64) -> f64 {
+    let v = 1.0
+    if n >= 0 {
+        let i: i64 = 0
+        while i < n {
+            v = v * 2.0
+            i += 1
+        }
+    } else {
+        let i: i64 = 0
+        while i > n {
+            v = v * 0.5
+            i -= 1
+        }
+    }
+    v
+}
+
+/// IEEE 754 binary16 bits to value. Inf/NaN never appear in the probe's data
+/// and are rejected.
+pub fn f16_value(h: u32) -> f64 fails { std.Malformed } {
+    let s = (h >> 15) & 1u32
+    let e = (h >> 10) & 31u32
+    let m = h & 1023u32
+    if e == 31u32 {
+        fail std.Malformed { at: h.to_u64() }
+    }
+    let mag = if e == 0u32 {
+        m.to_f64() * pow2(-24)
+    } else {
+        (1024u32 + m).to_f64() * pow2(e.to_i64() - 25)
+    }
+    if s == 1u32 { 0.0 - mag } else { mag }
+}
+
+/// ggml get_scale_min_k4: 6-bit scale and min of sub-block `j` (0..7) from the
+/// 12 packed scale bytes.
+pub fn q4k_scale_min(scales: [u8], j: u64) -> (u32, u32) {
+    if j < 4 {
+        (scales[j].to_u32() & 63u32, scales[j + 4].to_u32() & 63u32)
+    } else {
+        let d = (scales[j + 4].to_u32() & 15u32) | ((scales[j - 4].to_u32() >> 6) << 4)
+        let m = (scales[j + 4].to_u32() >> 4) | ((scales[j].to_u32() >> 6) << 4)
+        (d, m)
+    }
+}
+
+/// Dequantizes element `k` (0..255) of one 144-byte block_q4_K:
+/// d@0 (f16), dmin@2 (f16), scales[12]@4, qs[128]@16.
+/// Pairs of sub-blocks share 32 qs bytes: low nibbles are sub-block 2i,
+/// high nibbles sub-block 2i+1.
+pub fn q4k_dequant(block: [u8], k: u64) -> f64 fails { std.Malformed } {
+    if block.len < Q4K_BLOCK_BYTES || k >= Q4K_BLOCK_ELEMS {
+        fail std.Malformed { at: k }
+    }
+    let d = f16_value(block[0].to_u32() | (block[1].to_u32() << 8))?
+    let dmin = f16_value(block[2].to_u32() | (block[3].to_u32() << 8))?
+    let j = k / 32
+    let l = k % 32
+    let (sc, mn) = q4k_scale_min(block[4..16], j)
+    let byte = block[16 + 32 * (j / 2) + l].to_u32()
+    let q = if j % 2 == 0 { byte & 15u32 } else { byte >> 4 }
+    d * sc.to_f64() * q.to_f64() - dmin * mn.to_f64()
+}
+
+/// Dot product of one Q4_K weight row (`k_dim / 256` consecutive blocks) with
+/// activations given as f16 bits.
+pub fn q4k_row_dot(row: [u8], x_bits: [u16], k_dim: u64) -> f64 fails { std.Malformed } {
+    let acc = 0.0
+    let b: u64 = 0
+    while b < k_dim / Q4K_BLOCK_ELEMS {
+        let blk = row[b * Q4K_BLOCK_BYTES..(b + 1) * Q4K_BLOCK_BYTES]
+        let k: u64 = 0
+        while k < Q4K_BLOCK_ELEMS {
+            let w = q4k_dequant(blk, k)?
+            let xv = f16_value(x_bits[b * Q4K_BLOCK_ELEMS + k].to_u32())?
+            acc = acc + w * xv
+            k += 1
+        }
+        b += 1
+    }
+    acc
+}
+
+/// Like `q4k_row_dot`, also returning sum |w * x| (scale for the tolerance).
+/// `row` starts at `row_at` inside `weights`; `x_bits` at `x_at`.
+pub fn q4k_row_dot_abs(weights: [u8], row_at: u64, x_bits: [u16], x_at: u64, k_dim: u64) -> (f64, f64) fails { std.Malformed } {
+    let acc = 0.0
+    let mag = 0.0
+    let b: u64 = 0
+    while b < k_dim / Q4K_BLOCK_ELEMS {
+        let start = row_at + b * Q4K_BLOCK_BYTES
+        let blk = weights[start..start + Q4K_BLOCK_BYTES]
+        let k: u64 = 0
+        while k < Q4K_BLOCK_ELEMS {
+            let p = q4k_dequant(blk, k)? * f16_value(x_bits[x_at + b * Q4K_BLOCK_ELEMS + k].to_u32())?
+            acc = acc + p
+            mag = mag + (if p < 0.0 { 0.0 - p } else { p })
+            k += 1
+        }
+        b += 1
+    }
+    (acc, mag)
+}
+
+/// GPU result check: the kernel rounds each dequantized weight to f16
+/// (relative error <= 2^-11) and accumulates in f32, so |gpu - ref| must stay
+/// within a small multiple of sum |w x| * 2^-11.
+pub fn routed_ok(gpu: f64, reference: f64, mag: f64) -> bool {
+    let err = if gpu > reference { gpu - reference } else { reference - gpu }
+    err <= 4.0 * mag / 2048.0 + 1.0e-6
+}
+
+/// splitmix64 step: returns (next_state, output).
+@overflow(wrap)
+pub fn splitmix64(state: u64) -> (u64, u64) {
+    let s = state + 0x9E37_79B9_7F4A_7C15u64
+    let z = s
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBu64
+    (s, z ^ (z >> 31))
+}
+
+/// Deterministic activation in [-1, 1): f16 bits with a random sign, exponent
+/// 2^-8..2^-1 and mantissa (always finite and normal).
+pub fn activation_bits(r: u64) -> u16 {
+    let sign = (r & 1u64) << 15
+    let exp = 7u64 + ((r >> 1) % 8u64) // biased 7..14 -> 2^-8 .. 2^-1
+    let man = (r >> 4) & 1023u64
+    (sign | (exp << 10) | man).to_u16()
+}
+
+/// Routed layout consumed by the kernel.
+pub struct RouteLayout {
+    /// Expert id of each tile.
+    pub tile_expert: Vec<u32>,
+    /// Token index per compact row (n_tiles * tile), -1 for padding.
+    pub rows_in: Vec<i32>,
+    /// Rows per tile.
+    pub tile: u64,
+    /// Real (non-padding) routed rows.
+    pub real_rows: u64,
+}
+
+/// Picks `top_k` distinct experts per token from a fixed seed, then compacts
+/// rows by expert into `tile`-row tiles (an expert's last tile is padded).
+pub fn make_routes(n_tokens: u64, n_experts: u64, top_k: u64, seed: u64, tile: u64) -> RouteLayout {
+    let buckets: Vec<Vec<i32>> = Vec.new()
+    let e: u64 = 0
+    while e < n_experts {
+        buckets.push(Vec.new())
+        e += 1
+    }
+    let state = seed
+    let t: u64 = 0
+    while t < n_tokens {
+        let chosen: Vec<u64> = Vec.new()
+        while chosen.len() < top_k {
+            let (s2, r) = splitmix64(state)
+            state = s2
+            let pick = r % n_experts
+            let dup = false
+            for c in chosen.clone() {
+                if c == pick {
+                    dup = true
+                }
+            }
+            if !dup {
+                chosen.push(pick)
+                buckets[pick].push(t.to_i32())
+            }
+        }
+        t += 1
+    }
+    let tile_expert: Vec<u32> = Vec.new()
+    let rows_in: Vec<i32> = Vec.new()
+    let real: u64 = 0
+    let ei: u64 = 0
+    while ei < n_experts {
+        let rows = buckets[ei].clone()
+        let i: u64 = 0
+        while i < rows.len() {
+            tile_expert.push(ei.to_u32())
+            let n: u64 = 0
+            while n < tile {
+                if i + n < rows.len() {
+                    rows_in.push(rows[i + n])
+                    real += 1
+                } else {
+                    rows_in.push(-1i32)
+                }
+                n += 1
+            }
+            i += tile
+        }
+        ei += 1
+    }
+    RouteLayout { tile_expert, rows_in, tile, real_rows: real }
+}
+
+/// Groups consecutive same-expert tiles into work items of at most
+/// `max_tiles` tiles: flat triples (expert, first_tile, n_tiles). One v2
+/// workgroup handles one group, so each dequantized weight is reused across
+/// up to `max_tiles * tile` routed rows.
+pub fn make_groups(tile_expert: Vec<u32>, max_tiles: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i < tile_expert.len() {
+        let e = tile_expert[i]
+        let n: u64 = 1
+        while i + n < tile_expert.len() && tile_expert[i + n] == e && n < max_tiles {
+            n += 1
+        }
+        out.push(e)
+        out.push(i.to_u32())
+        out.push(n.to_u32())
+        i += n
+    }
+    out
+}
+
+/// FLOPs of the useful (non-padding) work: 2 * rows * M * K.
+pub fn routed_flops(real_rows: u64, m: u64, k: u64) -> f64 {
+    2.0 * real_rows.to_f64() * m.to_f64() * k.to_f64()
+}
+
+/// Format sanity for a Q4_K tensor read at a parsed offset: counts blocks whose
+/// d or dmin is Inf/NaN (a wrong offset makes these common) and returns
+/// (blocks, bad, max |d|, max |dmin|).
+pub fn q4k_scan(data: [u8]) -> (u64, u64, f64, f64) {
+    let blocks = data.len / Q4K_BLOCK_BYTES
+    let bad: u64 = 0
+    let max_d = 0.0
+    let max_m = 0.0
+    let b: u64 = 0
+    while b < blocks {
+        let at = b * Q4K_BLOCK_BYTES
+        let hd = data[at].to_u32() | (data[at + 1].to_u32() << 8)
+        let hm = data[at + 2].to_u32() | (data[at + 3].to_u32() << 8)
+        let d = f16_value(hd) ?? -1.0
+        let mn = f16_value(hm) ?? -1.0
+        if d == -1.0 || mn == -1.0 {
+            bad += 1
+        } else {
+            let ad = if d < 0.0 { 0.0 - d } else { d }
+            let am = if mn < 0.0 { 0.0 - mn } else { mn }
+            if ad > max_d {
+                max_d = ad
+            }
+            if am > max_m {
+                max_m = am
+            }
+        }
+        b += 1
+    }
+    (blocks, bad, max_d, max_m)
+}
+
+/// Bytes a routed GEMM reads under the "every workgroup fetches its own
+/// operands" model: each (group, feature block) workgroup streams its BM
+/// weight rows and re-reads the group's padded activation rows.
+/// Returns (weight_bytes, activation_bytes).
+pub fn routed_traffic(group_rows: Vec<u64>, m: u64, k: u64, bm: u64) -> (f64, f64) {
+    let row_bytes = (k / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES).to_f64()
+    let blocks = (m / bm).to_f64()
+    let wbytes = 0.0
+    let xbytes = 0.0
+    for r in group_rows {
+        wbytes = wbytes + blocks * bm.to_f64() * row_bytes
+        xbytes = xbytes + blocks * r.to_f64() * k.to_f64() * 2.0
+    }
+    (wbytes, xbytes)
+}
+
+pub const Q8_0_BLOCK_BYTES: u64 = 34
+pub const Q8_0_BLOCK_ELEMS: u64 = 32
+
+/// ggml block_q8_0: d (f16) @0, 32 int8 codes @2; value = d * code.
+pub fn q8_0_dequant(block: [u8], k: u64) -> f64 fails { std.Malformed } {
+    if block.len < Q8_0_BLOCK_BYTES || k >= Q8_0_BLOCK_ELEMS {
+        fail std.Malformed { at: k }
+    }
+    let d = f16_value(block[0].to_u32() | (block[1].to_u32() << 8))?
+    let c = block[2 + k].to_i64()
+    let code = if c >= 128 { c - 256 } else { c }
+    d * code.to_f64()
+}
+
+/// Reference dot of one Q8_0 row (original GGUF layout) with f16 activations,
+/// also returning sum |w x|.
+pub fn q8_0_row_dot_abs(weights: [u8], row_at: u64, x_bits: [u16], x_at: u64, k_dim: u64) -> (f64, f64) fails { std.Malformed } {
+    let acc = 0.0
+    let mag = 0.0
+    let b: u64 = 0
+    while b < k_dim / Q8_0_BLOCK_ELEMS {
+        let start = row_at + b * Q8_0_BLOCK_BYTES
+        let blk = weights[start..start + Q8_0_BLOCK_BYTES]
+        let k: u64 = 0
+        while k < Q8_0_BLOCK_ELEMS {
+            let p = q8_0_dequant(blk, k)? * f16_value(x_bits[x_at + b * Q8_0_BLOCK_ELEMS + k].to_u32())?
+            acc = acc + p
+            mag = mag + (if p < 0.0 { 0.0 - p } else { p })
+            k += 1
+        }
+        b += 1
+    }
+    (acc, mag)
+}
+

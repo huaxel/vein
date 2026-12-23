@@ -253,6 +253,104 @@ pub fn parse_geometry(buf: [u8], file_size: u64) -> ModelGeom fails { std.Malfor
     }
 }
 
+/// One tensor-table entry. `offset` is absolute in the file (data section start
+/// plus the descriptor offset), ready for `read_exact_at`.
+pub struct TensorInfo {
+    pub name: str,
+    pub ggml_type: u32,
+    pub dims: Vec<u64>,
+    pub offset: u64,
+    pub nbytes: u64,
+}
+
+/// Parses the tensor table of one GGUF file (or shard). The data section starts
+/// at the end of the table rounded up to `general.alignment` (default 32).
+pub fn parse_tensors(buf: [u8]) -> Vec<TensorInfo> fails { std.Malformed } {
+    if buf.len < 24 || std.bytes.load_u32_le(buf, 0) != 0x4655_4747u32 {
+        fail std.Malformed { at: 0 }
+    }
+    let n_tensors = u64_at(buf, 8)?
+    let n_kv = u64_at(buf, 16)?
+    let p: u64 = 24
+    let alignment: u64 = 32
+    let i_kv: u64 = 0
+    while i_kv < n_kv {
+        let (key, next) = str_at(buf, p)?
+        p = next
+        let ty = u32_at(buf, p)?
+        p += 4
+        if key == "general.alignment" {
+            alignment = meta_u64(buf, p, ty)?
+        }
+        p = skip_value(buf, p, ty)?
+        i_kv += 1
+    }
+    if alignment == 0 {
+        fail std.Malformed { at: p }
+    }
+    let out: Vec<TensorInfo> = Vec.new()
+    let i_t: u64 = 0
+    while i_t < n_tensors {
+        let (name, next) = str_at(buf, p)?
+        p = next
+        let nd = u32_at(buf, p)?
+        p += 4
+        if nd > 4 {
+            fail std.Malformed { at: p }
+        }
+        let dims: Vec<u64> = Vec.new()
+        let ne: u64 = 1
+        let di: u32 = 0
+        while di < nd {
+            let d = u64_at(buf, p)?
+            p += 8
+            dims.push(d)
+            ne = ne * d
+            di += 1
+        }
+        let ty = u32_at(buf, p)?
+        p += 4
+        let rel = u64_at(buf, p)?
+        p += 8
+        let (elems, bsz) = block_layout(ty)?
+        out.push(TensorInfo { name, ggml_type: ty, dims, offset: rel, nbytes: ((ne + elems - 1) / elems) * bsz })
+        i_t += 1
+    }
+    let data_start = ((p + alignment - 1) / alignment) * alignment
+    let fixed: Vec<TensorInfo> = Vec.new()
+    for t in out {
+        fixed.push(TensorInfo { name: t.name.clone(), ggml_type: t.ggml_type, dims: t.dims.clone(), offset: t.offset + data_start, nbytes: t.nbytes })
+    }
+    fixed
+}
+
+pub fn read_tensors(path: str) -> Vec<TensorInfo> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let want = if st.len > MAX_GGUF_PREFIX { MAX_GGUF_PREFIX } else { st.len }
+    let prefix = std.sys.Fs.read_exact_at(fd, 0, want)?
+    parse_tensors(prefix)?
+}
+
+/// Combines split-GGUF shards: tensor sums add up; metadata (arch, blocks,
+/// expert counts) comes from the first shard that carries it. Expert fractions
+/// are applied per shard, so every shard must carry the expert metadata
+/// (llama.cpp's gguf-split copies all KV pairs into each shard).
+pub fn merge_geometry(a: ModelGeom, b: ModelGeom) -> ModelGeom {
+    ModelGeom {
+        arch: if a.arch.len() > 0 { a.arch.clone() } else { b.arch.clone() },
+        block_count: if a.block_count > 0 { a.block_count } else { b.block_count },
+        expert_count: if a.expert_count is .Some(_) { a.expert_count } else { b.expert_count },
+        expert_used_count: if a.expert_used_count is .Some(_) { a.expert_used_count } else { b.expert_used_count },
+        total_params_B: a.total_params_B + b.total_params_B,
+        active_params_B: a.active_params_B + b.active_params_B,
+        total_bytes_GB: a.total_bytes_GB + b.total_bytes_GB,
+        active_bytes_GB: a.active_bytes_GB + b.active_bytes_GB,
+        file_size: a.file_size + b.file_size,
+    }
+}
+
 pub fn read_geometry(path: str) -> ModelGeom needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -260,4 +358,39 @@ pub fn read_geometry(path: str) -> ModelGeom needs { std.sys.Fs } fails { std.sy
     let want = if st.len > MAX_GGUF_PREFIX { MAX_GGUF_PREFIX } else { st.len }
     let prefix = std.sys.Fs.read_exact_at(fd, 0, want)?
     parse_geometry(prefix, st.len)?
+}
+
+/// Prefill matmul work per prompt token, split by kernel family. Token and
+/// per-layer embeddings are lookups; the output head and MTP (`nextn`) tensors
+/// run only for the last token(s) of a prefill batch in both llama.cpp
+/// (`common_batch_get_one` marks only the final token as an output) and Gufo
+/// (head pass over the requested tail rows), so they are reported separately;
+/// 1-D tensors and norms/convs/biases are vector work, not matmuls.
+pub struct PrefillGeom {
+    pub routed_params: f64,
+    pub dense_params: f64,
+    pub head_params: f64,
+    pub mtp_params: f64,
+    pub vector_params: f64,
+    pub lookup_params: f64,
+}
+
+pub fn prefill_classify(name: str, dims: Vec<u64>, expert_frac: f64, mut g: PrefillGeom) {
+    let n: f64 = 1.0
+    for d in dims.clone() {
+        n = n * d.to_f64()
+    }
+    if name.contains("token_embd.weight") {
+        g.lookup_params = g.lookup_params + n
+    } else if name.contains("_exps.") {
+        g.routed_params = g.routed_params + n * expert_frac
+    } else if name.starts_with("output.weight") {
+        g.head_params = g.head_params + n
+    } else if name.contains("nextn") {
+        g.mtp_params = g.mtp_params + n
+    } else if dims.len() == 1 || name.contains("norm") || name.contains("conv1d") || name.ends_with(".bias") || name.ends_with("ssm_a") || name.contains("ssm_dt") {
+        g.vector_params = g.vector_params + n
+    } else {
+        g.dense_params = g.dense_params + n
+    }
 }

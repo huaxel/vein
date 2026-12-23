@@ -1,0 +1,64 @@
+/// Deterministic synthetic logit rows shared by the Blood sampler and the Rust
+/// control (Gufo's `gufo-logit-sampler`), written as raw little-endian f32 so
+/// both sides read byte-identical inputs.
+///
+/// Shape follows Gufo's own sampling_bench: a long Gaussian-like tail
+/// (Irwin-Hall sum of 12 uniforms, sd 2.5) plus a few dozen plausible tokens
+/// well above it.
+namespace phase0
+
+priv fn unit(r: u64) -> f64 {
+    // 53 random bits -> [0, 1)
+    (r >> 11).to_f64() / 9_007_199_254_740_992.0
+}
+
+/// Row `row` of the synthetic distribution, as f32 values.
+pub fn logit_row(vocab: u64, row: u64, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    let state = seed ^ (row * 0x9E37_79B9u64)
+    let t: u64 = 0
+    while t < vocab {
+        let s = 0.0
+        let i: u64 = 0
+        while i < 12 {
+            let (s2, r) = splitmix64(state)
+            state = s2
+            s = s + unit(r)
+            i += 1
+        }
+        out.push(((s - 6.0) * 2.5).to_f32())
+        t += 1
+    }
+    // 32 plausible tokens 12..20 above zero
+    let j: u64 = 0
+    while j < 32 {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        let (s3, r2) = splitmix64(state)
+        state = s3
+        out[r % vocab] = (12.0 + 8.0 * unit(r2)).to_f32()
+        j += 1
+    }
+    out
+}
+
+/// Writes `rows` rows as raw little-endian f32 to `path`.
+pub fn write_logit_rows(path: str, vocab: u64, rows: u64, seed: u64) needs { std.Unsafe, CRt, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let cell = blob(8)?
+    let fp = std.ffi.MutPtr<f32>.from_raw(cell)
+    let bp = std.ffi.Ptr<u8>.from_raw(cell)
+    let data: Vec<u8> = Vec.new()
+    let r: u64 = 0
+    while r < rows {
+        for v in logit_row(vocab, r, seed) {
+            fp.write(v)
+            data.push(bp.read_at(0))
+            data.push(bp.read_at(1))
+            data.push(bp.read_at(2))
+            data.push(bp.read_at(3))
+        }
+        r += 1
+    }
+    free_blob(cell)
+    std.sys.Fs.write(path, data)?
+}

@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "phase0.main"
     ffi: Ffi {
-        symbols: ["vk*", "malloc", "free"]
+        symbols: ["vk*", "malloc", "free", "exp"]
         linux: Link {
             libs: ["vulkan"]
         }
