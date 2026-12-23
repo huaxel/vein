@@ -73,9 +73,18 @@ Out of scope for the first loop: sparse attention past 2,048 context
       quantizes the down input inside the gated launch; the routed MoE is
       two launches and no quantize launch. Tokens unchanged 16/16 in direct
       and graph modes.
-- [ ] clean timing: the GRPO training job keeps the GPU busy 50-100%
-      during runs; direct and graph both read 19.5 ms/token (50 t/s) under
-      it. Re-measure on an idle GPU. Gufo 16.9 ms (59.2 t/s).
+- [x] HcMixQ8Fused `next` hint (idle blocks warm the cache with the next
+      projection's first 1 MiB: ssm_in/qkv after the attention mixer, router
+      after the FFN mixer), and the head reuses its epilogue's Q8_1 rows
+      instead of a separate quantize.
+- [x] fused single-token GDN: GatedDeltaNet with fused_state and the
+      GdnAlphaBeta projection (ssm_ab) runs conv, recurrence, norm/gate
+      epilogue and the alpha/beta GEMV in one launch; writes gout's Q8_1
+      rows so ssm_out skips quantize. decode-check identical (KL 0.002245),
+      tokens 16/16. 18.7-19.0 ms/token (52.7-53.5 t/s) with the training
+      job at 50% GPU. Gufo 16.9 ms (59.2 t/s).
+- [ ] clean timing: the training job keeps the GPU busy ~50% during runs;
+      re-measure direct vs graph on an idle GPU.
 - [x] speed: 22.3-23.2 ms/token device time (43-45 t/s) vs Gufo 59.2
       (16.9 ms); 19.3 ms after the fused mixer. rocprofv3: ~19.5 ms of kernels per token (~85% busy),
       ~1,600 launches per token (unfused route: 405 quantize, 85 RMSNorm,

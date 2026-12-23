@@ -19,12 +19,14 @@ pub extern service Dk {
     fn gdn_decode(qkv: u64, z: u64, ab: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, n: u32, eps: f32, qkv_stride: u32, z_stride: u32) -> i32 = "gk_gdn_decode";
     fn gdn_item(qkv: u64, z: u64, ab: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, n: u32) -> u64 = "gk_gdn_item";
     fn gdn_step(item: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, n: u32, eps: f32, qkv_stride: u32, z_stride: u32) -> i32 = "gk_gdn_step";
+    fn gdn_fused_state_bytes() -> u64 = "gk_gdn_fused_state_bytes";
+    fn gdn_fused(qkv: u64, z: u64, ab: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, conv_state: u64, conv_scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, out_q8_1: u64, fused_state: u64, ab_w: u64, ab_type: u32, ab_x: u64, ab_out: u64, ab_k: u32, n: u32, eps: f32) -> i32 = "gk_gdn_fused";
     fn attn_prepare(packed: u64, q_norm: u64, k_norm: u64, query: u64, gate: u64, keys: u64, values: u64, n: u32, start_pos: u64, eps: f32) -> i32 = "gk_attn_prepare";
     fn attn_decode(query: u64, keys: u64, values: u64, out: u64, partials: u64, splits: u32, n: u32, start_pos: u64) -> i32 = "gk_attn_decode";
     fn hc_fused_bytes() -> u64 = "gk_hc_fused_bytes";
     fn hc_epilogue8(xn: u64, gate: u64, inject_w: u64, mixed: u64, inject: u64, mixed_q8: u64, n: u32) = "gk_hc_epilogue8";
     fn hc_combine8(res: u64, block_out: u64, inject: u64, n: u32) = "gk_hc_combine8";
-    fn hc_fused(state: u64, down: u64, up: u64, res: u64, block_out: u64, inject: u64, gamma: u64, xn: u64, xn_q8: u64, lo: u64, lo_q8: u64, inject_w: u64, mixed: u64, mixed_q8: u64, inject_out: u64, eps: f32, moe_out: u64, moe_weights: u64, moe_shared: u64, moe_gate: u64, moe_k: u32) -> i32 = "gk_hc_fused";
+    fn hc_fused(state: u64, down: u64, up: u64, res: u64, block_out: u64, inject: u64, gamma: u64, xn: u64, xn_q8: u64, lo: u64, lo_q8: u64, inject_w: u64, mixed: u64, mixed_q8: u64, inject_out: u64, eps: f32, moe_out: u64, moe_weights: u64, moe_shared: u64, moe_gate: u64, moe_k: u32, next: u64, next_bytes: u64) -> i32 = "gk_hc_fused";
     fn router_fused_bytes() -> u64 = "gk_router_fused_bytes";
     fn moe_down_state_bytes() -> u64 = "gk_moe_down_state_bytes";
     fn moe_gated_down(gt: i32, gate: u64, up: u64, xq: u64, ids: u64, gated: u64, dt: i32, down: u64, out: u64, counters: u64) -> i32 = "gk_moe_gated_down";
@@ -93,6 +95,7 @@ pub struct Dec {
     pub hfs: u64,
     pub rfs: u64,
     pub mds: u64,
+    pub gfs: u64,
 }
 
 priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk } fails { std.Malformed } {
@@ -105,6 +108,9 @@ priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk
     let mb = Dk.moe_down_state_bytes()
     let mds = dev(mb)?
     hip_ok(Layer.hipMemset(mds, 0i32, mb), 14)?
+    let gb = Dk.gdn_fused_state_bytes()
+    let gfs = dev(gb)?
+    hip_ok(Layer.hipMemset(gfs, 0i32, gb), 14)?
     Dec {
         res: dev(HC * 4)?, xn: dev(HC * 4)?, xq: dev(Gufo.q8_1_bytes(1, HC))?, lo: dev(256 * 4)?,
         gate: dev(HC * 4)?, mixed: dev(HID * 4)?, inject: dev(4 * 8 * 4)?,
@@ -116,7 +122,7 @@ priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk
         so: dev(HID * 4)?, gated: dev(USED * 512 * 4)?, mo: dev(USED * HID * 4)?, ple_emb: dev(HID * 4)?,
         ple_scratch: dev(9 * HC * 4)?, conv: dev(5 * HC * 4)?, hq: dev(Model.q8_1_bytes(32i32, HID.to_i32()))?,
         logits: dev(VOCAB * 4)?,
-        xqn: dev(Gufo.q8_1_bytes(1, HC))?, lq: dev(Gufo.q8_1_bytes(1, 256))?, hfs, rfs, mds,
+        xqn: dev(Gufo.q8_1_bytes(1, HC))?, lq: dev(Gufo.q8_1_bytes(1, 256))?, hfs, rfs, mds, gfs,
     }
 }
 
@@ -149,12 +155,14 @@ priv fn mixer(d: Dec, norm: u64, down: u64, up: u64, inject_w: u64) needs { Gufo
 /// HcMixQ8Fused: combine `block_out` into d.res (using d.inject partials),
 /// then the mixer, in one launch. With `moe` non-zero, runs the deferred
 /// MoE epilogue (d.mo, d.weights, d.so, router[256]) into block_out first.
-priv fn fused_mix(d: Dec, block_out: u64, norm: u64, down: u64, up: u64, inject_w: u64, moe: u64) needs { Dk } fails { std.Malformed } {
+priv fn fused_mix(d: Dec, block_out: u64, norm: u64, down: u64, up: u64, inject_w: u64, moe: u64, next: u64) needs { Dk } fails { std.Malformed } {
     let mo = if moe != 0 { d.mo } else { 0u64 }
     let mw = if moe != 0 { d.weights } else { 0u64 }
     let ms = if moe != 0 { d.so } else { 0u64 }
     let mg = if moe != 0 { d.router + EXPERTS * 4 } else { 0u64 }
-    hip_ok(Dk.hc_fused(d.hfs, down, up, d.res, block_out, d.inject, norm, d.xn, d.xqn, d.lo, d.lq, inject_w, d.mixed, d.xq, d.inject, EPS, mo, mw, ms, mg, USED.to_u32()), 91)?
+    // idle blocks warm the cache with the next projection's first bytes
+    let nb: u64 = if next != 0 { 1048576u64 } else { 0u64 }
+    hip_ok(Dk.hc_fused(d.hfs, down, up, d.res, block_out, d.inject, norm, d.xn, d.xqn, d.lo, d.lq, inject_w, d.mixed, d.xq, d.inject, EPS, mo, mw, ms, mg, USED.to_u32(), next, nb), 91)?
 }
 
 /// One layer for the token at the position in d.pos. `pending` is 1 when the
@@ -172,20 +180,17 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
         Model.ple(d.gate, d.xn, d.mixed, d.qkvz, d.gate, w.ple_nc, w.ple_conv, st.ple, d.ple_scratch, d.conv, d.res, 1u32, EPS)
         mixer(d, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
     } else if pending != 0 {
-        fused_mix(d, d.block_out, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject, 1)?
+        fused_mix(d, d.block_out, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject, 1, if w.linear { w.ssm_in } else { w.qkv })?
     } else {
         // layer 0: the embedding is already the residual, nothing to combine
         mixer(d, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
     }
     if w.linear {
         vec_pre(w.ssm_in, d.qkvz, 12288, HID, d)?
-        hip_ok(Dk.small(w.ssm_ab, W_F16, d.mixed, d.ab, 1u32, 64u32, HID.to_u32()), 74)?
-        if st.item != 0 {
-            hip_ok(Dk.gdn_step(st.item, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, 1u32, EPS, 12288u32, 12288u32), 75)?
-        } else {
-            hip_ok(Dk.gdn_decode(d.qkvz, d.qkvz + 8192 * 4, d.ab, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, st.conv, d.scratch, d.qn, d.kn, d.raw, st.state, d.gout, 1u32, EPS, 12288u32, 12288u32), 75)?
-        }
-        vec(w.mix_out, d.gout, d.block_out, HID, 4096, d)?
+        // one launch: alpha/beta projection, conv, recurrence, epilogue;
+        // d.xq receives gout's Q8_1 rows for ssm_out
+        hip_ok(Dk.gdn_fused(d.qkvz, d.qkvz + 8192 * 4, d.ab, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, st.conv, d.scratch, d.qn, d.kn, d.raw, st.state, d.gout, d.xq, d.gfs, w.ssm_ab, W_F16, d.mixed, d.ab, HID.to_u32(), 1u32, EPS), 75)?
+        vec_pre(w.mix_out, d.block_out, HID, 4096, d)?
     } else {
         vec_pre(w.qkv, d.packed, 9216, HID, d)?
         hip_ok(Dk.attn_prepare(d.packed, w.q_norm, w.k_norm, d.query, d.qgate, st.keys, st.values, 1u32, d.pos, EPS), 76)?
@@ -194,7 +199,7 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
         vec(w.mix_out, d.ctx, d.block_out, HID, 4096, d)?
     }
     // combine the mixer's block output into res and run the FFN mixer
-    fused_mix(d, d.block_out, w.ffn_norm, w.ffn_down, w.ffn_up, w.ffn_inject, 0)?
+    fused_mix(d, d.block_out, w.ffn_norm, w.ffn_down, w.ffn_up, w.ffn_inject, 0, w.router)?
     hip_ok(Dk.router_fused(d.rfs, w.router, W_F16, d.mixed, d.router, d.ids, d.weights, d.counts, 1u32, 257u32, HID.to_u32(), EXPERTS.to_u32(), USED.to_u32()), 78)?
     // routed experts: reads mixed's Q8_1 rows while d.xq still holds them
     hip_ok(Dk.moe_gated_down(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.xq, d.ids, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, d.mds), 79)?
@@ -213,12 +218,14 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
 /// Logits of the row in d.res.
 priv fn decode_head(d: Dec, h: Head) needs { Gufo, Layer, Model, Dk } fails { std.Malformed } {
     Layer.rms_norm(d.res, h.norm, d.xn, 1u32, EPS)
-    vec(h.down, d.xn, d.lo, 256, HC, d)?
+    hip_ok(Gufo.quantize_q8_1(d.xn, d.xqn, 1, HC), 70)?
+    hip_ok(Gufo.dense_q8_vec(h.down, 0, d.xqn, d.lo, 256, 1, HC), 71)?
     Layer.silu_scale(d.lo, 0.25f32, 256)
-    vec(h.up, d.lo, d.gate, HC, 256, d)?
-    Layer.hc_epilogue(d.xn, d.gate, 0, d.mixed, 0, 1u32)
-    hip_ok(Model.quantize_q8_1(d.mixed, d.hq, 1i32, HID.to_i32(), Dk.curr_stream()), 80)?
-    hip_ok(Model.head_q6k(h.out, d.hq, d.logits, VOCAB.to_i32(), 1i32, HID.to_i32(), Dk.curr_stream()), 81)?
+    hip_ok(Gufo.quantize_q8_1(d.lo, d.lq, 1, 256), 70)?
+    hip_ok(Gufo.dense_q8_vec(h.up, 0, d.lq, d.gate, HC, 1, 256), 71)?
+    // the epilogue writes mixed's Q8_1 rows into d.xq; the head reads them
+    Dk.hc_epilogue8(d.xn, d.gate, 0u64, d.mixed, 0u64, d.xq, 1u32)
+    hip_ok(Model.head_q6k(h.out, d.xq, d.logits, VOCAB.to_i32(), 1i32, HID.to_i32(), Dk.curr_stream()), 81)?
 }
 
 /// Prefill `n` tokens (input rows already in s.res, n-gram rows in

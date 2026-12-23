@@ -374,6 +374,26 @@ void* gk_gdn_item(const F* qkv, const F* z, const F* alpha_beta, F* conv_state, 
   if (hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) != hipSuccess) return nullptr;
   return dev_item;
 }
+// Gufo's single-token fused recurrent step (Executor::LinearAttention's
+// GatedDeltaNet call): conv, recurrence, norm/gate epilogue and the
+// alpha/beta projection in one launch; out_q8_1 also receives the output's
+// Q8_1 rows for the next ssm_out projection.
+std::uint64_t gk_gdn_fused_state_bytes() { return q::GdnFusedStateBytes(); }
+std::int32_t gk_gdn_fused(const F* qkv, const F* z, const F* alpha_beta, const F* conv_w, const F* a,
+                          const F* dt, const F* norm_w, F* conv_state, F* conv_scratch, F* qn,
+                          F* kn, F* raw, F* state, F* out, void* out_q8_1, void* fused_state,
+                          const void* ab_w, std::uint32_t ab_type, const F* ab_x, F* ab_out,
+                          std::uint32_t ab_k, std::uint32_t n, F eps) {
+  q::GdnAlphaBeta proj{};
+  if (ab_w != nullptr)
+    proj = q::GdnAlphaBeta{ab_w, static_cast<q::WeightType>(ab_type), ab_x, ab_out, ab_k};
+  return q::GatedDeltaNet(qkv, kSsmRows, z, kSsmRows, alpha_beta, conv_w, a, dt, norm_w,
+                          conv_state, conv_scratch, qn, kn, raw, state, out, nullptr, {}, {}, n,
+                          16, 32, 128, 4, false, false, eps, g_stream, nullptr, {}, 0, out_q8_1,
+                          nullptr, fused_state, proj, {}, nullptr, {})
+             ? 0
+             : -1;
+}
 std::int32_t gk_gdn_step(const void* dev_item, const F* conv_w, const F* a, const F* dt,
                          const F* norm_w, std::uint32_t n, F eps, std::uint32_t qkv_stride,
                          std::uint32_t z_stride) {
@@ -414,7 +434,8 @@ std::int32_t gk_hc_fused(void* state, const F* down, const F* up, F* res, F* blo
                          const F* inject, const F* gamma, F* xn, void* xn_q8, F* lo, void* lo_q8,
                          const F* inject_w, F* mixed, void* mixed_q8, F* inject_out, F eps,
                          const F* moe_out, const F* moe_weights, const F* moe_shared,
-                         const F* moe_gate, std::uint32_t moe_k) {
+                         const F* moe_gate, std::uint32_t moe_k, const void* next,
+                         std::uint64_t next_bytes) {
   q::HcFusedMix mix{};
   mix.down = down;
   mix.up = up;
@@ -439,6 +460,8 @@ std::int32_t gk_hc_fused(void* state, const F* down, const F* up, F* res, F* blo
   mix.rank = kRank;
   mix.eps = eps;
   mix.scale = 1.0F / static_cast<F>(kStreams);
+  mix.next = next;
+  mix.next_bytes = next_bytes;
   if (moe_out != nullptr) {
     if (block_out == nullptr || moe_weights == nullptr || moe_shared == nullptr ||
         moe_gate == nullptr || moe_k > q::hc_fused_detail::kFusedMoeSlots)
