@@ -26,5 +26,24 @@ python3 -I "$here/retarget.py" amdgcn "$shard" "$dl" "$out/blood_amdgcn.ll"
 "$ROCM/llc" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$out/blood_amdgcn.bc" -o "$out/blood.o"
 "$ROCM/ld.lld" -shared "$out/blood.o" -o "$out/blood.hsaco"
 "$ROCM/llvm-objdump" -d --mcpu=gfx1151 "$out/blood.hsaco" > "$out/blood.gfx1151.s"
+# Blood simd<f32, 8> code, one SIMD lane per GPU lane (lanes.py)
+"$LLVM22/llvm-link" "$work"/ir/*.ll -S -o "$work/all.ll" 2>/dev/null
+rms=$(grep -oE 'blood\$kern_kern\.k_rms8\$[0-9a-f]+' "$work/all.ll" | head -1)
+amax=$(grep -oE 'blood\$kern_kern\.k_absmax8\$[0-9a-f]+' "$work/all.ll" | head -1)
+"$LLVM22/llvm-extract" --recursive --func="$rms" --func="$amax" "$work/all.ll" -S -o "$work/simd.ll"
+# inline Blood's std.simd helpers (inlinehint -> alwaysinline), then SSA over <8 x float>
+sed -i -E 's/^(attributes #[0-9]+ = \{ )inlinehint/\1alwaysinline/' "$work/simd.ll"
+"$LLVM22/opt" -passes='always-inline,function(sroa,early-cse,instcombine,simplifycfg,dce)' "$work/simd.ll" -S -o "$work/simd.ssa.ll"
+{ python3 -I "$here/lanes.py" "$work/simd.ssa.ll" k_rms8 rms8_lane
+  python3 -I "$here/lanes.py" "$work/simd.ssa.ll" k_absmax8 absmax8_lane; } > "$out/lanes.ll"
+python3 -I "$here/simd_shim.py" vulkan "$out/lanes.ll" "$out/simd_vk.ll"
+"$LLVM22/opt" -passes='always-inline,function(instcombine,early-cse,dce)' "$out/simd_vk.ll" -S -o "$out/simd_vk.opt.ll"
+"$LLVM22/llc" -O2 -filetype=obj "$out/simd_vk.opt.ll" -o "$out/simd8.spv"
+nix shell nixpkgs#spirv-tools -c spirv-val --target-env vulkan1.3 "$out/simd8.spv"
+python3 -I "$here/simd_shim.py" amdgcn "$out/lanes.ll" "$dl" "$out/simd_amd.ll"
+"$ROCM/opt" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 "$out/simd_amd.ll" -o "$out/simd_amd.bc"
+"$ROCM/llc" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$out/simd_amd.bc" -o "$out/simd8.o"
+"$ROCM/ld.lld" -shared "$out/simd8.o" -o "$out/simd8.hsaco"
+"$ROCM/llvm-objdump" -d --mcpu=gfx1151 "$out/simd8.hsaco" > "$out/simd8.gfx1151.s"
 rm -rf "$work"
-echo "built $out/saxpy_blood.spv $out/blood.hsaco"
+echo "built $out/saxpy_blood.spv $out/blood.hsaco $out/simd8.spv $out/simd8.hsaco"

@@ -70,3 +70,108 @@ pub fn run_blood_saxpy(spv: str, n: u64, placement: u64) -> str needs { std.Unsa
     }
     out
 }
+
+/// The same source as blood_gpu/kern/kern.blood's k_rms8 / k_absmax8: the
+/// CPU reference for the lane-mapped SIMD kernel.
+pub fn k_rms8(x: simd<f32, 8>, w: simd<f32, 8>) -> simd<f32, 8> {
+    let ss = std.simd.f32x8.reduce_add(std.simd.f32x8.mul(x, x))
+    let r = std.simd.f32x8.splat(ss / 8.0f32 + 0.000001f32)
+    let inv = std.simd.f32x8.div(std.simd.f32x8.splat(1.0f32), std.simd.f32x8.sqrt(r))
+    std.simd.f32x8.mul(std.simd.f32x8.mul(x, inv), w)
+}
+
+pub fn k_absmax8(x: simd<f32, 8>) -> f32 {
+    std.simd.f32x8.reduce_max(std.simd.f32x8.abs(x))
+}
+
+/// Runs blood_gpu's lane-mapped SIMD kernel (simd8.spv): each Blood
+/// `simd<f32, 8>` lane is one GPU lane. Bindings X, W (in), Y = k_rms8(x, w),
+/// M = k_absmax8(x). Checks every output bit for bit against the same Blood
+/// functions on the CPU (x86 AVX2 vectors).
+pub fn run_blood_simd8(spv: str, groups: u64, placement: u64, sum_only: bool) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let n = groups * 8
+    let ctx = vk_ctx_new_placed(placement)?
+    let xb = vk_buf(ctx, n * 4, 420)?
+    let wb = vk_buf(ctx, n * 4, 421)?
+    let yb = vk_buf(ctx, n * 4, 422)?
+    let mb = vk_buf(ctx, groups * 4, 423)?
+    let xp = std.ffi.MutPtr<f32>.from_raw(xb.mapped)
+    let wp = std.ffi.MutPtr<f32>.from_raw(wb.mapped)
+    let state = 0x51D8u64
+    let i: u64 = 0
+    while i < n {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        // a few groups are all zero (eps path) and some lanes are huge or tiny
+        let scale = if (i / 8) % 97 == 0 { 0.0 } else if (r & 31u64) == 0 { 1.0e6 } else if (r & 31u64) == 1 { 1.0e-6 } else { 1.0 }
+        let xv = (((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 8.0 - 4.0) * scale).to_f32()
+        let wv = ((((r >> 3) & 0xFFFFFu64).to_f64() / 1_048_576.0 * 2.0 - 1.0)).to_f32()
+        xp.write_at(i, xv)
+        wp.write_at(i, wv)
+        i += 1
+    }
+    let pipe = vk_pipe(ctx, spv, 4, 0u32, 0u64, 0u32)?
+    vk_pipe_bind(ctx, pipe, [xb, wb, yb, mb])?
+    let ns = vk_dispatch(ctx, pipe, 0u64, (n / 64).to_u32(), 1u32, 1u32)?
+    let xr = std.ffi.Ptr<f32>.from_raw(xb.mapped)
+    let wr = std.ffi.Ptr<f32>.from_raw(wb.mapped)
+    let yr = std.ffi.Ptr<f32>.from_raw(yb.mapped)
+    let mr = std.ffi.Ptr<f32>.from_raw(mb.mapped)
+    let bad_y: u64 = 0
+    let bad_m: u64 = 0
+    let max_ulp: u64 = 0
+    let g: u64 = 0
+    while g < groups {
+        let xs: Vec<f32> = Vec.with_capacity(8)
+        let ws: Vec<f32> = Vec.with_capacity(8)
+        let j: u64 = 0
+        while j < 8 {
+            xs.push(xr.read_at(g * 8 + j))
+            ws.push(wr.read_at(g * 8 + j))
+            j += 1
+        }
+        let xv = std.simd.f32x8.load_slice(xs[..], 0)
+        // sum_only: the kernel variant whose Y is the cross-lane sum of x*x
+        // alone, the part of k_rms8 with no sqrt or divide
+        let y = if sum_only { std.simd.f32x8.splat(std.simd.f32x8.reduce_add(std.simd.f32x8.mul(xv, xv))) } else { k_rms8(xv, std.simd.f32x8.load_slice(ws[..], 0)) }
+        j = 0
+        while j < 8 {
+            let gb = yr.read_at(g * 8 + j).to_bits()
+            let wb2 = std.simd.f32x8.lane(y, j).to_bits()
+            if gb != wb2 {
+                bad_y += 1
+                let d = if gb > wb2 { gb - wb2 } else { wb2 - gb }
+                if d.to_u64() > max_ulp {
+                    max_ulp = d.to_u64()
+                }
+            }
+            j += 1
+        }
+        if mr.read_at(g).to_bits() != k_absmax8(xv).to_bits() {
+            bad_m += 1
+        }
+        g += 1
+    }
+    vk_pipe_free(ctx, pipe)
+    vk_buf_free(ctx, xb)
+    vk_buf_free(ctx, wb)
+    vk_buf_free(ctx, yb)
+    vk_buf_free(ctx, mb)
+    vk_ctx_free(ctx)
+    let out = "blood-simd8 groups="
+    out.push_u64(groups)
+    out.push(if sum_only { " lane-sum mismatches=" } else { " rms8 mismatches=" })
+    out.push_u64(bad_y)
+    out.push("/")
+    out.push_u64(n)
+    out.push(" (max ulp ")
+    out.push_u64(max_ulp)
+    out.push(") absmax8 mismatches=")
+    out.push_u64(bad_m)
+    out.push("/")
+    out.push_u64(groups)
+    out.push(" ms=")
+    std.text.push_f64(mut out, ns.to_f64() / 1.0e6, 3u8)
+    out.push(if bad_y == 0 && bad_m == 0 { " PASS\n" } else { " FAIL\n" })
+    out
+}

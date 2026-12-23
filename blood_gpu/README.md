@@ -46,3 +46,44 @@ GPU kernels without hand-editing the Blood code:
   cooperative would need Blood-side intrinsics.
 - LLVM 21's `llvm.spv.resource.handlefrombinding` has 6 arguments; LLVM 22
   takes 5. `build.sh` uses LLVM 22 for SPIR-V.
+
+## SIMD lanes as GPU lanes (`lanes.py`, `simd_shim.py`)
+
+The VectorWare idea (a CPU SIMD lane runs on a GPU lane) applied to Blood:
+ordinary `simd<f32, 8>` code in `kern/kern.blood` (`k_rms8`: RMSNorm over 8
+lanes, `k_absmax8`: q8 block scale) runs with each of its 8 lanes on one GPU
+lane. `build.sh` links Blood's IR, force-inlines `std.simd` (inlinehint ->
+alwaysinline), and `lanes.py` rewrites the <8 x float> SSA: element-wise ops
+become the scalar op on the lane's own element, `extractelement` becomes a
+subgroup read from lane `base + i`, `insertelement` a lane select, and the
+vector result this lane's element. Blood's own std writes reductions lane by
+lane, so a reduction becomes 8 reads combined in Blood's order in every lane.
+`lane_read` is `OpGroupNonUniformShuffle` on Vulkan (RADV turns it into DPP8)
+and `ds_bpermute_b32` on gfx1151.
+
+`./vein blood-simd8 OUT/simd8.spv [groups] [sum]` checks every output bit
+for bit against the same Blood source run on the CPU (x86 AVX2), 1,048,576
+elements with zero groups, huge and tiny lanes:
+
+| device (subgroup) | cross-lane sum | absmax8 | rms8 |
+|---|---|---|---|
+| lavapipe (8) | exact | exact | exact |
+| RADV gfx1151 (64: 8 groups per subgroup, so `base` is exercised) | exact | exact | 256,423 / 1,048,576 differ, max 4 ulp |
+
+The rms8 difference is not the lowering: RADV compiles `1 / sqrt(r)` to
+`v_rsq_f32`, an approximation Vulkan permits (sqrt via inverse sqrt, divide
+within 2.5 ulp); the cross-lane sum alone (`sum`) is exact on the same GPU.
+Blood promises IEEE `/` and `sqrt`, so a Vulkan backend would need
+correctly-rounded software div/sqrt to keep Blood's semantics. The native
+gfx1151 build of the same lowering emits `v_div_scale/fmas/fixup` and
+`v_sqrt_f32` with correction (compiled, not run).
+
+Mutants: an off-by-one lane read fails (907,612 rms8 and 16,140 absmax8
+mismatches on RADV), a reassociated sum fails, a lane id masked to 4 lanes
+fails; `ogt` -> `oge` in absmax is equivalent (|x| ties are bit-equal).
+
+Limits: straight-line functions over <8 x float> only (no loops, branches
+or integer vectors yet), a group must be 8 aligned lanes of one subgroup,
+Blood's std scalarises some ops (`abs`), so absmax8 computes |x| 8x
+redundantly per lane, and there is still no Blood access to shared memory
+or the matrix units, which a GEMM needs.
