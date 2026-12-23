@@ -146,10 +146,22 @@ prefill route on one long call; the check in `cpp-host` instead prefills 1,088
 tokens, takes one decode step from that state with the 1,089th token, and
 compares against the last row and state of a 1,089-token prefill.
 
-**First attempt hung the GPU.** `amdgpu` reported `GPU reset(9) succeeded`
-on 2026-12-23 18:49. Cause: the batch route's prep kernel writes `qn` and `kn`,
-and the call passed `nullptr` for both. Any other session's GPU work in flight
-loses its context to that reset, so this is not a cheap mistake to repeat: when
-binding a kernel, every pointer in its write set must be a real buffer, even
-when the check never reads it. The control now allocates both, and the check
-has not been rerun since.
+**Three GPU hangs while binding this (2026-12-23), and their real causes.**
+The kernel log (`journalctl -k`) attributes all of them to `cpp-host`:
+
+| time | event | cause |
+|---|---|---|
+| 18:48:51 | full device reset(7) | check skipped `ssm_in`, so prefill `GatedDeltaNet` (`convolved = true`) read a never-written conv buffer. The decode kernel never launched in this run. |
+| 18:49:05 | full device reset(9) | same prefill misuse, again |
+| 18:55:08 | compute-queue reset | decode route: `GatedDeltaNetBatch` reads `items` **on the device**; the shim passed `&item`, a host stack address |
+
+An earlier note blamed null `qn`/`kn`. That was wrong (they must be real
+buffers too, but the log shows a reset before the decode kernel ever ran).
+A device reset costs every other GPU user its in-flight work, so the rule is:
+read the full contract of an entry point (`kernels.hpp` comments: which
+pointers are device-accessible, which buffers are read as inputs) before the
+first launch, and stage a new check so the already-verified part runs alone
+first. The check is now staged: `cpp-host ... 2048 3 STAGE OFF_SSM_IN OFF_CONV
+OFF_A OFF_DT OFF_NORM`, stage 1 = the layer's own `ssm_in` + prefill `gdn`
+sequence (passes, no reset), stage 2 adds the decode step (shim now stages
+the item in device memory; **not yet rerun**).

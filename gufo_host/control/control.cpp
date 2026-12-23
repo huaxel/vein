@@ -6,6 +6,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <utility>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -23,8 +24,11 @@ void gk_compact(const void*, const void*, void*, void*, void*, void*, std::uint3
                 std::uint32_t);
 std::uint64_t gk_q8_1_bytes(std::uint64_t, std::uint64_t);
 std::int32_t gk_quantize_q8_1(const void*, void*, std::uint64_t, std::uint64_t);
+std::uint64_t gk_padded_stride(std::uint64_t, std::uint64_t, std::uint64_t);
+std::int32_t gk_ssm_in(const void*, const __half*, const float*, const float*, float*, float*,
+                       std::uint32_t);
 std::int32_t gk_gdn(const float*, const float*, const float*, const float*, const float*,
-                    const float*, float*, float*, float*, float*, void*, std::uint32_t, float,
+                    const float*, float*, float*, float*, float*, __half*, std::uint32_t, float,
                     std::uint32_t);
 std::int32_t gk_gdn_decode(const float*, const float*, const float*, const float*, const float*,
                            const float*, const float*, float*, float*, float*, float*, float*,
@@ -204,97 +208,118 @@ static void Gemv(const char* path, const char* off, const char* name, u64 m, u64
   for (void* p : {dw, dxt, dqt, dpt, dx1, dq1, dv}) Ok(hipFree(p), "free");
 }
 
-// The recurrent step on both routes. The batch (decode) route caps its token
-// count at kSsmConvTokensPerThread, so the two cannot be compared on one long
-// call: instead prefill 1088 tokens, take one decode step from that state with
-// the 1089th token, and compare against the last row (and state) of a 1089-token
-// prefill. Same inputs, same arithmetic, two kernels.
-static void GdnStep(const char* path, const char* off_conv, const char* off_a, const char* off_dt,
-                    const char* off_norm, u64 n) {
-  constexpr u64 kRows = 12288, kChannels = 8192, kV = 4096, kHd = 128;
+// The recurrent step on both routes, built the way the verified layer builds
+// it: ssm_in (the real Q8_0 attn_qkv_gate weights) writes the raw projection
+// and the convolved rows, and prefill GatedDeltaNet reads the convolved rows
+// (`convolved = true`). The batch (decode) route convolves for itself and caps
+// its token count at kSsmConvTokensPerThread, so the routes meet through state:
+// prefill n tokens, one decode step with token n from that state, held against
+// the last row and the state of an (n+1)-token prefill.
+//
+// History: the first version skipped ssm_in and handed GatedDeltaNet a never
+// written conv buffer; both runs of it stalled the GPU long enough to time out
+// the display's gfx ring and force two device resets (2026-12-23 18:48/18:49).
+// stage 1 = the two prefills only (the layer's own call sequence); stage 2 adds
+// the decode step.
+static void GdnStep(const char* path, const char* off_w, const char* off_conv, const char* off_a,
+                    const char* off_dt, const char* off_norm, u64 n, int stage) {
+  constexpr u64 kRows = 12288, kChannels = 8192, kHid = 2048, kV = 4096, kHd = 128;
+  const auto w = Load(path, off_w, kRows * kHid / 32 * 34);
   const auto conv = Load(path, off_conv, 4 * kChannels * 4);
   const auto a_w = Load(path, off_a, 32 * 4);
   const auto dt_w = Load(path, off_dt, 32 * 4);
   const auto norm = Load(path, off_norm, kHd * 4);
   u64 seed = 0x1234;
-  std::vector<float> qkv((n + 1) * kRows), ab((n + 1) * 64);
-  for (auto& v : qkv) v = Activation(Next(seed)) / 2147483648.0f - 1.0f;
-  for (auto& v : ab) v = Activation(Next(seed)) / 2147483648.0f * 0.5f;
-  const u64 conv_bytes = 3 * kChannels * 4, state_bytes = 32 * kHd * kHd * 4,
-            scratch = (n + 5) * kChannels * 4;
-  void *dqkv = DevFrom(qkv), *dab = DevFrom(ab), *dconv = DevFrom(conv), *da = DevFrom(a_w),
-       *ddt = DevFrom(dt_w), *dnorm = DevFrom(norm);
+  std::vector<u16> x((n + 1) * kHid);
+  for (auto& v : x) v = Activation(Next(seed));
+  std::vector<float> ab((n + 1) * 64);
+  for (auto& v : ab) v = static_cast<float>(Next(seed) % 1000) / 2000.0f;
+  const u64 conv_bytes = 3 * kChannels * 4, state_bytes = 32 * kHd * kHd * 4;
+  void *dw = DevFrom(w), *dx = DevFrom(x), *dab = DevFrom(ab), *dconv = DevFrom(conv),
+       *da = DevFrom(a_w), *ddt = DevFrom(dt_w), *dnorm = DevFrom(norm);
   struct Side {
-    void *conv_state, *conv_scratch, *raw, *state, *out;
+    u64 rows, stride;
+    void *conv_state, *qkvz, *convolved, *raw, *state, *out;
   };
   auto make = [&](u64 rows) {
-    Side x{Dev(conv_bytes), Dev(scratch), Dev(rows * kV * 4), Dev(state_bytes),
-           Dev(rows * kV * 4)};
-    Ok(hipMemset(x.conv_state, 0, conv_bytes), "memset");
-    Ok(hipMemset(x.state, 0, state_bytes), "memset");
-    return x;
+    Side z{rows, gk_padded_stride(rows, kHid, kV), Dev(conv_bytes), Dev(rows * kRows * 4),
+           Dev((rows + 4) * kChannels * 4), Dev(rows * kV * 4), Dev(state_bytes), nullptr};
+    z.out = Dev(rows * z.stride * 4);
+    for (auto [p, bytes] : {std::pair{z.conv_state, conv_bytes}, {z.state, state_bytes},
+                            {z.convolved, (rows + 4) * kChannels * 4},
+                            {z.out, rows * z.stride * 4}})
+      Ok(hipMemset(p, 0, bytes), "memset");
+    return z;
   };
-  const auto prefill = [&](Side& x, u64 rows) {
-    return gk_gdn(static_cast<const float*>(dqkv), static_cast<const float*>(dab),
-                  static_cast<const float*>(dconv), static_cast<const float*>(da),
-                  static_cast<const float*>(ddt), static_cast<const float*>(dnorm),
-                  static_cast<float*>(x.conv_state), static_cast<float*>(x.conv_scratch),
-                  static_cast<float*>(x.raw), static_cast<float*>(x.state),
-                  reinterpret_cast<__half*>(x.out), static_cast<std::uint32_t>(rows), 1e-06f, kV);
+  const auto prefill = [&](Side& z) {
+    Ok(gk_ssm_in(dw, static_cast<const __half*>(dx), static_cast<const float*>(dconv),
+                 static_cast<const float*>(z.conv_state), static_cast<float*>(z.qkvz),
+                 static_cast<float*>(z.convolved), static_cast<std::uint32_t>(z.rows)),
+       "ssm_in");
+    Ok(gk_gdn(static_cast<const float*>(z.qkvz), static_cast<const float*>(dab),
+              static_cast<const float*>(dconv), static_cast<const float*>(da),
+              static_cast<const float*>(ddt), static_cast<const float*>(dnorm),
+              static_cast<float*>(z.conv_state), static_cast<float*>(z.convolved),
+              static_cast<float*>(z.raw), static_cast<float*>(z.state),
+              static_cast<__half*>(z.out), static_cast<std::uint32_t>(z.rows), 1e-06f,
+              static_cast<std::uint32_t>(z.stride)),
+       "prefill gdn");
+    Sync();
   };
-  Side short_run = make(n), long_run = make(n + 1), step = make(1);
-  Ok(prefill(short_run, n), "prefill 1088");
-  Ok(hipMemcpy(step.conv_state, short_run.conv_state, conv_bytes, hipMemcpyDeviceToDevice), "state");
-  Ok(hipMemcpy(step.state, short_run.state, state_bytes, hipMemcpyDeviceToDevice), "state");
-  Ok(prefill(long_run, n + 1), "prefill 1089");
-  // the decode route starts from the 1088-token state and sees the 1089th token
-  // qn and kn are written by the batch route's prep kernel: passing nullptr
-  // here hangs the GPU (observed 2026-12-23, amdgpu reset(9)), so they are
-  // allocated even though this check never reads them.
-  void* dqn = Dev(kRows * 4);
-  void* dkn = Dev(kRows * 4);
-  Ok(gk_gdn_decode(static_cast<const float*>(dqkv) + n * kRows,
-                   static_cast<const float*>(dqkv) + n * kRows + kChannels,
-                   static_cast<const float*>(dab), static_cast<const float*>(dconv),
-                   static_cast<const float*>(da), static_cast<const float*>(ddt),
-                   static_cast<const float*>(dnorm), static_cast<float*>(step.conv_state),
-                   static_cast<float*>(step.conv_scratch), static_cast<float*>(dqn),
-                   static_cast<float*>(dkn), static_cast<float*>(step.raw),
-                   static_cast<float*>(step.state), static_cast<float*>(step.out), 1, 1e-06f, kRows,
-                   kRows),
-     "decode gdn");
-  Ok(hipFree(dqn), "free");
-  Ok(hipFree(dkn), "free");
-  Sync();
-  std::vector<__half> pet(kV);
-  std::vector<float> step_out(kV);
-  Ok(hipMemcpy(pet.data(), static_cast<const char*>(long_run.out) + n * kV * 2, kV * 2,
-               hipMemcpyDeviceToHost),
+  Side short_run = make(n), long_run = make(n + 1);
+  prefill(short_run);
+  prefill(long_run);
+  std::vector<__half> want(kV);
+  Ok(hipMemcpy(want.data(), static_cast<const char*>(long_run.out) + n * long_run.stride * 2,
+               kV * 2, hipMemcpyDeviceToHost),
      "copy");
-  Ok(hipMemcpy(step_out.data(), step.out, kV * 4, hipMemcpyDeviceToHost), "copy");
-  std::vector<float> pl(state_bytes / 4), sl(state_bytes / 4);
-  Ok(hipMemcpy(pl.data(), long_run.state, state_bytes, hipMemcpyDeviceToHost), "copy");
-  Ok(hipMemcpy(sl.data(), step.state, state_bytes, hipMemcpyDeviceToHost), "copy");
-  double worst = 0.0, peak = 0.0, sworst = 0.0, speak = 0.0;
-  u64 off = 0;
-  for (u64 i = 0; i < kV; ++i) {
-    const double e = __half2float(pet[i]), g = step_out[i];
-    if (std::fabs(e) > peak) peak = std::fabs(e);
-    if (std::fabs(e - g) > worst) worst = std::fabs(e - g);
-    if (std::fabs(e - g) > 1e-3 * (std::fabs(e) > 1.0 ? std::fabs(e) : 1.0)) ++off;
+  std::vector<float> want_state(state_bytes / 4), got_state(state_bytes / 4), got(kV);
+  Ok(hipMemcpy(want_state.data(), long_run.state, state_bytes, hipMemcpyDeviceToHost), "copy");
+  double peak = 0.0;
+  for (auto h : want) peak = std::max(peak, std::fabs(static_cast<double>(__half2float(h))));
+  std::printf("gdn stage 1: prefill %llu and %llu ok, last-row peak %.3f\n",
+              static_cast<unsigned long long>(n), static_cast<unsigned long long>(n + 1), peak);
+  if (stage >= 2) {
+    // token n's raw projection, as the (n+1)-token ssm_in wrote it
+    void* step_raw = Dev(kV * 4);
+    void* step_out = Dev(kV * 4);
+    void* step_scratch = Dev(5 * kChannels * 4);
+    void* dqn = Dev(16 * kHd * 4);  // written by GdnPrepKernel: never nullptr
+    void* dkn = Dev(16 * kHd * 4);
+    const float* row = static_cast<const float*>(long_run.qkvz) + n * kRows;
+    Ok(gk_gdn_decode(row, row + kChannels, static_cast<const float*>(dab) + n * 64,
+                     static_cast<const float*>(dconv), static_cast<const float*>(da),
+                     static_cast<const float*>(ddt), static_cast<const float*>(dnorm),
+                     static_cast<float*>(short_run.conv_state), static_cast<float*>(step_scratch),
+                     static_cast<float*>(dqn), static_cast<float*>(dkn),
+                     static_cast<float*>(step_raw), static_cast<float*>(short_run.state),
+                     static_cast<float*>(step_out), 1, 1e-06f, kRows, kRows),
+       "decode gdn");
+    Sync();
+    Ok(hipMemcpy(got.data(), step_out, kV * 4, hipMemcpyDeviceToHost), "copy");
+    Ok(hipMemcpy(got_state.data(), short_run.state, state_bytes, hipMemcpyDeviceToHost), "copy");
+    double worst = 0.0, sworst = 0.0, speak = 0.0;
+    u64 off = 0;
+    for (u64 i = 0; i < kV; ++i) {
+      const double e = __half2float(want[i]), g = got[i], d = std::fabs(e - g);
+      worst = std::max(worst, d);
+      if (d > 2e-3 * std::max(1.0, std::fabs(e))) ++off;  // f16 rounding of `want` is ~5e-4
+    }
+    for (std::size_t i = 0; i < want_state.size(); ++i) {
+      speak = std::max(speak, static_cast<double>(std::fabs(want_state[i])));
+      sworst = std::max(sworst, static_cast<double>(std::fabs(want_state[i] - got_state[i])));
+    }
+    std::printf("gdn stage 2: decode step after %llu: row worst %.3e of peak %.3f (%llu/%llu "
+                "off), state worst %.3e of %.3f\n",
+                static_cast<unsigned long long>(n), worst, peak,
+                static_cast<unsigned long long>(off), static_cast<unsigned long long>(kV), sworst,
+                speak);
+    for (void* q : {step_raw, step_out, step_scratch, dqn, dkn}) Ok(hipFree(q), "free");
   }
-  for (std::size_t i = 0; i < pl.size(); ++i) {
-    if (std::fabs(pl[i]) > speak) speak = std::fabs(pl[i]);
-    if (std::fabs(pl[i] - sl[i]) > sworst) sworst = std::fabs(pl[i] - sl[i]);
-  }
-  std::printf("gdn step after %llu tokens: row worst %.3e of peak %.3f (%llu/%llu off), state "
-              "worst %.3e of %.3f\n",
-              static_cast<unsigned long long>(n), worst, peak,
-              static_cast<unsigned long long>(off), static_cast<unsigned long long>(kV), sworst,
-              speak);
-  for (auto* q : {dqkv, dab, dconv, da, ddt, dnorm}) Ok(hipFree(q), "free");
-  for (auto& x : {short_run, long_run, step})
-    for (void* q : {x.conv_state, x.conv_scratch, x.raw, x.state, x.out}) Ok(hipFree(q), "free");
+  for (void* q : {dw, dx, dab, dconv, da, ddt, dnorm}) Ok(hipFree(q), "free");
+  for (auto& z : {short_run, long_run})
+    for (void* q : {z.conv_state, z.qkvz, z.convolved, z.raw, z.state, z.out})
+      Ok(hipFree(q), "free");
 }
 
 int main(int argc, char** argv) {
@@ -304,7 +329,10 @@ int main(int argc, char** argv) {
   Moe(argv, n, reps);
   Dense(argv[5], argv[3], "blk.0.attn_qkv_gate.weight", 12288, 2048, n, reps);
   Dense(argv[5], argv[4], "blk.0.ssm_out.weight", 2048, 4096, n, reps);
-  if (argc > 9) GdnStep(argv[5], argv[9], argv[10], argv[11], argv[12], 1088);
+  // argv 9..14: stage, ssm_in, conv1d, a, dt, norm offsets (all in shard 1)
+  if (argc > 14)
+    GdnStep(argv[5], argv[10], argv[11], argv[12], argv[13], argv[14], 1088,
+            std::atoi(argv[9]));
   Gemv(argv[5], argv[3], "blk.0.attn_qkv_gate.weight", 12288, 2048);
   Gemv(argv[5], argv[4], "blk.0.ssm_out.weight", 2048, 4096);
 }

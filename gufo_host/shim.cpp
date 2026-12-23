@@ -125,10 +125,19 @@ std::int32_t gk_gdn_decode(const F* qkv, const F* z, const F* alpha_beta, const 
   item.state = state;
   item.out = out;
   item.n_tokens = n;
-  return q::GatedDeltaNetBatch(&item, 1, n, 1, qkv_stride, z_stride, conv_w, a, dt, norm_w, 16, 32,
-                               eps, nullptr)
-             ? 0
-             : -1;
+  // GatedDeltaNetBatch reads `items` ON THE DEVICE ("items is
+  // device-accessible", kernels.hpp). Passing &item - a host stack address -
+  // hung the GPU on 2026-12-23. Stage it in device memory and free it only
+  // after the stream has drained.
+  void* dev_item = nullptr;
+  if (hipMalloc(&dev_item, sizeof(item)) != hipSuccess) return -1;
+  bool ok = hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) == hipSuccess &&
+            q::GatedDeltaNetBatch(static_cast<const q::GdnBatchItem*>(dev_item), 1, n, 1,
+                                  qkv_stride, z_stride, conv_w, a, dt, norm_w, 16, 32, eps,
+                                  nullptr) &&
+            hipStreamSynchronize(nullptr) == hipSuccess;
+  ok = hipFree(dev_item) == hipSuccess && ok;
+  return ok ? 0 : -1;
 }
 
 // Reads res and the mixer output; writes the next norm (F16 and tiled Q8), the
