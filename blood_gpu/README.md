@@ -139,3 +139,21 @@ divide/sqrt need f64 on the device,
 Blood's std scalarises some ops (`abs`), so absmax8 computes |x| 8x
 redundantly per lane, and there is still no Blood access to shared memory
 or the matrix units, which a GEMM needs.
+
+## Native gfx1151 runs (`native/run_native.cpp`)
+
+`simd8.hsaco` and `escape8.hsaco` (lanes.py output through ROCm LLVM's
+amdgcn backend: `ds_bpermute` lane reads, `llvm.amdgcn.ballot` masks, LLVM's
+own correctly rounded f32 divide/sqrt) loaded with `hipModuleLoad` and run
+on the GPU. Every output is checked bit for bit against an independent C
+reference written from the Blood source (`-ffp-contract=off`):
+
+| kernel | outputs | mismatches | kernel time |
+|---|---:|---:|---:|
+| rms8 + absmax8 | 1,048,576 + 131,072 | 0 | 0.134 ms |
+| escape8 (1000-iteration cap) | 1,048,576 | 0 | 1.684 ms |
+
+Build: `HIP_PATH=$clr ROCM_PATH=$clr HIP_DEVICE_LIB_PATH=<rocm-device-libs>/amdgcn/bitcode
+$clr/bin/hipcc -O2 -ffp-contract=off native/run_native.cpp`; run
+`run_native OUT/simd8.hsaco norm` / `run_native OUT/escape8.hsaco escape`.
+q8 has no native shim yet.
