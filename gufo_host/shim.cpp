@@ -135,4 +135,88 @@ std::int32_t gk_combine_moe(F* res, const H* down, const F* weights, const F* sh
              ? 0
              : -1;
 }
+
+// ---- the rest of the model: attention, n-gram layer, output head ----
+constexpr F kTheta = 1.0e7F;  // qwen4exp.rope.freq_base (checked by the host)
+constexpr std::uint32_t kRotary = 64, kRatio = 4, kBudget = 2048, kIdxHeads = 4, kIdxDim = 128;
+
+void gk_narrow_bf16(const F* x, void* out, std::uint64_t count) {
+  q::NarrowActivations(x, out, true, count, nullptr);
+}
+std::int32_t gk_dense_bf16(const void* w, const void* x, F* out, std::uint64_t n, std::uint64_t m,
+                           std::uint64_t k) {
+  return q::DenseBf16Gemm(w, x, out, n, m, k, nullptr) ? 0 : -1;
+}
+// mixed and mixed_q8 may be null; the inject partials come from the combine.
+std::int32_t gk_hc_mix_to(const void* up, const H* lo, const H* xn, F* mixed, H* mixed_half,
+                          void* mixed_q8, std::uint32_t n) {
+  return q::HcMixF16Gemm(up, lo, xn, nullptr, mixed, mixed_half, mixed_q8, nullptr, n, kHidden,
+                         kRank, nullptr)
+             ? 0
+             : -1;
+}
+// gk_combine_moe that also writes the next mixer's norm and inject partials.
+std::int32_t gk_combine_moe_next(F* res, const H* down, const F* weights, const F* shared,
+                                 const F* router, F* inject, std::uint32_t n, F eps,
+                                 const F* block_out, const F* defer_w, const F* gamma, H* xn,
+                                 void* xn_q8, const F* inject_w) {
+  return q::HcCombineMoeF16(res, down, weights, shared, router + kExperts, kExperts + 1, kUsed,
+                            inject, q::HcInjectPartsVec4(kHidden), gamma, xn, xn_q8, n, kHidden,
+                            kStreams, eps, nullptr, block_out, defer_w, inject, inject_w)
+             ? 0
+             : -1;
+}
+std::int32_t gk_attn_in(const void* w, const H* x, const F* q_norm, const F* k_norm, F* query,
+                        F* gate, H* keys, H* values, std::uint32_t n, const std::uint32_t* pos,
+                        F eps) {
+  return q::AttentionF16Gemm(w, x, q_norm, k_norm, query, gate, keys, values, n, pos, kTheta, eps,
+                             16, kHidden, nullptr)
+             ? 0
+             : -1;
+}
+// Raw keys into the ring, then the pooled block keys of [0, n / 4).
+void gk_index_keys(const F* ik, F* ring, const F* k_norm, H* blocks, const std::uint32_t* zero,
+                   std::uint32_t n, std::uint32_t capacity, F eps) {
+  q::StoreRows(ik, ring, n, kIdxDim, zero, capacity, nullptr);
+  q::PoolIndexerBlocks(ring, k_norm, blocks, zero, zero, n, n / kRatio, kRatio, kIdxDim, kRotary,
+                       kTheta, eps, capacity, nullptr);
+}
+// Block selection for every query of a pass that starts at position 0.
+void gk_index_select(F* iq, const F* q_norm, const H* blocks, std::uint32_t* mask, F* scores,
+                     const std::uint32_t* zero, std::uint32_t n, std::uint32_t mask_words, F eps) {
+  q::RmsNormRows(iq, q_norm, iq, n * kIdxHeads, kIdxDim, 1, eps, nullptr);
+  q::Rope(iq, n, kIdxHeads, kIdxDim, kRotary, zero, kTheta, nullptr);
+  const std::uint32_t max_blocks = ((n + kRatio - 1) / kRatio + 31) / 32 * 32;
+  for (std::uint32_t t = 0; t < n; t += 512) {
+    const std::uint32_t rows = n - t < 512 ? n - t : 512;
+    q::SelectBlocks(iq + std::size_t{t} * kIdxHeads * kIdxDim, blocks,
+                    mask + std::size_t{t} * mask_words, scores, rows, zero, t, kIdxHeads, kIdxDim,
+                    kRatio, kBudget / kRatio, mask_words, max_blocks, nullptr, (t + rows) / kRatio);
+  }
+}
+std::uint64_t gk_score_extra() { return q::kSelectScoreExtraFloats; }
+// Causal attention with the output gate. With a mask, rows from kBudget on
+// read only their selected blocks, as in the executor's `attend`.
+std::int32_t gk_attend(const F* query, const F* gate, const H* keys, const H* values,
+                       const std::uint32_t* mask, std::uint32_t mask_words, F* out,
+                       std::uint32_t n) {
+  const std::size_t row = 4096;
+  const std::uint32_t dense = mask == nullptr ? 0 : (n < kBudget ? n : kBudget);
+  const auto run = [&](std::uint32_t first, std::uint32_t rows, const std::uint32_t* m) {
+    return q::WmmaCausalAttention(query + first * row, gate + first * row, keys, values, m,
+                                  mask_words, out + first * row, rows, first, 16, 2, 256, kRatio,
+                                  nullptr);
+  };
+  if (dense != n && !run(dense, n - dense, mask == nullptr ? nullptr : mask + std::size_t{dense} * mask_words))
+    return -1;
+  return dense == 0 || run(0, dense, nullptr) ? 0 : -1;
+}
+void gk_ple(const F* key, const F* query, const F* value, F* gated, F* norm, const F* conv_norm,
+            const F* conv_w, F* history, F* history_scratch, F* conv, F* res, std::uint32_t n,
+            F eps) {
+  q::PleGate(key, query, value, gated, n, kHidden, kStreams, nullptr);
+  q::RmsNormRows(gated, conv_norm, norm, n, kHc, kStreams, eps, nullptr);
+  q::PleConv(norm, conv_w, history, history_scratch, conv, {}, n, kHc, 4, 3, nullptr);
+  q::PleInject(res, gated, conv, std::size_t{n} * kHc, nullptr);
+}
 }

@@ -39,3 +39,31 @@ stays F32; Gufo's own prefill uses BF16 between layers.
 
 Limits: one layer, from an empty state; no attention or n-gram (PLE) layer. Built with nixpkgs' ROCm 7.2.4,
 not the ROCm 10 that Gufo ships with. Results are in the phase-1 experiment.
+
+## The whole model: `host/model.blood`
+
+`model.blood` runs the complete Qwen4-35B-A3B prefill on Gufo's kernels: 40
+layers (30 recurrent, 10 attention with the Qwen sparse indexer), the n-gram
+(PLE) layer at depth 1, and the Q6_K output head, starting from an empty
+state. Two modes:
+
+- `stream SHARD1 SHARD2 TOKENS.i32 N REF DEC REF_DEC REPS` keeps one layer's
+  weights on the device, so it runs in under 2 GiB of GPU memory. It reports
+  compute time per layer and the time to upload the next layer's weights
+  separately, and the whole-pass wall time including uploads.
+- `resident` loads all 40 layers (about 25 GB) and times the pass end to end.
+
+Both check every 64th position against Gufo's scalar float reference after
+every layer (`build-reference.sh` builds it; it needs cargo and gcc), and the
+logits of those positions against the same reference.
+
+The residual stays F32 in Blood while Gufo's prefill keeps it in BF16. At
+1,088 tokens the residual after layer 39 is off from the float reference by
+0.106 median, against 0.129 for Gufo's own int8-rounding emulation, and the
+logits by 0.0166 nats mean KL against that emulation's 0.0369: the F32
+arithmetic moves the answer less than the kernels' own quantisation does.
+
+`build-reference.sh` also patches Gufo's `reference.cpp` with one OpenMP
+`parallel for` over matrix rows for its int8-rounding mode, which is otherwise
+single-threaded. Rows are independent, and the patched build was checked
+bit-identical against the original on a 64-token run.

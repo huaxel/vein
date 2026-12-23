@@ -5,6 +5,7 @@ Phase 0 measurement harness. The recorded evidence, logs, conclusions, and
 kill criteria live in the sibling experiment at
 `../ai-inference-bench/experiments/20261223-strix-halo-vulkan-phase0/`.
 
+
 ## What is here
 
 | File | Purpose |
@@ -218,6 +219,18 @@ above are upper bounds, and were about 3x too optimistic. Details:
 Blood host on Gufo's HIP kernels (`gufo_host/`, own package): Blood drives
 Gufo's real prefill kernels with outputs bit-identical to a C++ host. See
 `gufo_host/README.md`.
+
+The whole Qwen4-35B prefill in Blood (`gufo_host/host/model.blood`): 40 layers
+(30 recurrent, 10 attention with the block indexer), the n-gram layer at depth
+1 and the Q6_K head, from an empty state, with one layer's weights on the
+device at a time so it needs under 2 GiB of GPU memory instead of 25. Every
+64th position is checked against Gufo's scalar float reference after every
+layer, and the logits of those positions against the same reference. At 1,088
+tokens the residual after layer 39 is off by 0.106 median (Gufo's own
+int8-rounding emulation: 0.129) and the logits by 0.0166 nats mean KL
+(emulation: 0.0369), top-1 agreeing 16/17 (emulation 14/17). Run it as
+`blood-host model stream SHARD1 SHARD2 TOKENS.i32 N F32_REF DECODE_REF [reps]`;
+`resident` keeps every layer on the device and times the pass end to end.
 
 Blood code on the GPU (`blood_gpu/`): Blood has no GPU target, but its
 LLVM IR function bodies retarget to Vulkan SPIR-V (scalar functions) and to
