@@ -23,7 +23,11 @@ pub extern service Model {
     fn mmq_init(device: i32) -> i32 = "qwen4exp_mmq_init";
     fn q8_1_bytes(n: i32, k: i32) -> u64 = "qwen4exp_mmq_q8_1_bytes";
     fn quantize_q8_1(x: u64, out: u64, n: i32, k: i32, stream: u64) -> i32 = "qwen4exp_mmq_quantize_q8_1";
-    fn head_q6k(w: u64, x: u64, out: u64, m: i32, n: i32, k: i32, stream: u64) -> i32 = "qwen4exp_mmq_q6_K_head_wmma_preq";
+    fn head_q6k(w: u64, x: u64, out: u64, m: i32, n: i32, k: i32, stream: u64) -> i32 = "gk_head_q6k";
+    fn head_planarize(w: u64, m: i32, k: i32) -> i32 = "gk_head_planarize";
+    fn head_screen_prep(m: i32, k: i32) -> i32 = "gk_head_screen_prep";
+    fn head_screen(xq: u64, m: i32, n: i32, k: i32) -> i32 = "gk_head_screen";
+    fn screen_kept_host() -> u64 = "gk_screen_kept_host";
 }
 
 pub extern service LibLog {
@@ -505,15 +509,27 @@ pub struct Head {
     pub down: u64,
     pub up: u64,
     pub out: u64,
+    /// Q6_K head converted to Gufo's planar layout with a screen sketch.
+    pub screened: bool,
 }
 
-priv fn load_head(cat: Catalog) -> Head needs { std.Unsafe, CMem, Hip, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    Head {
-        norm: dev_from(fetch(cat, "output_hc_norm.weight", 0u32)?)?,
-        down: dev_from(fetch(cat, "output_hc_down.weight", 8u32)?)?,
-        up: dev_from(fetch(cat, "output_hc_up.weight", 8u32)?)?,
-        out: dev_from(fetch(cat, "output.weight", 14u32)?)?,
+priv fn load_head(cat: Catalog) -> Head needs { std.Unsafe, CMem, Hip, Model, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let norm = dev_from(fetch(cat, "output_hc_norm.weight", 0u32)?)?
+    let down = dev_from(fetch(cat, "output_hc_down.weight", 8u32)?)?
+    let up = dev_from(fetch(cat, "output_hc_up.weight", 8u32)?)?
+    let out = dev_from(fetch(cat, "output.weight", 14u32)?)?
+    let pl = Model.head_planarize(out, VOCAB.to_i32(), HID.to_i32())
+    if pl < 0 {
+        fail std.Malformed { at: 138u64 }
     }
+    let screened = false
+    if pl == 1 {
+        if Model.head_screen_prep(VOCAB.to_i32(), HID.to_i32()) != 0 {
+            fail std.Malformed { at: 139u64 }
+        }
+        screened = true
+    }
+    Head { norm, down, up, out, screened }
 }
 
 /// Logits of `rows` residual rows at `res`, 32 at a time.

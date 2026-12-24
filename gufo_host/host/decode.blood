@@ -39,7 +39,8 @@ pub extern service Dk {
     fn prefetch3(a: u64, ba: u64, b: u64, bb: u64, c: u64, bc: u64) = "gk_prefetch3";
     fn moe_down_state_bytes() -> u64 = "gk_moe_down_state_bytes";
     fn moe_gated_down(gt: i32, gate: u64, up: u64, xq: u64, ids: u64, gated: u64, dt: i32, down: u64, out: u64, counters: u64) -> i32 = "gk_moe_gated_down";
-    fn router_fused(state: u64, w: u64, ty: u32, x: u64, logits: u64, ids: u64, weights: u64, counts: u64, n: u32, m: u32, k: u32, n_experts: u32, top_k: u32) -> i32 = "gk_router_fused";
+    fn router_fused(state: u64, w: u64, ty: u32, x: u64, logits: u64, ids: u64, weights: u64, counts: u64, n: u32, m: u32, k: u32, n_experts: u32, top_k: u32, groups: u64) -> i32 = "gk_router_fused";
+    fn moe_rows_grouped(gt: i32, gate: u64, up: u64, x: u64, xq: u64, ids: u64, groups: u64, gated: u64, dt: i32, down: u64, out: u64, n: u32) -> i32 = "gk_moe_rows_grouped";
     fn index_fused_bytes() -> u64 = "gk_index_fused_bytes";
     fn index_fused(state: u64, wk: u64, wq: u64, x: u64, ik: u64, iq: u64, ring: u64, q_norm: u64, k_norm: u64, blocks: u64, pos: u64, n: u32, capacity: u32, eps: f32) -> i32 = "gk_index_fused";
     fn toktab_upload(iq4: [u8], rows: u64, cols: u64) -> u64 = "gk_toktab_upload";
@@ -122,6 +123,7 @@ pub struct Dec {
     pub ids: u64,
     pub weights: u64,
     pub counts: u64,
+    pub groups: u64,
     pub sg: u64,
     pub su: u64,
     pub so: u64,
@@ -174,7 +176,7 @@ priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk
         qn: dev(ROWS * 16 * 128 * 4)?, kn: dev(ROWS * 16 * 128 * 4)?, raw: dev(ROWS * 4096 * 4)?, gout: dev(ROWS * 4096 * 4)?,
         packed: dev(ROWS * 9216 * 4)?, query: dev(ROWS * 4096 * 4)?, qgate: dev(ROWS * 4096 * 4)?, ctx: dev(ROWS * 4096 * 4)?,
         partials: dev(ROWS * 16 * 8 * 258 * 4)?, pos: dev(16)?, router: dev(ROWS * 257 * 4)?, ids: dev(ROWS * USED * 4)?,
-        weights: dev(ROWS * USED * 4)?, counts: dev(ROWS * EXPERTS * 4)?, sg: dev(ROWS * 512 * 4)?, su: dev(ROWS * 512 * 4)?,
+        weights: dev(ROWS * USED * 4)?, counts: dev(ROWS * EXPERTS * 4)?, groups: dev(ROWS * USED * 1600)?, sg: dev(ROWS * 512 * 4)?, su: dev(ROWS * 512 * 4)?,
         so: dev(ROWS * HID * 4)?, gated: dev(ROWS * USED * 512 * 4)?, mo: dev(ROWS * USED * HID * 4)?, ple_emb: dev(ROWS * HID * 4)?,
         ple_scratch: dev(9 * HC * 4)?, conv: dev(ROWS * HC * 4)?, hq: dev(Model.q8_1_bytes(32i32, HID.to_i32()))?,
         logits: dev(ROWS * VOCAB * 4)?,
@@ -276,7 +278,10 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
     }
     // combine the mixer's block output into res and run the FFN mixer
     fused_mix(d, d.block_out, w.ffn_norm, w.ffn_down, w.ffn_up, w.ffn_inject, 0, w.router)?
-    hip_ok(Dk.router_fused(d.rfs, w.router, W_F16, d.mixed, d.router, d.ids, d.weights, d.counts, d.n.to_u32(), 257u32, HID.to_u32(), EXPERTS.to_u32(), USED.to_u32()), 78)?
+    // Gufo's grouped 4..8-row MoE route (RouterFused groups + routed gate/up
+    // + down masks) measured neutral-to-slower here (2026-12-24 A/B), so the
+    // per-slot route stays; gk_moe_rows_grouped remains in the shim.
+    hip_ok(Dk.router_fused(d.rfs, w.router, W_F16, d.mixed, d.router, d.ids, d.weights, d.counts, d.n.to_u32(), 257u32, HID.to_u32(), EXPERTS.to_u32(), USED.to_u32(), 0u64), 78)?
     // routed experts: reads mixed's Q8_1 rows while d.xq still holds them
     if d.n == 1 {
         hip_ok(Dk.moe_gated_down(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.xq, d.ids, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, d.mds), 79)?
@@ -454,6 +459,85 @@ priv fn argmax_dev(p: u64) -> (u64, f32) needs { std.Unsafe, CMem, Hip } fails {
     let v = lp.read_at(bi)
     CMem.free(std.ffi.Ptr<u8>.from_raw(h))
     (bi, v)
+}
+
+/// Greedy tokens of d.n rows through the screened Q6_K head into host memory
+/// `out_host` (u32 per row). Each row's kept entries hold a threshold header
+/// at entry 0, then every row whose exact logit can win; scan them, and on
+/// any incomplete result fall back to the full head logits.
+priv fn decode_head_screen(d: Dec, h: Head, out_host: u64) needs { Gufo, Layer, Model, Dk, Hip, CMem, std.Unsafe } fails { std.Malformed } {
+    Layer.rms_norm(d.res, h.norm, d.xn, d.n.to_u32(), EPS)
+    hip_ok(Gufo.quantize_q8_1(d.xn, d.xqn, d.n, HC), 70)?
+    hip_ok(Gufo.dense_q8_vec(h.down, 0, d.xqn, d.lo, 256, d.n, HC), 71)?
+    Layer.silu_scale(d.lo, 0.25f32, 256 * d.n)
+    hip_ok(Gufo.quantize_q8_1(d.lo, d.lq, d.n, 256), 70)?
+    hip_ok(Gufo.dense_q8_vec(h.up, 0, d.lq, d.gate, HC, d.n, 256), 71)?
+    Dk.hc_epilogue8(d.xn, d.gate, 0u64, d.mixed, 0u64, d.xq, d.n.to_u32())
+    let outp = std.ffi.MutPtr<u32>.from_raw(out_host)
+    if !h.screened {
+        hip_ok(Model.head_q6k(h.out, d.xq, d.logits, VOCAB.to_i32(), d.n.to_i32(), HID.to_i32(), Dk.curr_stream()), 81)?
+        sync()?
+        let t: u64 = 0
+        while t < d.n {
+            let (id, _) = argmax_dev(d.logits + t * VOCAB * 4)?
+            outp.write_at(t, id.to_u32())
+            t += 1
+        }
+        return ()
+    }
+    hip_ok(Model.head_screen(d.xq, VOCAB.to_i32(), d.n.to_i32(), HID.to_i32()), 82)?
+    sync()?
+    let kh = std.ffi.Ptr<u32>.from_raw(Model.screen_kept_host())
+    let complete = true
+    let t: u64 = 0
+    while t < d.n {
+        let base = t * 4096u64
+        let best_row: u32 = 0xFFFFFFFFu32
+        let best_v: f32 = 0.0
+        let found = false
+        let i: u64 = 1
+        while i < 2048 {
+            let row = kh.read_at(base + i * 2)
+            if row == 0xFFFFFFFFu32 {
+                break
+            }
+            let v = f32.from_bits(kh.read_at(base + i * 2 + 1))
+            if !found || v > best_v || (v == best_v && row < best_row) {
+                best_row = row
+                best_v = v
+                found = true
+            }
+            i += 1
+        }
+        if i >= 2048u64 || !found {
+            complete = false
+        } else {
+            outp.write_at(t, best_row)
+        }
+        t += 1
+    }
+    if complete {
+        return ()
+    }
+    hip_ok(Model.head_q6k(h.out, d.xq, d.logits, VOCAB.to_i32(), d.n.to_i32(), HID.to_i32(), Dk.curr_stream()), 81)?
+    sync()?
+    let u: u64 = 0
+    while u < d.n {
+        let (id, _) = argmax_dev(d.logits + u * VOCAB * 4)?
+        outp.write_at(u, id.to_u32())
+        u += 1
+    }
+}
+
+/// The decode layer stack, with the head returning greedy tokens in `out_host`.
+priv fn decode_all_screen(d: Dec, ws: [Blk], sts: [LState], h: Head, out_host: u64) needs { Gufo, Layer, Model, Dk, Hip, CMem, std.Unsafe } fails { std.Malformed } {
+    let pend: u32 = 0
+    let il: u64 = 0
+    while il < LAYERS {
+        pend = decode_layer(d, ws[il], sts[il], pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
+        il += 1
+    }
+    decode_head_screen(d, h, out_host)?
 }
 
 /// One decode token's kernels: all 40 layers, then the head. No host sync.

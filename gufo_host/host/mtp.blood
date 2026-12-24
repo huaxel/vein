@@ -11,7 +11,7 @@ pub extern service Mt {
     fn rms_norm_dim(x: u64, gamma: u64, out: u64, n: u32, dim: u32, eps: f32) = "gk_rms_norm_dim";
     fn mtp_add(embedding: u64, res: u64, n: u32) = "gk_mtp_add";
     fn argmax(logits: u64, scratch: u64, out: u64, n: u32, vocab: u32) = "gk_argmax";
-    fn confidence(logits: u64, row: u64, vocab: u32) = "gk_confidence";
+    fn draft_token(logits: u64, scratch: u64, out: u64, vocab: u32) = "gk_draft_token";
 }
 
 /// Nearest binary16 of a finite non-negative f32, ties to even.
@@ -191,9 +191,10 @@ priv fn load_mtp(cat: Catalog, out: u64) -> Mtp needs { std.Unsafe, CMem, Hip, G
             down: put8(cat, "nextn.hc_head_down.weight")?,
             up: put8(cat, "nextn.hc_head_up.weight")?,
             out,
+            screened: false,
         },
         hq: dev(Gufo.q8_1_bytes(4 * ROWS, HID))?,
-        scratch: dev(ROWS * 64 * 8)?,
+        scratch: dev(ROWS * 64 * 16)?,
         ids: dev(ROWS * 8)?,
         st: new_state(w, false)?,
     }
@@ -267,8 +268,7 @@ priv fn mtp_draft(m: Dec, x: Mtp) -> (u32, f32) needs { std.Unsafe, CMem, Hip, G
     last.n = 1
     last.res = m.res + (m.n - 1) * HC * 4
     decode_head_rows(last, x.head, DRAFT_VOCAB)?
-    Mt.argmax(m.logits, x.scratch, x.ids, 1u32, DRAFT_VOCAB.to_u32())
-    Mt.confidence(m.logits, x.ids, DRAFT_VOCAB.to_u32())
+    Mt.draft_token(m.logits, x.scratch, x.ids, DRAFT_VOCAB.to_u32())
     let h = host_mem(8)?
     hip_ok(Hip.hipMemcpy(h, x.ids, 8, 2i32), 126)?
     let p = std.ffi.Ptr<u32>.from_raw(h)
@@ -421,9 +421,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         d.start = pos
         spec_input(d, src, look[..], pos)?
         let a2 = std.sys.Clock.now()
-        decode_all(d, ws[..], sts[..], h)?
-        Mt.argmax(d.logits, x.scratch, x.ids, d.n.to_u32(), VOCAB.to_u32())
-        hip_ok(Hip.hipMemcpy(hids, x.ids, d.n * 4, 2i32), 129)?
+        decode_all_screen(d, ws[..], sts[..], h, hids)?
         let a3 = std.sys.Clock.now()
         let keep: u64 = 0
         let ok = true

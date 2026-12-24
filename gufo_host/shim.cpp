@@ -475,6 +475,27 @@ std::int32_t gk_moe_rows(int gt, const void* gate, const void* up, const void* x
   return qwen4exp_mmq_moe_vec(dt, down, gated, ids, out, kHidden, 512, t * kUsed, kExperts, 1,
                               g_stream);
 }
+// Routed experts for verification rows of 4..8 tokens, using the grouped
+// gate/up and down-mask kernels. `groups` is the device buffer RouterFused
+// filled; its first slots*256 words are followed by down scratch (576 bytes
+// per slot) and its masks start at slots * kRouterDownOffset words.
+std::int32_t gk_moe_rows_grouped(int gt, const void* gate, const void* up, const F* x,
+                                 const void* xq, const std::int32_t* ids, void* groups,
+                                 F* gated, int dt, const void* down, F* out,
+                                 std::uint32_t n) {
+  const int t = static_cast<int>(n);
+  const int slots = t * kUsed;
+  int rc = qwen4exp_mmq_moe_gated_vec_routed(
+      gt, gate, up, x, xq, ids, static_cast<std::int32_t*>(groups), gated, 512, kHidden, t,
+      kExperts, kUsed, g_stream);
+  if (rc != 0) return rc;
+  auto* bytes = static_cast<std::uint8_t*>(groups);
+  void* scratch = bytes + static_cast<std::size_t>(slots) * 256 * sizeof(F);
+  const auto* masks = reinterpret_cast<const std::int32_t*>(
+      bytes + static_cast<std::size_t>(slots) * q::kRouterDownOffset * sizeof(std::int32_t));
+  return qwen4exp_mmq_moe_down_vec_masks(dt, down, gated, scratch, masks, out, slots,
+                                         g_stream);
+}
 // A decode pass's indexer (key and query projections, key ring, pooled block
 // keys) in one launch. pos (DEVICE): [position, first incomplete block].
 std::uint64_t gk_index_fused_bytes() { return q::IndexerFusedStateBytes(); }
@@ -581,6 +602,79 @@ std::int32_t gk_embed_tokens(std::uint64_t table, const std::uint32_t* ids, F* r
                  reinterpret_cast<const std::int32_t*>(ids), res, n, kHidden, streams, g_stream);
   return 0;
 }
+// The Q6_K output head: converted once in place to Gufo's planar layout
+// (q6_Kp_*), which the screened head reads. All full-head calls keep the same
+// logits bit for bit through qwen4exp_mmq_q6_Kp_head_preq; q6_Kp with an M
+// prefix that is a multiple of 8 serves the draft head's 98,304 rows.
+static const void* g_head_w = nullptr;
+static void* g_head_sketch = nullptr;
+static bool g_head_planar = false;
+static constexpr int kScreenRows = 8;
+static void* g_screen_scratch = nullptr;
+static float* g_screen_bounds = nullptr;
+static qwen4exp_mmq_screen_selection* g_screen_selections = nullptr;
+static unsigned* g_screen_masks = nullptr;
+static qwen4exp_mmq_screen_entry* g_screen_kept_host = nullptr;
+static qwen4exp_mmq_screen_entry* g_screen_kept_dev = nullptr;
+int gk_head_planarize(const void* w, int M, int K) {
+  if (w == nullptr || qwen4exp_mmq_q6_Kp_convertible(w, M, K) != 1) return 0;
+  if (qwen4exp_mmq_q6_Kp_convert(const_cast<void*>(w), M, K, g_stream) != 0) return -1;
+  const std::size_t bytes = qwen4exp_mmq_head_sketch_bytes(M, K);
+  if (bytes == 0) return -1;
+  void* sketch = nullptr;
+  if (hipMalloc(&sketch, bytes) != hipSuccess) return -1;
+  if (qwen4exp_mmq_q6_Kp_head_sketch(w, M, K, sketch, g_stream) != 0) return -1;
+  g_head_w = w;
+  g_head_sketch = sketch;
+  g_head_planar = true;
+  return 1;
+}
+int gk_head_screen_prep(int M, int K) {
+  if (!g_head_planar) return -1;
+  const std::size_t scratch = qwen4exp_mmq_q8_0p_screen_scratch_bytes();
+  if (hipMalloc(&g_screen_scratch, scratch) != hipSuccess ||
+      hipMemset(g_screen_scratch, 0, scratch) != hipSuccess ||
+      hipMalloc(&g_screen_bounds, static_cast<std::size_t>(M) * kScreenRows * sizeof(float)) != hipSuccess ||
+      hipMalloc(&g_screen_selections, kScreenRows * sizeof(*g_screen_selections)) != hipSuccess ||
+      hipMalloc(&g_screen_masks, 8 * sizeof(unsigned)) != hipSuccess ||
+      hipMemset(g_screen_masks, 0, 8 * sizeof(unsigned)) != hipSuccess)
+    return -1;
+  qwen4exp_mmq_screen_selection hs[kScreenRows] = {};
+  for (int i = 0; i < kScreenRows; ++i) hs[i] = {1U, -1, -1, 0.0F, 0.0F};
+  if (hipMemcpy(g_screen_selections, hs, sizeof(hs), hipMemcpyHostToDevice) != hipSuccess) return -1;
+  void* host = nullptr;
+  if (hipHostMalloc(&host, static_cast<std::size_t>(kScreenRows) * QWEN4EXP_MMQ_SCREEN_KEPT *
+                                sizeof(qwen4exp_mmq_screen_entry),
+                    hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess)
+    return -1;
+  void* dev = nullptr;
+  if (hipHostGetDevicePointer(&dev, host, 0) != hipSuccess) return -1;
+  g_screen_kept_host = static_cast<qwen4exp_mmq_screen_entry*>(host);
+  g_screen_kept_dev = static_cast<qwen4exp_mmq_screen_entry*>(dev);
+  return 0;
+}
+int gk_head_screen(const void* xq, int M, int N, int K) {
+  if (!g_head_planar || g_screen_kept_host == nullptr || N < 1 || N > kScreenRows) return -1;
+  // Unused entries keep the sentinel row; the kernel writes row 0's header and
+  // its kept entries from index 1 on.
+  for (int t = 0; t < N; ++t)
+    for (int i = 0; i < QWEN4EXP_MMQ_SCREEN_KEPT; ++i)
+      g_screen_kept_host[static_cast<std::size_t>(t) * QWEN4EXP_MMQ_SCREEN_KEPT + i].row = 0xFFFFFFFFU;
+  const int rc = qwen4exp_mmq_q6_Kp_screen_head_preq(
+      g_head_w, g_head_sketch, xq, g_screen_bounds, g_screen_scratch, M, N, K,
+      g_screen_selections, g_screen_masks, g_screen_kept_dev, g_stream);
+  return rc == 0 ? 0 : -1;
+}
+std::uint64_t gk_screen_kept_host() {
+  return reinterpret_cast<std::uint64_t>(g_screen_kept_host);
+}
+void gk_head_q6k(const void* w, const void* x, void* out, int M, int N, int K,
+                 hipStream_t stream) {
+  if (g_head_planar && w == g_head_w)
+    qwen4exp_mmq_q6_Kp_head_preq(w, x, static_cast<float*>(out), M, N, K, stream);
+  else
+    qwen4exp_mmq_q6_K_head_wmma_preq(w, x, static_cast<float*>(out), M, N, K, stream);
+}
 // Draft block (MTP) glue, as Executor::MtpBody.
 void gk_rms_norm_dim(const F* x, const F* gamma, F* out, std::uint32_t n, std::uint32_t dim,
                      F eps) {
@@ -589,14 +683,33 @@ void gk_rms_norm_dim(const F* x, const F* gamma, F* out, std::uint32_t n, std::u
 void gk_mtp_add(const F* embedding, F* res, std::uint32_t n) {
   q::MtpAddEmbedding(embedding, res, n, kHidden, kStreams, g_stream);
 }
-// Greedy ids of n logit rows; scratch: n * 64 * 8 bytes.
+// Greedy ids of n logit rows; scratch holds n * 64 * 16 bytes. The new
+// Gufo splits the multi-row greedy path into PenalizedArgmax (up to 7 rows)
+// and SelectDraftToken (one row, with confidence). Verification rows still
+// want n token ids; gather the ArgmaxCandidate index fields into `out`.
 void gk_argmax(const F* logits, void* scratch, std::int32_t* out, std::uint32_t n,
                std::uint32_t vocab) {
-  q::Argmax(logits, static_cast<q::ArgmaxCandidate*>(scratch), out, n, vocab, g_stream);
+  static q::ArgmaxCandidate* tmp = nullptr;
+  if (tmp == nullptr && hipMalloc(reinterpret_cast<void**>(&tmp), 8 * sizeof(*tmp)) != hipSuccess)
+    return;
+  q::GreedyPenaltyRows pen{};
+  for (std::uint32_t r0 = 0; r0 < n; r0 += 7) {
+    std::uint32_t m = n - r0;
+    if (m > 7) m = 7;
+    q::PenalizedArgmax(logits + std::size_t{r0} * vocab, pen, 1.0F, 0.0F, 0.0F,
+                       static_cast<q::PenaltyArgmaxCandidate*>(scratch), tmp + r0, m, vocab,
+                       g_stream);
+  }
+  hipMemcpy2DAsync(out, sizeof(std::int32_t), reinterpret_cast<const char*>(tmp) + 4,
+                   sizeof(q::ArgmaxCandidate), sizeof(std::int32_t), n,
+                   hipMemcpyDeviceToDevice, g_stream);
 }
-// row[1] = bits of the softmax probability of token row[0].
-void gk_confidence(const F* logits, std::int32_t* row, std::uint32_t vocab) {
-  q::ArgmaxConfidence(logits, row, vocab, g_stream);
+// Draft row's greedy token and the float bits of its softmax probability;
+// out[0..1], as old Argmax + ArgmaxConfidence together gave.
+void gk_draft_token(const F* logits, void* scratch, std::int32_t* out, std::uint32_t vocab) {
+  const q::DraftIds ids{vocab, nullptr, 0};
+  q::SelectDraftToken(logits, static_cast<q::ArgmaxCandidate*>(scratch), out, vocab, ids,
+                      g_stream);
 }
 // gk_ple with the rolling history kept at each proper prefix.
 void gk_ple_rows(const F* key, const F* query, const F* value, F* gated, F* norm,
@@ -626,7 +739,7 @@ std::int32_t gk_gdn_fused(const F* qkv, const F* z, const F* alpha_beta, const F
                           conv_state, conv_scratch, qn, kn, raw, state, out, nullptr,
                           state_rows(snap_state), stride_rows(snap_conv, 3 * kHc), n,
                           16, 32, 128, 4, false, false, eps, g_stream, nullptr, {}, 0, out_q8_1,
-                          nullptr, fused_state, proj, {}, nullptr, {})
+                          nullptr, fused_state, proj, {}, {})
              ? 0
              : -1;
 }
@@ -660,9 +773,10 @@ std::uint64_t gk_router_fused_bytes() { return q::RouterFusedStateBytes(); }
 std::int32_t gk_router_fused(void* state, const void* w, std::uint32_t type, const F* x, F* logits,
                              std::int32_t* ids, F* weights, std::uint32_t* counts, std::uint32_t n,
                              std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
-                             std::uint32_t top_k) {
+                             std::uint32_t top_k, void* groups) {
   return q::RouterFused(w, static_cast<q::WeightType>(type), x, logits, ids, weights, n, m, k,
-                        n_experts, top_k, state, g_stream, counts, nullptr)
+                        n_experts, top_k, state, g_stream, counts,
+                        static_cast<std::int32_t*>(groups))
              ? 0
              : -1;
 }

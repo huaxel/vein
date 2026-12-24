@@ -286,6 +286,39 @@ Out of scope for the first loop: sparse attention past 2,048 context
       a like-for-like kernel diff is blocked (rocprofv3 preload breaks
       the container).
 
+- [x] Re-pin Gufo from 072d5398 to 7490bb1e (Dec 23 bit-exact prefill
+      kernels, screened-head draft API): build.sh adds kernels_regw_gemm and
+      q6k_head_screen; shim.cpp adapts Argmax/ArgmaxConfidence to
+      SelectDraftToken (draft row token+confidence) plus PenalizedArgmax
+      (verification rows split at Gufo's 7-row cap, 2D gather of ids) and
+      drops GatedDeltaNet's removed next_output_weights argument; mtp.blood
+      scratch enlarged. Tiny synthetic GPU test: 8-row argmax ties and draft
+      token/probability PASS. Full-model verification (quiet window, load
+      6.8): outputs identical on 385/1,230/15,977; decode-check KL 0.002245;
+      prompt 198.0 / 431.3 / 5,407.6 ms (passes 192.6/418.2/5,403.6); no
+      kernel events. Gain over the old pin is 1-2% (our padded row stride
+      already avoided Gufo's 4 KiB pitch issue); still retained.
+
+- [x] Screened Q6_K head for greedy verification (Gufo planar head):
+      load_head converts output.weight in place with q6_Kp_convert (bit-
+      identical full logits kept for prompt/decode-check/draft via
+      qk_head_q6k wrapper) and allocates the sketch; spec-gen verification
+      rows use q6_Kp_screen_head_preq (top=1, span=0) and read the mapped
+      kept entries from Blood; incomplete screens fall back to full head.
+      Synthetic GPU test: planar full logits bit-diff 0 for 2 rows, screen
+      top-1 matches argmax both rows. Full model: outputs identical on
+      385/1,230/15,977, decode-check KL 0.002245, no events. Paired code
+      prompt (spec-gen 128 tokens): r1 old full head 70.45 t/s vs screen
+      80.13 t/s (+13.7%), r2 81.22 vs 83.18 t/s (+2.4%, load drifting);
+      outputs identical. More A/B rounds desirable but screen retained.
+
+- [x] Grouped-expert verification (RouterFused groups for 4..8 rows,
+      qwen4exp_mmq_moe_gated_vec_routed + moe_down_vec_masks) bound as
+      gk_moe_rows_grouped: outputs identical on 385/1,230/15,977, but a
+      3-round A/B (256 tokens, code/readme) was neutral to slower (code
+      88.3/88.5/87.4 per-slot vs 86.9/87.2/76.7 grouped t/s), so it is
+      not called. RouterFused refuses groups outside 4..8 rows.
+
 GPU SAFETY: a deliberate-bug run (2026-12-24 11:40) wrote 12,000 tokens' block
 keys into prefill's 4,096-row scratch and reset the whole GPU. Planted bugs
 that touch a kernel pointer must stay inside the buffer it replaces.

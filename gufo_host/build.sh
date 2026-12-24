@@ -4,7 +4,7 @@
 # Usage: gufo_host/build.sh OUT      env: GUFO (checkout), BLOOD_CC
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$(mkdir -p "$1" && cd "$1" && pwd)
-gufo=${GUFO:-$here/../../gufo}; pin=072d5398
+gufo=${GUFO:-$here/../../gufo}; pin=7490bb1e
 [ "$(git -C "$gufo" rev-parse --short=8 HEAD)" = "$pin" ] || { echo "gufo is not at $pin" >&2; exit 1; }
 # first output path (no `| head`: with pipefail an early close can fail the build)
 p() { local o; o=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.$1"); echo "${o%%$'\n'*}"; }
@@ -15,11 +15,11 @@ flags=(--offload-arch=gfx1151 -std=c++20 -fPIC -O3 -ffast-math -fno-finite-math-
        -Wno-unused-command-line-argument -I"$gufo" -I"$gufo/include" "${inc[@]}")
 r=$gufo/src/families/qwen/qwen4exp_engine/rocm; objs=(); pids=()
 cc() { local o=$out/$1.o; shift; objs+=("$o"); "$clr/bin/hipcc" -x hip "${flags[@]}" "$@" -c -o "$o" & pids+=($!); }
-for f in kernels kernels_gemm kernels_moe kernels_routed_gemm kernels_gdn kernels_small_gemm kernels_attention kernels_select; do cc $f "$r/$f.hip.cpp"; done
+for f in kernels kernels_gemm kernels_moe kernels_routed_gemm kernels_gdn kernels_small_gemm kernels_attention kernels_select kernels_regw_gemm; do cc $f "$r/$f.hip.cpp"; done
 cc w8a8_wave64 -mwavefrontsize64 "$r/w8a8_wave64.hip"
 # the Q6_K output head lives in Gufo's vendored llama.cpp tier (C interface)
 m=$gufo/src/families/qwen/qwen4exp_mmq
-for f in qwen4exp_ggml_stubs qwen4exp_mmq mmid head_screen mmvq moe_wave32 quantize; do
+for f in qwen4exp_ggml_stubs qwen4exp_mmq mmid head_screen q6k_head_screen mmvq moe_wave32 quantize; do
   cc mmq_$f -std=c++17 -DGGML_HIP_NO_VMM -Wno-unused-value -isystem "$m" "$m/$f.hip.cpp"
 done
 cc shim "$here/shim.cpp"

@@ -66,7 +66,9 @@ pub extern service LibM {
 
 priv fn hip_ok(rc: i32, site: u64) -> () fails { std.Malformed } {
     if rc != 0i32 {
-        fail std.Malformed { at: site * 1000u64 + rc.to_u64() }
+        // negative codes (Gufo's -1) report as 900 + |rc|, not an overflow trap
+        let code = if rc < 0i32 { 900u64 + (0i64 - rc.to_i64()).to_u64() % 100u64 } else { rc.to_u64() }
+        fail std.Malformed { at: site * 1000u64 + code }
     }
 }
 

@@ -399,4 +399,7 @@ Final prompt times (GPU idle, CPU load 4-7): 385 tokens **199.9 ms**,
 1,230 tokens **429.1 ms**, 15,977 tokens **5,470.2 ms** (Gufo quiet
 references: 190-200 / 390-440 / 5,500-5,700 ms). Outputs are identical
 to baseline on 19, 385, 1,230 and 15,977 tokens; decode-check KL
-0.002245; 29/29 tests. Details: [DECODE_PLAN.md](DECODE_PLAN.md).
+0.002245; 29/29 tests. Re-pinning Gufo from `072d5398` to `7490bb1e`
+(bit-exact prefill kernels, new argmax/SelectDraftToken API) verified
+identical outputs and small gains (198.0 / 431.3 / 5,407.6 ms). Details:
+[DECODE_PLAN.md](DECODE_PLAN.md).
