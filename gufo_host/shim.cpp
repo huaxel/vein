@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
@@ -286,24 +288,26 @@ std::int32_t gk_attn_decode(const F* query, const H* keys, const H* values, F* o
                256, kRatio, g_stream);
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }
-// Raw keys into the ring, then the pooled block keys of [0, n / 4).
-void gk_index_keys(const F* ik, F* ring, const F* k_norm, H* blocks, const std::uint32_t* zero,
+// Raw keys into the ring, then the pooled keys of the blocks the pass completes.
+// `pos` (DEVICE): [first token's position, first incomplete block].
+void gk_index_keys(const F* ik, F* ring, const F* k_norm, H* blocks, const std::uint32_t* pos,
                    std::uint32_t n, std::uint32_t capacity, F eps) {
-  q::StoreRows(ik, ring, n, kIdxDim, zero, capacity, nullptr);
-  q::PoolIndexerBlocks(ring, k_norm, blocks, zero, zero, n, n / kRatio, kRatio, kIdxDim, kRotary,
-                       kTheta, eps, capacity, nullptr);
+  q::StoreRows(ik, ring, n, kIdxDim, pos, capacity, nullptr);
+  q::PoolIndexerBlocks(ring, k_norm, blocks, pos + 1, pos, n, n / kRatio + 1, kRatio, kIdxDim,
+                       kRotary, kTheta, eps, capacity, nullptr);
 }
-// Block selection for every query of a pass that starts at position 0.
+// Block selection for every query of a pass that starts at `start` (= *pos).
 void gk_index_select(F* iq, const F* q_norm, const H* blocks, std::uint32_t* mask, F* scores,
-                     const std::uint32_t* zero, std::uint32_t n, std::uint32_t mask_words, F eps) {
+                     const std::uint32_t* pos, std::uint32_t n, std::uint32_t mask_words, F eps,
+                     std::uint32_t start) {
   q::RmsNormRows(iq, q_norm, iq, n * kIdxHeads, kIdxDim, 1, eps, nullptr);
-  q::Rope(iq, n, kIdxHeads, kIdxDim, kRotary, zero, kTheta, nullptr);
-  const std::uint32_t max_blocks = ((n + kRatio - 1) / kRatio + 31) / 32 * 32;
+  q::Rope(iq, n, kIdxHeads, kIdxDim, kRotary, pos, kTheta, nullptr);
+  const std::uint32_t max_blocks = ((start + n + kRatio - 1) / kRatio + 31) / 32 * 32;
   for (std::uint32_t t = 0; t < n; t += 512) {
     const std::uint32_t rows = n - t < 512 ? n - t : 512;
     q::SelectBlocks(iq + std::size_t{t} * kIdxHeads * kIdxDim, blocks,
-                    mask + std::size_t{t} * mask_words, scores, rows, zero, t, kIdxHeads, kIdxDim,
-                    kRatio, kBudget / kRatio, mask_words, max_blocks, nullptr, (t + rows) / kRatio);
+                    mask + std::size_t{t} * mask_words, scores, rows, pos, t, kIdxHeads, kIdxDim,
+                    kRatio, kBudget / kRatio, mask_words, max_blocks, nullptr, (start + t + rows) / kRatio);
   }
 }
 std::uint64_t gk_score_extra() { return q::kSelectScoreExtraFloats; }
@@ -311,12 +315,13 @@ std::uint64_t gk_score_extra() { return q::kSelectScoreExtraFloats; }
 // read only their selected blocks, as in the executor's `attend`.
 std::int32_t gk_attend(const F* query, const F* gate, const H* keys, const H* values,
                        const std::uint32_t* mask, std::uint32_t mask_words, F* out,
-                       std::uint32_t n) {
+                       std::uint32_t n, std::uint32_t start) {
   const std::size_t row = 4096;
-  const std::uint32_t dense = mask == nullptr ? 0 : (n < kBudget ? n : kBudget);
+  const std::uint32_t dense = mask == nullptr || start >= kBudget ? 0
+                              : (n < kBudget - start ? n : kBudget - start);
   const auto run = [&](std::uint32_t first, std::uint32_t rows, const std::uint32_t* m) {
     return q::WmmaCausalAttention(query + first * row, gate + first * row, keys, values, m,
-                                  mask_words, out + first * row, rows, first, 16, 2, 256, kRatio,
+                                  mask_words, out + first * row, rows, start + first, 16, 2, 256, kRatio,
                                   nullptr);
   };
   if (dense != n && !run(dense, n - dense, mask == nullptr ? nullptr : mask + std::size_t{dense} * mask_words))
@@ -469,6 +474,112 @@ std::int32_t gk_moe_rows(int gt, const void* gate, const void* up, const void* x
   if (rc != 0) return rc;
   return qwen4exp_mmq_moe_vec(dt, down, gated, ids, out, kHidden, 512, t * kUsed, kExperts, 1,
                               g_stream);
+}
+// A decode pass's indexer (key and query projections, key ring, pooled block
+// keys) in one launch. pos (DEVICE): [position, first incomplete block].
+std::uint64_t gk_index_fused_bytes() { return q::IndexerFusedStateBytes(); }
+std::int32_t gk_index_fused(void* state, const void* wk, const void* wq, const F* x, F* ik, F* iq,
+                            F* ring, const F* q_norm, const F* k_norm, H* blocks,
+                            const std::uint32_t* pos, std::uint32_t n, std::uint32_t capacity,
+                            F eps) {
+  return q::IndexerDecodeFused({.wk = wk, .wq = wq, .type = q::WeightType::kBF16, .x = x,
+                                .k = kHidden, .ik = ik, .iq = iq, .ring = ring,
+                                .q_gamma = q_norm, .k_gamma = k_norm, .blocks = blocks,
+                                .first_block = pos + 1, .start_pos = pos, .n_tokens = n,
+                                .heads = kIdxHeads, .dim = kIdxDim, .ratio = kRatio,
+                                .rotary_dim = kRotary, .theta = kTheta, .eps = eps,
+                                .capacity = capacity, .pool_blocks = n / kRatio + 1,
+                                .rope = nullptr, .yarn = {}, .state = state},
+                               g_stream)
+             ? 0
+             : -1;
+}
+// Decode attention as Executor::DefaultAttention runs it for 1-8 rows: past
+// kBudget keys each row reads only its best 512 blocks (rows still inside the
+// budget stay dense), key tiles split over 8 blocks, output gate and Q8_1
+// rows in the merge. partials: n * 16 * 8 * 258 floats; lists: n * 512 words;
+// scores: n * max_blocks + gk_score_extra() floats.
+std::int32_t gk_attn_rows(const F* query, const F* gate, const H* keys, const H* values, F* out,
+                          void* out_q8, F* partials, std::uint32_t n, const std::uint32_t* pos,
+                          std::uint32_t start, const F* iq, const H* blocks, std::uint32_t* mask,
+                          std::uint32_t mask_words, F* scores, std::uint32_t* lists,
+                          std::uint32_t* counts) {
+  const bool sparse = start + n > kBudget;
+  if (sparse) {
+    const std::uint32_t live = (start + n) / kRatio;
+    const std::uint32_t max_blocks = ((start + n + kRatio - 1) / kRatio + 31) / 32 * 32;
+    if (max_blocks > mask_words * 32) return -2;
+    q::SelectBlocks(iq, blocks, mask, scores, n, pos, 0, kIdxHeads, kIdxDim, kRatio,
+                    kBudget / kRatio, mask_words, max_blocks, g_stream, live, nullptr, nullptr,
+                    lists, counts);
+  }
+  q::Attention(query, keys, values, sparse ? mask : nullptr, mask_words, out, partials, 8, n, pos,
+               16, 2, 256, kRatio, g_stream, lists, counts, kBudget / kRatio, kBudget, sparse,
+               gate, out_q8);
+  return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+// Token embeddings on the device, as Gufo's DeviceModel keeps them: the
+// model's IQ4_NL table re-encoded once as Q8_0 (exactly: both are 32-value
+// blocks with one F16 scale, and the IQ4_NL code book is int8), then rows
+// gathered by EmbedTokens.
+// A `[u8]` argument passes as (pointer, length), so iq4_bytes is the slice's
+// length and is checked against the table's size.
+// Asynchronous host transfers for the prefill layer loop (Gufo overlaps its
+// expert-count download with the shared expert). Host buffers must be pinned.
+static hipEvent_t g_copy_event = nullptr;
+std::uint64_t gk_pinned(std::uint64_t bytes) {
+  void* p = nullptr;
+  if (hipHostMalloc(&p, bytes, hipHostMallocDefault) != hipSuccess) return 0;
+  return reinterpret_cast<std::uint64_t>(p);
+}
+std::int32_t gk_copy_async(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, std::int32_t kind) {
+  return hipMemcpyAsync(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), bytes,
+                        static_cast<hipMemcpyKind>(kind), g_stream) == hipSuccess
+             ? 0
+             : -1;
+}
+std::int32_t gk_event_record() {
+  if (g_copy_event == nullptr &&
+      hipEventCreateWithFlags(&g_copy_event, hipEventDisableTiming) != hipSuccess) {
+    return -1;
+  }
+  return hipEventRecord(g_copy_event, g_stream) == hipSuccess ? 0 : -1;
+}
+std::int32_t gk_event_wait() {
+  return (g_copy_event != nullptr && hipEventSynchronize(g_copy_event) == hipSuccess) ? 0 : -1;
+}
+std::uint64_t gk_toktab_upload(const std::uint8_t* iq4, std::uint64_t iq4_bytes,
+                               std::uint64_t rows, std::uint64_t cols) {
+  static const std::int8_t kBook[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                         1,    13,   25,   38,   53,   69,   89,   113};
+  const std::uint64_t blocks = cols / 32;
+  const std::size_t src_row = blocks * 18, dst_row = blocks * 34;
+  if (blocks == 0 || iq4_bytes != rows * src_row) return 0;
+  const std::size_t bytes = rows * dst_row;
+  std::vector<std::uint8_t> out(bytes);
+  for (std::uint64_t r = 0; r < rows; ++r) {
+    const std::uint8_t* in = iq4 + r * src_row;
+    std::uint8_t* o = out.data() + r * dst_row;
+    for (std::uint64_t b = 0; b < blocks; ++b) {
+      std::memcpy(o + b * 34, in + b * 18, 2);
+      auto* qs = reinterpret_cast<std::int8_t*>(o + b * 34 + 2);
+      const std::uint8_t* nib = in + b * 18 + 2;
+      for (int j = 0; j < 16; ++j) {
+        qs[j] = kBook[nib[j] & 15];
+        qs[j + 16] = kBook[nib[j] >> 4];
+      }
+    }
+  }
+  void* dev = nullptr;
+  if (hipMalloc(&dev, bytes) != hipSuccess) return 0;
+  if (hipMemcpy(dev, out.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return 0;
+  return reinterpret_cast<std::uint64_t>(dev);
+}
+std::int32_t gk_embed_tokens(std::uint64_t table, const std::uint32_t* ids, F* res,
+                             std::uint32_t n, std::uint32_t streams) {
+  q::EmbedTokens(reinterpret_cast<const void*>(table), q::WeightType::kQ8_0,
+                 reinterpret_cast<const std::int32_t*>(ids), res, n, kHidden, streams, g_stream);
+  return 0;
 }
 // Draft block (MTP) glue, as Executor::MtpBody.
 void gk_rms_norm_dim(const F* x, const F* gamma, F* out, std::uint32_t n, std::uint32_t dim,

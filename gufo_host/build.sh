@@ -31,6 +31,6 @@ nix shell nixpkgs#gcc -c g++ -std=c++20 -O2 -mavx2 -mfma -mf16c "${gi[@]}" -c "$
 nix shell nixpkgs#gcc -c g++ -std=c++20 -O2 "${gi[@]}" -c "$here/control/moe_ref.cpp" -o "$out/ref_moe.o"
 "$clr/bin/hipcc" -std=c++20 -O3 "$here/control/control.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/cpp-host" -L"$out" -lgufokernels
 rm -rf "$out/pkg"; mkdir "$out/pkg"
-cp "$here"/host/*.blood "$here/../gguf.blood" "$here/../q4k.blood" "$out/pkg/"
+cp "$here"/host/*.blood "$here/../gguf.blood" "$here/../q4k.blood" "$here/../lookup.blood" "$here/../passes.blood" "$out/pkg/"
 (cd "$out/pkg" && LIBRARY_PATH="$out:$clr/lib" blood build --release -o "$out/blood-host")
 echo "run with LD_LIBRARY_PATH=$out:$clr/lib"

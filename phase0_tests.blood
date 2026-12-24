@@ -404,3 +404,87 @@ test "f16_bits_of round-trips every positive finite half" {
         bits += 1
     }
 }
+
+priv fn ids_bytes(xs: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for x in xs {
+        out.push((x & 255u32).to_u8())
+        out.push(((x >> 8) & 255u32).to_u8())
+        out.push(((x >> 16) & 255u32).to_u8())
+        out.push((x >> 24).to_u8())
+    }
+    out
+}
+
+test "find_copy proposes what followed the longest recent match" {
+    // prompt 100..139, then the answer repeats 105..116 (12 tokens)
+    let xs: Vec<u32> = Vec.new()
+    for i in 0u32..40u32 {
+        xs.push(100u32 + i)
+    }
+    for i in 5u32..17u32 {
+        xs.push(100u32 + i)
+    }
+    let (from, m) = find_copy(ids_bytes(xs.clone())[..], 40, NO_RESUME)
+    assert from == 17
+    assert m == 12
+    // one generated token fewer: not enough, unless resuming near there
+    let ys = ids_bytes(xs)
+    let (_, short) = find_copy(ys[0..51 * 4], 40, NO_RESUME)
+    assert short == 0
+    let (rf, rm) = find_copy(ys[0..51 * 4], 40, 16)
+    assert rf == 16
+    assert rm == 11
+    // far from the resume point the full length is still required
+    let (_, far) = find_copy(ys[0..51 * 4], 40, 30)
+    assert far == 0
+}
+
+test "find_copy ignores matches that lie in the prompt" {
+    // the prompt itself ends in a repeat; nothing generated yet, then 3 tokens
+    let xs: Vec<u32> = Vec.new()
+    for _ in 0..3 {
+        for i in 0u32..20u32 {
+            xs.push(i)
+        }
+    }
+    let b = ids_bytes(xs)
+    let (_, none) = find_copy(b[..], 60, NO_RESUME)
+    assert none == 0
+    let (_, few) = find_copy(b[..], 57, NO_RESUME)
+    assert few == 0
+    // 20 generated: matches both earlier copies equally, the later one wins
+    let (from, m) = find_copy(b[..], 40, NO_RESUME)
+    assert m == 20
+    assert from == 40
+}
+
+test "prefill_passes cover the prompt in wide passes and a last one of 1024" {
+    for n in [96u64, 1023, 1024, 2048, 4096, 4097, 5000, 8192, 12288, 32768] {
+        let ps = prefill_passes(n)
+        let at: u64 = 0
+        for (start, len) in ps.view_of() {
+            assert start == at
+            assert len <= 4096
+            assert start % 4 == 0
+            at += len
+        }
+        assert at == n
+        let last = ps[ps.len() - 1].1
+        if n > 1024 {
+            assert last >= 1024
+        }
+    }
+    // 4,097: 3,072 + 1,025 rather than 4,096 + 1
+    let q = prefill_passes(4097)
+    assert q.len() == 2
+    assert q[0].1 == 3072
+    assert q[1].0 == 3072 && q[1].1 == 1025
+    // 4,500: 3,476 + 1,024 rather than 4,096 + 404
+    let ps = prefill_passes(4500)
+    assert ps.len() == 2
+    assert ps[0].1 == 3476
+    assert ps[1].0 == 3476 && ps[1].1 == 1024
+    // 12,288 is three full passes
+    assert prefill_passes(12288).len() == 3
+}

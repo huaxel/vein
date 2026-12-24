@@ -40,13 +40,17 @@ pub extern service Dk {
     fn moe_down_state_bytes() -> u64 = "gk_moe_down_state_bytes";
     fn moe_gated_down(gt: i32, gate: u64, up: u64, xq: u64, ids: u64, gated: u64, dt: i32, down: u64, out: u64, counters: u64) -> i32 = "gk_moe_gated_down";
     fn router_fused(state: u64, w: u64, ty: u32, x: u64, logits: u64, ids: u64, weights: u64, counts: u64, n: u32, m: u32, k: u32, n_experts: u32, top_k: u32) -> i32 = "gk_router_fused";
+    fn index_fused_bytes() -> u64 = "gk_index_fused_bytes";
+    fn index_fused(state: u64, wk: u64, wq: u64, x: u64, ik: u64, iq: u64, ring: u64, q_norm: u64, k_norm: u64, blocks: u64, pos: u64, n: u32, capacity: u32, eps: f32) -> i32 = "gk_index_fused";
+    fn toktab_upload(iq4: [u8], rows: u64, cols: u64) -> u64 = "gk_toktab_upload";
+    fn embed_tokens(table: u64, ids: u64, res: u64, n: u32, streams: u32) -> i32 = "gk_embed_tokens";
+    fn attn_rows(query: u64, gate: u64, keys: u64, values: u64, out: u64, out_q8: u64, partials: u64, n: u32, pos: u64, start: u32, iq: u64, blocks: u64, mask: u64, mask_words: u32, scores: u64, lists: u64, counts: u64) -> i32 = "gk_attn_rows";
     fn set_stream(s: u64) = "gk_set_stream";
     fn curr_stream() -> u64 = "gk_curr_stream";
 }
 
 const W_F16: u32 = 1u32
 const W_BF16: u32 = 30u32
-const CACHE: u64 = 2048
 
 /// State a layer carries from token to token.
 @derive(Copy)
@@ -55,6 +59,9 @@ pub struct LState {
     pub state: u64,
     pub keys: u64,
     pub values: u64,
+    /// Sparse attention: raw indexer keys (ring) and pooled block keys.
+    pub ring: u64,
+    pub blocks: u64,
     pub ple: u64,
     /// GatedDeltaNetBatch's record for this layer, in device memory (0 until staged).
     pub item: u64,
@@ -74,6 +81,8 @@ priv fn new_state(b: Blk, snaps: bool) -> LState needs { std.Unsafe, CMem, Hip, 
         state: if b.linear { dev(32 * 128 * 128 * 4)? } else { 0u64 },
         keys: if b.linear { 0u64 } else { dev(CACHE * 512 * 2)? },
         values: if b.linear { 0u64 } else { dev(CACHE * 512 * 2)? },
+        ring: if b.linear { 0u64 } else { dev(RING.to_u64() * 128 * 4)? },
+        blocks: if b.linear { 0u64 } else { dev(CACHE / 4 * 128 * 2)? },
         ple: if b.ple_key != 0 { dev(9 * HC * 4)? } else { 0u64 },
         item: 0u64,
         snap_state: if snaps && b.linear { dev(Dk.snap_state_floats() * 4)? } else { 0u64 },
@@ -86,6 +95,8 @@ priv fn new_state(b: Blk, snaps: bool) -> LState needs { std.Unsafe, CMem, Hip, 
 @derive(Copy)
 pub struct Dec {
     pub n: u64,
+    /// Position of the first row, as also in d.pos on the device.
+    pub start: u64,
     pub res: u64,
     pub xn: u64,
     pub xq: u64,
@@ -128,6 +139,14 @@ pub struct Dec {
     pub rfs: u64,
     pub mds: u64,
     pub gfs: u64,
+    /// Indexer launch state, its rows, and block selection.
+    pub ifs: u64,
+    pub ik: u64,
+    pub iq: u64,
+    pub mask: u64,
+    pub scores: u64,
+    pub lists: u64,
+    pub lcounts: u64,
 }
 
 priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk } fails { std.Malformed } {
@@ -143,19 +162,25 @@ priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk
     let gb = Dk.gdn_fused_state_bytes()
     let gfs = dev(gb)?
     hip_ok(Layer.hipMemset(gfs, 0i32, gb), 14)?
+    let xb = Dk.index_fused_bytes()
+    let ifs = dev(xb)?
+    hip_ok(Layer.hipMemset(ifs, 0i32, xb), 14)?
     Dec {
         n: 1,
+        start: 0,
         res: dev(ROWS * HC * 4)?, xn: dev(ROWS * HC * 4)?, xq: dev(Gufo.q8_1_bytes(ROWS, HC))?, lo: dev(ROWS * 256 * 4)?,
         gate: dev(ROWS * HC * 4)?, mixed: dev(ROWS * HID * 4)?, inject: dev(ROWS * 4 * 8 * 4)?,
         block_out: dev(ROWS * HID * 4)?, qkvz: dev(ROWS * 12288 * 4)?, ab: dev(ROWS * 64 * 4)?, scratch: dev((ROWS + 4) * HC * 4)?,
         qn: dev(ROWS * 16 * 128 * 4)?, kn: dev(ROWS * 16 * 128 * 4)?, raw: dev(ROWS * 4096 * 4)?, gout: dev(ROWS * 4096 * 4)?,
         packed: dev(ROWS * 9216 * 4)?, query: dev(ROWS * 4096 * 4)?, qgate: dev(ROWS * 4096 * 4)?, ctx: dev(ROWS * 4096 * 4)?,
-        partials: dev(ROWS * 16 * 4 * 258 * 4)?, pos: dev(16)?, router: dev(ROWS * 257 * 4)?, ids: dev(ROWS * USED * 4)?,
+        partials: dev(ROWS * 16 * 8 * 258 * 4)?, pos: dev(16)?, router: dev(ROWS * 257 * 4)?, ids: dev(ROWS * USED * 4)?,
         weights: dev(ROWS * USED * 4)?, counts: dev(ROWS * EXPERTS * 4)?, sg: dev(ROWS * 512 * 4)?, su: dev(ROWS * 512 * 4)?,
         so: dev(ROWS * HID * 4)?, gated: dev(ROWS * USED * 512 * 4)?, mo: dev(ROWS * USED * HID * 4)?, ple_emb: dev(ROWS * HID * 4)?,
         ple_scratch: dev(9 * HC * 4)?, conv: dev(ROWS * HC * 4)?, hq: dev(Model.q8_1_bytes(32i32, HID.to_i32()))?,
         logits: dev(ROWS * VOCAB * 4)?,
         xqn: dev(Gufo.q8_1_bytes(ROWS, HC))?, lq: dev(Gufo.q8_1_bytes(ROWS, 256))?, hfs, rfs, mds, gfs,
+        ifs, ik: dev(ROWS * 128 * 4)?, iq: dev(ROWS * 512 * 4)?, mask: dev(ROWS * MASK_WORDS.to_u64() * 4)?,
+        scores: dev((ROWS * CACHE / 4 + Model.score_extra()) * 4)?, lists: dev(ROWS * 512 * 4)?, lcounts: dev(ROWS * 4)?,
     }
 }
 
@@ -198,6 +223,22 @@ priv fn fused_mix(d: Dec, block_out: u64, norm: u64, down: u64, up: u64, inject_
     hip_ok(Dk.hc_fused(d.hfs, down, up, d.res, block_out, d.inject, norm, d.xn, d.xqn, d.lo, d.lq, inject_w, d.mixed, d.xq, d.inject, EPS, mo, mw, ms, mg, USED.to_u32(), next, nb, d.n.to_u32()), 91)?
 }
 
+/// Attention inputs of the mixed rows (Q8_1 in d.xq): queries, and keys,
+/// values and indexer keys into the layer's caches.
+priv fn attn_keys(d: Dec, w: Blk, st: LState) needs { Gufo, Dk } fails { std.Malformed } {
+    vec_pre(w.qkv, d.packed, 9216, HID, d)?
+    hip_ok(Dk.attn_prepare(d.packed, w.q_norm, w.k_norm, d.query, d.qgate, st.keys, st.values, d.n.to_u32(), d.pos, EPS), 76)?
+    hip_ok(Dk.index_fused(d.ifs, w.ix_k, w.ix_q, d.mixed, d.ik, d.iq, st.ring, w.ix_q_norm, w.ix_k_norm, st.blocks, d.pos, d.n.to_u32(), RING, EPS), 80)?
+}
+
+/// Position bytes for the device: [position, first incomplete block].
+priv fn pos_bytes(t: u64) -> Vec<u8> {
+    let pb: Vec<u8> = Vec.new()
+    push_u32(mut pb, t.to_u32())
+    push_u32(mut pb, (t / 4).to_u32())
+    pb
+}
+
 /// One layer for the token at the position in d.pos. `pending` is 1 when the
 /// previous layer deferred its MoE epilogue and combine to this layer's
 /// attention mixer; returns 1 when this layer defers (only if `defer_ok`).
@@ -227,12 +268,11 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
         hip_ok(Dk.gdn_fused(d.qkvz, d.qkvz + 8192 * 4, d.ab, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, st.conv, d.scratch, d.qn, d.kn, d.raw, st.state, d.gout, d.xq, d.gfs, w.ssm_ab, W_F16, d.mixed, d.ab, HID.to_u32(), d.n.to_u32(), EPS, st.snap_state, st.snap_conv), 75)?
         vec_pre(w.mix_out, d.block_out, HID, 4096, d)?
     } else {
-        vec_pre(w.qkv, d.packed, 9216, HID, d)?
+        attn_keys(d, w, st)?
         Dk.prefetch2(w.ffn_down, 2228224u64, w.mix_out, 8912896u64)
-        hip_ok(Dk.attn_prepare(d.packed, w.q_norm, w.k_norm, d.query, d.qgate, st.keys, st.values, d.n.to_u32(), d.pos, EPS), 76)?
-        hip_ok(Dk.attn_decode(d.query, st.keys, st.values, d.ctx, d.partials, 1u32, d.n.to_u32(), d.pos), 77)?
-        Dk.sigmoid_mul(d.ctx, d.qgate, 4096 * d.n)
-        vec(w.mix_out, d.ctx, d.block_out, HID, 4096, d)?
+        // gated output in d.ctx, its Q8_1 rows in d.xq for the projection
+        hip_ok(Dk.attn_rows(d.query, d.qgate, st.keys, st.values, d.ctx, d.xq, d.partials, d.n.to_u32(), d.pos, d.start.to_u32(), d.iq, st.blocks, d.mask, MASK_WORDS, d.scores, d.lists, d.lcounts), 77)?
+        vec_pre(w.mix_out, d.block_out, HID, 4096, d)?
     }
     // combine the mixer's block output into res and run the FFN mixer
     fused_mix(d, d.block_out, w.ffn_norm, w.ffn_down, w.ffn_up, w.ffn_inject, 0, w.router)?
@@ -273,31 +313,95 @@ priv fn decode_head_rows(d: Dec, h: Head, vocab: u64) needs { Gufo, Layer, Model
     hip_ok(Model.head_q6k(h.out, d.xq, d.logits, vocab.to_i32(), d.n.to_i32(), HID.to_i32(), Dk.curr_stream()), 81)?
 }
 
-/// Prefill `n` tokens (input rows already in s.res, n-gram rows in
-/// s.ple_emb), keeping every layer's carried state. With `keep` non-zero,
-/// row `row` of the residual after each layer goes to keep + il * HC * 4.
-priv fn prefill_keep(s: Bufs, ws: [Blk], n: u64, sts: [LState], keep: u64, row: u64) needs { std.Unsafe, Hip, Gufo, Layer, Model } fails { std.Malformed } {
+/// Rows the prefill buffers need for an n-token prompt.
+priv fn prefill_rows(n: u64) -> u64 {
+    let most: u64 = 0
+    for (_, len) in prefill_passes(n) {
+        if len > most {
+            most = len
+        }
+    }
+    most
+}
+
+/// One prefill pass over tokens [start, start + len): carried state is read
+/// from and left in `sts`. s.res ends with the final residual of every row of the pass.
+/// With `keep` non-zero, the residual of row `row` (of the pass) after layer
+/// il goes to keep + il * HC * 4.
+priv fn prefill_pass(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, tokens: [u8], start: u64, len: u64, keep: u64, row: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    hip_ok(Hip.upload(src.ids, tokens[start * 4..(start + len) * 4], 1i32), 3)?
+    hip_ok(Dk.embed_tokens(src.toktab, src.ids, s.res, len.to_u32(), 4u32), 134)?
+    hip_ok(Hip.upload(s.pos, pos_bytes(start), 1i32), 83)?
+    // The n-gram rows are only read by layer 1: layer 0 runs on the GPU while
+    // the host reads and decodes them (same overlap as Gufo's PLE prefetch).
+    let ng_done = false
+    let warm_done = false
+    let ple_last = 0u64
     let il: u64 = 0
     while il < LAYERS {
-        clear_state(s)?
-        let more = il + 1 < LAYERS && il != 0
-        run_block(s, ws[il], n, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 })?
+        if ws[il].ple_key != 0 && !ng_done {
+            let emb = host_mem(len * HID * 4)?
+            ngram_range(src.ng, tokens, start, len, emb)?
+            hip_ok(Hip.hipMemcpy(s.ple_emb, emb, len * HID * 4, 1i32), 3)?
+            CMem.free(std.ffi.Ptr<u8>.from_raw(emb))
+            ng_done = true
+            ple_last = il
+        }
         let st = sts[il]
+        // the layer's own caches and state, updated in place
+        let b = s
+        b.start = start
+        b.stride = Layer.padded_stride(len, HID, 4096)
         if ws[il].linear {
-            hip_ok(Hip.hipMemcpy(st.conv, s.conv_state, 3 * HC * 4, 3i32), 82)?
-            hip_ok(Hip.hipMemcpy(st.state, s.state, 32 * 128 * 128 * 4, 3i32), 82)?
+            b.conv_state = st.conv
+            b.state = st.state
         } else {
-            hip_ok(Hip.hipMemcpy(st.keys, s.keys, n * 512 * 2, 3i32), 82)?
-            hip_ok(Hip.hipMemcpy(st.values, s.values, n * 512 * 2, 3i32), 82)?
+            b.keys = st.keys
+            b.values = st.values
+            b.ring = st.ring
+            b.blocks = st.blocks
         }
         if st.ple != 0 {
-            hip_ok(Hip.hipMemcpy(st.ple, s.ple_history, 9 * HC * 4, 3i32), 82)?
+            b.ple_history = st.ple
+        }
+        if start == 0 {
+            if ws[il].linear {
+                hip_ok(Layer.hipMemset(st.conv, 0i32, 3 * HC * 4), 14)?
+                hip_ok(Layer.hipMemset(st.state, 0i32, 32 * 128 * 128 * 4), 14)?
+            }
+            if st.ple != 0 {
+                hip_ok(Layer.hipMemset(st.ple, 0i32, 9 * HC * 4), 14)?
+            }
+        }
+        let more = il + 1 < LAYERS && il != 0
+        run_block(b, ws[il], len, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 })?
+        // the next pass's rows, read by the disk while this one computes
+        if ng_done && !warm_done && il > ple_last {
+            let after = start + len
+            let left = tokens.len / 4 - after
+            ngram_warm(src.ng, tokens, after, if left < MAX_TOKENS { left } else { MAX_TOKENS })?
+            warm_done = true
         }
         if keep != 0 {
             hip_ok(Hip.hipMemcpy(keep + il * HC * 4, s.res + row * HC * 4, HC * 4, 3i32), 82)?
         }
         il += 1
     }
+}
+
+/// Prefill of a whole prompt; returns the rows of the last pass, whose
+/// residuals are in s.res. `keep` takes the prompt's last row.
+priv fn prefill_all(s: Bufs, ws: [Blk], sts: [LState], cat: Catalog, tokens: [u8], n: u64, keep: u64) -> u64 needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, std.sys.Fs, Dk } fails { std.Malformed, std.sys.IoError } {
+    let src = spec_src(cat)?
+    let last: u64 = 0
+    for (at, len) in prefill_passes(n) {
+        prefill_pass(s, ws, sts, src, tokens[0..n * 4], at, len, if at + len == n { keep } else { 0u64 }, len - 1)?
+        last = len
+    }
+    sync()?
+    CMem.free(std.ffi.Ptr<u8>.from_raw(src.hres))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(src.hple))
+    last
 }
 
 /// Puts token `t`'s embedding in d.res and its n-gram row (computed over the
@@ -309,9 +413,7 @@ priv fn decode_input(d: Dec, cat: Catalog, path0: str, tokens: [u8], t: u64) nee
     let all = ngram_embeddings(cat, tokens[0..t * 4 + 4], t + 1)?
     hip_ok(Hip.hipMemcpy(d.ple_emb, all + t * HID * 4, HID * 4, 1i32), 83)?
     CMem.free(std.ffi.Ptr<u8>.from_raw(all))
-    let pb: Vec<u8> = Vec.new()
-    push_u32(mut pb, t.to_u32())
-    hip_ok(Hip.upload(d.pos, pb, 1i32), 83)?
+    hip_ok(Hip.upload(d.pos, pos_bytes(t), 1i32), 83)?
 }
 
 /// Relative L2 difference of two device rows of `count` floats.
@@ -368,7 +470,7 @@ priv fn decode_all(d: Dec, ws: [Blk], sts: [LState], h: Head) needs { Gufo, Laye
 /// The decode oracle: decode token N after prefilling N, against row N of a
 /// prefill of N + 1 (residual after every layer, then logits).
 pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
-    if n < 1024 || n + 1 > CACHE {
+    if n < 96 || n + 1 > CACHE {
         fail std.Malformed { at: 86u64 }
     }
     let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
@@ -389,30 +491,19 @@ pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs 
     let want_logits = dev(VOCAB * 4)?
     // reference: prefill N + 1, keep row N
     {
-        let s = alloc_bufs(n + 1)?
-        let input = embed(path0.clone(), tokens[..], n + 1)?
-        let emb = ngram_embeddings(cat, tokens[..], n + 1)?
-        hip_ok(Hip.hipMemcpy(s.ple_emb, emb, (n + 1) * HID * 4, 1i32), 3)?
-        hip_ok(Hip.hipMemcpy(s.res, input, (n + 1) * HC * 4, 1i32), 3)?
-        let scratch: Vec<LState> = Vec.new()
-        for st in sts.view_of() {
-            scratch.push(st)
-        }
-        prefill_keep(s, ws[..], n + 1, scratch[..], want_res, n)?
+        let s = alloc_bufs(prefill_rows(n + 1))?
+        let last = prefill_all(s, ws[..], sts[..], cat, tokens[..], n + 1, want_res)?
         let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
-        run_head(s, h, s.res + n * HC * 4, 1, hq, want_logits)?
+        run_head(s, h, s.res + (last - 1) * HC * 4, 1, hq, want_logits)?
         sync()?
     }
     // decode: prefill N with state, then token N at position N
-    let s = alloc_bufs(n)?
-    let input = embed(path0.clone(), tokens[0..n * 4], n)?
-    let emb = ngram_embeddings(cat, tokens[0..n * 4], n)?
-    hip_ok(Hip.hipMemcpy(s.ple_emb, emb, n * HID * 4, 1i32), 3)?
-    hip_ok(Hip.hipMemcpy(s.res, input, n * HC * 4, 1i32), 3)?
-    prefill_keep(s, ws[..], n, sts[..], 0, 0)?
+    let s = alloc_bufs(prefill_rows(n))?
+    let _ = prefill_all(s, ws[..], sts[..], cat, tokens[..], n, 0)?
     sync()?
     let d = alloc_dec()?
     decode_input(d, cat, path0.clone(), tokens[..], n)?
+    d.start = n
     let pend: u32 = 0
     il = 0
     while il < LAYERS {
@@ -449,7 +540,8 @@ pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs 
 /// generated token at the row before it (teacher forcing on decode's own
 /// output). Timing: device time per decode step (input prepared first).
 pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, graph: u64, prefetch: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
-    if n < 1024 || n + k > CACHE {
+    // a captured graph fixes dense attention, so replay stays within 2048
+    if n < 96 || n + k > CACHE || (graph != 0 && n + k > 2048) {
         fail std.Malformed { at: 89u64 }
     }
     let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
@@ -467,13 +559,9 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
     let h = load_head(cat)?
     let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
     let first_logits = dev(VOCAB * 4)?
-    let s = alloc_bufs(n)?
-    let input = embed(path0.clone(), prompt[..], n)?
-    let emb = ngram_embeddings(cat, prompt[..], n)?
-    hip_ok(Hip.hipMemcpy(s.ple_emb, emb, n * HID * 4, 1i32), 3)?
-    hip_ok(Hip.hipMemcpy(s.res, input, n * HC * 4, 1i32), 3)?
-    prefill_keep(s, ws[..], n, sts[..], 0, 0)?
-    run_head(s, h, s.res + (n - 1) * HC * 4, 1, hq, first_logits)?
+    let s = alloc_bufs(prefill_rows(n + k))?
+    let last = prefill_all(s, ws[..], sts[..], cat, prompt[..], n, 0)?
+    run_head(s, h, s.res + (last - 1) * HC * 4, 1, hq, first_logits)?
     sync()?
     let (g0, _) = argmax_dev(first_logits)?
     let seq: Vec<u8> = Vec.new()
@@ -515,15 +603,15 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
             let sv = if st0.state != 0 { dev(32 * 128 * 128 * 4)? } else { 0u64 }
             let kv = if st0.keys != 0 { dev(CACHE * 512 * 2)? } else { 0u64 }
             let vv = if st0.values != 0 { dev(CACHE * 512 * 2)? } else { 0u64 }
+            let rg = if st0.ring != 0 { dev(RING.to_u64() * 128 * 4)? } else { 0u64 }
+            let bk = if st0.blocks != 0 { dev(CACHE / 4 * 128 * 2)? } else { 0u64 }
             let pl = if st0.ple != 0 { dev(9 * HC * 4)? } else { 0u64 }
             let it: u64 = if cv != 0 {
                 Dk.gdn_item(d.qkvz, d.qkvz + 8192 * 4, d.ab, cv, d.scratch, d.qn, d.kn, d.raw, sv, d.gout, 1u32)
             } else { 0u64 }
-            dums.push(LState { conv: cv, state: sv, keys: kv, values: vv, ple: pl, item: it, snap_state: 0u64, snap_conv: 0u64, snap_ple: 0u64 })
+            dums.push(LState { conv: cv, state: sv, keys: kv, values: vv, ring: rg, blocks: bk, ple: pl, item: it, snap_state: 0u64, snap_conv: 0u64, snap_ple: 0u64 })
         }
-        let pb0: Vec<u8> = Vec.new()
-        push_u32(mut pb0, 0u32)
-        hip_ok(Hip.upload(d.pos, pb0, 1i32), 83)?
+        hip_ok(Hip.upload(d.pos, pos_bytes(0), 1i32), 83)?
         decode_all(d, ws[..], dums[..], h)?
         hip_ok(Graph.hipStreamSynchronize(st), 69)?
     }
@@ -555,9 +643,8 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
         ngram_row(ng, x0, x1, x2, erow)?
         let q3 = std.sys.Clock.now()
         hip_ok(Hip.hipMemcpy(d.ple_emb, erow, HID * 4, 1i32), 83)?
-        let pb: Vec<u8> = Vec.new()
-        push_u32(mut pb, t.to_u32())
-        hip_ok(Hip.upload(d.pos, pb, 1i32), 83)?
+        hip_ok(Hip.upload(d.pos, pos_bytes(t), 1i32), 83)?
+        d.start = t
         let q4 = std.sys.Clock.now()
         sync()?
         let a = std.sys.Clock.now()
@@ -621,18 +708,12 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
     // teacher-forced check: prefill prompt + generated (n + k tokens), rows
     // n-1 .. n+k-2 must pick generated tokens 0 .. k-1
     let total = n + k
-    let s2 = alloc_bufs(total)?
-    let input2 = embed(path0.clone(), seq[0..total * 4], total)?
-    let emb2 = ngram_embeddings(cat, seq[0..total * 4], total)?
-    hip_ok(Hip.hipMemcpy(s2.ple_emb, emb2, total * HID * 4, 1i32), 3)?
-    hip_ok(Hip.hipMemcpy(s2.res, input2, total * HC * 4, 1i32), 3)?
-    let scratch: Vec<LState> = Vec.new()
-    for st in sts.view_of() {
-        scratch.push(st)
+    let last2 = prefill_all(s, ws[..], sts[..], cat, seq[0..total * 4], total, 0)?
+    if last2 < k + 1 {
+        fail std.Malformed { at: 130u64 }
     }
-    prefill_keep(s2, ws[..], total, scratch[..], 0, 0)?
     let rows_logits = dev(k * VOCAB * 4)?
-    run_head(s2, h, s2.res + (n - 1) * HC * 4, k, hq, rows_logits)?
+    run_head(s, h, s.res + (last2 - k - 1) * HC * 4, k, hq, rows_logits)?
     sync()?
     let agree: u64 = 0
     let o = "decode-gen N=$n K=$k\ngenerated:"
@@ -710,18 +791,11 @@ priv fn embed_row(path: str, base: u64, id: u64, out: u64) needs { std.Unsafe, s
     let row_bytes = HID / 32 * 18
     let row = std.sys.Fs.read_exact_at(fd, base + id * row_bytes, row_bytes)?
     let p = std.ffi.MutPtr<f32>.from_raw(out)
-    let i: u64 = 0
-    while i < HID {
-        let b = i / 32 * 18
-        let d = f16_value(row[b].to_u32() | (row[b + 1].to_u32() << 8))?
-        let c = row[b + 2 + i % 16]
-        let v = (d * iq4nl(if i % 32 < 16 { c & 15u8 } else { c >> 4 })).to_f32()
-        let s: u64 = 0
-        while s < 4 {
-            p.write_at(s * HID + i, v)
-            s += 1
-        }
-        i += 1
+    let book = iq4nl_book()
+    let s: u64 = 0
+    while s < 4 {
+        iq4nl_row(row, book, p, s * HID)?
+        s += 1
     }
 }
 
@@ -782,17 +856,10 @@ priv fn ngram_row(ng: Ngram, t0: u64, t1: u64, t2: u64, out: u64) needs { std.Un
     let table = std.sys.Fs.open(ng.path.clone(), std.sys.OpenHow.ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move table)
     let p = std.ffi.MutPtr<f32>.from_raw(out)
+    let book = iq4nl_book()
     let g: u64 = 0
     for r in ngram_rows(t0, t1, t2, ng.mul.clone(), ng.offs.clone(), ng.vocab.clone()) {
-        let row = std.sys.Fs.read_exact_at(table, ng.base + r * 72, 72)?
-        let i: u64 = 0
-        while i < 128 {
-            let b = i / 32 * 18
-            let d = f16_value(row[b].to_u32() | (row[b + 1].to_u32() << 8))?
-            let c = row[b + 2 + i % 16]
-            p.write_at(g * 128 + i, (d * iq4nl(if i % 32 < 16 { c & 15u8 } else { c >> 4 })).to_f32())
-            i += 1
-        }
+        iq4nl_row(std.sys.Fs.read_exact_at(table, ng.base + r * 72, 72)?, book, p, g * 128)?
         g += 1
     }
 }

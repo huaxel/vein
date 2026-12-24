@@ -1,0 +1,39 @@
+/// Prompt scheduling: how a prompt is split into prefill passes, and the
+/// narrowest pass the prefill kernels take (HcDownF16Gemm, HcMixF16Gemm).
+namespace phase0
+
+/// Longest prompt, and the rows of one prefill pass: each pass reads every
+/// weight once, so wider passes are cheaper per row. `model.blood` still
+/// caps a prompt-only run at this width.
+pub const MAX_TOKENS: u64 = 4096
+
+/// Rows of a pass at least (below it, a pass costs more than it saves).
+pub const PREFILL_MIN: u64 = 96
+
+/// How a prompt of n >= PREFILL_MIN tokens is read: passes of MAX_TOKENS
+/// rows (each pass reads every weight once, so wider is cheaper per row),
+/// then a last one of at least 1,024, borrowing rows from the pass before.
+/// Starts are multiples of 4, which sparse prefill needs to group queries as
+/// a single pass would.
+pub fn prefill_passes(n: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let at: u64 = 0
+    while n - at > MAX_TOKENS {
+        out.push((at, MAX_TOKENS))
+        at += MAX_TOKENS
+    }
+    let rest = n - at
+    // a last pass under 1,024 rows borrows them from the pass before, which
+    // keeps at least PREFILL_MIN
+    if rest < 1024 && !out.is_empty() && at >= 1024 - rest + 3 + PREFILL_MIN {
+        // whole 4-row groups, which sparse prefill's query tiling needs
+        let take = (1024 - rest + 3) / 4 * 4
+        let prev = out[out.len() - 1]
+        let _ = (out.pop() ?? (0u64, 0u64))
+        out.push((prev.0, prev.1 - take))
+        at -= take
+    }
+    out.push((at, n - at))
+    out
+}
+

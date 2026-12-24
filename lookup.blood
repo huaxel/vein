@@ -1,0 +1,46 @@
+/// Copy drafts ("prompt lookup"): when the text being generated repeats an
+/// earlier stretch, propose what followed it. Rules as Gufo's PromptLookup for
+/// greedy requests, with a plain scan instead of an index.
+namespace phase0
+
+/// Generated tokens that must match before copying, and after a good copy.
+pub const COPY_MIN: u64 = 12
+pub const COPY_RESUME_MIN: u64 = 5
+const COPY_MAX: u64 = 64
+const COPY_BACK: u64 = 8
+const COPY_WINDOW: u64 = 512
+pub const NO_RESUME: u64 = 0xFFFF_FFFF
+
+priv fn tok(seq: [u8], i: u64) -> u32 {
+    std.bytes.load_u32_le(seq, i * 4)
+}
+
+/// Where to copy from: (index of the first token to propose, match length),
+/// length 0 when nothing qualifies. `seq` is u32 ids; the first `prompt` of
+/// them were given, so only the tokens after them count towards a match.
+/// `resume` is where the last good copy would continue, or NO_RESUME.
+/// Longest match wins, then the most recent.
+pub fn find_copy(seq: [u8], prompt: u64, resume: u64) -> (u64, u64) {
+    let len = seq.len / 4
+    if len <= prompt {
+        return (0, 0)
+    }
+    let most = if len - prompt < COPY_MAX { len - prompt } else { COPY_MAX }
+    let best: u64 = 0
+    let from: u64 = 0
+    let e = len - 1
+    while e > 0 && best < most {
+        let m: u64 = 0
+        while m < most && m < e && tok(seq, e - 1 - m) == tok(seq, len - 1 - m) {
+            m += 1
+        }
+        let near = resume != NO_RESUME && e + COPY_BACK >= resume && e <= resume + COPY_WINDOW
+        let need = if near { COPY_RESUME_MIN } else { COPY_MIN }
+        if m >= need && m > best {
+            best = m
+            from = e
+        }
+        e -= 1
+    }
+    (from, best)
+}

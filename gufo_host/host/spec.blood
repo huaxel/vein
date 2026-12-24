@@ -31,9 +31,10 @@ priv fn spec_input(d: Dec, src: SpecSrc, seq: [u8], t0: u64) needs { std.Unsafe,
     }
     hip_ok(Hip.hipMemcpy(d.res, src.hres, d.n * HC * 4, 1i32), 83)?
     hip_ok(Hip.hipMemcpy(d.ple_emb, src.hple, d.n * HID * 4, 1i32), 83)?
-    let pb: Vec<u8> = Vec.new()
-    push_u32(mut pb, t0.to_u32())
-    hip_ok(Hip.upload(d.pos, pb, 1i32), 83)?
+    if d.start != t0 {
+        fail std.Malformed { at: 131u64 }
+    }
+    hip_ok(Hip.upload(d.pos, pos_bytes(t0), 1i32), 83)?
 }
 
 /// Host side of the token inputs: table locations and staging rows.
@@ -43,10 +44,23 @@ pub struct SpecSrc {
     pub ng: Ngram,
     pub hres: u64,
     pub hple: u64,
+    /// Token embeddings (Q8_0, on the device) and ids of one pass.
+    pub toktab: u64,
+    pub ids: u64,
 }
 
-priv fn spec_src(cat: Catalog) -> SpecSrc needs { std.Unsafe, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
-    SpecSrc { path0: cat.path0.clone(), ebase: embed_base(cat.path0.clone())?, ng: ngram_ctx(cat)?, hres: host_mem(ROWS * HC * 4)?, hple: host_mem(ROWS * HID * 4)? }
+priv fn spec_src(cat: Catalog) -> SpecSrc needs { std.Unsafe, CMem, Hip, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let path0 = cat.path0.clone()
+    let ebase = embed_base(path0.clone())?
+    let fd = std.sys.Fs.open(path0.clone(), std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // the whole token_embd table, once: 248,320 rows of 64 18-byte blocks
+    let raw = std.sys.Fs.read_exact_at(fd, ebase, 248_320u64 * (HID / 32) * 18)?
+    let toktab = Dk.toktab_upload(raw[..], 248_320u64, HID)
+    if toktab == 0u64 {
+        fail std.Malformed { at: 133u64 }
+    }
+    SpecSrc { path0, ebase, ng: ngram_ctx(cat)?, hres: host_mem(ROWS * HC * 4)?, hple: host_mem(ROWS * HID * 4)?, toktab, ids: dev(MAX_TOKENS * 4)? }
 }
 
 /// Return the recurrent state to just after row `keep` of the last pass (of
@@ -130,7 +144,7 @@ priv fn state_off(a: [LState], b: [LState]) -> u64 needs { std.Unsafe, CMem, Hip
 /// every row, state after the pass, and state after every rollback. Also the
 /// device time of each width. `n` prompt tokens, then the next 8 of the file.
 pub fn run_spec_check(path0: str, path1: str, tokens_path: str, n: u64, reps: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
-    if n < 1024 || n + ROWS > CACHE || reps == 0 {
+    if n < 96 || n + ROWS > CACHE || reps == 0 {
         fail std.Malformed { at: 115u64 }
     }
     let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
@@ -148,12 +162,8 @@ pub fn run_spec_check(path0: str, path1: str, tokens_path: str, n: u64, reps: u6
         il += 1
     }
     let h = load_head(cat)?
-    let s = alloc_bufs(n)?
-    let input = embed(path0.clone(), tokens[0..n * 4], n)?
-    let emb = ngram_embeddings(cat, tokens[0..n * 4], n)?
-    hip_ok(Hip.hipMemcpy(s.ple_emb, emb, n * HID * 4, 1i32), 3)?
-    hip_ok(Hip.hipMemcpy(s.res, input, n * HC * 4, 1i32), 3)?
-    prefill_keep(s, ws[..], n, sts[..], 0, 0)?
+    let s = alloc_bufs(prefill_rows(n))?
+    let _ = prefill_all(s, ws[..], sts[..], cat, tokens[..], n, 0)?
     copy_state(sts[..], start[..])?
     sync()?
     let d = alloc_dec()?
@@ -163,13 +173,14 @@ pub fn run_spec_check(path0: str, path1: str, tokens_path: str, n: u64, reps: u6
     let after: Vec<Vec<LState>> = Vec.new()
     let t: u64 = 0
     while t < ROWS {
+        d.start = n + t
         spec_input(d, src, tokens[..], n + t)?
         decode_all(d, ws[..], sts[..], h)?
         hip_ok(Hip.hipMemcpy(want + t * VOCAB * 4, d.logits, VOCAB * 4, 3i32), 116)?
         let keep: Vec<LState> = Vec.new()
         for b in ws.view_of() {
             // state only: no caches or snapshots
-            let e = LState { conv: 0u64, state: 0u64, keys: 0u64, values: 0u64, ple: 0u64, item: 0u64, snap_state: 0u64, snap_conv: 0u64, snap_ple: 0u64 }
+            let e = LState { conv: 0u64, state: 0u64, keys: 0u64, values: 0u64, ring: 0u64, blocks: 0u64, ple: 0u64, item: 0u64, snap_state: 0u64, snap_conv: 0u64, snap_ple: 0u64 }
             if b.linear {
                 e.conv = dev(3 * HC * 4)?
                 e.state = dev(32 * 128 * 128 * 4)?
@@ -191,6 +202,7 @@ pub fn run_spec_check(path0: str, path1: str, tokens_path: str, n: u64, reps: u6
     while w <= ROWS {
         let v = d
         v.n = w
+        v.start = n
         let ns: Vec<u64> = Vec.new()
         let r: u64 = 0
         while r < reps {

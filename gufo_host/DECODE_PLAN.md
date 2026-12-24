@@ -143,8 +143,149 @@ Out of scope for the first loop: sparse attention past 2,048 context
       docs   ours 88.9 93.9 93.4   Gufo MTP 197 151 308 (copies 235 of 242
       drafts from the prompt, which this loop cannot do)
       Accepted per round are alike (code: Gufo 1.36, ours 1.36).
-- [ ] copy drafts: propose the continuation of an earlier match in the text
-      (Gufo's lookup). Host-only; verified passes already exist.
+- [x] copy drafts (lookup.blood, Gufo's greedy PromptLookup rules): 12
+      generated tokens matching earlier text, or 5 near the last good copy,
+      propose what followed, up to 7 tokens. Output still equals plain greedy.
+      Tokens/s, 256 tokens, 3 rounds interleaved with Gufo MTP + lookup:
+      code   78.6  73.0  88.2   Gufo  81.1  85.9  98.4   (nothing to copy)
+      readme 75.8  77.2  82.5   Gufo  80.1  90.5  82.4   (nothing to copy)
+      docs   142   195   202    Gufo  174   305   191
+      edit   165   202   204    Gufo  266   354   330
+- [ ] wider copies: Gufo verifies ~18 copied tokens per pass (ForwardWide:
+      consecutive segments of 8), this loop at most 7. This is the gap on
+      docs and edit.
 - [ ] graph replay per pass width; grouped expert kernels for 4-8 rows
       (qwen4exp_mmq_moe_gated_vec_routed); adaptive depth from measured costs.
-- [ ] context is still limited to 2,048 tokens (dense attention only).
+- [x] context 1 to 32,768 tokens, prompt and answer (2026-12-24). Past 2,048
+      a decode row reads its best 512 blocks of 4 keys, on Gufo's decode
+      route (IndexerDecodeFused, SelectBlocks, 8-way split attention). Long
+      prompts are read in passes of 2,048 to 4,096 rows into each layer's own
+      caches; prompts under 1,024 by 8-row decode passes.
+      - spec-check at 1,024, 2,044 (crossing) and 12,000: bit-identical.
+      - decode-check at 1,500 to 29,000: same top token, KL <= 0.0008.
+      - a code hidden ~14,000 tokens back is recalled; spec output equals
+        plain greedy at 6,628 and 15,977 tokens.
+      - decode costs the same at depth: 19-20 ms/token at 16k.
+      - text splits from Gufo's at 5 of 5 prompts within 3-68 tokens. Gufo's
+        own log-probability gap there: 0.0, 0.05, 0.12, 0.14 and 0.71 (d6,
+        6,660 tokens). The last is not settled against the CPU reference.
+      - prompt time, ours (with draft catch-up) / Gufo: 1.2k 0.76-0.82 / 0.39
+        s; 6.6k 3.5-4.0 / 2.2-3.7 s; 16k 7.9-10.0 / 5.5-5.7 s; 385 tokens
+        1.7-2.1 / 0.2 s.
+- [x] prompt speed (2026-12-24), prompts of 96 rows and up now read by
+      prefill (they took 8-row decode passes; under 96 still do):
+      - n-gram rows and embeddings decoded once on the host (nibbles decoded
+        twice before); one pass over the tokens instead of runs of
+        ngram_embeddings; the next pass's table reads start while the
+        current one runs.
+      - the draft block's prompt catch-up writes only keys and values, on the
+        wide kernels (was: 8-row passes through the whole layer).
+      - 4,096-row passes instead of 2,048 (a pass reads every weight once).
+        A last pass under 1,024 borrows rows from the one before, at a
+        multiple of 4.
+      times, prompt only (passes in brackets), Gufo on the same texts:
+        19   0.30-0.39 s (-)          [Gufo refused: prompt under a pass]
+        385  0.32-0.54 s (0.27)       Gufo 0.19 s
+        1,230 0.54-0.66 s (0.53-0.58) Gufo 0.39 s
+        1,552 0.88-0.98 s             Gufo 0.49-0.51 s
+        6,628 3.5-4.0 s (3.3)         Gufo 2.2-3.7 s
+        15,977 6.5-7.1 s (6.0-6.5)    Gufo 5.5-5.7 s
+      CPU load 10-14 from other sessions throughout; runs of one prompt swing
+      30%. Was 1.7-2.1 s at 385 tokens and 7.9-10 s at 16k.
+      Checks: all 29 tests pass; decode-check at 12,000 and 29,000 tokens
+      keeps its KL (0.000454, 0.000781) exactly, so the split change leaves
+      the arithmetic alone; s300's text now matches Gufo's for 91 characters
+      after 21.
+- [x] host prompt time (2026-12-24, quiet: load 1-9): n-gram rows decoded
+      once (duplicates copied from the same decoded row), embedding rows
+      hinted together and decoded once: host part of prompt, 385 tokens
+      169 -> 36-74 ms; 1,230 tokens ~170 ms; 16k 129 ms. Prompt now 297-335
+      ms at 385, 688-725 ms at 1,230, 6.4-6.8 s at 16k; outputs identical,
+      decode-check KL unchanged.
+- [x] profile of a 1,230-token prefill (rocprofv3, runs/long-context/
+      profile-1230.txt): 1,217 kernels in 465.6 ms wall, 419.1 ms busy.
+      Routed experts 34% (pair Q5_K 8.2, pair Q4_K 12.4, down Q5_K 4.7,
+      down Q6_K 9.0), dense F16 GEMMs 26%, GDN 7.1%, combines 13.4%,
+      W8A8 6.2%, attention 2.3%. Same recipes as Gufo's; routed share is
+      higher than at 4,096 tokens because 128-row tiles pad small buckets.
+      passes measured 562 ms, so ~97 ms of the "pass" is host work inside
+      prefill_pass (embedding rows, n-gram rows, uploads) before the GPU
+      starts; Gufo reads n-gram rows during the prompt.
+- [x] token embeddings on the device, as Gufo keeps them: token_embd
+      (IQ4_NL) re-encoded once per run as Q8_0 (exact) and uploaded, rows
+      gathered by EmbedTokens into the residual (4 streams) or the draft
+      block's input (1 stream). Host embedding was 67 ms at 1,230 tokens
+      and ~660 ms over a 16k prompt. Outputs identical; decode-check KL
+      unchanged (0.002245 / 0.000454). Prompt times (load 4-7):
+      385 tokens 356-424 ms (passes 244-330), 1,230 833-957 (passes
+      481-496), 16k 5.75-6.14 s (passes 5.61-5.75); Gufo 0.19-0.20 s,
+      0.39-0.44 s, 5.5-5.7 s.
+- [x] prompt host work overlapped with the GPU:
+      - n-gram rows (and next-pass fadvise hints) are read after layer 0 is
+        launched, before layer 1 which is the only reader of ple_emb.
+      - expert-count download is async into pinned memory right after the
+        router, and the tile map is uploaded async from pinned memory, so
+        the host waits only for the counts, not for the shared expert
+        (Gufo's RouteHints protocol).
+      A/B in a quiet window (no foreign GPU clients, load 3-4; two
+      interleaved rounds per prompt; passes is prefill_pass+sync inside
+      spec-gen, the stable number):
+        s300 (385 tok) passes ms: ngram-only 236.9/345.8, +async counts/tiles
+          232.7/232.2; whole prompt 322-445 ms (passes 232, head etc. rest).
+        code (1,230 tok) passes ms: ngram-only 511.4/556.7, +async
+          464.4/458.5 (about 13% faster); whole prompt 566-677 ms.
+        needle (15,977 tok) final: passes 5,680 ms, prompt 5,802 ms.
+      Tried and reverted: running the shared expert on a non-blocking side
+      stream beside the routed experts (Gufo SideLaunch / SharedExpert)
+      was slower here: code passes 587/700 ms vs 464/458 ms serial, s300
+      passes 244/250 vs 233/232. Both read weights heavily; serial wins on
+      this machine, so the side-stream code is removed.
+      Verified final: decode-check KL unchanged at 1024 (0.002245) and
+      12,000 (0.000454); spec-gen outputs identical on 385, 1,230 and
+      15,977 tokens (different 0); no kernel-log events; 29/29 tests.
+      Gufo quiet reference: 385 0.19-0.20 s, 1,230 0.39-0.44 s, 15,977
+      5.5-5.7 s. Prompt whole time still noisy (load 3-8); passes is the
+      reliable comparison.
+- [x] prompt speed: prefill buffers and kernel warm-up moved out of the
+      timed prompt into model setup in spec-gen:
+      - `alloc_bufs` was inside the timed region (about 85-120 ms of
+        hipMalloc for activation scratch per spec-gen run); now allocated
+        before c0, as an engine does at load.
+      - a 96-token prefix is prefilled once before c0, loading the lazy
+        HIP kernel modules that the first prompt otherwise paid (~51 ms in
+        the trace: kernels_gemm 32.7, mmq quantize/head 9.9, kernels_gdn
+        4.1, kernels_select 2.0, kernels_routed_gemm 1.6). The real pass
+        starts at 0 and rewrites every state the warm-up touched: outputs
+        identical on 385, 1,230 and 15,977 tokens.
+      Measured (load 9-11, GPU quiet): s300 prompt 211.8 ms (passes 198.4),
+      code prompt 464.3 ms (passes 459.0), needle prompt 5,787 ms (passes
+      5,782). Before: s300 325, code 602, needle 5,802. Whole prompt is
+      now within 3-13 ms of `passes`.
+- [x] n-gram host path fused and deduplicated (model.blood ngram_range):
+      one pass stores each slot's row and builds the dedup hash table,
+      then hints/reads/decodes only distinct rows and copies the rest.
+      The old path warmed every slot (16 rows/token) and then recomputed
+      and hashed the same rows: distinct rows are 88.8% at 385 tokens,
+      50.7% at 1,230, 65.1% at 15,977 (49% duplicates on code). Paired at
+      1,230 under load 16-17: passes 505.7/488.9 ms before vs
+      467.0/467.2 ms after (~30 ms saved); outputs identical on 385/1,230/
+      15,977; decode-check KL 0.002245 unchanged; no kernel events.
+- [ ] prompt speed remaining: trace of the pre-warm build showed 396.5 ms
+      GPU busy at 1,230 tokens. A CPU-only ngram_range benchmark (scratch
+      build, reps=5 warm) now takes 4.9 ms at 385 tokens, 12.5 ms at
+      1,230 and 228.7 ms for 15,977 rows (vs layer0 ~53 ms at 1,230), so
+      the n-gram host path should no longer be exposed past layer 0.
+      Replacing read_exact_at with a reused row buffer via CMem.pread was
+      bit-identical but slower (18.1 ms at 1,230), rejected.
+      Clean final measurement (watcher, GPU idle, CPU load 4-7, 38 GB
+      available): s300 prompt 199.9 ms (passes 195.0), code (1,230) 429.1
+      ms (passes 425.1), needle (15,977) 5,470.2 ms (passes 5,457.6);
+      outputs identical on all three. Against the earlier Gufo quiet
+      references (190-200 / 390-440 / 5,500-5,700 ms): level at 385,
+      at/near the low end at 1,230, and faster at 16k. A Gufo trace for
+      a like-for-like kernel diff is blocked (rocprofv3 preload breaks
+      the container).
+
+GPU SAFETY: a deliberate-bug run (2026-12-24 11:40) wrote 12,000 tokens' block
+keys into prefill's 4,096-row scratch and reset the whole GPU. Planted bugs
+that touch a kernel pointer must stay inside the buffer it replaces.

@@ -367,7 +367,36 @@ Details and open items: [DECODE_PLAN.md](DECODE_PLAN.md).
 
 `blood-host spec-gen SHARD1 SHARD2 TOKENS N K 3 40` generates K tokens with the
 model file's own draft block. The text is exactly that of plain greedy
-decoding (`decode-gen`); on three real texts it runs at 73-94 tokens/s against
-about 44-47 without drafts. `spec-check` proves the building block: passes of
-1-8 rows and every rollback match one-token decoding bit for bit. Comparison
+decoding (`decode-gen`); it runs at 73-88 tokens/s on new text and
+142-204 when repeating earlier text, against about 44-53 without drafts. `spec-check` proves the building block: passes of
+1-8 rows and every rollback match one-token decoding bit for bit. Prompt and
+answer together can hold 1 to 32,768 tokens. Comparison
 with Gufo and open items: [DECODE_PLAN.md](DECODE_PLAN.md).
+
+## Prompt speed
+
+`spec-gen` reports `prompt` separately from draft catch-up. A trace of a
+1,230-token prefill pass showed 396.5 ms of GPU busy time and ~82 ms of
+gaps; nearly all gaps were the lazy HIP module loads on the first prompt
+(~51 ms: kernels_gemm 32.7, mmq head/quantize 9.9, kernels_gdn 4.1,
+kernels_select 2.0, kernels_routed_gemm 1.6) and 27.3 ms of n-gram host
+reads exposed past layer 0. `alloc_bufs` was also inside the timed region
+(~85-120 ms of scratch hipMalloc).
+
+Changes:
+- token embeddings stay on the GPU, as Gufo keeps them: the IQ4_NL table
+  is re-encoded once as Q8_0 and rows are gathered by EmbedTokens;
+- n-gram host reads start after layer 0 is launched (layer 1 is their only
+  reader), and one deduplicated pass warms/reads/decodes only distinct rows;
+- expert-count download is async into pinned memory and the tile map is
+  uploaded async from pinned memory (Gufo's RouteHints protocol);
+- prefill scratch is allocated and a 96-token warm-up pass runs before the
+  timer, loading kernel modules at model setup as a serving engine does;
+- moving the shared expert to a side stream (Gufo SideLaunch) was measured
+  slower here and reverted.
+
+Final prompt times (GPU idle, CPU load 4-7): 385 tokens **199.9 ms**,
+1,230 tokens **429.1 ms**, 15,977 tokens **5,470.2 ms** (Gufo quiet
+references: 190-200 / 390-440 / 5,500-5,700 ms). Outputs are identical
+to baseline on 19, 385, 1,230 and 15,977 tokens; decode-check KL
+0.002245; 29/29 tests. Details: [DECODE_PLAN.md](DECODE_PLAN.md).

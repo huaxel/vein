@@ -164,7 +164,10 @@ priv fn load_mtp(cat: Catalog, out: u64) -> Mtp needs { std.Unsafe, CMem, Hip, G
         qkv: dev_from(qkv)?,
         q_norm: put0(cat, "attn_q_norm.weight")?,
         k_norm: put0(cat, "attn_k_norm.weight")?,
-        ix_q: 0, ix_k: 0, ix_q_norm: 0, ix_k_norm: 0,
+        ix_q: put(cat, LAYERS, "indexer.q_proj.weight", 30u32)?,
+        ix_k: put(cat, LAYERS, "indexer.k_proj.weight", 30u32)?,
+        ix_q_norm: put0(cat, "indexer.q_norm.weight")?,
+        ix_k_norm: put0(cat, "indexer.k_norm.weight")?,
         mix_out: put8(cat, "attn_output.weight")?,
         router: narrowed(dev_from(router)?, 257 * HID)?,
         sh_gate: put8(cat, "ffn_gate_shexp.weight")?,
@@ -207,9 +210,9 @@ priv fn mtp_pass(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, seq: [u8], at: u64, 
         i += 1
     }
     hip_ok(Hip.hipMemcpy(m.ple_emb, src.hres, m.n * HID * 4, 1i32), 123)?
-    let pb: Vec<u8> = Vec.new()
-    push_u32(mut pb, pos.to_u32())
-    hip_ok(Hip.upload(m.pos, pb, 1i32), 123)?
+    let r = m
+    r.start = pos
+    hip_ok(Hip.upload(m.pos, pos_bytes(pos), 1i32), 123)?
     let n = m.n.to_u32()
     Mt.rms_norm_dim(m.ple_emb, x.enorm, m.ple_emb, n, HID.to_u32(), EPS)
     Mt.rms_norm_dim(hidden, x.hnorm, m.xn, n, HC.to_u32(), EPS)
@@ -217,12 +220,46 @@ priv fn mtp_pass(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, seq: [u8], at: u64, 
     hip_ok(Gufo.quantize_q8_1(m.xn, x.hq, 4 * m.n, HID), 124)?
     hip_ok(Gufo.dense_q8_vec(x.fc_h, 0, x.hq, m.res, HID, 4 * m.n, HID), 125)?
     Mt.mtp_add(m.mixed, m.res, n)
-    let _ = decode_layer(m, x.w, x.st, 0u32, 0u32)?
+    let _ = decode_layer(r, x.w, x.st, 0u32, 0u32)?
 }
 
 /// Drafts only name tokens below this id, so the draft head reads 40% of the
 /// output matrix (Gufo's prefix; rarer tokens cost a rejected draft).
 priv const DRAFT_VOCAB: u64 = 98304
+
+/// The draft block's keys, values and indexer keys for prompt positions
+/// [at, at + n), from the residuals in s.res, on the wide prefill kernels
+/// (run_block's first half). Drafts are verified, so its rounding cannot
+/// change the output.
+priv fn mtp_prompt(s: Bufs, x: Mtp, src: SpecSrc, seq: [u8], at: u64, n: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Mt, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    if Gufo.q8_bytes(4 * n, HID) > s.q8_bytes {
+        fail std.Malformed { at: 132u64 }
+    }
+    let n32 = n.to_u32()
+    let w = x.w
+    hip_ok(Hip.upload(src.ids, seq[(at + 1) * 4..(at + 1 + n) * 4], 1i32), 3)?
+    hip_ok(Dk.embed_tokens(src.toktab, src.ids, s.block_out, n.to_u32(), 1u32), 134)?
+    hip_ok(Hip.upload(s.pos, pos_bytes(at), 1i32), 123)?
+    Mt.rms_norm_dim(s.block_out, x.enorm, s.block_out, n32, HID.to_u32(), EPS)
+    Gufo.quantize_q8(s.block_out, s.q8, n, HID)
+    hip_ok(Gufo.dense_q8(x.fc_e, s.q8, s.mixed, n, HID, HID), 124)?
+    Mt.rms_norm_dim(s.res, x.hnorm, s.xn, n32, HC.to_u32(), EPS)
+    Gufo.quantize_q8(s.xn, s.q8, 4 * n, HID)
+    hip_ok(Gufo.dense_q8(x.fc_h, s.q8, s.gate, 4 * n, HID, HID), 125)?
+    Mt.mtp_add(s.mixed, s.gate, n32)
+    Layer.rms_norm(s.gate, w.attn_norm, s.xn, n32, EPS)
+    Gufo.quantize_q8(s.xn, s.q8, n, HC)
+    hip_ok(Gufo.dense_q8(w.attn_down, s.q8, s.lo, n, 256, HC), 20)?
+    Layer.silu_scale(s.lo, 0.25f32, n * 256)
+    Layer.narrow(s.lo, s.x_half, n * 256)
+    hip_ok(Layer.dense_f16(w.attn_up, s.x_half, s.gate, n, HC, 256, 0), 21)?
+    Layer.hc_epilogue(s.xn, s.gate, 0, s.mixed, 0, n32)
+    Layer.narrow(s.mixed, s.x_half, n * HID)
+    hip_ok(Model.attn_in(w.qkv, s.x_half, w.q_norm, w.k_norm, s.query, s.q_gate, x.st.keys, x.st.values, n32, s.pos, EPS), 52)?
+    Model.narrow_bf16(s.mixed, s.x_half, n * HID)
+    hip_ok(Model.dense_bf16(w.ix_k, s.x_half, s.ik, n, 128, HID), 53)?
+    Model.index_keys(s.ik, x.st.ring, w.ix_k_norm, x.st.blocks, s.pos, n32, RING, EPS)
+}
 
 /// The draft from the last row of m.res: (token, its probability).
 priv fn mtp_draft(m: Dec, x: Mtp) -> (u32, f32) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, Mt } fails { std.Malformed } {
@@ -241,9 +278,10 @@ priv fn mtp_draft(m: Dec, x: Mtp) -> (u32, f32) needs { std.Unsafe, CMem, Hip, G
 }
 
 /// Greedy generation of at least K tokens with up to `depth` drafts per pass;
-/// drafting stops once the chance that all drafts are right is under `conf` percent.
-pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, depth: u64, conf: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
-    if n < 1024 || n + k + ROWS > CACHE || depth == 0 || depth >= ROWS || k == 0 {
+/// With `copy`, text that repeats an earlier stretch is copied from there (up
+/// to ROWS - 1 tokens) instead of drafted; drafting stops once the chance that all drafts are right is under `conf` percent.
+pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, depth: u64, conf: u64, copy: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    if n == 0 || n + k + ROWS > CACHE || depth == 0 || depth >= ROWS || k == 0 {
         fail std.Malformed { at: 127u64 }
     }
     let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
@@ -260,38 +298,79 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
     }
     let h = load_head(cat)?
     let x = load_mtp(cat, h.out)?
-    let s = alloc_bufs(n)?
-    let input = embed(path0.clone(), prompt[..], n)?
-    let emb = ngram_embeddings(cat, prompt[..], n)?
-    hip_ok(Hip.hipMemcpy(s.ple_emb, emb, n * HID * 4, 1i32), 3)?
-    hip_ok(Hip.hipMemcpy(s.res, input, n * HC * 4, 1i32), 3)?
-    prefill_keep(s, ws[..], n, sts[..], 0, 0)?
+    let src = spec_src(cat)?
+    let d = alloc_dec()?
+    let m = alloc_dec()?
+    let short = n < 96
     let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
     let first_logits = dev(VOCAB * 4)?
-    // keep the final residuals: run_head may use the buffers
-    let hidden = dev(n * HC * 4)?
-    hip_ok(Hip.hipMemcpy(hidden, s.res, n * HC * 4, 3i32), 128)?
-    run_head(s, h, s.res + (n - 1) * HC * 4, 1, hq, first_logits)?
-    sync()?
-    let (g0, _) = argmax_dev(first_logits)?
     let seq: Vec<u8> = Vec.new()
     for v in prompt.view_of() {
         seq.push(v)
     }
-    push_u32(mut seq, g0.to_u32())
-    let src = spec_src(cat)?
-    let d = alloc_dec()?
-    let m = alloc_dec()?
-    // the draft block reads the whole prompt: position i takes hidden i, token i + 1
-    let c0 = std.sys.Clock.now()
-    let p: u64 = 0
-    while p < n {
-        m.n = if n - p < ROWS { n - p } else { ROWS }
-        mtp_pass(m, x, src, hidden + p * HC * 4, seq[..], p + 1, p)?
-        p += m.n
+    let s = alloc_bufs(if short { 128 } else { prefill_rows(n) })?
+    // Warm the prefill kernels at model load, as a serving engine does: a
+    // 96-token prefix runs once untimed, so the first real prompt does not
+    // pay the lazy kernel-module loads (~50 ms: gemm, gdn, routed, head).
+    // The real pass starts at position 0 and rewrites every state it touches.
+    if !short {
+        prefill_pass(s, ws[..], sts[..], src, prompt[0..96 * 4], 0, 96, 0, 0)?
+        sync()?
     }
-    sync()?
-    let catch_ms = (std.sys.Clock.now() - c0).to_f64() / 1.0e6
+    let c0 = std.sys.Clock.now()
+    let catch_up: u64 = 0
+    // shorter prompts than the prefill kernels take go through decode passes
+    let at0: u64 = 0
+    while short && at0 < n {
+        d.n = if n - at0 < ROWS { n - at0 } else { ROWS }
+        d.start = at0
+        spec_input(d, src, prompt[..], at0)?
+        decode_all(d, ws[..], sts[..], h)?
+        if at0 + d.n == n {
+            let (g0, _) = argmax_dev(d.logits + (d.n - 1) * VOCAB * 4)?
+            push_u32(mut seq, g0.to_u32())
+        }
+        m.n = d.n
+        mtp_pass(m, x, src, d.res, seq[..], at0 + 1, at0)?
+        at0 += d.n
+    }
+    let host_ns: u64 = 0
+    let dev_ns: u64 = 0
+    let setUp: u64 = 0
+    let todo: Vec<(u64, u64)> = Vec.new()
+    if !short {
+        todo = prefill_passes(n)
+    }
+    for (at, len) in todo {
+        let b0 = std.sys.Clock.now()
+        setUp = b0
+        prefill_pass(s, ws[..], sts[..], src, prompt[..], at, len, 0, 0)?
+        sync()?
+        let b1 = std.sys.Clock.now()
+        dev_ns += b1 - b0
+        if at + len == n {
+            run_head(s, h, s.res + (len - 1) * HC * 4, 1, hq, first_logits)?
+            sync()?
+            let (g0, _) = argmax_dev(first_logits)?
+            push_u32(mut seq, g0.to_u32())
+        }
+        // the draft block reads the prompt too: position i takes the target's
+        // residual i and token i + 1; a pass's last row waits for that token
+        sync()?
+        let c1 = std.sys.Clock.now()
+        // only the prompt's last rows need more than keys and values
+        let tail = if at + len == n { ROWS } else { 0u64 }
+        mtp_prompt(s, x, src, seq[..], at, len - tail)?
+        if tail != 0 {
+            m.n = tail
+            mtp_pass(m, x, src, s.res + (len - tail) * HC * 4, seq[..], n - tail + 1, n - tail)?
+        }
+        sync()?
+        catch_up += std.sys.Clock.now() - c1
+    }
+    let prompt_ms = (std.sys.Clock.now() - c0 - catch_up).to_f64() / 1.0e6
+    let dev_ms = dev_ns.to_f64() / 1.0e6
+    let catch_ms = catch_up.to_f64() / 1.0e6
     let hids = host_mem(ROWS * 4)?
     let ids = std.ffi.Ptr<u32>.from_raw(hids)
     let pos = n
@@ -304,6 +383,9 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
     let after_ns: u64 = 0
     let hist: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
     let t0 = std.sys.Clock.now()
+    let resume = NO_RESUME
+    let copies: u64 = 0
+    let copy_ok: u64 = 0
     // seq always ends with one token the target has chosen but not read
     while seq.len() / 4 - n < k {
         let a0 = std.sys.Clock.now()
@@ -311,7 +393,15 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         let nd: u64 = 0
         // chance that every draft so far is accepted
         let chain = 1.0
-        while nd < depth {
+        let (start, matched) = if copy { find_copy(seq[..], n, resume) } else { (0u64, 0u64) }
+        if matched != 0 {
+            while nd < ROWS - 1 && start + nd < pos + 1 {
+                push_u32(mut look, std.bytes.load_u32_le(seq, (start + nd) * 4))
+                nd += 1
+            }
+        }
+        let copied = nd
+        while matched == 0 && nd < depth {
             if nd > 0 {
                 let from = m.res + (m.n - 1) * HC * 4
                 m.n = 1
@@ -328,6 +418,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         let a1 = std.sys.Clock.now()
         // verify: the unread token and the drafts
         d.n = nd + 1
+        d.start = pos
         spec_input(d, src, look[..], pos)?
         let a2 = std.sys.Clock.now()
         decode_all(d, ws[..], sts[..], h)?
@@ -351,6 +442,12 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         passes += 1
         drafted += nd
         accepted += keep - 1
+        if copied != 0 {
+            copies += copied
+            copy_ok += keep - 1
+            // only a mostly right copy lowers the bar for the next
+            resume = if 2 * (keep - 1) < copied { NO_RESUME } else { start + keep - 1 }
+        }
         hist[keep - 1] = hist[keep - 1] + 1
         draft_ns += a1 - a0
         input_ns += a2 - a1
@@ -375,8 +472,8 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
     let im = input_ns.to_f64() / f
     let sm = step_ns.to_f64() / f
     let am = after_ns.to_f64() / f
-    o.push("\nspec: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted; mean $ms ms = $tps tokens/s (depth $depth, conf $conf)\n")
-    o.push("per pass ms: draft $dm input $im verify $sm rollback+catch-up $am; prompt catch-up $catch_ms ms; kept rows")
+    o.push("\nspec: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted, copied $copy_ok/$copies; mean $ms ms = $tps tokens/s (depth $depth, conf $conf)\n")
+    o.push("per pass ms: draft $dm input $im verify $sm rollback+catch-up $am; prompt $prompt_ms ms (passes $dev_ms ms), its catch-up $catch_ms ms; kept rows")
     for v in hist.view_of() {
         o.push(" $v")
     }

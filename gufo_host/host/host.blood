@@ -11,6 +11,12 @@ pub extern service Hip {
     fn upload(dst: u64, src: [u8], kind: i32) -> i32 = "hipMemcpy";
     fn hipDeviceSynchronize() -> i32 = "hipDeviceSynchronize";
     fn hipGetLastError() -> i32 = "hipGetLastError";
+    /// Pinned host buffer (async copies to/from it are true async).
+    fn pinned(bytes: u64) -> u64 = "gk_pinned";
+    /// hipMemcpyAsync on the active stream.
+    fn copy_async(dst: u64, src: u64, bytes: u64, kind: i32) -> i32 = "gk_copy_async";
+    fn event_record() -> i32 = "gk_event_record";
+    fn event_wait() -> i32 = "gk_event_wait";
 }
 
 /// HIP streams and graphs, and Gufo's decode C ABI called directly with an
@@ -868,13 +874,13 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         return ()
     }
     if args.len() >= 7 && args[0] == "spec-gen" {
-        // spec-gen SHARD1 SHARD2 TOKENS N K DEPTH [min confidence, percent]
+        // spec-gen SHARD1 SHARD2 TOKENS N K DEPTH [min confidence, percent] [copy 0|1]
         let count = std.num.parse_u64(args[4].clone()) ?? 1024u64
         let steps = std.num.parse_u64(args[5].clone()) ?? 64u64
         let depth = std.num.parse_u64(args[6].clone()) ?? 3u64
         let conf = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 0u64 } else { 0u64 }
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt } {
-            run_spec_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, depth, conf)?
+            run_spec_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, depth, conf, args.len() < 9 || args[8] != "0")?
         }
         return ()
     }

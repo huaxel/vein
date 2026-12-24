@@ -15,10 +15,10 @@ pub extern service Model {
     fn hc_mix_to(up: u64, lo: u64, xn: u64, mixed: u64, mixed_half: u64, mixed_q8: u64, n: u32) -> i32 = "gk_hc_mix_to";
     fn combine_moe_next(res: u64, down: u64, weights: u64, shared: u64, router: u64, inject: u64, n: u32, eps: f32, block_out: u64, defer_w: u64, gamma: u64, xn: u64, xn_q8: u64, inject_w: u64) -> i32 = "gk_combine_moe_next";
     fn attn_in(w: u64, x: u64, q_norm: u64, k_norm: u64, query: u64, gate: u64, keys: u64, values: u64, n: u32, pos: u64, eps: f32) -> i32 = "gk_attn_in";
-    fn index_keys(ik: u64, ring: u64, k_norm: u64, blocks: u64, zero: u64, n: u32, capacity: u32, eps: f32) = "gk_index_keys";
-    fn index_select(iq: u64, q_norm: u64, blocks: u64, mask: u64, scores: u64, zero: u64, n: u32, mask_words: u32, eps: f32) = "gk_index_select";
+    fn index_keys(ik: u64, ring: u64, k_norm: u64, blocks: u64, pos: u64, n: u32, capacity: u32, eps: f32) = "gk_index_keys";
+    fn index_select(iq: u64, q_norm: u64, blocks: u64, mask: u64, scores: u64, pos: u64, n: u32, mask_words: u32, eps: f32, start: u32) = "gk_index_select";
     fn score_extra() -> u64 = "gk_score_extra";
-    fn attend(query: u64, gate: u64, keys: u64, values: u64, mask: u64, mask_words: u32, out: u64, n: u32) -> i32 = "gk_attend";
+    fn attend(query: u64, gate: u64, keys: u64, values: u64, mask: u64, mask_words: u32, out: u64, n: u32, start: u32) -> i32 = "gk_attend";
     fn ple(key: u64, query: u64, value: u64, gated: u64, norm: u64, conv_norm: u64, conv_w: u64, history: u64, scratch: u64, conv: u64, res: u64, n: u32, eps: f32) = "gk_ple";
     fn mmq_init(device: i32) -> i32 = "qwen4exp_mmq_init";
     fn q8_1_bytes(n: i32, k: i32) -> u64 = "qwen4exp_mmq_q8_1_bytes";
@@ -32,8 +32,9 @@ pub extern service LibLog {
 
 const LAYERS: u64 = 40
 const VOCAB: u64 = 248_320
-const MAX_TOKENS: u64 = 4096
-const MASK_WORDS: u32 = 32u32
+/// Longest context (prompt and answer) and the block mask that covers it.
+const CACHE: u64 = 32768
+const MASK_WORDS: u32 = 256u32
 const RING: u32 = 8192u32
 const EPS: f32 = 0.000001f32
 
@@ -289,6 +290,9 @@ pub struct Bufs {
     pub mask: u64,
     pub scores: u64,
     pub zero: u64,
+    /// Position of the pass's first row: on the device [position, position / 4], and here.
+    pub pos: u64,
+    pub start: u64,
     pub router: u64,
     pub ids: u64,
     pub weights: u64,
@@ -302,6 +306,8 @@ pub struct Bufs {
     pub rows_token: u64,
     pub rows_slot: u64,
     pub tiles: u64,
+    /// Pinned host copy of the tile map (async upload).
+    pub tiles_h: u64,
     pub up: u64,
     pub down: u64,
     pub counts_h: u64,
@@ -316,6 +322,11 @@ pub struct Bufs {
 priv fn alloc_bufs(n: u64) -> Bufs needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model } fails { std.Malformed } {
     let t = (n + 127) / 128 * 128
     let compact = Gufo.compact_rows(t * USED, EXPERTS)
+    let counts_h = Hip.pinned(EXPERTS * 4)
+    let tiles_h = Hip.pinned((EXPERTS + t * USED / 128) * 4)
+    if counts_h == 0u64 || tiles_h == 0u64 {
+        fail std.Malformed { at: 135u64 }
+    }
     let ib = t * 4 * Layer.inject_parts().to_u64() * 4
     let qb = Gufo.q8_bytes(t, HC)
     let b = Bufs {
@@ -348,8 +359,10 @@ priv fn alloc_bufs(n: u64) -> Bufs needs { std.Unsafe, CMem, Hip, Gufo, Layer, M
         ring: dev(RING.to_u64() * 128 * 4)?,
         blocks: dev((t / 4 + 32) * 128 * 2)?,
         mask: dev(t * MASK_WORDS.to_u64() * 4)?,
-        scores: dev((512 * (t / 4 + 32) + Model.score_extra()) * 4)?,
+        scores: dev((512 * (CACHE / 4) + Model.score_extra()) * 4)?,
         zero: dev(16)?,
+        pos: dev(16)?,
+        start: 0,
         router: dev(t * 257 * 4)?,
         ids: dev(t * USED * 4)?,
         weights: dev(t * USED * 4)?,
@@ -365,7 +378,8 @@ priv fn alloc_bufs(n: u64) -> Bufs needs { std.Unsafe, CMem, Hip, Gufo, Layer, M
         tiles: dev((EXPERTS + t * USED / 128) * 4)?,
         up: dev(t * USED * 512 * 2)?,
         down: dev(t * USED * HID * 2)?,
-        counts_h: host_mem(EXPERTS * 4)?,
+        tiles_h,
+        counts_h,
         ple_emb: dev(t * HID * 4)?,
         ple_history: dev(9 * HC * 4)?,
         ple_scratch: dev(9 * HC * 4)?,
@@ -374,6 +388,7 @@ priv fn alloc_bufs(n: u64) -> Bufs needs { std.Unsafe, CMem, Hip, Gufo, Layer, M
         stride: Layer.padded_stride(n, HID, 4096),
     }
     hip_ok(Layer.hipMemset(b.zero, 0i32, 16), 14)?
+    hip_ok(Layer.hipMemset(b.pos, 0i32, 16), 14)?
     b
 }
 
@@ -384,10 +399,13 @@ priv fn clear_state(s: Bufs) needs { Layer } fails { std.Malformed } {
 }
 
 /// Waits for the expert counts, then uploads one entry per 128-row tile.
+/// The counts copy was started right after the router and runs while the
+/// shared expert executes; the tile upload is async from pinned memory, so
+/// the host never waits for the shared expert (as Gufo's RouteHints).
 priv fn route_tiles(s: Bufs, n: u64) -> u32 needs { std.Unsafe, Hip } fails { std.Malformed } {
-    hip_ok(Hip.hipMemcpy(s.counts_h, s.counts, EXPERTS * 4, 2i32), 9)?
+    hip_ok(Hip.event_wait(), 9)?
     let cp = std.ffi.Ptr<u32>.from_raw(s.counts_h)
-    let tb: Vec<u8> = Vec.new()
+    let tp = std.ffi.MutPtr<u32>.from_raw(s.tiles_h)
     let n_tiles: u32 = 0u32
     let routed: u64 = 0
     let e: u64 = 0
@@ -396,7 +414,7 @@ priv fn route_tiles(s: Bufs, n: u64) -> u32 needs { std.Unsafe, Hip } fails { st
         routed += c.to_u64()
         let j: u32 = 0u32
         while j < (c + 127u32) / 128u32 {
-            push_u32(mut tb, e.to_u32() | (j << 16))
+            tp.write_at(n_tiles.to_u64(), e.to_u32() | (j << 16u32))
             n_tiles += 1u32
             j += 1u32
         }
@@ -405,7 +423,7 @@ priv fn route_tiles(s: Bufs, n: u64) -> u32 needs { std.Unsafe, Hip } fails { st
     if routed != n * USED {
         fail std.Malformed { at: 15u64 }
     }
-    hip_ok(Hip.upload(s.tiles, tb, 1i32), 3)?
+    hip_ok(Hip.copy_async(s.tiles, s.tiles_h, n_tiles.to_u64() * 4, 1i32), 3)?
     n_tiles
 }
 
@@ -443,16 +461,16 @@ priv fn run_block(s: Bufs, w: Blk, n: u64, normed: bool, next_norm: u64, next_in
         hip_ok(Layer.gdn(s.qkvz, s.ab, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, s.conv_state, s.conv, s.raw, s.state, s.gdn_out, n32, EPS, s.stride.to_u32()), 24)?
         hip_ok(Layer.dense_f16(w.mix_out, s.gdn_out, s.block_out, n, HID, 4096, s.stride), 25)?
     } else {
-        hip_ok(Model.attn_in(w.qkv, s.x_half, w.q_norm, w.k_norm, s.query, s.q_gate, s.keys, s.values, n32, s.zero, EPS), 52)?
-        let sparse = n > 2048
+        hip_ok(Model.attn_in(w.qkv, s.x_half, w.q_norm, w.k_norm, s.query, s.q_gate, s.keys, s.values, n32, s.pos, EPS), 52)?
+        let sparse = s.start + n > 2048
         Model.narrow_bf16(s.mixed, s.x_half, n * HID)
         hip_ok(Model.dense_bf16(w.ix_k, s.x_half, s.ik, n, 128, HID), 53)?
-        Model.index_keys(s.ik, s.ring, w.ix_k_norm, s.blocks, s.zero, n32, RING, EPS)
+        Model.index_keys(s.ik, s.ring, w.ix_k_norm, s.blocks, s.pos, n32, RING, EPS)
         if sparse {
             hip_ok(Model.dense_bf16(w.ix_q, s.x_half, s.iq, n, 512, HID), 54)?
-            Model.index_select(s.iq, w.ix_q_norm, s.blocks, s.mask, s.scores, s.zero, n32, MASK_WORDS, EPS)
+            Model.index_select(s.iq, w.ix_q_norm, s.blocks, s.mask, s.scores, s.pos, n32, MASK_WORDS, EPS, s.start.to_u32())
         }
-        hip_ok(Model.attend(s.query, s.q_gate, s.keys, s.values, if sparse { s.mask } else { 0u64 }, MASK_WORDS, s.ctx, n32), 55)?
+        hip_ok(Model.attend(s.query, s.q_gate, s.keys, s.values, if sparse { s.mask } else { 0u64 }, MASK_WORDS, s.ctx, n32, s.start.to_u32()), 55)?
         Gufo.quantize_q8(s.ctx, s.ctx_q8, n, 4096)
         hip_ok(Gufo.dense_q8(w.mix_out, s.ctx_q8, s.block_out, n, HID, 4096), 56)?
     }
@@ -463,6 +481,9 @@ priv fn run_block(s: Bufs, w: Blk, n: u64, normed: bool, next_norm: u64, next_in
 
     hip_ok(Layer.small_f16(w.router, s.x_half, s.router, n, 257, HID), 29)?
     Layer.router_topk(s.router, s.ids, s.weights, s.counts, n32)
+    // counts download runs during the shared expert; route_tiles waits for it
+    hip_ok(Hip.copy_async(s.counts_h, s.counts, EXPERTS * 4, 2i32), 9)?
+    hip_ok(Hip.event_record(), 9)?
     hip_ok(Gufo.dense_q8(w.sh_gate, s.q8, s.sg, n, 512, HID), 30)?
     hip_ok(Gufo.dense_q8(w.sh_up, s.q8, s.su, n, 512, HID), 31)?
     Layer.swiglu_half(s.sg, s.su, s.sh, n * 512)
@@ -563,45 +584,118 @@ priv fn ngram_rows(t0: u64, t1: u64, t2: u64, mul: Vec<u64>, offs: Vec<u64>, voc
     out
 }
 
-/// Decoded n-gram rows [tokens][16][128] as F32 bytes in host memory.
-priv fn ngram_embeddings(cat: Catalog, tokens: [u8], n: u64) -> u64 needs { std.Unsafe, CMem, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let fd = std.sys.Fs.open(cat.path0.clone(), std.sys.OpenHow.ReadNonBlock)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let (shard, ti) = find(cat, "per_layer_token_embd.weight")?
-    let head = std.sys.Fs.read_exact_at(fd, 0, 64u64 * 1024 * 1024)?
-    let mul = meta_ints(head, "qwen4exp.ple.layer_multipliers")?
-    let offs = meta_ints(head, "qwen4exp.ple.head_offsets")?
-    let vocab = meta_ints(head, "qwen4exp.ple.head_vocab_sizes")?
-    let eos = meta_ints(head, "qwen4exp.ple.eos_token_id")?[0]
-    // the shim fixes these; stop if the file disagrees (0x4B189680 = 1e7)
-    if mul.len() != 3 || offs.len() != 16 || meta_ints(head, "qwen4exp.rope.freq_base")?[0] != 0x4B18_9680u64 || meta_ints(head, "qwen4exp.attention.indexer.top_k")?[0] != 2048 {
-        fail std.Malformed { at: 44u64 }
-    }
-    let base = if shard == 0 { cat.shard0[ti].offset } else { cat.shard1[ti].offset }
-    let table = std.sys.Fs.open(if shard == 0 { cat.path0.clone() } else { cat.path1.clone() }, std.sys.OpenHow.ReadNonBlock)?
+/// The three tokens that name token t's n-gram rows.
+priv fn ngram_ids(tokens: [u8], t: u64, eos: u64) -> (u64, u64, u64) {
+    let t1 = if t >= 1 { std.bytes.load_u32_le(tokens, (t - 1) * 4).to_u64() } else { eos }
+    let t2 = if t >= 2 && t1 != eos { std.bytes.load_u32_le(tokens, (t - 2) * 4).to_u64() } else { eos }
+    (std.bytes.load_u32_le(tokens, t * 4).to_u64(), t1, t2)
+}
+
+/// Starts reading the n-gram rows of tokens [from, from + n) into the page
+/// cache; does not wait.
+priv fn ngram_warm(ng: Ngram, tokens: [u8], from: u64, n: u64) needs { CMem, std.sys.Fs } fails { std.sys.IoError } {
+    let table = std.sys.Fs.open(ng.path.clone(), std.sys.OpenHow.ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move table)
-    let h = host_mem(n * HID * 4)?
-    let p = std.ffi.MutPtr<f32>.from_raw(h)
+    let t = from
+    while t < from + n {
+        let (x0, x1, x2) = ngram_ids(tokens, t, ng.eos)
+        for r in ngram_rows(x0, x1, x2, ng.mul.clone(), ng.offs.clone(), ng.vocab.clone()) {
+            let _ = CMem.fadvise(table.borrow().raw_fd(), (ng.base + r * 72).to_i64(), 72i64, 3i32)
+        }
+        t += 1
+    }
+}
+
+/// Decoded n-gram rows [n][16][128] of tokens [from, from + n) to host `out`.
+/// One pass builds each slot's row, dedups identical rows (hash table of
+/// `size` u64, entry 0 empty, else (row + 1) << 32 | first slot), starts a
+/// readahead hint for each distinct row once, then reads/decodes only the
+/// distinct rows and copies them into their duplicate slots. The old path
+/// warmed every slot (only half distinct in code prompts) and then hashed
+/// the same rows again.
+priv fn ngram_range(ng: Ngram, tokens: [u8], from: u64, n: u64, out: u64) needs { std.Unsafe, CMem, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let table = std.sys.Fs.open(ng.path.clone(), std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move table)
+    let p = std.ffi.MutPtr<f32>.from_raw(out)
+    let book = iq4nl_book()
+    let slots = n * 16
+    let size: u64 = 1
+    while size < n * 32 {
+        size = size * 2
+    }
+    let mask = size - 1
+    let seen: Vec<u64> = Vec.with_capacity(size)
+    let z: u64 = 0
+    while z < size {
+        seen.push(0u64)
+        z += 1
+    }
+    let rows_by_slot: Vec<u64> = Vec.with_capacity(slots)
+    let first_slot: Vec<u64> = Vec.with_capacity(slots)
+    let unique: Vec<u64> = Vec.new()
     let t: u64 = 0
     while t < n {
-        let t0 = std.bytes.load_u32_le(tokens, t * 4).to_u64()
-        let t1 = if t >= 1 { std.bytes.load_u32_le(tokens, (t - 1) * 4).to_u64() } else { eos }
-        let t2 = if t >= 2 && t1 != eos { std.bytes.load_u32_le(tokens, (t - 2) * 4).to_u64() } else { eos }
+        let (x0, x1, x2) = ngram_ids(tokens, from + t, ng.eos)
         let g: u64 = 0
-        for r in ngram_rows(t0, t1, t2, mul.clone(), offs.clone(), vocab.clone()) {
-            let row = std.sys.Fs.read_exact_at(table, base + r * 72, 72)?
-            let i: u64 = 0
-            while i < 128 {
-                let b = i / 32 * 18
-                let d = f16_value(row[b].to_u32() | (row[b + 1].to_u32() << 8))?
-                let c = row[b + 2 + i % 16]
-                p.write_at((t * 16 + g) * 128 + i, (d * iq4nl(if i % 32 < 16 { c & 15u8 } else { c >> 4 })).to_f32())
-                i += 1
+        for r in ngram_rows(x0, x1, x2, ng.mul.clone(), ng.offs.clone(), ng.vocab.clone()) {
+            let slot = t * 16 + g
+            rows_by_slot.push(r)
+            let tag = (r + 1) << 32
+            // r < 2^28, so the product fits in 64 bits
+            let at = ((r ^ (r >> 15)) * 0x1F123BB5u64) & mask
+            let probe = true
+            let first: u64 = 0
+            let found: Option<u64> = .None
+            while probe {
+                let e = seen[at]
+                if e == 0u64 {
+                    seen[at] = tag | slot
+                    probe = false
+                } else if (e / 4294967296u64) << 32 == tag {
+                    first = e % 4294967296u64
+                    found = .Some(first)
+                    probe = false
+                } else {
+                    at = (at + 1u64) & mask
+                }
+            }
+            if found == .None {
+                unique.push(slot)
+                first_slot.push(slot)
+            } else {
+                first_slot.push(first)
             }
             g += 1
         }
         t += 1
     }
+    for slot in unique.view_of() {
+        let r = rows_by_slot[slot]
+        let _ = CMem.fadvise(table.borrow().raw_fd(), (ng.base + r * 72).to_i64(), 72i64, 3i32)
+    }
+    for slot in unique.view_of() {
+        let r = rows_by_slot[slot]
+        iq4nl_row(std.sys.Fs.read_exact_at(table, ng.base + r * 72, 72)?, book, p, slot * 128)?
+    }
+    let s: u64 = 0
+    while s < slots {
+        let first = first_slot[s]
+        if first != s {
+            let i: u64 = 0
+            while i < 128 {
+                p.write_at(s * 128 + i, p.read_at(first * 128 + i))
+                i += 1
+            }
+        }
+        s += 1
+    }
+}
+
+/// Decoded n-gram rows [tokens][16][128] as F32 bytes in host memory.
+priv fn ngram_embeddings(cat: Catalog, tokens: [u8], n: u64) -> u64 needs { std.Unsafe, CMem, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let ng = ngram_ctx(cat)?
+    let h = host_mem(n * HID * 4)?
+    ngram_range(ng, tokens, 0, n, h)?
     h
 }
 
