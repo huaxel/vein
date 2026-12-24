@@ -91,12 +91,23 @@ Out of scope for the first loop: sparse attention past 2,048 context
       the host sampling/prep gap. Off during graph capture. Tokens 16/16.
       18.30 ms/token graph (54.6 t/s), 18.66 direct, with the GPU 50% busy
       from the eval job; host prep 0.3-3.0 ms.
-- [ ] clean timing: attempts hit other GPU jobs (eval_local_hf.py at 50-90%
-      busy, then umallama-slim's llama-bench which starts as soon as the GPU
-      idles). During those runs Gufo's own bench read 6-8 t/s instead of
-      its usual 59, so the runs were discarded. Gufo's pinned image is
-      cached locally; re-run ours and `gufo bench -p 1024 -n 128 -r 3` in
-      one quiet window.
+- [x] clean timing (2026-12-24; no other GPU client seen, monitored during
+      the 64-token runs, spot-checked between the 512-token ones; CPU load
+      2-29 from other sessions; runs interleaved, whole token = prep +
+      step + argmax, prompt 1,024):
+      64 tokens:  Gufo 56.5 t/s (6 runs); ours 47.2 direct (6), 49.3 graph (3)
+      512 tokens: Gufo 51.9 t/s (3 runs); ours 47.5 (3, current build)
+      So ~92% of Gufo at 512 tokens, 83-87% at 64, where a few 30-100 ms
+      stalls weigh more. Graph replay and side-stream prefetch show no
+      difference larger than the noise.
+- [x] n-gram reads: the 11.5 GB table is not page-cached, so the 16 row reads
+      went to the SSD one at a time (~2 ms). `ngram_hint` starts them together
+      (posix_fadvise): phase median 2.04-2.11 -> 0.07 ms, same tokens.
+- [x] SSD wake-up: after ~0.2 s idle a cold read costs 9.7 ms (0.2 ms awake).
+      One extra hint per token: stalls 15 -> 1 per 512 tokens. Mean 21.56 ->
+      21.37 ms over 6+6 balanced runs, within noise.
+- [ ] occasional slow steps (30-100 ms inside the device step, 0-3 per run,
+      plus token 0): cause unknown.
 - [x] speed: 22.3-23.2 ms/token device time (43-45 t/s) vs Gufo 59.2
       (16.9 ms); 19.3 ms after the fused mixer. rocprofv3: ~19.5 ms of kernels per token (~85% busy),
       ~1,600 launches per token (unfused route: 405 quantize, 85 RMSNorm,

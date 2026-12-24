@@ -50,6 +50,8 @@ pub extern service Gufo {
 pub extern service CMem {
     fn malloc(size: std.ffi.CSize) -> Option<std.ffi.Ptr<u8>> = "malloc";
     fn free(ptr: std.ffi.Ptr<u8>) = "free";
+    /// Readahead hint (advice 3 = POSIX_FADV_WILLNEED); starts I/O, does not wait.
+    fn fadvise(fd: i32, at: i64, len: i64, advice: i32) -> i32 = "posix_fadvise";
 }
 
 pub extern service LibM {
@@ -829,12 +831,13 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         return ()
     }
     if args.len() >= 6 && args[0] == "decode-gen" {
-        // decode-gen SHARD1 SHARD2 TOKENS N K: greedy generation, checked
+        // decode-gen SHARD1 SHARD2 TOKENS N K [graph 0|1] [prefetch 0|1]
         let count = std.num.parse_u64(args[4].clone()) ?? 1024u64
         let steps = std.num.parse_u64(args[5].clone()) ?? 32u64
         let graph = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 0u64 } else { 0u64 }
+        let prefetch = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 1u64 } else { 1u64 }
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph } {
-            run_decode_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, graph)?
+            run_decode_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, graph, prefetch)?
         }
         return ()
     }

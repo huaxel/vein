@@ -416,7 +416,7 @@ pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs 
 /// Check: one prefill of the prompt plus the generated tokens must pick each
 /// generated token at the row before it (teacher forcing on decode's own
 /// output). Timing: device time per decode step (input prepared first).
-pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, graph: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, graph: u64, prefetch: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     if n < 1024 || n + k > CACHE {
         fail std.Malformed { at: 89u64 }
     }
@@ -502,22 +502,38 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
         decode_all(d, ws[..], dums[..], h)?
         hip_ok(Graph.hipStreamSynchronize(st), 69)?
     }
+    let pf_on = if prefetch != 0 { 1i32 } else { 0i32 }
+    Dk.prefetch_enable(pf_on)
+    // whole-token wall time: input prep + step + argmax. Token 0 is left out
+    // (it includes the graph capture).
+    let ph: Vec<Vec<u64>> = Vec.new()
+    for _ in 0..7 {
+        ph.push(Vec.new())
+    }
+    let wall0: u64 = 0
+    let wall_ns: Vec<u64> = Vec.new()
     let j: u64 = 0
     while j < k {
         let t = n + j
         let p0 = std.sys.Clock.now()
-        // the n-gram row needs only the two tokens before this one
-        let lo = if t >= 2 { t - 2 } else { 0u64 }
-        embed_row(path0.clone(), ebase, std.bytes.load_u32_le(seq, t * 4).to_u64(), erow)?
-        hip_ok(Hip.hipMemcpy(d.res, erow, HC * 4, 1i32), 83)?
+        if j == 1 {
+            wall0 = p0
+        }
         let x0 = std.bytes.load_u32_le(seq, t * 4).to_u64()
         let x1 = if t >= 1 { std.bytes.load_u32_le(seq, (t - 1) * 4).to_u64() } else { ng.eos }
         let x2 = if t >= 2 && x1 != ng.eos { std.bytes.load_u32_le(seq, (t - 2) * 4).to_u64() } else { ng.eos }
+        ngram_hint(ng, x0, x1, x2, p0)?
+        embed_row(path0.clone(), ebase, std.bytes.load_u32_le(seq, t * 4).to_u64(), erow)?
+        let q1 = std.sys.Clock.now()
+        hip_ok(Hip.hipMemcpy(d.res, erow, HC * 4, 1i32), 83)?
+        let q2 = std.sys.Clock.now()
         ngram_row(ng, x0, x1, x2, erow)?
+        let q3 = std.sys.Clock.now()
         hip_ok(Hip.hipMemcpy(d.ple_emb, erow, HID * 4, 1i32), 83)?
         let pb: Vec<u8> = Vec.new()
         push_u32(mut pb, t.to_u32())
         hip_ok(Hip.upload(d.pos, pb, 1i32), 83)?
+        let q4 = std.sys.Clock.now()
         sync()?
         let a = std.sys.Clock.now()
         prep_ns.push(a - p0)
@@ -533,7 +549,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
                     std.Malformed { .. } => false
                 }
                 hip_ok(Graph.hipStreamEndCapture(st, slot), 94)?
-                Dk.prefetch_enable(1i32)
+                Dk.prefetch_enable(pf_on)
                 if !captured {
                     fail std.Malformed { at: 92u64 }
                 }
@@ -556,10 +572,21 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
         if j + 1 < k {
             Dk.prefetch3(ws[0].attn_down, 2228224u64, ws[0].attn_up, 2228224u64, if ws[0].linear { ws[0].ssm_in } else { ws[0].qkv }, 16777216u64)
         }
+        let q5 = std.sys.Clock.now()
         let (g, _) = argmax_dev(d.logits)?
+        let q6 = std.sys.Clock.now()
+        ph[0].push(q1 - p0)
+        ph[1].push(q2 - q1)
+        ph[2].push(q3 - q2)
+        ph[3].push(q4 - q3)
+        ph[4].push(a - q4)
+        ph[5].push(q5 - a)
+        ph[6].push(q6 - q5)
         push_u32(mut seq, g.to_u32())
+        wall_ns.push(std.sys.Clock.now() - p0)
         j += 1
     }
+    let wall_total = std.sys.Clock.now() - wall0
     if graph != 0 {
         hip_ok(Graph.hipGraphExecDestroy(exec), 99)?
         hip_ok(Graph.hipStreamDestroy(st), 100)?
@@ -602,6 +629,42 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
     let tps = 1000.0 / ms
     o.push("\nteacher-forced prefill agrees on $agree/$k generated tokens\n")
     o.push("decode step (device, 40 layers + head): median $ms ms = $tps tokens/s; host input prep median $prep ms\n")
+    if k > 1 {
+        let wmean = wall_total.to_f64() / (k - 1).to_f64() / 1.0e6
+        let wmed = median(wall_ns.clone()) / 1.0e6
+        let wtps = 1000.0 / wmean
+        o.push("whole token (prep + step + argmax), tokens 1..: mean $wmean ms = $wtps tokens/s; median $wmed ms; graph=$graph prefetch=$prefetch\n")
+    }
+    let names = ["embed_row", "copy res", "ngram_row", "copy ple+pos", "sync", "step", "argmax"]
+    let pi: u64 = 0
+    while pi < 7 {
+        let m = median(ph[pi].clone()) / 1.0e6
+        let nm = names[pi]
+        let sum: u64 = 0
+        for v in ph[pi].view_of() {
+            sum += v
+        }
+        let mean = sum.to_f64() / ph[pi].len().to_f64() / 1.0e6
+        o.push("  phase $nm median $m mean $mean ms\n")
+        pi += 1
+    }
+    // tokens well above the median, with the phase breakdown (us)
+    let slow = median(wall_ns.clone()) * 1.25
+    let ti: u64 = 0
+    while ti < wall_ns.len() {
+        if wall_ns[ti].to_f64() > slow {
+            let w = wall_ns[ti] / 1000
+            o.push("  slow token $ti: $w us =")
+            let qi: u64 = 0
+            while qi < 7 {
+                let v = ph[qi][ti] / 1000
+                o.push(" $v")
+                qi += 1
+            }
+            o.push("\n")
+        }
+        ti += 1
+    }
     std.sys.Stdio.write_out(o)?
 }
 
@@ -668,6 +731,25 @@ priv fn ngram_ctx(cat: Catalog) -> Ngram needs { std.sys.Fs } fails { std.sys.Io
         base: if shard == 0 { cat.shard0[ti].offset } else { cat.shard1[ti].offset },
         path: if shard == 0 { cat.path0.clone() } else { cat.path1.clone() },
     }
+}
+
+/// Rows of per_layer_token_embd.weight (128 x 160003584).
+priv const NGRAM_ROWS: u64 = 160003584
+
+/// Start the token's 16 table reads together. The 11.5 GB table does not stay
+/// in the page cache, so reading the rows one by one waits on the disk 16
+/// times (~90 us each). Only a hint: `ngram_row` still reads every row.
+///
+/// The last hint reads an arbitrary row (picked by `seed`) to keep the SSD
+/// awake: after ~0.2 s with every row cached it enters a power state that
+/// costs the next cold read 9.7 ms, half a token.
+priv fn ngram_hint(ng: Ngram, t0: u64, t1: u64, t2: u64, seed: u64) needs { CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let table = std.sys.Fs.open(ng.path.clone(), std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move table)
+    for r in ngram_rows(t0, t1, t2, ng.mul.clone(), ng.offs.clone(), ng.vocab.clone()) {
+        let _ = CMem.fadvise(table.borrow().raw_fd(), (ng.base + r * 72).to_i64(), 72i64, 3i32)
+    }
+    let _ = CMem.fadvise(table.borrow().raw_fd(), (ng.base + seed / 1000 % NGRAM_ROWS * 72).to_i64(), 72i64, 3i32)
 }
 
 /// Token t's n-gram embedding row (16 x 128 F32) to host memory `out`.

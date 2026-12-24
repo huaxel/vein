@@ -358,6 +358,7 @@ projections. Side-stream prefetch mirrors Executor::Prefetch / PrefetchStep.
 Checks on real Qwen4-35B-A3B weights, 1,024-token prompt: decode-check top-1
 matches the prefill (KL 0.00225); decode-gen's 16 greedy tokens agree 16/16
 with the teacher-forced prefill, identical in direct and graph modes.
-Device time 18.3-19.0 ms/token (52-55 t/s) measured with the GPU 50% busy
-from other jobs; Gufo's earlier quiet-window figure is 16.9 ms (59.2 t/s).
+Interleaved with Gufo on 2026-12-24, whole token including host work: 47.5
+t/s against Gufo's 51.9 over 512 tokens (~92%), 47-49 against 56.5 over 64.
+The CPU was loaded by other sessions, so compare the two, not either alone.
 Details and open items: [DECODE_PLAN.md](DECODE_PLAN.md).
