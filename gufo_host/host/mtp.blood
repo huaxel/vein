@@ -214,14 +214,23 @@ priv fn mtp_pass(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, seq: [u8], at: u64, 
     let r = m
     r.start = pos
     hip_ok(Hip.upload(m.pos, pos_bytes(pos), 1i32), 123)?
+    if m.n > SEG {
+        hip_ok(Hip.upload(m.pos2, pos_bytes(pos + SEG), 1i32), 123)?
+    }
     let n = m.n.to_u32()
     Mt.rms_norm_dim(m.ple_emb, x.enorm, m.ple_emb, n, HID.to_u32(), EPS)
     Mt.rms_norm_dim(hidden, x.hnorm, m.xn, n, HC.to_u32(), EPS)
     vec(x.fc_e, m.ple_emb, m.mixed, HID, HID, m)?
     hip_ok(Gufo.quantize_q8_1(m.xn, x.hq, 4 * m.n, HID), 124)?
-    hip_ok(Gufo.dense_q8_vec(x.fc_h, 0, x.hq, m.res, HID, 4 * m.n, HID), 125)?
+    // the vector kernel takes at most 32 rows per call
+    let h0: u64 = 0
+    while h0 < 4 * m.n {
+        let hn = if 4 * m.n - h0 < 32 { 4 * m.n - h0 } else { 32u64 }
+        hip_ok(Gufo.dense_q8_vec(x.fc_h, 0, x.hq + Gufo.q8_1_bytes(h0, HID), m.res + h0 * HID * 4, HID, hn, HID), 125)?
+        h0 += hn
+    }
     Mt.mtp_add(m.mixed, m.res, n)
-    let _ = decode_layer(r, x.w, x.st, 0u32, 0u32)?
+    let _ = decode_layer_wide(r, x.w, x.st, 0u32, 0u32)?
 }
 
 /// Drafts only name tokens below this id, so the draft head reads 40% of the
@@ -281,7 +290,7 @@ priv fn mtp_draft(m: Dec, x: Mtp) -> (u32, f32) needs { std.Unsafe, CMem, Hip, G
 /// With `copy`, text that repeats an earlier stretch is copied from there (up
 /// to ROWS - 1 tokens) instead of drafted; drafting stops once the chance that all drafts are right is under `conf` percent.
 pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, depth: u64, conf: u64, copy: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
-    if n == 0 || n + k + ROWS > CACHE || depth == 0 || depth >= ROWS || k == 0 {
+    if n == 0 || n + k + ROWS > CACHE || depth == 0 || depth >= SEG || k == 0 {
         fail std.Malformed { at: 127u64 }
     }
     let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
@@ -322,7 +331,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
     // shorter prompts than the prefill kernels take go through decode passes
     let at0: u64 = 0
     while short && at0 < n {
-        d.n = if n - at0 < ROWS { n - at0 } else { ROWS }
+        d.n = if n - at0 < SEG { n - at0 } else { SEG }
         d.start = at0
         spec_input(d, src, prompt[..], at0)?
         decode_all(d, ws[..], sts[..], h)?
@@ -359,7 +368,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         sync()?
         let c1 = std.sys.Clock.now()
         // only the prompt's last rows need more than keys and values
-        let tail = if at + len == n { ROWS } else { 0u64 }
+        let tail = if at + len == n { SEG } else { 0u64 }
         mtp_prompt(s, x, src, seq[..], at, len - tail)?
         if tail != 0 {
             m.n = tail
@@ -381,7 +390,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
     let input_ns: u64 = 0
     let step_ns: u64 = 0
     let after_ns: u64 = 0
-    let hist: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let hist: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     let t0 = std.sys.Clock.now()
     let resume = NO_RESUME
     let copies: u64 = 0

@@ -70,10 +70,22 @@ pub struct LState {
     pub snap_state: u64,
     pub snap_conv: u64,
     pub snap_ple: u64,
+    /// A wide pass's second segment: its own rollback snapshots, and the
+    /// state after the first segment (rollback to exactly SEG rows).
+    pub snap2_state: u64,
+    pub snap2_conv: u64,
+    pub snap2_ple: u64,
+    pub w_state: u64,
+    pub w_conv: u64,
+    pub w_ple: u64,
 }
 
-/// Most rows one decode pass takes (kVecBatch in Gufo).
-const ROWS: u64 = 8
+/// Most rows one decode pass takes. Passes over SEG rows (Gufo's
+/// ForwardWide) run the dense projections over every row at once and the
+/// recurrent, attention, mixer and expert kernels in segments of SEG rows.
+const ROWS: u64 = 16
+/// Rows of one segment (kVecBatch in Gufo).
+const SEG: u64 = 8
 
 /// Empty carried state for block `b`, with rollback snapshots if `snaps`.
 priv fn new_state(b: Blk, snaps: bool) -> LState needs { std.Unsafe, CMem, Hip, Dk } fails { std.Malformed } {
@@ -89,6 +101,12 @@ priv fn new_state(b: Blk, snaps: bool) -> LState needs { std.Unsafe, CMem, Hip, 
         snap_state: if snaps && b.linear { dev(Dk.snap_state_floats() * 4)? } else { 0u64 },
         snap_conv: if snaps && b.linear { dev(7 * 3 * HC * 4)? } else { 0u64 },
         snap_ple: if snaps && b.ple_key != 0 { dev(7 * 9 * HC * 4)? } else { 0u64 },
+        snap2_state: if snaps && b.linear { dev(Dk.snap_state_floats() * 4)? } else { 0u64 },
+        snap2_conv: if snaps && b.linear { dev(7 * 3 * HC * 4)? } else { 0u64 },
+        snap2_ple: if snaps && b.ple_key != 0 { dev(7 * 9 * HC * 4)? } else { 0u64 },
+        w_state: if snaps && b.linear { dev(32 * 128 * 128 * 4)? } else { 0u64 },
+        w_conv: if snaps && b.linear { dev(3 * HC * 4)? } else { 0u64 },
+        w_ple: if snaps && b.ple_key != 0 { dev(9 * HC * 4)? } else { 0u64 },
     }
 }
 
@@ -119,6 +137,8 @@ pub struct Dec {
     pub ctx: u64,
     pub partials: u64,
     pub pos: u64,
+    /// Device position of a wide pass's second segment (start + SEG).
+    pub pos2: u64,
     pub router: u64,
     pub ids: u64,
     pub weights: u64,
@@ -175,7 +195,7 @@ priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk
         block_out: dev(ROWS * HID * 4)?, qkvz: dev(ROWS * 12288 * 4)?, ab: dev(ROWS * 64 * 4)?, scratch: dev((ROWS + 4) * HC * 4)?,
         qn: dev(ROWS * 16 * 128 * 4)?, kn: dev(ROWS * 16 * 128 * 4)?, raw: dev(ROWS * 4096 * 4)?, gout: dev(ROWS * 4096 * 4)?,
         packed: dev(ROWS * 9216 * 4)?, query: dev(ROWS * 4096 * 4)?, qgate: dev(ROWS * 4096 * 4)?, ctx: dev(ROWS * 4096 * 4)?,
-        partials: dev(ROWS * 16 * 8 * 258 * 4)?, pos: dev(16)?, router: dev(ROWS * 257 * 4)?, ids: dev(ROWS * USED * 4)?,
+        partials: dev(ROWS * 16 * 8 * 258 * 4)?, pos: dev(16)?, pos2: dev(16)?, router: dev(ROWS * 257 * 4)?, ids: dev(ROWS * USED * 4)?,
         weights: dev(ROWS * USED * 4)?, counts: dev(ROWS * EXPERTS * 4)?, groups: dev(ROWS * USED * 1600)?, sg: dev(ROWS * 512 * 4)?, su: dev(ROWS * 512 * 4)?,
         so: dev(ROWS * HID * 4)?, gated: dev(ROWS * USED * 512 * 4)?, mo: dev(ROWS * USED * HID * 4)?, ple_emb: dev(ROWS * HID * 4)?,
         ple_scratch: dev(9 * HC * 4)?, conv: dev(ROWS * HC * 4)?, hq: dev(Model.q8_1_bytes(32i32, HID.to_i32()))?,
@@ -300,9 +320,156 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
     0u32
 }
 
+/// Rows [off, off + cnt) of a pass as their own pass. `kq` is the width of
+/// the Q8_1 rows d.xq holds at that point (they are packed per row).
+priv fn seg_view(d: Dec, off: u64, cnt: u64, kq: u64) -> Dec needs { Gufo } {
+    let v = d
+    v.n = cnt
+    v.start = d.start + off
+    if off != 0 {
+        v.pos = d.pos2
+    }
+    v.res = d.res + off * HC * 4
+    v.xn = d.xn + off * HC * 4
+    v.xq = d.xq + Gufo.q8_1_bytes(off, kq)
+    v.lo = d.lo + off * 256 * 4
+    v.gate = d.gate + off * HC * 4
+    v.mixed = d.mixed + off * HID * 4
+    v.inject = d.inject + off * 4 * 8 * 4
+    v.block_out = d.block_out + off * HID * 4
+    v.qkvz = d.qkvz + off * 12288 * 4
+    v.ab = d.ab + off * 64 * 4
+    v.qn = d.qn + off * 16 * 128 * 4
+    v.kn = d.kn + off * 16 * 128 * 4
+    v.raw = d.raw + off * 4096 * 4
+    v.gout = d.gout + off * 4096 * 4
+    v.packed = d.packed + off * 9216 * 4
+    v.query = d.query + off * 4096 * 4
+    v.qgate = d.qgate + off * 4096 * 4
+    v.ctx = d.ctx + off * 4096 * 4
+    v.router = d.router + off * 257 * 4
+    v.ids = d.ids + off * USED * 4
+    v.weights = d.weights + off * USED * 4
+    v.sg = d.sg + off * 512 * 4
+    v.su = d.su + off * 512 * 4
+    v.so = d.so + off * HID * 4
+    v.gated = d.gated + off * USED * 512 * 4
+    v.mo = d.mo + off * USED * HID * 4
+    v.ple_emb = d.ple_emb + off * HID * 4
+    v.conv = d.conv + off * HC * 4
+    v.logits = d.logits + off * VOCAB * 4
+    v.xqn = d.xqn + Gufo.q8_1_bytes(off, HC)
+    v.lq = d.lq + Gufo.q8_1_bytes(off, 256)
+    v.ik = d.ik + off * 128 * 4
+    v.iq = d.iq + off * 512 * 4
+    v.mask = d.mask + off * MASK_WORDS.to_u64() * 4
+    v
+}
+
+/// The segments of a wide pass: (first row, rows).
+priv fn segments(n: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let at: u64 = 0
+    while at < n {
+        let c = if n - at < SEG { n - at } else { SEG }
+        out.push((at, c))
+        at += c
+    }
+    out
+}
+
+/// decode_layer for any pass of 1 to ROWS rows. Over SEG rows, the big
+/// projections (ssm_in or qkv, the mixer output, the shared expert) read their
+/// weights once for every row (the Q8_0 vector kernel gives each row the bytes
+/// of its own call); the rest runs per segment, each with the arithmetic of an
+/// ordinary pass. The second segment keeps its own rollback snapshots and the
+/// state it starts from (Gufo's wide segments).
+priv fn decode_layer_wide(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) -> u32 needs { Gufo, Layer, Model, Dk, Hip } fails { std.Malformed } {
+    if d.n <= SEG {
+        return decode_layer(d, w, st, pending, defer_ok)?
+    }
+    let segs = segments(d.n)
+    // the second segment's state: own snapshots; keep the state it starts from
+    let st2 = st
+    st2.snap_state = st.snap2_state
+    st2.snap_conv = st.snap2_conv
+    st2.snap_ple = st.snap2_ple
+    // mixer: Q8_1 rows of the mixed rows (hidden wide) into d.xq
+    for (off, cnt) in segs.view_of() {
+        let v = seg_view(d, off, cnt, HID)
+        let sv = if off == 0 { st } else { st2 }
+        if w.ple_key != 0 {
+            if pending != 0 {
+                fail std.Malformed { at: 91u64 }
+            }
+            if off != 0 && st.w_ple != 0 {
+                hip_ok(Hip.copy_async(st.w_ple, st.ple, 9 * HC * 4, 3i32), 95)?
+            }
+            hip_ok(Dk.small(w.ple_key, W_BF16, v.ple_emb, v.gate, cnt.to_u32(), HC.to_u32(), HID.to_u32()), 72)?
+            hip_ok(Dk.small(w.ple_value, W_BF16, v.ple_emb, v.mixed, cnt.to_u32(), HID.to_u32(), HID.to_u32()), 73)?
+            Layer.rms_norm(v.gate, w.ple_nk, v.gate, cnt.to_u32(), EPS)
+            Layer.rms_norm(v.res, w.ple_nq, v.xn, cnt.to_u32(), EPS)
+            Dk.ple_rows(v.gate, v.xn, v.mixed, v.qkvz, v.gate, w.ple_nc, w.ple_conv, st.ple, v.ple_scratch, v.conv, v.res, cnt.to_u32(), EPS, sv.snap_ple)
+            mixer(v, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
+        } else if pending != 0 {
+            fused_mix(v, v.block_out, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject, 1, if w.linear { w.ssm_in } else { w.qkv })?
+        } else {
+            mixer(v, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
+        }
+    }
+    if w.linear {
+        vec_pre(w.ssm_in, d.qkvz, 12288, HID, d)?
+        Dk.prefetch2(w.ffn_down, 2228224u64, w.mix_out, 8912896u64)
+        for (off, cnt) in segs.view_of() {
+            let v = seg_view(d, off, cnt, 4096)
+            if off != 0 && st.w_state != 0 {
+                hip_ok(Hip.copy_async(st.w_state, st.state, 32 * 128 * 128 * 4, 3i32), 95)?
+                hip_ok(Hip.copy_async(st.w_conv, st.conv, 3 * HC * 4, 3i32), 95)?
+            }
+            let sv = if off == 0 { st } else { st2 }
+            hip_ok(Dk.gdn_fused(v.qkvz, v.qkvz + 8192 * 4, v.ab, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, st.conv, v.scratch, v.qn, v.kn, v.raw, st.state, v.gout, v.xq, v.gfs, w.ssm_ab, W_F16, v.mixed, v.ab, HID.to_u32(), cnt.to_u32(), EPS, sv.snap_state, sv.snap_conv), 75)?
+        }
+    } else {
+        vec_pre(w.qkv, d.packed, 9216, HID, d)?
+        Dk.prefetch2(w.ffn_down, 2228224u64, w.mix_out, 8912896u64)
+        for (off, cnt) in segs.view_of() {
+            let v = seg_view(d, off, cnt, 4096)
+            hip_ok(Dk.attn_prepare(v.packed, w.q_norm, w.k_norm, v.query, v.qgate, st.keys, st.values, cnt.to_u32(), v.pos, EPS), 76)?
+            hip_ok(Dk.index_fused(v.ifs, w.ix_k, w.ix_q, v.mixed, v.ik, v.iq, st.ring, w.ix_q_norm, w.ix_k_norm, st.blocks, v.pos, cnt.to_u32(), RING, EPS), 80)?
+            hip_ok(Dk.attn_rows(v.query, v.qgate, st.keys, st.values, v.ctx, v.xq, v.partials, cnt.to_u32(), v.pos, v.start.to_u32(), v.iq, st.blocks, v.mask, MASK_WORDS, v.scores, v.lists, v.lcounts), 77)?
+        }
+    }
+    vec_pre(w.mix_out, d.block_out, HID, 4096, d)?
+    for (off, cnt) in segs.view_of() {
+        let v = seg_view(d, off, cnt, HID)
+        fused_mix(v, v.block_out, w.ffn_norm, w.ffn_down, w.ffn_up, w.ffn_inject, 0, w.router)?
+        hip_ok(Dk.router_fused(v.rfs, w.router, W_F16, v.mixed, v.router, v.ids, v.weights, v.counts, cnt.to_u32(), 257u32, HID.to_u32(), EXPERTS.to_u32(), USED.to_u32(), 0u64), 78)?
+        if cnt == 1 {
+            hip_ok(Dk.moe_gated_down(w.gate_type.to_i32(), w.ex_gate, w.ex_up, v.xq, v.ids, v.gated, w.down_type.to_i32(), w.ex_down, v.mo, v.mds), 79)?
+        } else {
+            hip_ok(Dk.moe_rows(w.gate_type.to_i32(), w.ex_gate, w.ex_up, v.xq, v.ids, v.gated, w.down_type.to_i32(), w.ex_down, v.mo, cnt.to_u32()), 79)?
+        }
+    }
+    vec_pre(w.sh_gate, d.sg, 512, HID, d)?
+    vec_pre(w.sh_up, d.su, 512, HID, d)?
+    Dk.swiglu(d.sg, d.su, 512 * d.n)
+    vec(w.sh_down, d.sg, d.so, HID, 512, d)?
+    if defer_ok != 0 {
+        return 1u32
+    }
+    for (off, cnt) in segs.view_of() {
+        let v = seg_view(d, off, cnt, HID)
+        Dk.moe_epilogue(v.mo, v.weights, v.so, v.router, v.block_out, cnt.to_u32())
+        Dk.hc_combine8(v.res, v.block_out, v.inject, cnt.to_u32())
+    }
+    0u32
+}
+
 /// Logits of the rows in d.res.
 priv fn decode_head(d: Dec, h: Head) needs { Gufo, Layer, Model, Dk } fails { std.Malformed } {
-    decode_head_rows(d, h, VOCAB)?
+    for (off, cnt) in segments(d.n).view_of() {
+        decode_head_rows(seg_view(d, off, cnt, HID), h, VOCAB)?
+    }
 }
 
 /// Same for only the first `vocab` tokens (rows packed `vocab` apart).
@@ -534,18 +701,21 @@ priv fn decode_all_screen(d: Dec, ws: [Blk], sts: [LState], h: Head, out_host: u
     let pend: u32 = 0
     let il: u64 = 0
     while il < LAYERS {
-        pend = decode_layer(d, ws[il], sts[il], pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
+        pend = decode_layer_wide(d, ws[il], sts[il], pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
         il += 1
     }
-    decode_head_screen(d, h, out_host)?
+    // the screened head takes at most kScreenRows rows per launch
+    for (off, cnt) in segments(d.n).view_of() {
+        decode_head_screen(seg_view(d, off, cnt, HID), h, out_host + off * 4)?
+    }
 }
 
 /// One decode token's kernels: all 40 layers, then the head. No host sync.
-priv fn decode_all(d: Dec, ws: [Blk], sts: [LState], h: Head) needs { Gufo, Layer, Model, Dk } fails { std.Malformed } {
+priv fn decode_all(d: Dec, ws: [Blk], sts: [LState], h: Head) needs { Gufo, Layer, Model, Dk, Hip } fails { std.Malformed } {
     let pend: u32 = 0
     let il: u64 = 0
     while il < LAYERS {
-        pend = decode_layer(d, ws[il], sts[il], pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
+        pend = decode_layer_wide(d, ws[il], sts[il], pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
         il += 1
     }
     decode_head(d, h)?
@@ -693,7 +863,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
             let it: u64 = if cv != 0 {
                 Dk.gdn_item(d.qkvz, d.qkvz + 8192 * 4, d.ab, cv, d.scratch, d.qn, d.kn, d.raw, sv, d.gout, 1u32)
             } else { 0u64 }
-            dums.push(LState { conv: cv, state: sv, keys: kv, values: vv, ring: rg, blocks: bk, ple: pl, item: it, snap_state: 0u64, snap_conv: 0u64, snap_ple: 0u64 })
+            dums.push(LState { conv: cv, state: sv, keys: kv, values: vv, ring: rg, blocks: bk, ple: pl, item: it, snap_state: 0u64, snap_conv: 0u64, snap_ple: 0u64, snap2_state: 0u64, snap2_conv: 0u64, snap2_ple: 0u64, w_state: 0u64, w_conv: 0u64, w_ple: 0u64 })
         }
         hip_ok(Hip.upload(d.pos, pos_bytes(0), 1i32), 83)?
         decode_all(d, ws[..], dums[..], h)?

@@ -319,6 +319,13 @@ Out of scope for the first loop: sparse attention past 2,048 context
       88.3/88.5/87.4 per-slot vs 86.9/87.2/76.7 grouped t/s), so it is
       not called. RouterFused refuses groups outside 4..8 rows.
 
+- [ ] Wide verification (ROWS 16, SEG 8; Gufo's ForwardWide): dense
+      projections over all rows, mixers/GDN/attention/experts per 8-row
+      segment, second segment with its own snapshots and saved start state.
+      Copies run up to 15 tokens. NOT YET RUN ON THE GPU: pending spec-check
+      widths 1..16 (bit identity + every rollback), outputs vs plain, and an
+      A/B against the 8-row build. Revert this commit if spec-check fails.
+
 GPU SAFETY: a deliberate-bug run (2026-12-24 11:40) wrote 12,000 tokens' block
 keys into prefill's 4,096-row scratch and reset the whole GPU. Planted bugs
 that touch a kernel pointer must stay inside the buffer it replaces.
