@@ -123,3 +123,28 @@ Out of scope for the first loop: sparse attention past 2,048 context
       parses the PLE table layout once and `ngram_row` decodes only the 16
       rows the token needs. Same 16 generated tokens, 16/16 confirmed.
 - [ ] then batching: the decode step at b = 1-8 rows, one KV/state per stream
+
+## Speculative decoding (2026-12-24)
+
+- [x] multi-row passes: decode.blood's layers take d.n = 1..8 rows; recurrent
+      layers keep rollback rows (LState.snap_*). `blood-host spec-check SHARD1
+      SHARD2 TOKENS N [reps]`: logits, recurrent state and all 28 rollbacks
+      equal one-token decoding bit for bit. A pass of 2/4/8 rows costs
+      1.12/1.39/1.82x one row. A wrong history offset fails the check.
+- [x] draft block blk.40 (mtp.blood): Q5_K projections re-encoded as Q8_0 as
+      Gufo does; draft head over the first 98,304 tokens. `blood-host spec-gen
+      SHARD1 SHARD2 TOKENS N K DEPTH [CONF]`: up to DEPTH drafts, stopping
+      when the chance that all are right falls under CONF percent. Output
+      equals plain greedy decoding in every run (512 + 3 x 256 tokens).
+- [x] speed, same texts as Gufo's /v1/completions, 3 interleaved rounds, CPU
+      load 15-27 (256 tokens, `3 40`):
+      code   ours 75.5 74.8 75.2   Gufo MTP 83.9 74.8 99.4
+      readme ours 73.3 77.1 74.3   Gufo MTP 66.2 68.1 89.9
+      docs   ours 88.9 93.9 93.4   Gufo MTP 197 151 308 (copies 235 of 242
+      drafts from the prompt, which this loop cannot do)
+      Accepted per round are alike (code: Gufo 1.36, ours 1.36).
+- [ ] copy drafts: propose the continuation of an earlier match in the text
+      (Gufo's lookup). Host-only; verified passes already exist.
+- [ ] graph replay per pass width; grouped expert kernels for 4-8 rows
+      (qwen4exp_mmq_moe_gated_vec_routed); adaptive depth from measured costs.
+- [ ] context is still limited to 2,048 tokens (dense attention only).

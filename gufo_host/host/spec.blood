@@ -1,0 +1,236 @@
+/// Several tokens per decode pass, and undoing the rejected ones: the target
+/// side of speculative decoding (DECODE_PLAN.md).
+///
+/// A pass of n rows runs decode.blood's layers at n = 1..8 and keeps, per
+/// recurrent layer, what is needed to return to the state after any prefix.
+/// Attention keys and values need no undo: the next pass overwrites them.
+namespace phase0
+
+priv fn id_at(seq: [u8], t: u64) -> u64 {
+    std.bytes.load_u32_le(seq, t * 4).to_u64()
+}
+
+/// Writes the inputs of tokens `seq[t0 .. t0 + d.n]` (u32 ids) for one pass.
+priv fn spec_input(d: Dec, src: SpecSrc, seq: [u8], t0: u64) needs { std.Unsafe, CMem, Hip, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let i: u64 = 0
+    while i < d.n {
+        let t = t0 + i
+        let x1 = if t >= 1 { id_at(seq, t - 1) } else { src.ng.eos }
+        let x2 = if t >= 2 && x1 != src.ng.eos { id_at(seq, t - 2) } else { src.ng.eos }
+        ngram_hint(src.ng, id_at(seq, t), x1, x2, std.sys.Clock.now())?
+        i += 1
+    }
+    i = 0
+    while i < d.n {
+        let t = t0 + i
+        let x1 = if t >= 1 { id_at(seq, t - 1) } else { src.ng.eos }
+        let x2 = if t >= 2 && x1 != src.ng.eos { id_at(seq, t - 2) } else { src.ng.eos }
+        embed_row(src.path0.clone(), src.ebase, id_at(seq, t), src.hres + i * HC * 4)?
+        ngram_row(src.ng, id_at(seq, t), x1, x2, src.hple + i * HID * 4)?
+        i += 1
+    }
+    hip_ok(Hip.hipMemcpy(d.res, src.hres, d.n * HC * 4, 1i32), 83)?
+    hip_ok(Hip.hipMemcpy(d.ple_emb, src.hple, d.n * HID * 4, 1i32), 83)?
+    let pb: Vec<u8> = Vec.new()
+    push_u32(mut pb, t0.to_u32())
+    hip_ok(Hip.upload(d.pos, pb, 1i32), 83)?
+}
+
+/// Host side of the token inputs: table locations and staging rows.
+pub struct SpecSrc {
+    pub path0: str,
+    pub ebase: u64,
+    pub ng: Ngram,
+    pub hres: u64,
+    pub hple: u64,
+}
+
+priv fn spec_src(cat: Catalog) -> SpecSrc needs { std.Unsafe, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    SpecSrc { path0: cat.path0.clone(), ebase: embed_base(cat.path0.clone())?, ng: ngram_ctx(cat)?, hres: host_mem(ROWS * HC * 4)?, hple: host_mem(ROWS * HID * 4)? }
+}
+
+/// Return the recurrent state to just after row `keep` of the last pass (of
+/// `n` rows). keep == n needs nothing.
+priv fn rollback(ws: [Blk], sts: [LState], n: u64, keep: u64) needs { Hip, Dk } fails { std.Malformed } {
+    if keep == 0 || keep > n {
+        fail std.Malformed { at: 110u64 }
+    }
+    if keep == n {
+        return ()
+    }
+    Dk.restore_reset()
+    let il: u64 = 0
+    while il < LAYERS {
+        let st = sts[il]
+        if ws[il].linear {
+            hip_ok(Dk.restore_add(st.state, st.snap_state, st.conv, st.snap_conv, keep.to_u32()), 111)?
+        }
+        if st.ple != 0 {
+            hip_ok(Hip.hipMemcpy(st.ple, st.snap_ple + (keep - 1) * 9 * HC * 4, 9 * HC * 4, 3i32), 112)?
+        }
+        il += 1
+    }
+    hip_ok(Dk.restore_run(keep.to_u32()), 113)?
+}
+
+/// Copy the state that decode changes in place (not the caches).
+priv fn copy_state(from: [LState], to: [LState]) needs { Hip } fails { std.Malformed } {
+    let il: u64 = 0
+    while il < LAYERS {
+        if from[il].conv != 0 {
+            hip_ok(Hip.hipMemcpy(to[il].conv, from[il].conv, 3 * HC * 4, 3i32), 114)?
+            hip_ok(Hip.hipMemcpy(to[il].state, from[il].state, 32 * 128 * 128 * 4, 3i32), 114)?
+        }
+        if from[il].ple != 0 {
+            hip_ok(Hip.hipMemcpy(to[il].ple, from[il].ple, 9 * HC * 4, 3i32), 114)?
+        }
+        il += 1
+    }
+}
+
+/// Number of 32-bit words that differ between two device ranges.
+priv fn words_off(a: u64, b: u64, count: u64) -> u64 needs { std.Unsafe, CMem, Hip } fails { std.Malformed } {
+    let ha = host_mem(count * 4)?
+    let hb = host_mem(count * 4)?
+    hip_ok(Hip.hipMemcpy(ha, a, count * 4, 2i32), 84)?
+    hip_ok(Hip.hipMemcpy(hb, b, count * 4, 2i32), 84)?
+    let pa = std.ffi.Ptr<u32>.from_raw(ha)
+    let pb = std.ffi.Ptr<u32>.from_raw(hb)
+    let off: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        if pa.read_at(i) != pb.read_at(i) {
+            off += 1
+        }
+        i += 1
+    }
+    CMem.free(std.ffi.Ptr<u8>.from_raw(ha))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(hb))
+    off
+}
+
+/// Words that differ in all recurrent state of two sets.
+priv fn state_off(a: [LState], b: [LState]) -> u64 needs { std.Unsafe, CMem, Hip } fails { std.Malformed } {
+    let off: u64 = 0
+    let il: u64 = 0
+    while il < LAYERS {
+        if a[il].conv != 0 {
+            off += words_off(a[il].conv, b[il].conv, 3 * HC)?
+            off += words_off(a[il].state, b[il].state, 32 * 128 * 128)?
+        }
+        if a[il].ple != 0 {
+            off += words_off(a[il].ple, b[il].ple, 9 * HC)?
+        }
+        il += 1
+    }
+    off
+}
+
+/// Passes of 1..8 rows against one-token decoding, bit for bit: logits of
+/// every row, state after the pass, and state after every rollback. Also the
+/// device time of each width. `n` prompt tokens, then the next 8 of the file.
+pub fn run_spec_check(path0: str, path1: str, tokens_path: str, n: u64, reps: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    if n < 1024 || n + ROWS > CACHE || reps == 0 {
+        fail std.Malformed { at: 115u64 }
+    }
+    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let tokens = read_all(tokens_path, (n + ROWS) * 4)?
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws: Vec<Blk> = Vec.new()
+    let sts: Vec<LState> = Vec.new()
+    let start: Vec<LState> = Vec.new()
+    let il: u64 = 0
+    while il < LAYERS {
+        let b = load_block(cat, il)?
+        sts.push(new_state(b, true)?)
+        start.push(new_state(b, false)?)
+        ws.push(b)
+        il += 1
+    }
+    let h = load_head(cat)?
+    let s = alloc_bufs(n)?
+    let input = embed(path0.clone(), tokens[0..n * 4], n)?
+    let emb = ngram_embeddings(cat, tokens[0..n * 4], n)?
+    hip_ok(Hip.hipMemcpy(s.ple_emb, emb, n * HID * 4, 1i32), 3)?
+    hip_ok(Hip.hipMemcpy(s.res, input, n * HC * 4, 1i32), 3)?
+    prefill_keep(s, ws[..], n, sts[..], 0, 0)?
+    copy_state(sts[..], start[..])?
+    sync()?
+    let d = alloc_dec()?
+    let src = spec_src(cat)?
+    // the reference: one token at a time, keeping logits and state after each
+    let want = dev(ROWS * VOCAB * 4)?
+    let after: Vec<Vec<LState>> = Vec.new()
+    let t: u64 = 0
+    while t < ROWS {
+        spec_input(d, src, tokens[..], n + t)?
+        decode_all(d, ws[..], sts[..], h)?
+        hip_ok(Hip.hipMemcpy(want + t * VOCAB * 4, d.logits, VOCAB * 4, 3i32), 116)?
+        let keep: Vec<LState> = Vec.new()
+        for b in ws.view_of() {
+            // state only: no caches or snapshots
+            let e = LState { conv: 0u64, state: 0u64, keys: 0u64, values: 0u64, ple: 0u64, item: 0u64, snap_state: 0u64, snap_conv: 0u64, snap_ple: 0u64 }
+            if b.linear {
+                e.conv = dev(3 * HC * 4)?
+                e.state = dev(32 * 128 * 128 * 4)?
+            }
+            if b.ple_key != 0 {
+                e.ple = dev(9 * HC * 4)?
+            }
+            keep.push(e)
+        }
+        copy_state(sts[..], keep[..])?
+        sync()?
+        after.push(keep)
+        t += 1
+    }
+    let o = "spec-check N=$n: words differing from one-token decoding\n"
+    let bad: u64 = 0
+    let one = 0.0
+    let w: u64 = 1
+    while w <= ROWS {
+        let v = d
+        v.n = w
+        let ns: Vec<u64> = Vec.new()
+        let r: u64 = 0
+        while r < reps {
+            copy_state(start[..], sts[..])?
+            spec_input(v, src, tokens[..], n)?
+            sync()?
+            let a = std.sys.Clock.now()
+            decode_all(v, ws[..], sts[..], h)?
+            sync()?
+            ns.push(std.sys.Clock.now() - a)
+            r += 1
+        }
+        let lo = words_off(v.logits, want, w * VOCAB)?
+        let so = state_off(sts[..], after[w - 1][..])?
+        bad += lo + so
+        let ms = median(ns) / 1.0e6
+        if w == 1 {
+            one = ms
+        }
+        let x = ms / one
+        o.push("  rows $w: logits $lo state $so | median $ms ms = $x x one row; rollback to")
+        let k: u64 = 1
+        while k < w {
+            // each rollback starts from the same finished pass
+            copy_state(start[..], sts[..])?
+            spec_input(v, src, tokens[..], n)?
+            decode_all(v, ws[..], sts[..], h)?
+            rollback(ws[..], sts[..], w, k)?
+            sync()?
+            let ro = state_off(sts[..], after[k - 1][..])?
+            bad += ro
+            o.push(" $k:$ro")
+            k += 1
+        }
+        o.push("\n")
+        w += 1
+    }
+    o.push(if bad == 0 { "PASS: bit-identical\n" } else { "FAIL\n" })
+    std.sys.Stdio.write_out(o)?
+    if bad != 0 {
+        fail std.Malformed { at: 117u64 }
+    }
+}

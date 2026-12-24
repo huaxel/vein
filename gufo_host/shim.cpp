@@ -419,6 +419,84 @@ void gk_prefetch3(const void* a, std::uint64_t ba, const void* b, std::uint64_t 
     }
   pf_launch(r, 80);
 }
+// Rollback rows, laid out as one allocation per layer: the state after the
+// first token, then update rows (GdnRollbackRowFloats); histories are evenly
+// spaced. A null base means no snapshots.
+static q::RollbackRows state_rows(F* base) {
+  q::RollbackRows r{};
+  if (base == nullptr) return r;
+  for (std::uint32_t i = 0; i < 7; ++i) {
+    r.rows[i] = base;
+    base += q::GdnRollbackRowFloats(i, 16, 32, 128);
+  }
+  return r;
+}
+static q::RollbackRows stride_rows(F* base, std::size_t stride) {
+  q::RollbackRows r{};
+  if (base == nullptr) return r;
+  for (std::uint32_t i = 0; i < 7; ++i) r.rows[i] = base + i * stride;
+  return r;
+}
+std::uint64_t gk_snap_state_floats() {
+  std::uint64_t n = 0;
+  for (std::uint32_t i = 0; i < 7; ++i) n += q::GdnRollbackRowFloats(i, 16, 32, 128);
+  return n;
+}
+// Cut every recurrent layer back to the state after the first `keep` rows of
+// the last pass: gk_restore_add per layer, then one gk_restore_run.
+static q::GdnRestoreLayers g_restore;
+void gk_restore_reset() { g_restore = {}; }
+std::int32_t gk_restore_add(F* state, F* snap_state, F* conv, F* snap_conv, std::uint32_t keep) {
+  if (g_restore.count >= q::GdnRestoreLayers::kMax || keep == 0 || keep > 7) return -1;
+  const int i = g_restore.count++;
+  g_restore.state[i] = state;
+  g_restore.rows[i] = state_rows(snap_state);
+  g_restore.conv[i] = conv;
+  g_restore.conv_src[i] = snap_conv + std::size_t{keep - 1} * 3 * kHc;
+  return 0;
+}
+std::int32_t gk_restore_run(std::uint32_t keep) {
+  return q::RestoreGdnLayers(g_restore, keep, 16, 32, 3 * kHc, g_stream) ? 0 : -1;
+}
+// Routed experts for 1-8 tokens: gated rows from the mixer's Q8_1 rows, then
+// the down projection with one expert per slot row (Executor::Moe, n > 1).
+std::int32_t gk_moe_rows(int gt, const void* gate, const void* up, const void* xq,
+                         const std::int32_t* ids, F* gated, int dt, const void* down, F* out,
+                         std::uint32_t n) {
+  const int t = static_cast<int>(n);
+  const int rc = qwen4exp_mmq_moe_gated_vec_preq(gt, gate, up, xq, ids, gated, 512, kHidden, t,
+                                                 kExperts, kUsed, g_stream);
+  if (rc != 0) return rc;
+  return qwen4exp_mmq_moe_vec(dt, down, gated, ids, out, kHidden, 512, t * kUsed, kExperts, 1,
+                              g_stream);
+}
+// Draft block (MTP) glue, as Executor::MtpBody.
+void gk_rms_norm_dim(const F* x, const F* gamma, F* out, std::uint32_t n, std::uint32_t dim,
+                     F eps) {
+  q::RmsNormRows(x, gamma, out, n, dim, 1, eps, g_stream);
+}
+void gk_mtp_add(const F* embedding, F* res, std::uint32_t n) {
+  q::MtpAddEmbedding(embedding, res, n, kHidden, kStreams, g_stream);
+}
+// Greedy ids of n logit rows; scratch: n * 64 * 8 bytes.
+void gk_argmax(const F* logits, void* scratch, std::int32_t* out, std::uint32_t n,
+               std::uint32_t vocab) {
+  q::Argmax(logits, static_cast<q::ArgmaxCandidate*>(scratch), out, n, vocab, g_stream);
+}
+// row[1] = bits of the softmax probability of token row[0].
+void gk_confidence(const F* logits, std::int32_t* row, std::uint32_t vocab) {
+  q::ArgmaxConfidence(logits, row, vocab, g_stream);
+}
+// gk_ple with the rolling history kept at each proper prefix.
+void gk_ple_rows(const F* key, const F* query, const F* value, F* gated, F* norm,
+                 const F* conv_norm, const F* conv_w, F* history, F* history_scratch, F* conv,
+                 F* res, std::uint32_t n, F eps, F* snap) {
+  q::PleGate(key, query, value, gated, n, kHidden, kStreams, g_stream);
+  q::RmsNormRows(gated, conv_norm, norm, n, kHc, kStreams, eps, g_stream);
+  q::PleConv(norm, conv_w, history, history_scratch, conv, stride_rows(snap, 9 * kHc), n, kHc, 4,
+             3, g_stream);
+  q::PleInject(res, gated, conv, std::size_t{n} * kHc, g_stream);
+}
 // Gufo's single-token fused recurrent step (Executor::LinearAttention's
 // GatedDeltaNet call): conv, recurrence, norm/gate epilogue and the
 // alpha/beta projection in one launch; out_q8_1 also receives the output's
@@ -428,12 +506,14 @@ std::int32_t gk_gdn_fused(const F* qkv, const F* z, const F* alpha_beta, const F
                           const F* dt, const F* norm_w, F* conv_state, F* conv_scratch, F* qn,
                           F* kn, F* raw, F* state, F* out, void* out_q8_1, void* fused_state,
                           const void* ab_w, std::uint32_t ab_type, const F* ab_x, F* ab_out,
-                          std::uint32_t ab_k, std::uint32_t n, F eps) {
+                          std::uint32_t ab_k, std::uint32_t n, F eps, F* snap_state,
+                          F* snap_conv) {
   q::GdnAlphaBeta proj{};
   if (ab_w != nullptr)
     proj = q::GdnAlphaBeta{ab_w, static_cast<q::WeightType>(ab_type), ab_x, ab_out, ab_k};
   return q::GatedDeltaNet(qkv, kSsmRows, z, kSsmRows, alpha_beta, conv_w, a, dt, norm_w,
-                          conv_state, conv_scratch, qn, kn, raw, state, out, nullptr, {}, {}, n,
+                          conv_state, conv_scratch, qn, kn, raw, state, out, nullptr,
+                          state_rows(snap_state), stride_rows(snap_conv, 3 * kHc), n,
                           16, 32, 128, 4, false, false, eps, g_stream, nullptr, {}, 0, out_q8_1,
                           nullptr, fused_state, proj, {}, nullptr, {})
              ? 0
@@ -480,7 +560,7 @@ std::int32_t gk_hc_fused(void* state, const F* down, const F* up, F* res, F* blo
                          const F* inject_w, F* mixed, void* mixed_q8, F* inject_out, F eps,
                          const F* moe_out, const F* moe_weights, const F* moe_shared,
                          const F* moe_gate, std::uint32_t moe_k, const void* next,
-                         std::uint64_t next_bytes) {
+                         std::uint64_t next_bytes, std::uint32_t n) {
   q::HcFusedMix mix{};
   mix.down = down;
   mix.up = up;
@@ -519,7 +599,7 @@ std::int32_t gk_hc_fused(void* state, const F* down, const F* up, F* res, F* blo
     mix.moe_gate_stride = kExperts + 1;
     mix.moe_k = moe_k;
   }
-  return q::HcMixQ8Fused<gufo::models::qwen4exp::kQwen4_35B_A3BGeometry>(state, mix, 1, g_stream)
+  return q::HcMixQ8Fused<gufo::models::qwen4exp::kQwen4_35B_A3BGeometry>(state, mix, n, g_stream)
              ? 0
              : -1;
 }

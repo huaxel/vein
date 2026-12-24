@@ -1,0 +1,385 @@
+/// Speculative decoding with the model file's own draft block (blk.40): one
+/// attention layer that predicts the token after next from the target's final
+/// residual and the next token's embedding (Executor::MtpBody).
+///
+/// Every emitted token is the target's own greedy choice, and rows of a wide
+/// pass equal one-token rows bit for bit (spec-check), so the output is that
+/// of plain greedy decoding; drafts only change how many passes it takes.
+namespace phase0
+
+pub extern service Mt {
+    fn rms_norm_dim(x: u64, gamma: u64, out: u64, n: u32, dim: u32, eps: f32) = "gk_rms_norm_dim";
+    fn mtp_add(embedding: u64, res: u64, n: u32) = "gk_mtp_add";
+    fn argmax(logits: u64, scratch: u64, out: u64, n: u32, vocab: u32) = "gk_argmax";
+    fn confidence(logits: u64, row: u64, vocab: u32) = "gk_confidence";
+}
+
+/// Nearest binary16 of a finite non-negative f32, ties to even.
+pub fn f16_from_f32(x: f32) -> u32 fails { std.Malformed } {
+    let bits = x.to_bits()
+    if bits >> 31 != 0u32 {
+        fail std.Malformed { at: 120u64 }
+    }
+    let e = bits >> 23
+    let m = bits & 0x7FFFFFu32
+    if e >= 143u32 {
+        fail std.Malformed { at: 121u64 }
+    }
+    let sh = 13u32
+    let q = 0u32
+    let mant = m
+    if e >= 113u32 {
+        q = ((e - 112u32) << 10) | (m >> 13)
+    } else {
+        // subnormal half
+        if e < 102u32 {
+            return 0u32
+        }
+        mant = m | 0x800000u32
+        sh = 126u32 - e
+        q = mant >> sh
+    }
+    let rem = mant & ((1u32 << sh) - 1u32)
+    let half = 1u32 << (sh - 1u32)
+    if rem > half || (rem == half && (q & 1u32) == 1u32) { q + 1u32 } else { q }
+}
+
+/// Q5_K rows re-encoded as Q8_0, the way Gufo uploads the draft block
+/// (EncodeRowsAsQ8): same f32 arithmetic, lround codes.
+pub fn q5k_as_q8_0(src: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if src.len % 176 != 0 {
+        fail std.Malformed { at: 122u64 }
+    }
+    let out: Vec<u8> = Vec.with_capacity(src.len / 176 * 8 * 34)
+    let b: u64 = 0
+    while b < src.len {
+        let d = f16_value(src[b].to_u32() | (src[b + 1].to_u32() << 8))?.to_f32()
+        let dmin = f16_value(src[b + 2].to_u32() | (src[b + 3].to_u32() << 8))?.to_f32()
+        let j: u64 = 0
+        while j < 8 {
+            let (sc, mn) = q4k_scale_min(src[b + 4..b + 16], j)
+            let scale = d * sc.to_f32()
+            let low = dmin * mn.to_f32()
+            let v: Vec<f32> = Vec.with_capacity(32)
+            let amax = 0.0f32
+            let l: u64 = 0
+            while l < 32 {
+                let byte = src[b + 48 + 32 * (j / 2) + l].to_u32()
+                let lo4 = if j % 2 == 0 { byte & 15u32 } else { byte >> 4 }
+                let hi = (src[b + 16 + l].to_u32() >> j.to_u32()) & 1u32
+                let x = scale * (lo4 + 16u32 * hi).to_f32() - low
+                let ax = if x < 0.0f32 { 0.0f32 - x } else { x }
+                if ax > amax {
+                    amax = ax
+                }
+                v.push(x)
+                l += 1
+            }
+            let s8 = amax / 127.0f32
+            let inv = if s8 != 0.0f32 { 1.0f32 / s8 } else { 0.0f32 }
+            let h = f16_from_f32(s8)?
+            out.push((h & 255u32).to_u8())
+            out.push((h >> 8).to_u8())
+            for x in v.view_of() {
+                let y = (x * inv).to_f64()
+                let a = if y < 0.0 { 0.0 - y } else { y }
+                let r = (a + 0.5).to_u64()
+                out.push(if y < 0.0 { ((256 - r) % 256).to_u8() } else { r.to_u8() })
+            }
+            j += 1
+        }
+        b += 176
+    }
+    out
+}
+
+/// The draft block: its layer weights, input projections and head mixer.
+@derive(Copy)
+pub struct Mtp {
+    pub w: Blk,
+    pub enorm: u64,
+    pub hnorm: u64,
+    pub fc_e: u64,
+    pub fc_h: u64,
+    pub head: Head,
+    /// Q8_1 of the 4 n hidden streams, argmax scratch and ids.
+    pub hq: u64,
+    pub scratch: u64,
+    pub ids: u64,
+    pub st: LState,
+}
+
+priv fn q8_of(cat: Catalog, suffix: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    q5k_as_q8_0(fetch(cat, blk_name(LAYERS, suffix), 13u32)?[..])?
+}
+
+priv fn put8(cat: Catalog, suffix: str) -> u64 needs { std.Unsafe, CMem, Hip, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    dev_from(q8_of(cat, suffix)?)?
+}
+
+priv fn put0(cat: Catalog, suffix: str) -> u64 needs { std.Unsafe, CMem, Hip, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    put(cat, LAYERS, suffix, 0u32)?
+}
+
+priv fn load_mtp(cat: Catalog, out: u64) -> Mtp needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let row = HC / 32 * 34
+    let a = q8_of(cat, "hc_attn_down_inject.weight")?
+    let f = q8_of(cat, "hc_ffn_down_inject.weight")?
+    let router = fetch(cat, blk_name(LAYERS, "ffn_gate_inp.weight"), 0u32)?
+    for x in fetch(cat, blk_name(LAYERS, "ffn_gate_inp_shexp.weight"), 0u32)? {
+        router.push(x)
+    }
+    let qkv = q8_of(cat, "attn_q.weight")?
+    for x in q8_of(cat, "attn_k.weight")? {
+        qkv.push(x)
+    }
+    for x in q8_of(cat, "attn_v.weight")? {
+        qkv.push(x)
+    }
+    // eh_proj rows are [embedding 2048 | hidden 2048]
+    let eh = q8_of(cat, "nextn.eh_proj.weight")?
+    let half = HID / 32 * 34
+    let e: Vec<u8> = Vec.with_capacity(HID * half)
+    let hh: Vec<u8> = Vec.with_capacity(HID * half)
+    let i: u64 = 0
+    while i < eh.len() {
+        if i % (2 * half) < half {
+            e.push(eh[i])
+        } else {
+            hh.push(eh[i])
+        }
+        i += 1
+    }
+    let w = Blk {
+        linear: false,
+        attn_norm: put0(cat, "hc_attn_norm.weight")?,
+        attn_down: dev_from(a[0..256 * row])?,
+        attn_up: put8(cat, "hc_attn_up.weight")?,
+        attn_inject: dev_q8_as_f32(a[256 * row..260 * row], 4 * HC)?,
+        ffn_norm: put0(cat, "hc_ffn_norm.weight")?,
+        ffn_down: dev_from(f[0..256 * row])?,
+        ffn_up: put8(cat, "hc_ffn_up.weight")?,
+        ffn_inject: dev_q8_as_f32(f[256 * row..260 * row], 4 * HC)?,
+        ssm_in: 0, ssm_conv: 0, ssm_ab: 0, ssm_a: 0, ssm_dt: 0, ssm_norm: 0,
+        qkv: dev_from(qkv)?,
+        q_norm: put0(cat, "attn_q_norm.weight")?,
+        k_norm: put0(cat, "attn_k_norm.weight")?,
+        ix_q: 0, ix_k: 0, ix_q_norm: 0, ix_k_norm: 0,
+        mix_out: put8(cat, "attn_output.weight")?,
+        router: narrowed(dev_from(router)?, 257 * HID)?,
+        sh_gate: put8(cat, "ffn_gate_shexp.weight")?,
+        sh_up: put8(cat, "ffn_up_shexp.weight")?,
+        sh_down: put8(cat, "ffn_down_shexp.weight")?,
+        ex_gate: put(cat, LAYERS, "ffn_gate_exps.weight", 13u32)?,
+        ex_up: put(cat, LAYERS, "ffn_up_exps.weight", 13u32)?,
+        ex_down: put(cat, LAYERS, "ffn_down_exps.weight", 13u32)?,
+        gate_type: 13u32,
+        down_type: 13u32,
+        ple_key: 0, ple_value: 0, ple_nk: 0, ple_nq: 0, ple_nc: 0, ple_conv: 0,
+    }
+    Mtp {
+        w,
+        enorm: put0(cat, "nextn.enorm.weight")?,
+        hnorm: put0(cat, "nextn.hnorm.weight")?,
+        fc_e: dev_from(e)?,
+        fc_h: dev_from(hh)?,
+        head: Head {
+            norm: put0(cat, "nextn.hc_head_norm.weight")?,
+            down: put8(cat, "nextn.hc_head_down.weight")?,
+            up: put8(cat, "nextn.hc_head_up.weight")?,
+            out,
+        },
+        hq: dev(Gufo.q8_1_bytes(4 * ROWS, HID))?,
+        scratch: dev(ROWS * 64 * 8)?,
+        ids: dev(ROWS * 8)?,
+        st: new_state(w, false)?,
+    }
+}
+
+/// `m.n` rows of the draft block at position `pos`: row i sees the final
+/// target residual `hidden[i]` and the embedding of token `ids[at + i]`.
+/// Leaves the block's own residual in m.res.
+priv fn mtp_pass(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, seq: [u8], at: u64, pos: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, Mt, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let i: u64 = 0
+    while i < m.n {
+        // embed_row writes 4 copies; rows are packed HID apart, last write wins
+        embed_row(src.path0.clone(), src.ebase, id_at(seq, at + i), src.hres + i * HID * 4)?
+        i += 1
+    }
+    hip_ok(Hip.hipMemcpy(m.ple_emb, src.hres, m.n * HID * 4, 1i32), 123)?
+    let pb: Vec<u8> = Vec.new()
+    push_u32(mut pb, pos.to_u32())
+    hip_ok(Hip.upload(m.pos, pb, 1i32), 123)?
+    let n = m.n.to_u32()
+    Mt.rms_norm_dim(m.ple_emb, x.enorm, m.ple_emb, n, HID.to_u32(), EPS)
+    Mt.rms_norm_dim(hidden, x.hnorm, m.xn, n, HC.to_u32(), EPS)
+    vec(x.fc_e, m.ple_emb, m.mixed, HID, HID, m)?
+    hip_ok(Gufo.quantize_q8_1(m.xn, x.hq, 4 * m.n, HID), 124)?
+    hip_ok(Gufo.dense_q8_vec(x.fc_h, 0, x.hq, m.res, HID, 4 * m.n, HID), 125)?
+    Mt.mtp_add(m.mixed, m.res, n)
+    let _ = decode_layer(m, x.w, x.st, 0u32, 0u32)?
+}
+
+/// Drafts only name tokens below this id, so the draft head reads 40% of the
+/// output matrix (Gufo's prefix; rarer tokens cost a rejected draft).
+priv const DRAFT_VOCAB: u64 = 98304
+
+/// The draft from the last row of m.res: (token, its probability).
+priv fn mtp_draft(m: Dec, x: Mtp) -> (u32, f32) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, Mt } fails { std.Malformed } {
+    let last = m
+    last.n = 1
+    last.res = m.res + (m.n - 1) * HC * 4
+    decode_head_rows(last, x.head, DRAFT_VOCAB)?
+    Mt.argmax(m.logits, x.scratch, x.ids, 1u32, DRAFT_VOCAB.to_u32())
+    Mt.confidence(m.logits, x.ids, DRAFT_VOCAB.to_u32())
+    let h = host_mem(8)?
+    hip_ok(Hip.hipMemcpy(h, x.ids, 8, 2i32), 126)?
+    let p = std.ffi.Ptr<u32>.from_raw(h)
+    let r = (p.read_at(0), f32.from_bits(p.read_at(1)))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(h))
+    r
+}
+
+/// Greedy generation of at least K tokens with up to `depth` drafts per pass;
+/// drafting stops once the chance that all drafts are right is under `conf` percent.
+pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, depth: u64, conf: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    if n < 1024 || n + k + ROWS > CACHE || depth == 0 || depth >= ROWS || k == 0 {
+        fail std.Malformed { at: 127u64 }
+    }
+    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let prompt = read_all(tokens_path, n * 4)?
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws: Vec<Blk> = Vec.new()
+    let sts: Vec<LState> = Vec.new()
+    let il: u64 = 0
+    while il < LAYERS {
+        let b = load_block(cat, il)?
+        sts.push(new_state(b, true)?)
+        ws.push(b)
+        il += 1
+    }
+    let h = load_head(cat)?
+    let x = load_mtp(cat, h.out)?
+    let s = alloc_bufs(n)?
+    let input = embed(path0.clone(), prompt[..], n)?
+    let emb = ngram_embeddings(cat, prompt[..], n)?
+    hip_ok(Hip.hipMemcpy(s.ple_emb, emb, n * HID * 4, 1i32), 3)?
+    hip_ok(Hip.hipMemcpy(s.res, input, n * HC * 4, 1i32), 3)?
+    prefill_keep(s, ws[..], n, sts[..], 0, 0)?
+    let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
+    let first_logits = dev(VOCAB * 4)?
+    // keep the final residuals: run_head may use the buffers
+    let hidden = dev(n * HC * 4)?
+    hip_ok(Hip.hipMemcpy(hidden, s.res, n * HC * 4, 3i32), 128)?
+    run_head(s, h, s.res + (n - 1) * HC * 4, 1, hq, first_logits)?
+    sync()?
+    let (g0, _) = argmax_dev(first_logits)?
+    let seq: Vec<u8> = Vec.new()
+    for v in prompt.view_of() {
+        seq.push(v)
+    }
+    push_u32(mut seq, g0.to_u32())
+    let src = spec_src(cat)?
+    let d = alloc_dec()?
+    let m = alloc_dec()?
+    // the draft block reads the whole prompt: position i takes hidden i, token i + 1
+    let c0 = std.sys.Clock.now()
+    let p: u64 = 0
+    while p < n {
+        m.n = if n - p < ROWS { n - p } else { ROWS }
+        mtp_pass(m, x, src, hidden + p * HC * 4, seq[..], p + 1, p)?
+        p += m.n
+    }
+    sync()?
+    let catch_ms = (std.sys.Clock.now() - c0).to_f64() / 1.0e6
+    let hids = host_mem(ROWS * 4)?
+    let ids = std.ffi.Ptr<u32>.from_raw(hids)
+    let pos = n
+    let passes: u64 = 0
+    let drafted: u64 = 0
+    let accepted: u64 = 0
+    let draft_ns: u64 = 0
+    let input_ns: u64 = 0
+    let step_ns: u64 = 0
+    let after_ns: u64 = 0
+    let hist: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let t0 = std.sys.Clock.now()
+    // seq always ends with one token the target has chosen but not read
+    while seq.len() / 4 - n < k {
+        let a0 = std.sys.Clock.now()
+        let look = seq.clone()
+        let nd: u64 = 0
+        // chance that every draft so far is accepted
+        let chain = 1.0
+        while nd < depth {
+            if nd > 0 {
+                let from = m.res + (m.n - 1) * HC * 4
+                m.n = 1
+                mtp_pass(m, x, src, from, look[..], pos + nd, pos + nd - 1)?
+            }
+            let (id, prob) = mtp_draft(m, x)?
+            chain = chain * prob.to_f64()
+            if chain * 100.0 < conf.to_f64() {
+                break
+            }
+            push_u32(mut look, id)
+            nd += 1
+        }
+        let a1 = std.sys.Clock.now()
+        // verify: the unread token and the drafts
+        d.n = nd + 1
+        spec_input(d, src, look[..], pos)?
+        let a2 = std.sys.Clock.now()
+        decode_all(d, ws[..], sts[..], h)?
+        Mt.argmax(d.logits, x.scratch, x.ids, d.n.to_u32(), VOCAB.to_u32())
+        hip_ok(Hip.hipMemcpy(hids, x.ids, d.n * 4, 2i32), 129)?
+        let a3 = std.sys.Clock.now()
+        let keep: u64 = 0
+        let ok = true
+        while ok {
+            let id = ids.read_at(keep)
+            push_u32(mut seq, id)
+            keep += 1
+            ok = keep <= nd && id == std.bytes.load_u32_le(look, (pos + keep) * 4)
+        }
+        rollback(ws[..], sts[..], d.n, keep)?
+        // the draft block re-reads the kept rows from the target's residuals
+        m.n = keep
+        mtp_pass(m, x, src, d.res, seq[..], pos + 1, pos)?
+        let a4 = std.sys.Clock.now()
+        pos += keep
+        passes += 1
+        drafted += nd
+        accepted += keep - 1
+        hist[keep - 1] = hist[keep - 1] + 1
+        draft_ns += a1 - a0
+        input_ns += a2 - a1
+        step_ns += a3 - a2
+        after_ns += a4 - a3
+    }
+    sync()?
+    let total = std.sys.Clock.now() - t0
+    let made = seq.len() / 4 - n - 1
+    let o = "spec-gen N=$n K=$k\ngenerated:"
+    let i: u64 = 0
+    while i < k {
+        let id = std.bytes.load_u32_le(seq, (n + i) * 4)
+        o.push(" $id")
+        i += 1
+    }
+    let ms = total.to_f64() / made.to_f64() / 1.0e6
+    let tps = 1000.0 / ms
+    let per = made.to_f64() / passes.to_f64()
+    let f = passes.to_f64() * 1.0e6
+    let dm = draft_ns.to_f64() / f
+    let im = input_ns.to_f64() / f
+    let sm = step_ns.to_f64() / f
+    let am = after_ns.to_f64() / f
+    o.push("\nspec: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted; mean $ms ms = $tps tokens/s (depth $depth, conf $conf)\n")
+    o.push("per pass ms: draft $dm input $im verify $sm rollback+catch-up $am; prompt catch-up $catch_ms ms; kept rows")
+    for v in hist.view_of() {
+        o.push(" $v")
+    }
+    o.push("\n")
+    std.sys.Stdio.write_out(o)?
+}

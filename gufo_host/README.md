@@ -362,3 +362,12 @@ Interleaved with Gufo on 2026-12-24, whole token including host work: 47.5
 t/s against Gufo's 51.9 over 512 tokens (~92%), 47-49 against 56.5 over 64.
 The CPU was loaded by other sessions, so compare the two, not either alone.
 Details and open items: [DECODE_PLAN.md](DECODE_PLAN.md).
+
+## Speculative decoding
+
+`blood-host spec-gen SHARD1 SHARD2 TOKENS N K 3 40` generates K tokens with the
+model file's own draft block. The text is exactly that of plain greedy
+decoding (`decode-gen`); on three real texts it runs at 73-94 tokens/s against
+about 44-47 without drafts. `spec-check` proves the building block: passes of
+1-8 rows and every rollback match one-token decoding bit for bit. Comparison
+with Gufo and open items: [DECODE_PLAN.md](DECODE_PLAN.md).
