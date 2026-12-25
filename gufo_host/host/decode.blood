@@ -63,7 +63,7 @@ pub extern service Dk {
 }
 
 pub extern service D2 {
-    fn open(path: [u8], toktab: u64, head_out: u64, head_planar: i32, vocab: i32, target_layers_out: u64) -> u64 = "gk_d2_open";
+    fn open(path: [u8], toktab: u64, head_out: u64, head_planar: i32, vocab: i32, head_rows: i32, target_layers_out: u64) -> u64 = "gk_d2_open";
     fn inject(handle: u64, feats: u64, pos0: u64, n: u32) -> i32 = "gk_d2_inject";
     fn propose(handle: u64, anchor: i32, pos: u64, n_draft: u32, out_tokens: u64, out_conf: u64) -> i32 = "gk_d2_propose";
     fn truncate(handle: u64, pos: u64) = "gk_d2_truncate";

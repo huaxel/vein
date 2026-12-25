@@ -95,6 +95,7 @@ struct D2Handle {
   const void* head_out = nullptr;
   bool head_planar = false;
   int vocab = 0;
+  int head_rows = 0;
   float theta = 1.0e7f;
   float eps = 1.0e-6f;
   float softcap = 0.0f;
@@ -209,7 +210,7 @@ void gk_d2_capture_feat16(const std::uint16_t* mixed16, std::uint16_t* feats, st
 
 std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint64_t toktab,
                          const void* head_out, int head_planar, int vocab,
-                         int* target_layers_out) {
+                         int head_rows, int* target_layers_out) {
   const std::string path_str(path_ptr, static_cast<std::size_t>(path_len));
   const char* path = path_str.c_str();
   FILE* f = std::fopen(path, "rb");
@@ -230,6 +231,7 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
   D->head_out = head_out;
   D->head_planar = head_planar != 0;
   D->vocab = vocab;
+  D->head_rows = head_rows > 0 ? std::min(vocab, head_rows) : vocab;
 
   std::uint64_t align = 32;
   for (std::uint64_t i = 0; i < n_kv; ++i) {
@@ -383,14 +385,14 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
   D->u = D->Alloc<float>(R * sh.ff);
   D->coef = D->Alloc<float>(R * sh.conv_coef());
   D->hid = D->Alloc<float>(R * d2::kRank);
-  D->logits = D->Alloc<float>(R * static_cast<std::size_t>(vocab));
-  D->head2 = D->Alloc<char>(static_cast<std::size_t>(vocab) * (E / 256) * 84);
-  d2::HeadToQ2K(nullptr, head_out, d2::RowFormat::kQ6_K, vocab, E, D->head2);
+  D->logits = D->Alloc<float>(R * static_cast<std::size_t>(D->head_rows));
+  D->head2 = D->Alloc<char>(static_cast<std::size_t>(D->head_rows) * (E / 256) * 84);
+  d2::HeadToQ2K(nullptr, head_out, d2::RowFormat::kQ6_K, D->head_rows, E, D->head2);
   D->cand_v = D->Alloc<float>(R * d2::kShortlist);
   D->cand_x = D->Alloc<float>(R * d2::kShortlist);
   D->cand_i = D->Alloc<int>(R * d2::kShortlist);
   D->wsa = D->Alloc<float>(AttnWs(sh));
-  D->tk_ws = D->Alloc<float>(d2::TopKWorkspace(static_cast<int>(R), vocab));
+  D->tk_ws = D->Alloc<float>(d2::TopKWorkspace(static_cast<int>(R), D->head_rows));
   D->tk_vals = D->Alloc<float>(R * kTopK);
   D->tk_ids = D->Alloc<int>(R * kTopK);
   D->mask = D->Alloc<float>(E);
@@ -555,9 +557,9 @@ std::int32_t gk_d2_propose(std::uint64_t handle, std::int32_t anchor, std::uint6
     const _Float16* hh = D->h16 + E;
     const void* w = D->head2;
     float* y = D->logits;
-    const int m = D->vocab;
+    const int m = D->head_rows;
     d2::GemvK(s, 10, 1, &w, &m, E, hh, &y, nd, D->qa, D->qs, D->xs, D->xs16, false, false);
-    d2::TopK(s, D->logits, m, D->vocab, nd, D->tk_ws, D->cand_v, D->cand_i, d2::kShortlist);
+    d2::TopK(s, D->logits, m, D->head_rows, nd, D->tk_ws, D->cand_v, D->cand_i, d2::kShortlist);
     d2::Rescore(s, sh, D->head_out, d2::RowFormat::kQ6_K, D->head_planar, hh, D->cand_i, nd,
                 D->cand_x);
     d2::Top16OfList(s, D->cand_x, D->cand_i, nd, D->tk_vals, D->tk_ids);

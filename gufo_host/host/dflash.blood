@@ -5,7 +5,7 @@
 /// (with 64-row wide copy verification on repeating stretches).
 namespace phase0
 
-pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, k: u64, depth: u64, copy: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, k: u64, depth: u64, copy: bool, trim: bool, prefix: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     if n == 0 || n + k + ROWS > CACHE || depth == 0 || depth >= SEG || k == 0 {
         fail std.Malformed { at: 150u64 }
     }
@@ -30,7 +30,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     let h_up = dev_from(fetch(cat, "output_hc_up.weight", 8u32)?)?
     let h_out = dev_from(fetch(cat, "output.weight", 14u32)?)?
     let tlayers = host_mem(20)?
-    let d2h = D2.open(std.bytes.of_str(dflash_path)[..], src.toktab, h_out, 1i32, VOCAB.to_i32(), tlayers)
+    let d2h = D2.open(std.bytes.of_str(dflash_path)[..], src.toktab, h_out, 1i32, VOCAB.to_i32(), prefix.to_i32(), tlayers)
     CMem.free(std.ffi.Ptr<u8>.from_raw(tlayers))
     if d2h == 0u64 {
         fail std.Malformed { at: 151u64 }
@@ -110,6 +110,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     let out_toks = host_mem(SEG * 4)?
     let out_confs = host_mem(SEG * 4)?
     let dtp = std.ffi.Ptr<u32>.from_raw(out_toks)
+    let dcp = std.ffi.Ptr<f32>.from_raw(out_confs)
     let use_graph = n + k + ROWS <= 2048
     let gslot = host_mem(8)?
     let gst: u64 = 0
@@ -163,12 +164,34 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
         if matched == 0 {
             let anchor = std.bytes.load_u32_le(seq, pos * 4).to_i32()
             hip_ok(D2.propose(d2h, anchor, pos, depth.to_u32(), out_toks, out_confs), 153)?
+            // Choose prefix width W in 1..depth maximizing expected tokens / verify+draft ms.
+            let best_w: u64 = 1
+            let best_rate: f64 = 0.0
+            let surv: f64 = 1.0
+            let exp_tok: f64 = 1.0
             let di: u64 = 0
             while di < depth {
+                let p = dcp.read_at(di).to_f64()
+                surv = surv * p
+                exp_tok = exp_tok + surv
+                let w_try = di + 1
+                let cost = 19.0 + 1.9 * w_try.to_f64()
+                let rate = exp_tok / cost
+                if rate > best_rate {
+                    best_rate = rate
+                    best_w = w_try
+                }
+                di += 1
+            }
+            if !trim {
+                best_w = depth
+            }
+            di = 0
+            while di < best_w {
                 push_u32(mut look, dtp.read_at(di))
                 di += 1
             }
-            nd = depth
+            nd = best_w
         }
         let a1 = std.sys.Clock.now()
         d.n = nd + 1
@@ -265,7 +288,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     let im = input_ns.to_f64() / f
     let sm = step_ns.to_f64() / f
     let am = after_ns.to_f64() / f
-    o.push("\ndflash: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted, copied $copy_ok/$copies; mean $ms ms = $tps tokens/s (depth $depth)\n")
+    o.push("\ntrim=$trim prefix=$prefix\ndflash: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted, copied $copy_ok/$copies; mean $ms ms = $tps tokens/s (depth $depth)\n")
     o.push("per pass ms: draft $dm input $im verify $sm rollback+inject $am; prompt $prompt_ms ms (passes $dev_ms ms), its inject $inj_ms ms; kept rows")
     let hk: u64 = 0
     while hk < ROWS {

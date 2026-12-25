@@ -443,3 +443,28 @@ Out of scope for the first loop: sparse attention past 2,048 context
 GPU SAFETY: a deliberate-bug run (2026-12-24 11:40) wrote 12,000 tokens' block
 keys into prefill's 4,096-row scratch and reset the whole GPU. Planted bugs
 that touch a kernel pointer must stay inside the buffer it replaces.
+
+## DFlash2 (single user, `dflash-gen`)
+
+- [x] Gufo's DFlash2 block drafter bound through `dflash2_shim.cpp` (Gufo's
+      `dflash2.hip` built with `-target-feature -real-true16`: ROCm 7.2.4's
+      true16 lowering emits illegal `_lo16` operands on gfx1151). Target
+      features: FP16 `hc_mixed` at layers 20/24/28/32/36 in prefill and in
+      the graphed verify pass. The drafter is opened on the raw Q6_K head
+      before `head_planarize` (opened after, every draft was rejected).
+- [x] Two-round A/B on code/readme/s300 (2026-12-25, GPU to ourselves, CPU
+      load 1-8 from other sessions; outputs identical in all 24 runs):
+
+      | config | code | readme | s300 |
+      |---|---:|---:|---:|
+      | baseline (verify 7, full vocab) | 122.1 | 94.8 | 125.5 |
+      | trim verify width | 134.4 | 98.0 | 131.5 |
+      | draft vocab 98,304 | 114.9 | 93.3 | 140.8 |
+      | both (default) | 129.4 | 100.8 | 143.1 |
+
+      Trimming picks the verify width that maximizes expected tokens per ms
+      from the draft confidences (cost model 19 + 1.9 ms per row); it cuts
+      verify by 3-5 ms/pass at almost no acceptance cost. The 98,304-row
+      draft vocab (Gufo MTP's prefix) cuts draft time 20-35% and accepted
+      the same drafts. Single rounds swing up to 15% (code 121 vs 137), so
+      the code ordering between "trim" and "both" is inside the noise.
