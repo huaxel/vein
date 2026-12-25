@@ -18,7 +18,7 @@ pub extern service Layer {
     fn hc_epilogue(xn: u64, gate: u64, inject_w: u64, mixed: u64, inject: u64, n: u32) = "gk_hc_epilogue";
     fn ssm_in(w: u64, x: u64, conv_w: u64, history: u64, qkvz: u64, convolved: u64, n: u32) -> i32 = "gk_ssm_in";
     fn gdn(qkvz: u64, ab: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, conv_state: u64, conv_scratch: u64, raw: u64, state: u64, out_half: u64, n: u32, eps: f32, stride: u32) -> i32 = "gk_gdn";
-    fn combine_mixer(res: u64, block_out: u64, inject: u64, gamma: u64, xn: u64, xn_q8: u64, n: u32, eps: f32, defer_w: u64, inject_w: u64) -> i32 = "gk_combine_mixer";
+    fn combine_mixer(res: u64, block_out: u64, inject: u64, gamma: u64, xn: u64, xn_q8: u64, n: u32, eps: f32, defer_w: u64, inject_w: u64, res16: u64) -> i32 = "gk_combine_mixer";
     fn hc_down(w: u64, xn_q8: u64, out: u64, n: u32) -> i32 = "gk_hc_down";
     fn hc_mix(up: u64, lo: u64, xn: u64, mixed: u64, mixed_q8: u64, n: u32) -> i32 = "gk_hc_mix";
     fn router_topk(logits: u64, ids: u64, weights: u64, counts: u64, n: u32) = "gk_router_topk";
@@ -323,7 +323,7 @@ pub fn run_layer(path: str, tokens_path: str, n: u64, ref_prefix: str, ref2_pref
         hip_ok(Layer.dense_f16(w.ssm_out, gdn_out, block_out, n, HID, 4096, stride), 25)?
 
         // mixer in front of the MoE; the residual update is deferred
-        hip_ok(Layer.combine_mixer(res, block_out, inject, w.ffn_norm, xn_half, q8, n32, eps, defer_w, w.ffn_inject), 26)?
+        hip_ok(Layer.combine_mixer(res, block_out, inject, w.ffn_norm, xn_half, q8, n32, eps, defer_w, w.ffn_inject, 0u64), 26)?
         hip_ok(Layer.hc_down(w.ffn_down, q8, gate, n32), 27)?
         hip_ok(Layer.hc_mix(w.ffn_up, gate, xn_half, x_half, q8, n32), 28)?
 

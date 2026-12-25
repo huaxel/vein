@@ -152,14 +152,19 @@ std::int32_t gk_gdn_decode(const F* qkv, const F* z, const F* alpha_beta, const 
   return ok ? 0 : -1;
 }
 
-// Reads res and the mixer output; writes the next norm (F16 and tiled Q8), the
-// deferred stream weights and the next inject partials. 0 when deferred.
+// Reads res (or res16 when non-null) and the mixer output; writes the next
+// norm (F16 and tiled Q8), the deferred stream weights and the next inject
+// partials. 0 when deferred.
 std::int32_t gk_combine_mixer(F* res, const F* block_out, F* inject, const F* gamma, H* xn,
-                              void* xn_q8, std::uint32_t n, F eps, F* defer_w, const F* inject_w) {
+                              void* xn_q8, std::uint32_t n, F eps, F* defer_w, const F* inject_w,
+                              const std::uint16_t* res16) {
   return q::HcCombineF16(res, block_out, inject, q::HcInjectPartsVec4(kHidden), gamma, xn, xn_q8, n,
-                         kHidden, kStreams, eps, nullptr, defer_w, inject, inject_w)
+                         kHidden, kStreams, eps, nullptr, defer_w, inject, inject_w, res16)
              ? 0
              : -1;
+}
+void gk_expand_res16(const std::uint16_t* src, F* dst, std::uint64_t count) {
+  q::ExpandRes16(src, dst, count, nullptr);
 }
 std::int32_t gk_hc_down(const void* w, const void* xn_q8, H* out, std::uint32_t n) {
   return q::HcDownF16Gemm(w, xn_q8, out, n, kRank, kHc, nullptr) ? 0 : -1;
@@ -218,13 +223,17 @@ std::int32_t gk_hc_mix_to(const void* up, const H* lo, const H* xn, F* mixed, H*
              : -1;
 }
 // gk_combine_moe that also writes the next mixer's norm and inject partials.
+// When res16 is non-null, writes the updated residual as BF16 (reading res16
+// when res16_in != 0, else F32 res).
 std::int32_t gk_combine_moe_next(F* res, const H* down, const F* weights, const F* shared,
                                  const F* router, F* inject, std::uint32_t n, F eps,
                                  const F* block_out, const F* defer_w, const F* gamma, H* xn,
-                                 void* xn_q8, const F* inject_w) {
+                                 void* xn_q8, const F* inject_w, std::uint16_t* res16,
+                                 std::int32_t res16_in) {
   return q::HcCombineMoeF16(res, down, weights, shared, router + kExperts, kExperts + 1, kUsed,
                             inject, q::HcInjectPartsVec4(kHidden), gamma, xn, xn_q8, n, kHidden,
-                            kStreams, eps, nullptr, block_out, defer_w, inject, inject_w)
+                            kStreams, eps, nullptr, block_out, defer_w, inject, inject_w, res16,
+                            res16_in != 0)
              ? 0
              : -1;
 }
@@ -668,12 +677,16 @@ int gk_head_screen(const void* xq, int M, int N, int K) {
 std::uint64_t gk_screen_kept_host() {
   return reinterpret_cast<std::uint64_t>(g_screen_kept_host);
 }
-void gk_head_q6k(const void* w, const void* x, void* out, int M, int N, int K,
-                 hipStream_t stream) {
+// Returns 0: `head_q6k`'s failures surface through the following sync, and the
+// Blood extern reads this value (a void C function would leave register
+// garbage there, which hip_ok reports as a failure).
+int gk_head_q6k(const void* w, const void* x, void* out, int M, int N, int K,
+                hipStream_t stream) {
   if (g_head_planar && w == g_head_w)
     qwen4exp_mmq_q6_Kp_head_preq(w, x, static_cast<float*>(out), M, N, K, stream);
   else
     qwen4exp_mmq_q6_K_head_wmma_preq(w, x, static_cast<float*>(out), M, N, K, stream);
+  return 0;
 }
 // Draft block (MTP) glue, as Executor::MtpBody.
 void gk_rms_norm_dim(const F* x, const F* gamma, F* out, std::uint32_t n, std::uint32_t dim,

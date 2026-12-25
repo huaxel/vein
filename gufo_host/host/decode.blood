@@ -546,7 +546,9 @@ priv fn prefill_pass(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, tokens: [u
             }
         }
         let more = il + 1 < LAYERS && il != 0
-        run_block(b, ws[il], len, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 })?
+        let res16_in = il >= 2
+        let res16_out = more
+        run_block(b, ws[il], len, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 }, res16_in, res16_out)?
         // the next pass's rows, read by the disk while this one computes
         if ng_done && !warm_done && il > ple_last {
             let after = start + len
@@ -555,7 +557,11 @@ priv fn prefill_pass(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, tokens: [u
             warm_done = true
         }
         if keep != 0 {
-            hip_ok(Hip.hipMemcpy(keep + il * HC * 4, s.res + row * HC * 4, HC * 4, 3i32), 82)?
+            if res16_out {
+                Model.expand_res16(s.res16 + row * HC * 2, keep + il * HC * 4, HC)
+            } else {
+                hip_ok(Hip.hipMemcpy(keep + il * HC * 4, s.res + row * HC * 4, HC * 4, 3i32), 82)?
+            }
         }
         il += 1
     }
@@ -696,28 +702,36 @@ priv fn decode_head_screen(d: Dec, h: Head, out_host: u64) needs { Gufo, Layer, 
     }
 }
 
-/// The decode layer stack, with the head returning greedy tokens in `out_host`.
-priv fn decode_all_screen(d: Dec, ws: [Blk], sts: [LState], h: Head, out_host: u64) needs { Gufo, Layer, Model, Dk, Hip, CMem, std.Unsafe } fails { std.Malformed } {
+/// The 40 layers of one pass: no head and no host sync, so this is exactly
+/// the work a HIP graph captures (Gufo records its verify passes by batch
+/// shape, `Executor::Run` keyed on the pass width).
+pub fn decode_layers(d: Dec, ws: [Blk], sts: [LState]) needs { Gufo, Layer, Model, Dk, Hip } fails { std.Malformed } {
     let pend: u32 = 0
     let il: u64 = 0
     while il < LAYERS {
         pend = decode_layer_wide(d, ws[il], sts[il], pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
         il += 1
     }
+}
+
+/// The pass's head rows, screened or full, each with the host sync that reads
+/// its kept entries. Kept out of the graph for that reason.
+pub fn decode_heads(d: Dec, h: Head, out_host: u64) needs { Gufo, Layer, Model, Dk, Hip, CMem, std.Unsafe } fails { std.Malformed } {
     // the screened head takes at most kScreenRows rows per launch
     for (off, cnt) in segments(d.n).view_of() {
         decode_head_screen(seg_view(d, off, cnt, HID), h, out_host + off * 4)?
     }
 }
 
+/// The decode layer stack, with the head returning greedy tokens in `out_host`.
+priv fn decode_all_screen(d: Dec, ws: [Blk], sts: [LState], h: Head, out_host: u64) needs { Gufo, Layer, Model, Dk, Hip, CMem, std.Unsafe } fails { std.Malformed } {
+    decode_layers(d, ws, sts)?
+    decode_heads(d, h, out_host)?
+}
+
 /// One decode token's kernels: all 40 layers, then the head. No host sync.
 priv fn decode_all(d: Dec, ws: [Blk], sts: [LState], h: Head) needs { Gufo, Layer, Model, Dk, Hip } fails { std.Malformed } {
-    let pend: u32 = 0
-    let il: u64 = 0
-    while il < LAYERS {
-        pend = decode_layer_wide(d, ws[il], sts[il], pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
-        il += 1
-    }
+    decode_layers(d, ws, sts)?
     decode_head(d, h)?
 }
 
@@ -842,6 +856,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
     let step_ns: Vec<u64> = Vec.new()
     let prep_ns: Vec<u64> = Vec.new()
     let slot = host_mem(8)?
+    let tok_host = host_mem(4)?
     let st: u64 = 0
     let exec: u64 = 0
     if graph != 0 {
@@ -909,7 +924,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
                 Dk.prefetch_enable(0i32)
                 hip_ok(Graph.hipStreamBeginCapture(st, 1i32), 93)?
                 let captured = try {
-                    decode_all(d, ws[..], staged[..], h)?
+                    decode_layers(d, ws[..], staged[..])?
                     true
                 } catch {
                     std.Malformed { .. } => false
@@ -926,10 +941,13 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
             }
             let ga = std.sys.Clock.now()
             hip_ok(Graph.hipGraphLaunch(exec, st), 97)?
+            // Gufo's screened head (exact greedy pick) after the graph; it
+            // reads its kept entries on the host, so it stays outside capture
+            decode_heads(d, h, tok_host)?
             hip_ok(Graph.hipStreamSynchronize(st), 98)?
             step_ns.push(std.sys.Clock.now() - ga)
         } else {
-            decode_all(d, ws[..], staged[..], h)?
+            decode_all_screen(d, ws[..], staged[..], h, tok_host)?
             sync()?
             step_ns.push(std.sys.Clock.now() - a)
         }
@@ -939,7 +957,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
             Dk.prefetch3(ws[0].attn_down, 2228224u64, ws[0].attn_up, 2228224u64, if ws[0].linear { ws[0].ssm_in } else { ws[0].qkv }, 16777216u64)
         }
         let q5 = std.sys.Clock.now()
-        let (g, _) = argmax_dev(d.logits)?
+        let g = std.ffi.Ptr<u32>.from_raw(tok_host).read_at(0).to_u64()
         let q6 = std.sys.Clock.now()
         ph[0].push(q1 - p0)
         ph[1].push(q2 - q1)
@@ -959,6 +977,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
         Dk.set_stream(0u64)
     }
     CMem.free(std.ffi.Ptr<u8>.from_raw(slot))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(tok_host))
     // teacher-forced check: prefill prompt + generated (n + k tokens), rows
     // n-1 .. n+k-2 must pick generated tokens 0 .. k-1
     let total = n + k

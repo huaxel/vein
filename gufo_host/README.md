@@ -368,8 +368,12 @@ Details and open items: [DECODE_PLAN.md](DECODE_PLAN.md).
 `blood-host spec-gen SHARD1 SHARD2 TOKENS N K 3 40` generates K tokens with the
 model file's own draft block. The text is exactly that of plain greedy
 decoding (`decode-gen`); it runs at 73-88 tokens/s on new text and
-142-204 when repeating earlier text, against about 44-53 without drafts. `spec-check` proves the building block: passes of
-1-8 rows and every rollback match one-token decoding bit for bit. Prompt and
+142-204 when repeating earlier text, against about 57-58 without drafts (after
+switching `decode-gen` to the screened Q6_K head, matching Gufo 0.45.0). `spec-check` proves the building block: passes of
+1-16 rows and every rollback match one-token decoding bit for bit. Copies use
+16-row verification passes (up to 15 tokens per pass): on copy-heavy prompts
+that raised tokens/s by 9-67% (edit 134-186 to 216-224, docs 150-198 to
+213-217), with code unchanged. Prompt and
 answer together can hold 1 to 32,768 tokens. Comparison
 with Gufo and open items: [DECODE_PLAN.md](DECODE_PLAN.md).
 

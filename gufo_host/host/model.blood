@@ -13,7 +13,8 @@ pub extern service Model {
     fn narrow_bf16(x: u64, out: u64, count: u64) = "gk_narrow_bf16";
     fn dense_bf16(w: u64, x: u64, out: u64, n: u64, m: u64, k: u64) -> i32 = "gk_dense_bf16";
     fn hc_mix_to(up: u64, lo: u64, xn: u64, mixed: u64, mixed_half: u64, mixed_q8: u64, n: u32) -> i32 = "gk_hc_mix_to";
-    fn combine_moe_next(res: u64, down: u64, weights: u64, shared: u64, router: u64, inject: u64, n: u32, eps: f32, block_out: u64, defer_w: u64, gamma: u64, xn: u64, xn_q8: u64, inject_w: u64) -> i32 = "gk_combine_moe_next";
+    fn combine_moe_next(res: u64, down: u64, weights: u64, shared: u64, router: u64, inject: u64, n: u32, eps: f32, block_out: u64, defer_w: u64, gamma: u64, xn: u64, xn_q8: u64, inject_w: u64, res16: u64, res16_in: i32) -> i32 = "gk_combine_moe_next";
+    fn expand_res16(src: u64, dst: u64, count: u64) = "gk_expand_res16";
     fn attn_in(w: u64, x: u64, q_norm: u64, k_norm: u64, query: u64, gate: u64, keys: u64, values: u64, n: u32, pos: u64, eps: f32) -> i32 = "gk_attn_in";
     fn index_keys(ik: u64, ring: u64, k_norm: u64, blocks: u64, pos: u64, n: u32, capacity: u32, eps: f32) = "gk_index_keys";
     fn index_select(iq: u64, q_norm: u64, blocks: u64, mask: u64, scores: u64, pos: u64, n: u32, mask_words: u32, eps: f32, start: u32) = "gk_index_select";
@@ -264,6 +265,7 @@ priv fn free_block(b: Blk) needs { Hip } fails { std.Malformed } {
 @derive(Copy)
 pub struct Bufs {
     pub res: u64,
+    pub res16: u64,
     pub xn: u64,
     pub xn_half: u64,
     pub q8: u64,
@@ -335,6 +337,7 @@ priv fn alloc_bufs(n: u64) -> Bufs needs { std.Unsafe, CMem, Hip, Gufo, Layer, M
     let qb = Gufo.q8_bytes(t, HC)
     let b = Bufs {
         res: dev(t * HC * 4)?,
+        res16: dev(t * HC * 2)?,
         xn: dev(t * HC * 4)?,
         xn_half: dev(t * HC * 2)?,
         q8: dev(qb)?,
@@ -433,8 +436,9 @@ priv fn route_tiles(s: Bufs, n: u64) -> u32 needs { std.Unsafe, Hip } fails { st
 
 /// One layer. `normed`: the previous layer already wrote this mixer's norm and
 /// inject partials. `next_norm` / `next_inject`: the same for the next layer,
-/// or 0 (before the n-gram layer and after the last one).
-priv fn run_block(s: Bufs, w: Blk, n: u64, normed: bool, next_norm: u64, next_inject: u64) needs { std.Unsafe, Hip, Gufo, Layer, Model } fails { std.Malformed } {
+/// or 0 (before the n-gram layer and after the last one). `res16_in`/`res16_out`:
+/// keep the prefill residual in BF16 (`s.res16`) between combines.
+priv fn run_block(s: Bufs, w: Blk, n: u64, normed: bool, next_norm: u64, next_inject: u64, res16_in: bool, res16_out: bool) needs { std.Unsafe, Hip, Gufo, Layer, Model } fails { std.Malformed } {
     let n32 = n.to_u32()
     if w.ple_key != 0 {
         Model.narrow_bf16(s.ple_emb, s.x_half, n * HID)
@@ -479,7 +483,7 @@ priv fn run_block(s: Bufs, w: Blk, n: u64, normed: bool, next_norm: u64, next_in
         hip_ok(Gufo.dense_q8(w.mix_out, s.ctx_q8, s.block_out, n, HID, 4096), 56)?
     }
 
-    hip_ok(Layer.combine_mixer(s.res, s.block_out, s.inject, w.ffn_norm, s.xn_half, s.q8, n32, EPS, s.defer_w, w.ffn_inject), 26)?
+    hip_ok(Layer.combine_mixer(s.res, s.block_out, s.inject, w.ffn_norm, s.xn_half, s.q8, n32, EPS, s.defer_w, w.ffn_inject, if res16_in { s.res16 } else { 0u64 }), 26)?
     hip_ok(Layer.hc_down(w.ffn_down, s.q8, s.gate, n32), 27)?
     hip_ok(Model.hc_mix_to(w.ffn_up, s.gate, s.xn_half, 0u64, s.x_half, s.q8, n32), 28)?
 
@@ -497,9 +501,12 @@ priv fn run_block(s: Bufs, w: Blk, n: u64, normed: bool, next_norm: u64, next_in
     hip_ok(Gufo.moe_gated(w.ex_gate, w.ex_up, w.gate_type, s.x_half, s.tiles, n_tiles, s.bounds, s.rows_token, s.rows_slot, s.up, 512, HID), 33)?
     hip_ok(Layer.moe_down(w.ex_down, w.down_type, s.up, s.tiles, n_tiles, s.bounds, s.rows_slot, s.down), 34)?
     if next_norm == 0 {
+        if res16_in {
+            Model.expand_res16(s.res16, s.res, n * HC)
+        }
         hip_ok(Layer.combine_moe(s.res, s.down, s.weights, s.so, s.router, s.inject, n32, EPS, s.block_out, s.defer_w), 35)?
     } else {
-        hip_ok(Model.combine_moe_next(s.res, s.down, s.weights, s.so, s.router, s.inject, n32, EPS, s.block_out, s.defer_w, next_norm, s.xn_half, s.q8, next_inject), 36)?
+        hip_ok(Model.combine_moe_next(s.res, s.down, s.weights, s.so, s.router, s.inject, n32, EPS, s.block_out, s.defer_w, next_norm, s.xn_half, s.q8, next_inject, if res16_out { s.res16 } else { 0u64 }, if res16_in { 1i32 } else { 0i32 }), 36)?
     }
 }
 
@@ -903,7 +910,7 @@ pub fn run_model(mode: str, path0: str, path1: str, tokens_path: str, n: u64, f3
                 clear_state(s)?
                 sync()?
                 let t0 = std.sys.Clock.now()
-                run_block(s, w, n, normed, next_norm, nx.attn_inject)?
+                run_block(s, w, n, normed, next_norm, nx.attn_inject, false, false)?
                 sync()?
                 if rep >= 1 {
                     times.push(std.sys.Clock.now() - t0)
@@ -970,7 +977,7 @@ pub fn run_model(mode: str, path0: str, path1: str, tokens_path: str, n: u64, f3
             while il < LAYERS {
                 clear_state(s)?
                 let more = il + 1 < LAYERS && il != 0
-                run_block(s, ws[il], n, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 })?
+                run_block(s, ws[il], n, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 }, il >= 2, more)?
                 il += 1
             }
             run_head(s, h, s.res + (n - 1) * HC * 4, 1, hq, logits)?

@@ -107,7 +107,14 @@ Out of scope for the first loop: sparse attention past 2,048 context
       One extra hint per token: stalls 15 -> 1 per 512 tokens. Mean 21.56 ->
       21.37 ms over 6+6 balanced runs, within noise.
 - [ ] occasional slow steps (30-100 ms inside the device step, 0-3 per run,
-      plus token 0): cause unknown.
+      plus token 0): cause unknown, but they track a competing GPU client.
+      2026-12-25, decode-gen 64 tokens while another session's Vulkan
+      llama-server held 22 GiB of GTT: 11 of 64 tokens were slow, 30-37 ms and
+      0.49-1.05 s, and the stalls land in whichever call meets the other
+      client -- one was the 10 KB residual upload (0.96 s), the rest the
+      device step. On an idle GPU the same run has no outliers (18.7-19.3
+      ms/token). So this is GPU arbitration between processes, not host code:
+      only measure it with no foreign GPU client.
 - [x] speed: 22.3-23.2 ms/token device time (43-45 t/s) vs Gufo 59.2
       (16.9 ms); 19.3 ms after the fused mixer. rocprofv3: ~19.5 ms of kernels per token (~85% busy),
       ~1,600 launches per token (unfused route: 405 quantize, 85 RMSNorm,
@@ -151,11 +158,45 @@ Out of scope for the first loop: sparse attention past 2,048 context
       readme 75.8  77.2  82.5   Gufo  80.1  90.5  82.4   (nothing to copy)
       docs   142   195   202    Gufo  174   305   191
       edit   165   202   204    Gufo  266   354   330
-- [ ] wider copies: Gufo verifies ~18 copied tokens per pass (ForwardWide:
-      consecutive segments of 8), this loop at most 7. This is the gap on
-      docs and edit.
-- [ ] graph replay per pass width; grouped expert kernels for 4-8 rows
-      (qwen4exp_mmq_moe_gated_vec_routed); adaptive depth from measured costs.
+- [x] wider copies: verification passes of up to 16 rows (Gufo's ForwardWide:
+      16-row shared dense projections, 8-row segments for mixer/GDN/attention/
+      experts), copies run up to 15 tokens. spec-check: widths 1..16 bit-
+      identical logits and state, rollback at every kept length 0 mismatches.
+      Outputs equal plain/preWide on edit, docs, code, needle, s300.
+      A/B, 256 tokens, 1,230-token prompt (two rounds, preWide vs wide):
+        edit  7.22 -> 12.76 tokens/pass, 134-186 -> 216-224 t/s
+        docs  7.03 -> 12.18 tokens/pass, 150-198 -> 213-217 t/s
+        code  2.26 ->  2.26 tokens/pass,  87-90  ->  84-87 t/s (nothing copied)
+      Caveat: another session's llama-bench appeared during the A/B, and a
+      sddm-greeter GPU reset aborted the first docs run (the GPU logged 8 such
+      sddm-greeter resets that day); the reruns above completed.
+- [x] graph replay per pass width: TRIED, not used (2026-12-25). The verify
+      pass was split into `decode_layers` (no head, no host sync: exactly what
+      a graph captures) and `decode_heads`, and `spec-gen` recorded one graph
+      per pass width inside 2,048 keys, replaying it from the second
+      occurrence of that width (Gufo's `warmed_` rule; the first pass runs
+      eagerly to grow the mmq scratch pools, which capture forbids from
+      allocating; prefetch is off during capture as in decode-gen). Outputs
+      were identical to direct launches (token list hashes equal on s300 and
+      code), but throughput was neutral on code (73.2/84.6/85.9 -> 75.4/86.6/
+      83.3 t/s over three interleaved rounds) and consistently worse on the
+      copy-heavy edit prompt (230.3/230.0/226.4 -> 223.0/211.7/215.2 t/s).
+      Per-pass verify time barely moved (code 21.55 -> 21.63 ms, s300 22.60 ->
+      23.39 ms), so host dispatch is not what bounds a wide verify pass: the
+      kernels are long enough to hide it. Reverted; the `decode_layers` /
+      `decode_heads` split stays because it names the capture boundary.
+      Past 2,048 keys a pass cannot be replayed this way at all: the sparse
+      route's live-block count is a host argument computed from the position.
+
+- [x] `gk_head_q6k` returned void while the Blood extern declares `i32`, so
+      `hip_ok` read whatever was left in the return register and could report
+      a spurious failure. It now returns 0 (the head's errors surface through
+      the following sync). Surfaced by the graph experiment above, but present
+      in every build before it.
+
+- [ ] grouped expert kernels for 4-8 rows
+      (qwen4exp_mmq_moe_gated_vec_routed, measured neutral: see above);
+      adaptive depth from measured costs.
 - [x] context 1 to 32,768 tokens, prompt and answer (2026-12-24). Past 2,048
       a decode row reads its best 512 blocks of 4 keys, on Gufo's decode
       route (IndexerDecodeFused, SelectBlocks, 8-way split attention). Long
@@ -299,6 +340,12 @@ Out of scope for the first loop: sparse attention past 2,048 context
       kernel events. Gain over the old pin is 1-2% (our padded row stride
       already avoided Gufo's 4 KiB pitch issue); still retained.
 
+- [ ] NOTE for rebuilds (2026-12-25): the Gufo checkout moved on to
+      87d79697 (another session), while `build.sh` pins 7490bb1e and exits if
+      HEAD differs. The shipped kernels are from 7490bb1e; rebuilding needs
+      either that commit (a `git archive` of it was used for the CPU
+      reference) or a deliberate re-pin with re-verification.
+
 - [x] Screened Q6_K head for greedy verification (Gufo planar head):
       load_head converts output.weight in place with q6_Kp_convert (bit-
       identical full logits kept for prompt/decode-check/draft via
@@ -319,12 +366,45 @@ Out of scope for the first loop: sparse attention past 2,048 context
       88.3/88.5/87.4 per-slot vs 86.9/87.2/76.7 grouped t/s), so it is
       not called. RouterFused refuses groups outside 4..8 rows.
 
-- [ ] Wide verification (ROWS 16, SEG 8; Gufo's ForwardWide): dense
+- [x] Wide verification (ROWS 16, SEG 8; Gufo's ForwardWide): dense
       projections over all rows, mixers/GDN/attention/experts per 8-row
       segment, second segment with its own snapshots and saved start state.
-      Copies run up to 15 tokens. NOT YET RUN ON THE GPU: pending spec-check
-      widths 1..16 (bit identity + every rollback), outputs vs plain, and an
-      A/B against the 8-row build. Revert this commit if spec-check fails.
+      Copies run up to 15 tokens. VERIFIED on GPU 2026-12-24: spec-check
+      widths 1..16 PASS (bit-identical, every rollback), outputs match plain,
+      copy-heavy prompts +9-67%, code unchanged. See "wider copies" above.
+
+- [x] BF16 prefill residual between combines (`res16`, Gufo's
+      `bf16_prefill_residual`): `gk_combine_mixer` and `gk_combine_moe_next`
+      read/write BF16 `s.res16` from layer 1 output through layer 39 input,
+      with `gk_expand_res16` before layer 39's final MoE combine and when
+      saving `keep` rows in `prefill_pass`. VERIFIED on GPU 2026-12-25:
+      `blood test` 29/29 PASS; `spec-check` N=1024 widths 1..16 PASS
+      (bit-identical, every rollback); `decode-check` N=1024 top1=1/1
+      (6507, KL 0.002245 -> 0.014607); `model resident` A/B (median of 7
+      reps, idle GPU): N=2048 603.4 -> 593.6 ms (3,394 -> 3,450 t/s, +1.65%),
+      N=4096 r1 1,127.7 -> 1,107.5 ms (3,632 -> 3,698 t/s, +1.82%), r2
+      1,156.8 -> 1,148.2 ms (3,541 -> 3,567 t/s, +0.73%), same top-1 at both
+      lengths and identical 8-token continuations on N=2048 and N=15977
+      (`needle.i32`). The KL rise is the point of the change, not a defect:
+      the residual is rounded to BF16 between combines, so prefill and the
+      F32-residual decode path differ by 0.0146 nats while both keep the same
+      top-1 and identical generated text on every prompt tested. For scale,
+      Gufo's own int8 activations score 0.037 against Gufo's f32 CPU
+      reference, so the residual sits inside the engine's existing rounding
+      budget. Gufo ships this path by default (`bf16_prefill_residual`), so
+      turning it on also makes the two engines' arithmetic match.
+
+- [x] Screened Q6_K head in plain decode (`decode-gen`, 2026-12-25): the
+      captured HIP graph now covers only the 40 layers (`decode_layers`), and
+      `decode_heads` runs eagerly after the graph with its host sync and
+      kept-list scan (eliminating both the full Q6_K head GEMV and the 1 MB
+      D2H logit copy + CPU argmax). VERIFIED on idle GPU (2 interleaved rounds
+      vs `bf16res`, N=1024 K=128): bit-identical generated tokens across all 8
+      runs (`0f3d8b88`, 125/128 teacher-forced prefill agreement); `graph=1`
+      whole-token mean 53.05/51.30 -> 58.38/57.56 t/s (median 18.81/18.52 ->
+      17.12/17.11 ms, device step 18.33/17.98 -> 16.84/16.83 ms, argmax 0.23
+      -> 0.00 ms); `graph=0` median 18.60/18.97 -> 17.48/17.41 ms. Matches
+      Gufo 0.45.0's plain decode (58.9/57.5 t/s on N=1024 K=128).
 
 GPU SAFETY: a deliberate-bug run (2026-12-24 11:40) wrote 12,000 tokens' block
 keys into prefill's 4,096-row scratch and reset the whole GPU. Planted bugs
