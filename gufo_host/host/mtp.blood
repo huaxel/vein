@@ -213,9 +213,10 @@ priv fn mtp_pass(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, seq: [u8], at: u64, 
     hip_ok(Hip.hipMemcpy(m.ple_emb, src.hres, m.n * HID * 4, 1i32), 123)?
     let r = m
     r.start = pos
-    hip_ok(Hip.upload(m.pos, pos_bytes(pos), 1i32), 123)?
-    if m.n > SEG {
-        hip_ok(Hip.upload(m.pos2, pos_bytes(pos + SEG), 1i32), 123)?
+    let ps: u64 = 0
+    while ps * SEG < m.n {
+        hip_ok(Hip.upload(m.pos + ps * 16, pos_bytes(pos + ps * SEG), 1i32), 123)?
+        ps += 1
     }
     let n = m.n.to_u32()
     Mt.rms_norm_dim(m.ple_emb, x.enorm, m.ple_emb, n, HID.to_u32(), EPS)
@@ -391,7 +392,13 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
     let input_ns: u64 = 0
     let step_ns: u64 = 0
     let after_ns: u64 = 0
-    let hist: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let hist: Vec<u64> = Vec.new()
+    let hi: u64 = 0
+    while hi < ROWS {
+        hist.push(0u64)
+        hi += 1
+    }
+    let copy_w: u64 = 16
     let use_graph = n + k + ROWS <= 2048
     let gslot = host_mem(8)?
     let gst: u64 = 0
@@ -420,7 +427,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         let nd: u64 = 0
         let (start, matched) = if copy { find_copy(seq[..], n, resume) } else { (0u64, 0u64) }
         if matched != 0 {
-            while nd < ROWS - 1 && start + nd < pos + 1 {
+            while nd < copy_w - 1 && start + nd < pos + 1 {
                 push_u32(mut look, std.bytes.load_u32_le(seq, (start + nd) * 4))
                 nd += 1
             }
@@ -493,6 +500,12 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
             copy_ok += keep - 1
             // only a mostly right copy lowers the bar for the next
             resume = if 2 * (keep - 1) < copied { NO_RESUME } else { start + keep - 1 }
+            // double wide copy verification on full acceptance up to ROWS; reset on rejection
+            if keep == d.n && d.n >= copy_w {
+                copy_w = if copy_w * 2 > ROWS { ROWS } else { copy_w * 2 }
+            } else if keep < d.n {
+                copy_w = 16
+            }
         }
         hist[keep - 1] = hist[keep - 1] + 1
         draft_ns += a1 - a0
@@ -532,8 +545,14 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
     let am = after_ns.to_f64() / f
     o.push("\nspec: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted, copied $copy_ok/$copies; mean $ms ms = $tps tokens/s (depth $depth, conf $conf)\n")
     o.push("per pass ms: draft $dm input $im verify $sm rollback+catch-up $am; prompt $prompt_ms ms (passes $dev_ms ms), its catch-up $catch_ms ms; kept rows")
-    for v in hist.view_of() {
-        o.push(" $v")
+    let hk: u64 = 0
+    while hk < ROWS {
+        if hist[hk] != 0 {
+            let kn = hk + 1
+            let hv = hist[hk]
+            o.push(" $kn:$hv")
+        }
+        hk += 1
     }
     o.push("\n")
     std.sys.Stdio.write_out(o)?

@@ -523,6 +523,19 @@ std::int32_t gk_moe_rows_grouped(int gt, const void* gate, const void* up, const
   return qwen4exp_mmq_moe_down_vec_masks(dt, down, gated, scratch, masks, out, slots,
                                          g_stream);
 }
+// Routed experts for wide passes (9..64 tokens): grouped gate/up and sorted
+// routed down over all rows in one pass, using RouterBatch's groups and order.
+std::int32_t gk_moe_rows_routed(int gt, const void* gate, const void* up, const F* x,
+                                const void* xq, const std::int32_t* ids, std::int32_t* groups,
+                                std::int32_t* order, F* gated, int dt, const void* down,
+                                F* out, std::uint32_t n) {
+  const int t = static_cast<int>(n);
+  const int rc = qwen4exp_mmq_moe_gated_vec_routed(gt, gate, up, x, xq, ids, groups, gated, 512,
+                                                   kHidden, t, kExperts, kUsed, g_stream);
+  if (rc != 0) return rc;
+  return qwen4exp_mmq_moe_down_vec_routed(dt, down, gated, ids, order, out, kHidden, 512,
+                                          t * kUsed, kExperts, g_stream);
+}
 // A decode pass's indexer (key and query projections, key ring, pooled block
 // keys) in one launch. pos (DEVICE): [position, first incomplete block].
 std::uint64_t gk_index_fused_bytes() { return q::IndexerFusedStateBytes(); }
@@ -808,6 +821,16 @@ std::int32_t gk_router_fused(void* state, const void* w, std::uint32_t type, con
   return q::RouterFused(w, static_cast<q::WeightType>(type), x, logits, ids, weights, n, m, k,
                         n_experts, top_k, state, g_stream, counts,
                         static_cast<std::int32_t*>(groups))
+             ? 0
+             : -1;
+}
+std::uint64_t gk_router_batch_bytes() { return q::RouterBatchStateBytes(); }
+std::int32_t gk_router_batch(void* state, const void* w, std::uint32_t type, const F* x, F* logits,
+                             std::int32_t* ids, F* weights, std::uint32_t n, std::uint32_t m,
+                             std::uint32_t k, std::uint32_t n_experts, std::uint32_t top_k,
+                             std::int32_t* groups, std::int32_t* order) {
+  return q::RouterBatch(w, static_cast<q::WeightType>(type), x, logits, ids, weights, n, m, k,
+                        n_experts, top_k, state, groups, order, g_stream)
              ? 0
              : -1;
 }

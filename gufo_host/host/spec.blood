@@ -34,9 +34,10 @@ priv fn spec_input(d: Dec, src: SpecSrc, seq: [u8], t0: u64) needs { std.Unsafe,
     if d.start != t0 {
         fail std.Malformed { at: 131u64 }
     }
-    hip_ok(Hip.upload(d.pos, pos_bytes(t0), 1i32), 83)?
-    if d.n > SEG {
-        hip_ok(Hip.upload(d.pos2, pos_bytes(t0 + SEG), 1i32), 83)?
+    let s: u64 = 0
+    while s * SEG < d.n {
+        hip_ok(Hip.upload(d.pos + s * 16, pos_bytes(t0 + s * SEG), 1i32), 83)?
+        s += 1
     }
 }
 
@@ -75,32 +76,36 @@ priv fn rollback(ws: [Blk], sts: [LState], n: u64, keep: u64) needs { Hip, Dk } 
     if keep == n {
         return ()
     }
-    // a wide pass: exactly the first segment is the saved state; a keep
-    // inside the second segment uses that segment's own snapshots
-    if n > SEG && keep == SEG {
+    // a wide pass: an exact multiple of SEG restores the boundary state saved
+    // before the next segment; any other keep uses its segment's own snapshots
+    if n > SEG && keep % SEG == 0 {
+        let s = keep / SEG - 1
         let iw: u64 = 0
         while iw < LAYERS {
             let st = sts[iw]
             if ws[iw].linear {
-                hip_ok(Hip.copy_async(st.state, st.w_state, 32 * 128 * 128 * 4, 3i32), 111)?
-                hip_ok(Hip.copy_async(st.conv, st.w_conv, 3 * HC * 4, 3i32), 111)?
+                hip_ok(Hip.copy_async(st.state, st.w_state + s * 32 * 128 * 128 * 4, 32 * 128 * 128 * 4, 3i32), 111)?
+                hip_ok(Hip.copy_async(st.conv, st.w_conv + s * 3 * HC * 4, 3 * HC * 4, 3i32), 111)?
             }
             if st.ple != 0 {
-                hip_ok(Hip.copy_async(st.ple, st.w_ple, 9 * HC * 4, 3i32), 112)?
+                hip_ok(Hip.copy_async(st.ple, st.w_ple + s * 9 * HC * 4, 9 * HC * 4, 3i32), 112)?
             }
             iw += 1
         }
         return ()
     }
-    let second = n > SEG && keep > SEG
-    let k = if second { keep - SEG } else { keep }
+    let s = keep / SEG
+    let k = keep % SEG
+    let ss_bytes = Dk.snap_state_floats() * 4
+    let sc_bytes: u64 = 7 * 3 * HC * 4
+    let sp_bytes: u64 = 7 * 9 * HC * 4
     Dk.restore_reset()
     let il: u64 = 0
     while il < LAYERS {
         let st = sts[il]
-        let ss = if second { st.snap2_state } else { st.snap_state }
-        let sc = if second { st.snap2_conv } else { st.snap_conv }
-        let sp = if second { st.snap2_ple } else { st.snap_ple }
+        let ss = st.snap_state + s * ss_bytes
+        let sc = st.snap_conv + s * sc_bytes
+        let sp = st.snap_ple + s * sp_bytes
         if ws[il].linear {
             hip_ok(Dk.restore_add(st.state, ss, st.conv, sc, k.to_u32()), 111)?
         }
@@ -205,7 +210,7 @@ pub fn run_spec_check(path0: str, path1: str, tokens_path: str, n: u64, reps: u6
         let keep: Vec<LState> = Vec.new()
         for b in ws.view_of() {
             // state only: no caches or snapshots
-            let e = LState { conv: 0u64, state: 0u64, keys: 0u64, values: 0u64, ring: 0u64, blocks: 0u64, ple: 0u64, item: 0u64, snap_state: 0u64, snap_conv: 0u64, snap_ple: 0u64, snap2_state: 0u64, snap2_conv: 0u64, snap2_ple: 0u64, w_state: 0u64, w_conv: 0u64, w_ple: 0u64 }
+            let e = LState { conv: 0u64, state: 0u64, keys: 0u64, values: 0u64, ring: 0u64, blocks: 0u64, ple: 0u64, item: 0u64, snap_state: 0u64, snap_conv: 0u64, snap_ple: 0u64, w_state: 0u64, w_conv: 0u64, w_ple: 0u64 }
             if b.linear {
                 e.conv = dev(3 * HC * 4)?
                 e.state = dev(32 * 128 * 128 * 4)?
