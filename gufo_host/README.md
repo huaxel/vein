@@ -377,6 +377,16 @@ that raised tokens/s by 9-67% (edit 134-186 to 216-224, docs 150-198 to
 answer together can hold 1 to 32,768 tokens. Comparison
 with Gufo and open items: [DECODE_PLAN.md](DECODE_PLAN.md).
 
+## Multi-stream batching
+
+`blood-host batch-gen SHARD1 SHARD2 TOKENS N B K [graph]` decodes `B`
+independent sessions (`1 <= B <= 8`, distinct prompt lengths `N - s * 16`)
+together, each with its own KV/GDN/PLE state while sharing every weight-heavy
+projection and the screened head (with HIP graph capture of the 40 layers).
+At N=1024, K=128 (`graph=1`), session 0 matches single-stream decoding bit for
+bit across B=1..8, and aggregate throughput scales from 56.6 t/s (B=1) to
+95.3 t/s (B=2), 136.7 t/s (B=4), and 187.8 t/s (B=8, 23.5 t/s/session).
+
 ## Prompt speed
 
 `spec-gen` reports `prompt` separately from draft catch-up. A trace of a

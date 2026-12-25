@@ -1,0 +1,319 @@
+/// Multi-stream batched decode: `b` independent sessions (1 to SEG = 8), each
+/// with its own KV cache, GDN recurrent state, PLE history and position, sharing
+/// every weight-heavy projection (mixers, ssm_in/qkv, mix_out, router, routed
+/// MoE, shared expert, and screened output head).
+namespace phase0
+
+/// One layer of a multi-stream decode pass of `b` sessions (1..=SEG).
+/// `sts` is flattened `[b * LAYERS]`, indexed by `s * LAYERS + il`.
+/// `positions` holds each session's current position; `pos_dev` holds `b`
+/// 8-byte `[pos, pos/4]` records on device at stride 8.
+priv fn decode_layer_batch(d: Dec, w: Blk, sts: [LState], il: u64, positions: [u64], pos_dev: u64, b: u64, pending: u32, defer_ok: u32) -> u32 needs { Gufo, Layer, Model, Dk, Hip } fails { std.Malformed } {
+    if w.ple_key != 0 {
+        if pending != 0 {
+            fail std.Malformed { at: 91u64 }
+        }
+        hip_ok(Dk.small(w.ple_key, W_BF16, d.ple_emb, d.gate, b.to_u32(), HC.to_u32(), HID.to_u32()), 72)?
+        hip_ok(Dk.small(w.ple_value, W_BF16, d.ple_emb, d.mixed, b.to_u32(), HID.to_u32(), HID.to_u32()), 73)?
+        Layer.rms_norm(d.gate, w.ple_nk, d.gate, b.to_u32(), EPS)
+        Layer.rms_norm(d.res, w.ple_nq, d.xn, b.to_u32(), EPS)
+        let s: u64 = 0
+        while s < b {
+            let v = seg_view(d, s, 1, HID)
+            let st = sts[s * LAYERS + il]
+            Dk.ple_rows(v.gate, v.xn, v.mixed, v.qkvz, v.gate, w.ple_nc, w.ple_conv, st.ple, v.ple_scratch, v.conv, v.res, 1u32, EPS, 0u64)
+            s += 1
+        }
+        mixer(d, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
+    } else if pending != 0 {
+        fused_mix(d, d.block_out, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject, 1, if w.linear { w.ssm_in } else { w.qkv })?
+    } else {
+        mixer(d, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
+    }
+
+    if w.linear {
+        vec_pre(w.ssm_in, d.qkvz, 12288, HID, d)?
+        Dk.prefetch2(w.ffn_down, 2228224u64, w.mix_out, 8912896u64)
+        let s: u64 = 0
+        while s < b {
+            let v = seg_view(d, s, 1, 4096)
+            let st = sts[s * LAYERS + il]
+            hip_ok(Dk.gdn_fused(v.qkvz, v.qkvz + 8192 * 4, v.ab, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, st.conv, v.scratch, v.qn, v.kn, v.raw, st.state, v.gout, v.xq, v.gfs, w.ssm_ab, W_F16, v.mixed, v.ab, HID.to_u32(), 1u32, EPS, 0u64, 0u64), 75)?
+            s += 1
+        }
+    } else {
+        vec_pre(w.qkv, d.packed, 9216, HID, d)?
+        Dk.prefetch2(w.ffn_down, 2228224u64, w.mix_out, 8912896u64)
+        let s: u64 = 0
+        while s < b {
+            let v = seg_view(d, s, 1, 4096)
+            v.pos = pos_dev + s * 8
+            v.start = positions[s]
+            let st = sts[s * LAYERS + il]
+            hip_ok(Dk.attn_prepare(v.packed, w.q_norm, w.k_norm, v.query, v.qgate, st.keys, st.values, 1u32, v.pos, EPS), 76)?
+            hip_ok(Dk.index_fused(v.ifs, w.ix_k, w.ix_q, v.mixed, v.ik, v.iq, st.ring, w.ix_q_norm, w.ix_k_norm, st.blocks, v.pos, 1u32, RING, EPS), 80)?
+            hip_ok(Dk.attn_rows(v.query, v.qgate, st.keys, st.values, v.ctx, v.xq, v.partials, 1u32, v.pos, v.start.to_u32(), v.iq, st.blocks, v.mask, MASK_WORDS, v.scores, v.lists, v.lcounts), 77)?
+            s += 1
+        }
+    }
+
+    vec_pre(w.mix_out, d.block_out, HID, 4096, d)?
+    fused_mix(d, d.block_out, w.ffn_norm, w.ffn_down, w.ffn_up, w.ffn_inject, 0, w.router)?
+    hip_ok(Dk.router_fused(d.rfs, w.router, W_F16, d.mixed, d.router, d.ids, d.weights, d.counts, b.to_u32(), 257u32, HID.to_u32(), EXPERTS.to_u32(), USED.to_u32(), 0u64), 78)?
+    if b == 1 {
+        hip_ok(Dk.moe_gated_down(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.xq, d.ids, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, d.mds), 79)?
+    } else {
+        hip_ok(Dk.moe_rows(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.xq, d.ids, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, b.to_u32()), 79)?
+    }
+    vec_pre(w.sh_gate, d.sg, 512, HID, d)?
+    vec_pre(w.sh_up, d.su, 512, HID, d)?
+    Dk.swiglu(d.sg, d.su, 512 * b)
+    vec(w.sh_down, d.sg, d.so, HID, 512, d)?
+    if defer_ok != 0 {
+        return 1u32
+    }
+    Dk.moe_epilogue(d.mo, d.weights, d.so, d.router, d.block_out, b.to_u32())
+    Dk.hc_combine8(d.res, d.block_out, d.inject, b.to_u32())
+    0u32
+}
+
+/// All 40 layers of one multi-stream batched decode step (graph-capturable
+/// when every session's position stays within the 2,048-token dense budget).
+priv fn decode_layers_batch(d: Dec, ws: [Blk], sts: [LState], positions: [u64], pos_dev: u64, b: u64) needs { Gufo, Layer, Model, Dk, Hip } fails { std.Malformed } {
+    let pend: u32 = 0
+    let il: u64 = 0
+    while il < LAYERS {
+        pend = decode_layer_batch(d, ws[il], sts, il, positions, pos_dev, b, pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
+        il += 1
+    }
+}
+
+/// Multi-stream batched greedy decode of `b` independent sessions (`1 <= b <= 8`),
+/// each prefilled to a distinct length `n - s * 16`, then decoded together for `k`
+/// steps. Verifies every session against teacher-forced prefill.
+pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k: u64, graph: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    if b == 0 || b > SEG || k == 0 || n < 96 + (b - 1) * 16 || n + k > CACHE || (graph != 0 && n + k > 2048) {
+        fail std.Malformed { at: 140u64 }
+    }
+    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let prompt = read_all(tokens_path, n * 4)?
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws: Vec<Blk> = Vec.new()
+    let il: u64 = 0
+    while il < LAYERS {
+        ws.push(load_block(cat, il)?)
+        il += 1
+    }
+    let h = load_head(cat)?
+    let src = spec_src(cat)?
+    let d = alloc_dec()?
+    d.n = b
+    let pos_dev = dev(b * 8)?
+    let tok_host = host_mem(b * 4)?
+    let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
+    let first_logits = dev(VOCAB * 4)?
+
+    // Allocate `b` independent KV/GDN/PLE state stacks (no rollback snapshots).
+    let sts: Vec<LState> = Vec.new()
+    let s_idx: u64 = 0
+    while s_idx < b {
+        il = 0
+        while il < LAYERS {
+            sts.push(new_state(ws[il], false)?)
+            il += 1
+        }
+        s_idx += 1
+    }
+
+    // Prefill each session `s` with a distinct prompt length `n - s * 16`.
+    // Size `buf` for `n + k` so the teacher-forced check at the end fits too.
+    let buf = alloc_bufs(prefill_rows(n + k))?
+    let seqs: Vec<Vec<u8>> = Vec.new()
+    let lens: Vec<u64> = Vec.new()
+    let positions: Vec<u64> = Vec.new()
+    s_idx = 0
+    while s_idx < b {
+        let len_s = n - s_idx * 16
+        lens.push(len_s)
+        let seq_s: Vec<u8> = Vec.new()
+        let bi: u64 = 0
+        while bi < len_s * 4 {
+            seq_s.push(prompt[bi])
+            bi += 1
+        }
+        let base = s_idx * LAYERS
+        let last = prefill_all(buf, ws[..], sts[base..base + LAYERS], cat, seq_s[..], len_s, 0)?
+        run_head(buf, h, buf.res + (last - 1) * HC * 4, 1, hq, first_logits)?
+        sync()?
+        let (g0, _) = argmax_dev(first_logits)?
+        push_u32(mut seq_s, g0.to_u32())
+        seqs.push(seq_s)
+        positions.push(len_s)
+        s_idx += 1
+    }
+
+    let slot = host_mem(8)?
+    let st: u64 = 0
+    let exec: u64 = 0
+    if graph != 0 {
+        hip_ok(Graph.hipStreamCreate(slot), 92)?
+        st = std.ffi.Ptr<u64>.from_raw(slot).read()
+        Dk.set_stream(st)
+    }
+
+    let step_ns: Vec<u64> = Vec.new()
+    let prep_ns: Vec<u64> = Vec.new()
+    let wall_ns: Vec<u64> = Vec.new()
+    let wall0: u64 = 0
+    let j: u64 = 0
+    while j < k {
+        if j == 1 {
+            wall0 = std.sys.Clock.now()
+        }
+        let p0 = std.sys.Clock.now()
+        // Hint all b n-gram lookups, then read embeddings + n-gram rows + positions.
+        let pb: Vec<u8> = Vec.new()
+        s_idx = 0
+        while s_idx < b {
+            let t = positions[s_idx]
+            let x0 = id_at(seqs[s_idx][..], t)
+            let x1 = if t >= 1 { id_at(seqs[s_idx][..], t - 1) } else { src.ng.eos }
+            let x2 = if t >= 2 && x1 != src.ng.eos { id_at(seqs[s_idx][..], t - 2) } else { src.ng.eos }
+            ngram_hint(src.ng, x0, x1, x2, p0)?
+            s_idx += 1
+        }
+        s_idx = 0
+        while s_idx < b {
+            let t = positions[s_idx]
+            let x0 = id_at(seqs[s_idx][..], t)
+            let x1 = if t >= 1 { id_at(seqs[s_idx][..], t - 1) } else { src.ng.eos }
+            let x2 = if t >= 2 && x1 != src.ng.eos { id_at(seqs[s_idx][..], t - 2) } else { src.ng.eos }
+            embed_row(src.path0.clone(), src.ebase, x0, src.hres + s_idx * HC * 4)?
+            ngram_row(src.ng, x0, x1, x2, src.hple + s_idx * HID * 4)?
+            push_u32(mut pb, t.to_u32())
+            push_u32(mut pb, (t / 4).to_u32())
+            s_idx += 1
+        }
+        hip_ok(Hip.hipMemcpy(d.res, src.hres, b * HC * 4, 1i32), 83)?
+        hip_ok(Hip.hipMemcpy(d.ple_emb, src.hple, b * HID * 4, 1i32), 83)?
+        hip_ok(Hip.upload(pos_dev, pb[..], 1i32), 83)?
+        let a = std.sys.Clock.now()
+        prep_ns.push(a - p0)
+
+        if graph != 0 {
+            if j == 0 {
+                // Warm mmq scratch pools eagerly before capturing the graph.
+                decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, b)?
+                decode_heads(d, h, tok_host)?
+                hip_ok(Graph.hipStreamSynchronize(st), 98)?
+                step_ns.push(std.sys.Clock.now() - a)
+            } else {
+                if exec == 0 {
+                    Dk.prefetch_enable(0i32)
+                    hip_ok(Graph.hipStreamBeginCapture(st, 1i32), 93)?
+                    let captured = try {
+                        decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, b)?
+                        true
+                    } catch {
+                        std.Malformed { .. } => false
+                    }
+                    let gp = host_mem(8)?
+                    let end_e = Graph.hipStreamEndCapture(st, gp)
+                    let g = std.ffi.Ptr<u64>.from_raw(gp).read_at(0)
+                    CMem.free(std.ffi.Ptr<u8>.from_raw(gp))
+                    if !captured {
+                        fail std.Malformed { at: 94u64 }
+                    }
+                    hip_ok(end_e, 94)?
+                    let ep = host_mem(8)?
+                    let inst_e = Graph.hipGraphInstantiate(ep, g, 0u64, 0u64, 0u64)
+                    exec = std.ffi.Ptr<u64>.from_raw(ep).read_at(0)
+                    CMem.free(std.ffi.Ptr<u8>.from_raw(ep))
+                    hip_ok(Graph.hipGraphDestroy(g), 96)?
+                    hip_ok(inst_e, 95)?
+                }
+                let ga = std.sys.Clock.now()
+                hip_ok(Graph.hipGraphLaunch(exec, st), 97)?
+                decode_heads(d, h, tok_host)?
+                hip_ok(Graph.hipStreamSynchronize(st), 98)?
+                step_ns.push(std.sys.Clock.now() - ga)
+            }
+        } else {
+            decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, b)?
+            decode_heads(d, h, tok_host)?
+            sync()?
+            step_ns.push(std.sys.Clock.now() - a)
+        }
+
+        let tp = std.ffi.Ptr<u32>.from_raw(tok_host)
+        s_idx = 0
+        while s_idx < b {
+            push_u32(mut seqs[s_idx], tp.read_at(s_idx))
+            positions[s_idx] = positions[s_idx] + 1
+            s_idx += 1
+        }
+        wall_ns.push(std.sys.Clock.now() - p0)
+        j += 1
+    }
+    let wall_total = std.sys.Clock.now() - wall0
+    if graph != 0 {
+        if exec != 0 {
+            hip_ok(Graph.hipGraphExecDestroy(exec), 99)?
+        }
+        hip_ok(Graph.hipStreamDestroy(st), 100)?
+        Dk.set_stream(0u64)
+    }
+    CMem.free(std.ffi.Ptr<u8>.from_raw(slot))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(tok_host))
+
+    // Teacher-forced prefill verification on every session.
+    let rows_logits = dev(k * VOCAB * 4)?
+    let total_agree: u64 = 0
+    let o = "batch-gen N=$n B=$b K=$k graph=$graph\n"
+    o.push("generated:")
+    j = 0
+    while j < k {
+        let want0 = std.bytes.load_u32_le(seqs[0][..], (lens[0] + j) * 4).to_u64()
+        o.push(" $want0")
+        j += 1
+    }
+    o.push("\n")
+    s_idx = 0
+    while s_idx < b {
+        let len_s = lens[s_idx]
+        let total_s = len_s + k
+        let base = s_idx * LAYERS
+        let last2 = prefill_all(buf, ws[..], sts[base..base + LAYERS], cat, seqs[s_idx][0..total_s * 4], total_s, 0)?
+        if last2 < k + 1 {
+            fail std.Malformed { at: 141u64 }
+        }
+        run_head(buf, h, buf.res + (last2 - k - 1) * HC * 4, k, hq, rows_logits)?
+        sync()?
+        let agree_s: u64 = 0
+        j = 0
+        while j < k {
+            let want = std.bytes.load_u32_le(seqs[s_idx][..], (len_s + j) * 4).to_u64()
+            let (p, _) = argmax_dev(rows_logits + j * VOCAB * 4)?
+            if p == want {
+                agree_s += 1
+            }
+            j += 1
+        }
+        total_agree += agree_s
+        o.push("  session $s_idx (N=$len_s): teacher-forced agrees $agree_s/$k\n")
+        s_idx += 1
+    }
+    let ms = median(step_ns) / 1.0e6
+    let prep = median(prep_ns) / 1.0e6
+    let total_want = b * k
+    o.push("teacher-forced prefill agrees on $total_agree/$total_want generated tokens across $b sessions\n")
+    o.push("batch step (device, 40 layers + screened head, B=$b): median $ms ms; host input prep median $prep ms\n")
+    if k > 1 {
+        let wmean = wall_total.to_f64() / (k - 1).to_f64() / 1.0e6
+        let wmed = median(wall_ns.clone()) / 1.0e6
+        let per_tps = 1000.0 / wmean
+        let agg_tps = per_tps * b.to_f64()
+        o.push("whole step (prep + step), tokens 1..: mean $wmean ms (median $wmed ms) = $per_tps tok/s/session = $agg_tps aggregate tok/s\n")
+    }
+    std.sys.Stdio.write_out(o)?
+}

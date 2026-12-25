@@ -129,7 +129,20 @@ Out of scope for the first loop: sparse attention past 2,048 context
       token reread and reparsed a 64 MB GGUF header every step; `ngram_ctx`
       parses the PLE table layout once and `ngram_row` decodes only the 16
       rows the token needs. Same 16 generated tokens, 16/16 confirmed.
-- [ ] then batching: the decode step at b = 1-8 rows, one KV/state per stream
+- [x] then batching: the decode step at b = 1-8 rows, one KV/state per stream
+      (2026-12-25, `batch.blood`, `blood-host batch-gen SHARD1 SHARD2 TOKENS N B K [graph]`):
+      `B` independent sessions (`1 <= B <= 8`) with distinct prompt lengths
+      (`N - s * 16`), each with its own KV/GDN/PLE state and position, sharing
+      all weight-heavy projections (mixers, ssm_in/qkv, mix_out, router, routed
+      MoE, shared expert, screened head) with HIP graph capture of all 40
+      layers. VERIFIED on idle GPU (`t1088.i32`, N=1024, K=128, `graph=1`):
+      session 0 output hash `df0327a3` identical across B=1, 2, 4, 8 and equal
+      to `decode-gen`; teacher-forced prefill agrees on 125/128 (B=1), 251/256
+      (B=2), 504/512 (B=4), 1,004/1,024 (B=8); whole-step throughput:
+        B=1: 17.66 ms/step -> 56.6 tok/s/session =  56.6 aggregate tok/s (1.00x)
+        B=2: 21.00 ms/step -> 47.6 tok/s/session =  95.3 aggregate tok/s (1.68x)
+        B=4: 29.26 ms/step -> 34.2 tok/s/session = 136.7 aggregate tok/s (2.41x)
+        B=8: 42.60 ms/step -> 23.5 tok/s/session = 187.8 aggregate tok/s (3.32x)
 
 ## Speculative decoding (2026-12-24)
 
