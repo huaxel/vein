@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Vein against Gufo on the same prompts: alternating rounds, exclusive GPU.
 
-  scoreboard.py OUTDIR HOSTDIR [rounds]      runs, appending to OUTDIR/runs.jsonl
+  scoreboard.py OUTDIR HOSTDIR [rounds] [engines]   runs, appending to OUTDIR/runs.jsonl
+                                            (engines: comma list, e.g. 'gufo dflash2,vein dflash')
   scoreboard.py --report OUTDIR              prints the table
 
 One user: 256 greedy tokens after each prompt. Several users: B prompts of
@@ -18,6 +19,7 @@ MODELS = '/mnt/ai_models/models'
 REL = 'gufo-qwen4-q4kxl/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000%d-of-00002.gguf'
 S1, S2 = (f'{MODELS}/{REL % i}' for i in (1, 2))
 IMG = 'ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:1a01863b63d4342e5c0f2ca0fc2be33e152421cee1f3f1ffc2b1a37603d25946'
+D2GGUF = MODELS + '/gufo-qwen4-dflash2/Qwen4-35B-A3B-DFlash2-%s.gguf' % os.environ.get('DFLASH', 'Q4_K_M')
 DRAFT = '/models/gufo-qwen4-dflash2/Qwen4-35B-A3B-DFlash2-%s.gguf' % os.environ.get('DFLASH', 'Q4_K_M')
 MODES = {'off': ['--speculative', 'off'], 'mtp': ['--speculative', 'mtp'],
          'dflash2': ['--speculative', 'dflash2', '--dflash-model', DRAFT]}
@@ -153,13 +155,14 @@ def vein(host, mode, emit):
     for f in SOLO:
         n = len(ids(f))
         if mode == 'spec': run(f, 'spec-gen', S1, S2, f'{P}/{f}.i32', n, SOLO_K, 5, 75, 1)
+        elif mode == 'dflash': run(f, 'dflash-gen', S1, S2, D2GGUF, f'{P}/{f}.i32', n, SOLO_K, 7, 1)
         else: run(f, 'decode-gen', S1, S2, f'{P}/{f}.i32', n, SOLO_K, 1)
     if mode == 'off':
         for b in (4, 8): run(f'users{b}', 'batch-gen', S1, S2, f'{P}/code.i32', BATCH_N, b, BATCH_K, 1)
 
 
 def report(out):
-    rows = [json.loads(l) for l in open(out + '/runs.jsonl')]; cols = [c for c in ('gufo off', 'vein off', 'gufo mtp', 'vein spec', 'gufo dflash2')]
+    rows = [json.loads(l) for l in open(out + '/runs.jsonl')]; cols = [c for c in ('gufo off', 'vein off', 'gufo mtp', 'vein spec', 'gufo dflash2', 'vein dflash') if any(r['engine'] == c for r in rows)]
     print('median tok/s [range] over clean runs'); print('%-8s' % 'case', *['%-22s' % c for c in cols])
     for case in (*SOLO, 'users4', 'users8'):
         print('%-8s' % case, end=' ')
@@ -174,7 +177,8 @@ def main():
     if sys.argv[1] == '--report': return report(sys.argv[2])
     out, host = sys.argv[1], sys.argv[2]; rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 3
     log = open(out + '/runs.jsonl', 'a'); text = vocab()
-    order = [('gufo', 'off'), ('vein', 'off'), ('gufo', 'mtp'), ('vein', 'spec'), ('gufo', 'dflash2')]
+    order = [('gufo', 'off'), ('vein', 'off'), ('gufo', 'mtp'), ('vein', 'spec'), ('gufo', 'dflash2'), ('vein', 'dflash')]
+    if len(sys.argv) > 4: order = [e for e in order if f'{e[0]} {e[1]}' in sys.argv[4].split(',')]
     for r in range(rounds):
         for eng, mode in order if r % 2 == 0 else order[::-1]:
             def emit(**k):
