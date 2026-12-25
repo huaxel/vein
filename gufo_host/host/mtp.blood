@@ -204,20 +204,20 @@ priv fn load_mtp(cat: Catalog, out: u64) -> Mtp needs { std.Unsafe, CMem, Hip, G
 /// target residual `hidden[i]` and the embedding of token `ids[at + i]`.
 /// Leaves the block's own residual in m.res.
 priv fn mtp_pass(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, seq: [u8], at: u64, pos: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, Mt, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
-    let i: u64 = 0
-    while i < m.n {
-        // embed_row writes 4 copies; rows are packed HID apart, last write wins
-        embed_row(src.path0.clone(), src.ebase, id_at(seq, at + i), src.hres + i * HID * 4)?
-        i += 1
-    }
-    hip_ok(Hip.hipMemcpy(m.ple_emb, src.hres, m.n * HID * 4, 1i32), 123)?
+    hip_ok(Hip.upload_async(src.ids, seq[at * 4..(at + m.n) * 4], 1i32), 123)?
+    hip_ok(Dk.embed_tokens(src.toktab, src.ids, m.ple_emb, m.n.to_u32(), 1u32), 134)?
     let r = m
     r.start = pos
+    let mp = src.hres + MAX_SEGS * 16
+    let hp = std.ffi.MutPtr<u32>.from_raw(mp)
     let ps: u64 = 0
     while ps * SEG < m.n {
-        hip_ok(Hip.upload(m.pos + ps * 16, pos_bytes(pos + ps * SEG), 1i32), 123)?
+        let pt = pos + ps * SEG
+        hp.write_at(ps * 4, pt.to_u32())
+        hp.write_at(ps * 4 + 1, (pt / 4).to_u32())
         ps += 1
     }
+    hip_ok(Hip.copy_async(m.pos, mp, ps * 16, 1i32), 123)?
     let n = m.n.to_u32()
     Mt.rms_norm_dim(m.ple_emb, x.enorm, m.ple_emb, n, HID.to_u32(), EPS)
     Mt.rms_norm_dim(hidden, x.hnorm, m.xn, n, HC.to_u32(), EPS)

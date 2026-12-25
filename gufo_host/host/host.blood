@@ -9,6 +9,8 @@ pub extern service Hip {
     fn hipMemcpy(dst: u64, src: u64, bytes: u64, kind: i32) -> i32 = "hipMemcpy";
     /// `hipMemcpy(dst, src, bytes, kind)`: a `[u8]` passes as (pointer, length).
     fn upload(dst: u64, src: [u8], kind: i32) -> i32 = "hipMemcpy";
+    /// `hipMemcpyAsync` on the active stream for a `[u8]` slice.
+    fn upload_async(dst: u64, src: [u8], kind: i32) -> i32 = "gk_copy_async";
     fn hipDeviceSynchronize() -> i32 = "hipDeviceSynchronize";
     fn hipGetLastError() -> i32 = "hipGetLastError";
     /// Pinned host buffer (async copies to/from it are true async).

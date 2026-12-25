@@ -11,7 +11,12 @@ priv fn id_at(seq: [u8], t: u64) -> u64 {
 }
 
 /// Writes the inputs of tokens `seq[t0 .. t0 + d.n]` (u32 ids) for one pass.
-priv fn spec_input(d: Dec, src: SpecSrc, seq: [u8], t0: u64) needs { std.Unsafe, CMem, Hip, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+priv fn spec_input(d: Dec, src: SpecSrc, seq: [u8], t0: u64) needs { std.Unsafe, CMem, Hip, Dk, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    if d.start != t0 {
+        fail std.Malformed { at: 131u64 }
+    }
+    hip_ok(Hip.upload_async(src.ids, seq[t0 * 4..(t0 + d.n) * 4], 1i32), 83)?
+    hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, d.n.to_u32(), 4u32), 134)?
     let i: u64 = 0
     while i < d.n {
         let t = t0 + i
@@ -25,20 +30,19 @@ priv fn spec_input(d: Dec, src: SpecSrc, seq: [u8], t0: u64) needs { std.Unsafe,
         let t = t0 + i
         let x1 = if t >= 1 { id_at(seq, t - 1) } else { src.ng.eos }
         let x2 = if t >= 2 && x1 != src.ng.eos { id_at(seq, t - 2) } else { src.ng.eos }
-        embed_row(src.path0.clone(), src.ebase, id_at(seq, t), src.hres + i * HC * 4)?
         ngram_row(src.ng, id_at(seq, t), x1, x2, src.hple + i * HID * 4)?
         i += 1
     }
-    hip_ok(Hip.hipMemcpy(d.res, src.hres, d.n * HC * 4, 1i32), 83)?
-    hip_ok(Hip.hipMemcpy(d.ple_emb, src.hple, d.n * HID * 4, 1i32), 83)?
-    if d.start != t0 {
-        fail std.Malformed { at: 131u64 }
-    }
+    hip_ok(Hip.copy_async(d.ple_emb, src.hple, d.n * HID * 4, 1i32), 83)?
+    let hp = std.ffi.MutPtr<u32>.from_raw(src.hres)
     let s: u64 = 0
     while s * SEG < d.n {
-        hip_ok(Hip.upload(d.pos + s * 16, pos_bytes(t0 + s * SEG), 1i32), 83)?
+        let pt = t0 + s * SEG
+        hp.write_at(s * 4, pt.to_u32())
+        hp.write_at(s * 4 + 1, (pt / 4).to_u32())
         s += 1
     }
+    hip_ok(Hip.copy_async(d.pos, src.hres, s * 16, 1i32), 83)?
 }
 
 /// Host side of the token inputs: table locations and staging rows.
