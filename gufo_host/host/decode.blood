@@ -198,7 +198,7 @@ priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk
         block_out: dev(ROWS * HID * 4)?, qkvz: dev(ROWS * 12288 * 4)?, ab: dev(ROWS * 64 * 4)?, scratch: dev((ROWS + 4) * HC * 4)?,
         qn: dev(ROWS * 16 * 128 * 4)?, kn: dev(ROWS * 16 * 128 * 4)?, raw: dev(ROWS * 4096 * 4)?, gout: dev(ROWS * 4096 * 4)?,
         packed: dev(ROWS * 9216 * 4)?, query: dev(ROWS * 4096 * 4)?, qgate: dev(ROWS * 4096 * 4)?, ctx: dev(ROWS * 4096 * 4)?,
-        partials: dev(ROWS * 16 * 8 * 258 * 4)?, pos: dev(MAX_SEGS * 16)?, router: dev(ROWS * 257 * 4)?, ids: dev(ROWS * USED * 4)?,
+        partials: dev(ROWS * 16 * 8 * 258 * 4)?, pos: dev((MAX_SEGS + 1) * 16)?, router: dev(ROWS * 257 * 4)?, ids: dev(ROWS * USED * 4)?,
         weights: dev(ROWS * USED * 4)?, counts: dev(ROWS * EXPERTS * 4)?, groups: dev(ROWS * USED * 1600)?,
         rbs, rgroups: dev((2 + 2 * ROWS * USED * 18) * 4)?, rorder: dev((3 * ROWS * USED + 1) * 4)?, sg: dev(ROWS * 512 * 4)?, su: dev(ROWS * 512 * 4)?,
         so: dev(ROWS * HID * 4)?, gated: dev(ROWS * USED * 512 * 4)?, mo: dev(ROWS * USED * HID * 4)?, ple_emb: dev(ROWS * HID * 4)?,
@@ -229,6 +229,18 @@ priv fn vec_pre(w: u64, y: u64, m: u64, k: u64, d: Dec) needs { Gufo } fails { s
             hip_ok(Gufo.dense_q8_vec(w, 0, d.xq + Gufo.q8_1_bytes(r0, k), y + r0 * m * 4, m, rn, k), 71)?
             r0 += rn
         }
+    }
+}
+
+/// Fused SwiGLU shared-expert gate+up projection from d.xq: silu(W_gate x) * (W_up x).
+/// qwen4exp_mmq_q8_0_dense_vec_preq with W_gate != nullptr gives exact decode
+/// arithmetic for 1..SEG rows per launch (Gufo's GatedDenseBatch).
+priv fn vec_gated_pre(w_up: u64, w_gate: u64, y: u64, m: u64, k: u64, d: Dec) needs { Gufo } fails { std.Malformed } {
+    let r0: u64 = 0
+    while r0 < d.n {
+        let rn = if d.n - r0 > SEG { SEG } else { d.n - r0 }
+        hip_ok(Gufo.dense_q8_vec(w_up, w_gate, d.xq + Gufo.q8_1_bytes(r0, k), y + r0 * m * 4, m, rn, k), 71)?
+        r0 += rn
     }
 }
 
@@ -323,9 +335,7 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
     } else {
         hip_ok(Dk.moe_rows(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.xq, d.ids, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, d.n.to_u32()), 79)?
     }
-    vec_pre(w.sh_gate, d.sg, 512, HID, d)?
-    vec_pre(w.sh_up, d.su, 512, HID, d)?
-    Dk.swiglu(d.sg, d.su, 512 * d.n)
+    vec_gated_pre(w.sh_up, w.sh_gate, d.sg, 512, HID, d)?
     vec(w.sh_down, d.sg, d.so, HID, 512, d)?
     if defer_ok != 0 {
         return 1u32
@@ -464,9 +474,7 @@ priv fn decode_layer_wide(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u3
     }
     hip_ok(Dk.router_batch(d.rbs, w.router, W_F16, d.mixed, d.router, d.ids, d.weights, d.n.to_u32(), 257u32, HID.to_u32(), EXPERTS.to_u32(), USED.to_u32(), d.rgroups, d.rorder), 78)?
     hip_ok(Dk.moe_rows_routed(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.mixed, d.xq, d.ids, d.rgroups, d.rorder, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, d.n.to_u32()), 79)?
-    vec_pre(w.sh_gate, d.sg, 512, HID, d)?
-    vec_pre(w.sh_up, d.su, 512, HID, d)?
-    Dk.swiglu(d.sg, d.su, 512 * d.n)
+    vec_gated_pre(w.sh_up, w.sh_gate, d.sg, 512, HID, d)?
     vec(w.sh_down, d.sg, d.so, HID, 512, d)?
     if defer_ok != 0 {
         return 1u32

@@ -106,6 +106,7 @@ pub struct Mtp {
     pub hq: u64,
     pub scratch: u64,
     pub ids: u64,
+    pub hbuf: u64,
     pub st: LState,
 }
 
@@ -196,6 +197,7 @@ priv fn load_mtp(cat: Catalog, out: u64) -> Mtp needs { std.Unsafe, CMem, Hip, G
         hq: dev(Gufo.q8_1_bytes(4 * ROWS, HID))?,
         scratch: dev(ROWS * 64 * 16)?,
         ids: dev(ROWS * 8)?,
+        hbuf: host_mem(8)?,
         st: new_state(w, false)?,
     }
 }
@@ -231,7 +233,41 @@ priv fn mtp_pass(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, seq: [u8], at: u64, 
         h0 += hn
     }
     Mt.mtp_add(m.mixed, m.res, n)
-    let _ = decode_layer_wide(r, x.w, x.st, 0u32, 0u32)?
+    if m.n == 1 {
+        let _ = decode_layer(r, x.w, x.st, 0u32, 0u32)?
+    } else {
+        // Catch-up: write K/V and indexer keys for all m.n rows, then run
+        // attention output and MoE FFN only for the last row (the only row mtp_draft reads).
+        let w = x.w
+        let st = x.st
+        let segs = segments(r.n)
+        for (off, cnt) in segs.view_of() {
+            let v = seg_view(r, off, cnt, HID)
+            mixer(v, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
+        }
+        vec_pre(w.qkv, r.packed, 9216, HID, r)?
+        for (off, cnt) in segs.view_of() {
+            let v = seg_view(r, off, cnt, 4096)
+            hip_ok(Dk.attn_prepare(v.packed, w.q_norm, w.k_norm, v.query, v.qgate, st.keys, st.values, cnt.to_u32(), v.pos, EPS), 76)?
+            hip_ok(Dk.index_fused(v.ifs, w.ix_k, w.ix_q, v.mixed, v.ik, v.iq, st.ring, w.ix_q_norm, w.ix_k_norm, st.blocks, v.pos, cnt.to_u32(), RING, EPS), 80)?
+        }
+        let last_pt = pos + m.n - 1
+        hp.write_at(MAX_SEGS * 4, last_pt.to_u32())
+        hp.write_at(MAX_SEGS * 4 + 1, (last_pt / 4).to_u32())
+        hip_ok(Hip.copy_async(m.pos + MAX_SEGS * 16, mp + MAX_SEGS * 16, 16, 1i32), 123)?
+        let last = seg_view(r, m.n - 1, 1, 4096)
+        last.pos = m.pos + MAX_SEGS * 16
+        hip_ok(Dk.attn_rows(last.query, last.qgate, st.keys, st.values, last.ctx, last.xq, last.partials, 1u32, last.pos, last.start.to_u32(), last.iq, st.blocks, last.mask, MASK_WORDS, last.scores, last.lists, last.lcounts), 77)?
+        vec_pre(w.mix_out, last.block_out, HID, 4096, last)?
+        let lf = seg_view(r, m.n - 1, 1, HID)
+        fused_mix(lf, lf.block_out, w.ffn_norm, w.ffn_down, w.ffn_up, w.ffn_inject, 0, w.router)?
+        hip_ok(Dk.router_fused(lf.rfs, w.router, W_F16, lf.mixed, lf.router, lf.ids, lf.weights, lf.counts, 1u32, 257u32, HID.to_u32(), EXPERTS.to_u32(), USED.to_u32(), 0u64), 78)?
+        hip_ok(Dk.moe_gated_down(w.gate_type.to_i32(), w.ex_gate, w.ex_up, lf.xq, lf.ids, lf.gated, w.down_type.to_i32(), w.ex_down, lf.mo, lf.mds), 79)?
+        vec_gated_pre(w.sh_up, w.sh_gate, lf.sg, 512, HID, lf)?
+        vec(w.sh_down, lf.sg, lf.so, HID, 512, lf)?
+        Dk.moe_epilogue(lf.mo, lf.weights, lf.so, lf.router, lf.block_out, 1u32)
+        Dk.hc_combine8(lf.res, lf.block_out, lf.inject, 1u32)
+    }
 }
 
 /// Drafts only name tokens below this id, so the draft head reads 40% of the
@@ -279,12 +315,9 @@ priv fn mtp_draft(m: Dec, x: Mtp) -> (u32, f32) needs { std.Unsafe, CMem, Hip, G
     last.res = m.res + (m.n - 1) * HC * 4
     decode_head_rows(last, x.head, DRAFT_VOCAB)?
     Mt.draft_token(m.logits, x.scratch, x.ids, DRAFT_VOCAB.to_u32())
-    let h = host_mem(8)?
-    hip_ok(Hip.hipMemcpy(h, x.ids, 8, 2i32), 126)?
-    let p = std.ffi.Ptr<u32>.from_raw(h)
-    let r = (p.read_at(0), f32.from_bits(p.read_at(1)))
-    CMem.free(std.ffi.Ptr<u8>.from_raw(h))
-    r
+    hip_ok(Hip.hipMemcpy(x.hbuf, x.ids, 8, 2i32), 126)?
+    let p = std.ffi.Ptr<u32>.from_raw(x.hbuf)
+    (p.read_at(0), f32.from_bits(p.read_at(1)))
 }
 
 /// Greedy generation of at least K tokens with up to `depth` drafts per pass;
