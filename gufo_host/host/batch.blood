@@ -317,3 +317,344 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
     }
     std.sys.Stdio.write_out(o)?
 }
+
+/// One prefill layer over `b` packed prompt segments (total `total` tokens).
+/// Every weight-heavy projection (HC, ssm_in/qkv, ix_k/ix_q, mix_out, router,
+/// shared expert, routed MoE) runs once over all `total` rows; only the
+/// per-sequence stateful kernels (PLE conv, GDN conv+recurrence, QK-norm/RoPE/KV
+/// write, indexer, causal attention) loop over the `b` segments.
+priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], lens: [u64], starts: [u64], pos_dev: u64, b: u64, total: u64, normed: bool, next_norm: u64, next_inject: u64, res16_in: bool, res16_out: bool) needs { std.Unsafe, Hip, Gufo, Layer, Model } fails { std.Malformed } {
+    let n32 = total.to_u32()
+    if w.ple_key != 0 {
+        Model.narrow_bf16(s.ple_emb, s.x_half, total * HID)
+        hip_ok(Model.dense_bf16(w.ple_key, s.x_half, s.gate, total, HC, HID), 50)?
+        hip_ok(Model.dense_bf16(w.ple_value, s.x_half, s.mixed, total, HID, HID), 51)?
+        Layer.rms_norm(s.gate, w.ple_nk, s.gate, n32, EPS)
+        Layer.rms_norm(s.res, w.ple_nq, s.xn, n32, EPS)
+        let si: u64 = 0
+        while si < b {
+            let len_s = lens[si]
+            if len_s > 0 {
+                let off = offs[si]
+                let st = sts[si * LAYERS + il]
+                Model.ple(s.gate + off * HC * 4, s.xn + off * HC * 4, s.mixed + off * HID * 4, s.qkvz + off * HC * 4, s.gate + off * HC * 4, w.ple_nc, w.ple_conv, st.ple, s.ple_scratch, s.conv + off * HC * 4, s.res + off * HC * 4, len_s.to_u32(), EPS)
+            }
+            si += 1
+        }
+    }
+    if normed {
+        hip_ok(Layer.hc_down(w.attn_down, s.q8, s.gate, n32), 27)?
+        hip_ok(Model.hc_mix_to(w.attn_up, s.gate, s.xn_half, if w.linear { 0u64 } else { s.mixed }, s.x_half, 0u64, n32), 28)?
+    } else {
+        Layer.rms_norm(s.res, w.attn_norm, s.xn, n32, EPS)
+        Gufo.quantize_q8(s.xn, s.q8, total, HC)
+        hip_ok(Gufo.dense_q8(w.attn_down, s.q8, s.lo, total, 256, HC), 20)?
+        Layer.silu_scale(s.lo, 0.25f32, total * 256)
+        Layer.narrow(s.lo, s.x_half, total * 256)
+        hip_ok(Layer.dense_f16(w.attn_up, s.x_half, s.gate, total, HC, 256, 0), 21)?
+        Layer.hc_epilogue(s.xn, s.gate, w.attn_inject, s.mixed, s.inject, n32)
+        Layer.narrow(s.mixed, s.x_half, total * HID)
+    }
+
+    if w.linear {
+        hip_ok(Layer.dense_f16(w.ssm_in, s.x_half, s.qkvz, total, 12288, HID, 0), 22)?
+        hip_ok(Layer.small_f16(w.ssm_ab, s.x_half, s.ab, total, 64, HID), 23)?
+        let gdn_row = if s.stride != 0 { s.stride } else { 4096u64 }
+        let si: u64 = 0
+        while si < b {
+            let len_s = lens[si]
+            if len_s > 0 {
+                let off = offs[si]
+                let st = sts[si * LAYERS + il]
+                hip_ok(Layer.gdn_unconv(s.qkvz + off * 12288 * 4, s.ab + off * 64 * 4, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, st.conv, s.conv, s.raw, st.state, s.gdn_out + off * gdn_row * 2, len_s.to_u32(), EPS, s.stride.to_u32()), 24)?
+            }
+            si += 1
+        }
+        hip_ok(Layer.dense_f16(w.mix_out, s.gdn_out, s.block_out, total, HID, 4096, s.stride), 25)?
+    } else {
+        hip_ok(Layer.dense_f16(w.qkv, s.x_half, s.qkvz, total, 9216, HID, 0), 52)?
+        Model.narrow_bf16(s.mixed, s.x_half, total * HID)
+        hip_ok(Model.dense_bf16(w.ix_k, s.x_half, s.ik, total, 128, HID), 53)?
+        let any_sparse = false
+        let si: u64 = 0
+        while si < b {
+            if lens[si] > 0 && starts[si] + lens[si] > 2048 {
+                any_sparse = true
+            }
+            si += 1
+        }
+        if any_sparse {
+            hip_ok(Model.dense_bf16(w.ix_q, s.x_half, s.iq, total, 512, HID), 54)?
+        }
+        si = 0
+        while si < b {
+            let len_s = lens[si]
+            if len_s > 0 {
+                let off = offs[si]
+                let start_s = starts[si]
+                let st = sts[si * LAYERS + il]
+                let pdev = pos_dev + si * 8
+                hip_ok(Model.attn_prepare_prefill(s.qkvz + off * 9216 * 4, w.q_norm, w.k_norm, s.query + off * 4096 * 4, s.q_gate + off * 4096 * 4, st.keys, st.values, len_s.to_u32(), pdev, EPS), 52)?
+                Model.index_keys(s.ik + off * 128 * 4, st.ring, w.ix_k_norm, st.blocks, pdev, len_s.to_u32(), RING, EPS)
+                let sparse_s = start_s + len_s > 2048
+                if sparse_s {
+                    Model.index_select(s.iq + off * 512 * 4, w.ix_q_norm, st.blocks, s.mask, s.scores, pdev, len_s.to_u32(), MASK_WORDS, EPS, start_s.to_u32())
+                }
+                hip_ok(Model.attend(s.query + off * 4096 * 4, s.q_gate + off * 4096 * 4, st.keys, st.values, if sparse_s { s.mask } else { 0u64 }, MASK_WORDS, s.ctx + off * 4096 * 4, len_s.to_u32(), start_s.to_u32()), 55)?
+            }
+            si += 1
+        }
+        Gufo.quantize_q8(s.ctx, s.ctx_q8, total, 4096)
+        hip_ok(Gufo.dense_q8(w.mix_out, s.ctx_q8, s.block_out, total, HID, 4096), 56)?
+    }
+
+    hip_ok(Layer.combine_mixer(s.res, s.block_out, s.inject, w.ffn_norm, s.xn_half, s.q8, n32, EPS, s.defer_w, w.ffn_inject, if res16_in { s.res16 } else { 0u64 }), 26)?
+    hip_ok(Layer.hc_down(w.ffn_down, s.q8, s.gate, n32), 27)?
+    hip_ok(Model.hc_mix_to(w.ffn_up, s.gate, s.xn_half, 0u64, s.x_half, s.q8, n32), 28)?
+
+    hip_ok(Layer.small_f16(w.router, s.x_half, s.router, total, 257, HID), 29)?
+    Layer.router_topk(s.router, s.ids, s.weights, s.counts, n32)
+    hip_ok(Hip.copy_async(s.counts_h, s.counts, EXPERTS * 4, 2i32), 9)?
+    hip_ok(Hip.event_record(), 9)?
+    hip_ok(Gufo.dense_q8(w.sh_gate, s.q8, s.sg, total, 512, HID), 30)?
+    hip_ok(Gufo.dense_q8(w.sh_up, s.q8, s.su, total, 512, HID), 31)?
+    Layer.swiglu_half(s.sg, s.su, s.sh, total * 512)
+    hip_ok(Layer.dense_f16(w.sh_down, s.sh, s.so, total, HID, 512, 0), 32)?
+    let n_tiles = route_tiles(s, total)?
+    Gufo.compact(s.ids, s.counts, s.bounds, s.cursors, s.rows_token, s.rows_slot, n32, USED.to_u32(), EXPERTS.to_u32())
+    hip_ok(Gufo.moe_gated(w.ex_gate, w.ex_up, w.gate_type, s.x_half, s.tiles, n_tiles, s.bounds, s.rows_token, s.rows_slot, s.up, 512, HID), 33)?
+    hip_ok(Layer.moe_down(w.ex_down, w.down_type, s.up, s.tiles, n_tiles, s.bounds, s.rows_slot, s.down), 34)?
+    if next_norm == 0 {
+        if res16_in {
+            Model.expand_res16(s.res16, s.res, total * HC)
+        }
+        hip_ok(Layer.combine_moe(s.res, s.down, s.weights, s.so, s.router, s.inject, n32, EPS, s.block_out, s.defer_w), 35)?
+    } else {
+        hip_ok(Model.combine_moe_next(s.res, s.down, s.weights, s.so, s.router, s.inject, n32, EPS, s.block_out, s.defer_w, next_norm, s.xn_half, s.q8, next_inject, if res16_out { s.res16 } else { 0u64 }, if res16_in { 1i32 } else { 0i32 }), 36)?
+    }
+}
+
+/// Packed prefill of `b` independent prompts laid out in `flat_tokens` at
+/// `seq_offs[s]` with lengths `lens[s]`, all fitting in one pass (`total <= MAX_TOKENS`).
+/// Writes each prompt's final residual row to `last_res + s * HC * 4`.
+priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let offs: Vec<u64> = Vec.new()
+    let starts: Vec<u64> = Vec.new()
+    let pb: Vec<u8> = Vec.new()
+    let packed_toks: Vec<u8> = Vec.new()
+    let total: u64 = 0
+    let si: u64 = 0
+    while si < b {
+        offs.push(total)
+        starts.push(0u64)
+        push_u32(mut pb, 0u32)
+        push_u32(mut pb, 0u32)
+        let base = seq_offs[si] * 4
+        let nbytes = lens[si] * 4
+        let bi: u64 = 0
+        while bi < nbytes {
+            packed_toks.push(flat_tokens[base + bi])
+            bi += 1
+        }
+        total += lens[si]
+        si += 1
+    }
+    if total < 96 || total > MAX_TOKENS {
+        fail std.Malformed { at: 145u64 }
+    }
+    hip_ok(Hip.upload(src.ids, packed_toks[..], 1i32), 3)?
+    hip_ok(Dk.embed_tokens(src.toktab, src.ids, s.res, total.to_u32(), 4u32), 134)?
+    hip_ok(Hip.upload(pos_dev, pb[..], 1i32), 83)?
+
+    let ng_done = false
+    let buf = s
+    buf.stride = Layer.padded_stride(total, HID, 4096)
+    let il: u64 = 0
+    while il < LAYERS {
+        if ws[il].ple_key != 0 && !ng_done {
+            let emb = host_mem(total * HID * 4)?
+            si = 0
+            while si < b {
+                let len_s = lens[si]
+                if len_s > 0 {
+                    let base = seq_offs[si] * 4
+                    ngram_range(src.ng, flat_tokens[base..base + len_s * 4], 0u64, len_s, emb + offs[si] * HID * 4)?
+                }
+                si += 1
+            }
+            hip_ok(Hip.hipMemcpy(s.ple_emb, emb, total * HID * 4, 1i32), 3)?
+            CMem.free(std.ffi.Ptr<u8>.from_raw(emb))
+            ng_done = true
+        }
+        si = 0
+        while si < b {
+            let st = sts[si * LAYERS + il]
+            if ws[il].linear {
+                hip_ok(Layer.hipMemset(st.conv, 0i32, 3 * HC * 4), 14)?
+                hip_ok(Layer.hipMemset(st.state, 0i32, 32 * 128 * 128 * 4), 14)?
+            }
+            if st.ple != 0 {
+                hip_ok(Layer.hipMemset(st.ple, 0i32, 9 * HC * 4), 14)?
+            }
+            si += 1
+        }
+        let more = il + 1 < LAYERS && il != 0
+        let res16_in = il >= 2
+        let res16_out = more
+        run_block_packed(buf, ws[il], sts, il, offs[..], lens, starts[..], pos_dev, b, total, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 }, res16_in, res16_out)?
+        il += 1
+    }
+    si = 0
+    while si < b {
+        let last_row = offs[si] + lens[si] - 1
+        hip_ok(Hip.hipMemcpy(last_res + si * HC * 4, s.res + last_row * HC * 4, HC * 4, 3i32), 82)?
+        si += 1
+    }
+}
+
+/// Packs `b` prompts (each `<= MAX_TOKENS`) into as few passes of `<= MAX_TOKENS`
+/// total tokens as possible, writing each prompt's final residual row to `last_res + s * HC * 4`.
+priv fn prefill_packed(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let g0: u64 = 0
+    while g0 < b {
+        let g1 = g0
+        let sum: u64 = 0
+        while g1 < b && sum + lens[g1] <= MAX_TOKENS {
+            sum += lens[g1]
+            g1 += 1
+        }
+        if g1 == g0 {
+            fail std.Malformed { at: 148u64 }
+        }
+        let count = g1 - g0
+        prefill_packed_one(s, ws, sts[g0 * LAYERS..g1 * LAYERS], src, flat_tokens, seq_offs[g0..g1], lens[g0..g1], count, pos_dev, last_res + g0 * HC * 4)?
+        g0 = g1
+    }
+}
+
+/// Benchmarks and verifies packed prefill of `b` prompts of `n` tokens each
+/// against `b` separate `prefill_all` calls.
+pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u64, reps: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let total = n * b
+    if b == 0 || b > SEG || n < 96 || n > MAX_TOKENS || total < 96 || reps == 0 {
+        fail std.Malformed { at: 146u64 }
+    }
+    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let file_bytes = std.sys.Fs.read(tokens_path)?
+    let file_toks = file_bytes.len() / 4
+    if file_toks < n {
+        fail std.Malformed { at: 147u64 }
+    }
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws: Vec<Blk> = Vec.new()
+    let il: u64 = 0
+    while il < LAYERS {
+        ws.push(load_block(cat, il)?)
+        il += 1
+    }
+    let h = load_head(cat)?
+    let src = spec_src(cat)?
+    let sts: Vec<LState> = Vec.new()
+    let si: u64 = 0
+    while si < b {
+        il = 0
+        while il < LAYERS {
+            sts.push(new_state(ws[il], false)?)
+            il += 1
+        }
+        si += 1
+    }
+
+    // Build `b` distinct prompt slices of length `n`.
+    let flat: Vec<u8> = Vec.new()
+    let seq_offs: Vec<u64> = Vec.new()
+    let lens: Vec<u64> = Vec.new()
+    let slack = file_toks - n
+    si = 0
+    while si < b {
+        let start_tok = if file_toks >= total { si * n } else if b > 1 { si * slack / (b - 1) } else { 0u64 }
+        seq_offs.push(si * n)
+        lens.push(n)
+        let bi: u64 = 0
+        while bi < n * 4 {
+            flat.push(file_bytes[start_tok * 4 + bi])
+            bi += 1
+        }
+        si += 1
+    }
+
+    let cap = if total > MAX_TOKENS { MAX_TOKENS } else { total }
+    let buf = alloc_bufs(cap)?
+    let pos_dev = dev(b * 8)?
+    let res_packed = dev(b * HC * 4)?
+    let res_sep = dev(b * HC * 4)?
+    let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
+    let logits_p = dev(b * VOCAB * 4)?
+    let logits_s = dev(b * VOCAB * 4)?
+
+    // Warmup + correctness check: compare packed vs B separate prefills.
+    prefill_packed(buf, ws[..], sts[..], src, flat[..], seq_offs[..], lens[..], b, pos_dev, res_packed)?
+    sync()?
+    si = 0
+    while si < b {
+        let base = si * LAYERS
+        let t0 = seq_offs[si] * 4
+        let last = prefill_all(buf, ws[..], sts[base..base + LAYERS], cat, flat[t0..t0 + n * 4], n, 0)?
+        hip_ok(Hip.hipMemcpy(res_sep + si * HC * 4, buf.res + (last - 1) * HC * 4, HC * 4, 3i32), 82)?
+        si += 1
+    }
+    sync()?
+    run_head(buf, h, res_packed, b, hq, logits_p)?
+    run_head(buf, h, res_sep, b, hq, logits_s)?
+    sync()?
+
+    let max_diff: f64 = 0.0
+    let agree: u64 = 0
+    si = 0
+    while si < b {
+        let d = rel_diff(res_packed + si * HC * 4, res_sep + si * HC * 4, HC)?
+        if d > max_diff {
+            max_diff = d
+        }
+        let (gp, _) = argmax_dev(logits_p + si * VOCAB * 4)?
+        let (gs, _) = argmax_dev(logits_s + si * VOCAB * 4)?
+        if gp == gs {
+            agree += 1
+        }
+        si += 1
+    }
+
+    // Timed reps: separate vs packed.
+    let sep_ns: Vec<u64> = Vec.new()
+    let pack_ns: Vec<u64> = Vec.new()
+    let r: u64 = 0
+    while r < reps {
+        let t0 = std.sys.Clock.now()
+        si = 0
+        while si < b {
+            let base = si * LAYERS
+            let off = seq_offs[si] * 4
+            let _ = prefill_all(buf, ws[..], sts[base..base + LAYERS], cat, flat[off..off + n * 4], n, 0)?
+            si += 1
+        }
+        sync()?
+        sep_ns.push(std.sys.Clock.now() - t0)
+
+        let t1 = std.sys.Clock.now()
+        prefill_packed(buf, ws[..], sts[..], src, flat[..], seq_offs[..], lens[..], b, pos_dev, res_packed)?
+        sync()?
+        pack_ns.push(std.sys.Clock.now() - t1)
+        r += 1
+    }
+
+    let sep_ms = median(sep_ns) / 1.0e6
+    let pack_ms = median(pack_ns) / 1.0e6
+    let sep_tps = total.to_f64() * 1000.0 / sep_ms
+    let pack_tps = total.to_f64() * 1000.0 / pack_ms
+    let speedup = sep_ms / pack_ms
+    let o = "packed-prefill N=$n B=$b total=$total reps=$reps\n"
+    o.push("verify: max_rel_diff=$max_diff argmax_agree=$agree/$b\n")
+    o.push("separate: median $sep_ms ms = $sep_tps tok/s\n")
+    o.push("packed:   median $pack_ms ms = $pack_tps tok/s (speedup ${speedup}x)\n")
+    std.sys.Stdio.write_out(o)?
+}

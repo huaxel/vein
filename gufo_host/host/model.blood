@@ -16,6 +16,7 @@ pub extern service Model {
     fn combine_moe_next(res: u64, down: u64, weights: u64, shared: u64, router: u64, inject: u64, n: u32, eps: f32, block_out: u64, defer_w: u64, gamma: u64, xn: u64, xn_q8: u64, inject_w: u64, res16: u64, res16_in: i32) -> i32 = "gk_combine_moe_next";
     fn expand_res16(src: u64, dst: u64, count: u64) = "gk_expand_res16";
     fn attn_in(w: u64, x: u64, q_norm: u64, k_norm: u64, query: u64, gate: u64, keys: u64, values: u64, n: u32, pos: u64, eps: f32) -> i32 = "gk_attn_in";
+    fn attn_prepare_prefill(packed: u64, q_norm: u64, k_norm: u64, query: u64, gate: u64, keys: u64, values: u64, n: u32, pos: u64, eps: f32) -> i32 = "gk_attn_prepare_prefill";
     fn index_keys(ik: u64, ring: u64, k_norm: u64, blocks: u64, pos: u64, n: u32, capacity: u32, eps: f32) = "gk_index_keys";
     fn index_select(iq: u64, q_norm: u64, blocks: u64, mask: u64, scores: u64, pos: u64, n: u32, mask_words: u32, eps: f32, start: u32) = "gk_index_select";
     fn score_extra() -> u64 = "gk_score_extra";

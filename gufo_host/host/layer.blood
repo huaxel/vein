@@ -18,6 +18,7 @@ pub extern service Layer {
     fn hc_epilogue(xn: u64, gate: u64, inject_w: u64, mixed: u64, inject: u64, n: u32) = "gk_hc_epilogue";
     fn ssm_in(w: u64, x: u64, conv_w: u64, history: u64, qkvz: u64, convolved: u64, n: u32) -> i32 = "gk_ssm_in";
     fn gdn(qkvz: u64, ab: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, conv_state: u64, conv_scratch: u64, raw: u64, state: u64, out_half: u64, n: u32, eps: f32, stride: u32) -> i32 = "gk_gdn";
+    fn gdn_unconv(qkvz: u64, ab: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, conv_state: u64, conv_scratch: u64, raw: u64, state: u64, out_half: u64, n: u32, eps: f32, stride: u32) -> i32 = "gk_gdn_unconv";
     fn combine_mixer(res: u64, block_out: u64, inject: u64, gamma: u64, xn: u64, xn_q8: u64, n: u32, eps: f32, defer_w: u64, inject_w: u64, res16: u64) -> i32 = "gk_combine_mixer";
     fn hc_down(w: u64, xn_q8: u64, out: u64, n: u32) -> i32 = "gk_hc_down";
     fn hc_mix(up: u64, lo: u64, xn: u64, mixed: u64, mixed_q8: u64, n: u32) -> i32 = "gk_hc_mix";

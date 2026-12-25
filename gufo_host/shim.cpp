@@ -118,6 +118,16 @@ std::int32_t gk_gdn(const F* qkvz, const F* alpha_beta, const F* conv_w, const F
              ? 0
              : -1;
 }
+std::int32_t gk_gdn_unconv(const F* qkvz, const F* alpha_beta, const F* conv_w, const F* a,
+                           const F* dt, const F* norm_w, F* conv_state, F* conv_scratch, F* raw,
+                           F* state, H* out_half, std::uint32_t n, F eps, std::uint32_t stride) {
+  return q::GatedDeltaNet(qkvz, kSsmRows, qkvz + kChannels, kSsmRows, alpha_beta, conv_w, a, dt,
+                          norm_w, conv_state, conv_scratch, nullptr, nullptr, raw, state,
+                          reinterpret_cast<F*>(out_half), nullptr, {}, {}, n, 16, 32, 128, 4, true,
+                          false, eps, nullptr, out_half, {}, stride)
+             ? 0
+             : -1;
+}
 // The decode route of the same recurrent step: one request in a batch of one,
 // no ring, no rollback. `n` is the token count of the request, so the same call
 // at n = 1088 can be compared against the prefill kernel above.
@@ -282,6 +292,14 @@ std::int32_t gk_attn_prepare(const F* packed, const F* q_norm, const F* k_norm, 
                              const std::uint32_t* start_pos, F eps) {
   return q::PrepareAttention(packed, 9216, q_norm, k_norm, query, gate, keys, values, n_tokens, 16,
                              2, 256, kRotary, start_pos, kTheta, eps, g_stream)
+             ? 0
+             : -1;
+}
+std::int32_t gk_attn_prepare_prefill(const F* packed, const F* q_norm, const F* k_norm, F* query,
+                                     F* gate, H* keys, H* values, std::uint32_t n_tokens,
+                                     const std::uint32_t* start_pos, F eps) {
+  return q::PrepareAttention(packed, 9216, q_norm, k_norm, query, gate, keys, values, n_tokens, 16,
+                             2, 256, kRotary, start_pos, kTheta, eps, nullptr, nullptr, true)
              ? 0
              : -1;
 }

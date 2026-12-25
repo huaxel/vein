@@ -881,7 +881,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let steps = std.num.parse_u64(args[5].clone()) ?? 64u64
         let depth = std.num.parse_u64(args[6].clone()) ?? 3u64
         let conf = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 0u64 } else { 0u64 }
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt } {
+        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, Graph } {
             run_spec_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, depth, conf, args.len() < 9 || args[8] != "0")?
         }
         return ()
@@ -894,6 +894,16 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let graph = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 1u64 } else { 1u64 }
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph } {
             run_batch_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, b, steps, graph)?
+        }
+        return ()
+    }
+    if args.len() >= 6 && args[0] == "packed-prefill" {
+        // packed-prefill SHARD1 SHARD2 TOKENS N B [reps]
+        let count = std.num.parse_u64(args[4].clone()) ?? 128u64
+        let b = std.num.parse_u64(args[5].clone()) ?? 8u64
+        let reps = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 3u64 } else { 3u64 }
+        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk } {
+            run_packed_prefill(args[1].clone(), args[2].clone(), args[3].clone(), count, b, reps)?
         }
         return ()
     }
