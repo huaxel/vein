@@ -8,7 +8,7 @@ namespace phase0
 /// `sts` is flattened `[b * LAYERS]`, indexed by `s * LAYERS + il`.
 /// `positions` holds each session's current position; `pos_dev` holds `b`
 /// 8-byte `[pos, pos/4]` records on device at stride 8.
-priv fn decode_layer_batch(d: Dec, w: Blk, sts: [LState], il: u64, positions: [u64], pos_dev: u64, b: u64, pending: u32, defer_ok: u32) -> u32 needs { Gufo, Layer, Model, Dk, Hip } fails { std.Malformed } {
+priv fn decode_layer_batch(d: Dec, w: Blk, sts: [LState], il: u64, positions: [u64], pos_dev: u64, gdn_items: u64, item_bytes: u64, gbfs: u64, b: u64, pending: u32, defer_ok: u32) -> u32 needs { Gufo, Layer, Model, Dk, Hip } fails { std.Malformed } {
     if w.ple_key != 0 {
         if pending != 0 {
             fail std.Malformed { at: 91u64 }
@@ -34,13 +34,8 @@ priv fn decode_layer_batch(d: Dec, w: Blk, sts: [LState], il: u64, positions: [u
     if w.linear {
         vec_pre(w.ssm_in, d.qkvz, 12288, HID, d)?
         Dk.prefetch2(w.ffn_down, 2228224u64, w.mix_out, 8912896u64)
-        let s: u64 = 0
-        while s < b {
-            let v = seg_view(d, s, 1, 4096)
-            let st = sts[s * LAYERS + il]
-            hip_ok(Dk.gdn_fused(v.qkvz, v.qkvz + 8192 * 4, v.ab, w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, st.conv, v.scratch, v.qn, v.kn, v.raw, st.state, v.gout, v.xq, v.gfs, w.ssm_ab, W_F16, v.mixed, v.ab, HID.to_u32(), 1u32, EPS, 0u64, 0u64), 75)?
-            s += 1
-        }
+        hip_ok(Dk.small(w.ssm_ab, W_F16, d.mixed, d.ab, b.to_u32(), 64u32, HID.to_u32()), 74)?
+        hip_ok(Dk.gdn_batch_fused(gdn_items + il * b * item_bytes, b.to_u32(), w.ssm_conv, w.ssm_a, w.ssm_dt, w.ssm_norm, EPS, d.gout, d.xq, gbfs), 75)?
     } else {
         vec_pre(w.qkv, d.packed, 9216, HID, d)?
         Dk.prefetch2(w.ffn_down, 2228224u64, w.mix_out, 8912896u64)
@@ -65,9 +60,7 @@ priv fn decode_layer_batch(d: Dec, w: Blk, sts: [LState], il: u64, positions: [u
     } else {
         hip_ok(Dk.moe_rows(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.xq, d.ids, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, b.to_u32()), 79)?
     }
-    vec_pre(w.sh_gate, d.sg, 512, HID, d)?
-    vec_pre(w.sh_up, d.su, 512, HID, d)?
-    Dk.swiglu(d.sg, d.su, 512 * b)
+    vec_gated_pre(w.sh_up, w.sh_gate, d.sg, 512, HID, d)?
     vec(w.sh_down, d.sg, d.so, HID, 512, d)?
     if defer_ok != 0 {
         return 1u32
@@ -79,11 +72,11 @@ priv fn decode_layer_batch(d: Dec, w: Blk, sts: [LState], il: u64, positions: [u
 
 /// All 40 layers of one multi-stream batched decode step (graph-capturable
 /// when every session's position stays within the 2,048-token dense budget).
-priv fn decode_layers_batch(d: Dec, ws: [Blk], sts: [LState], positions: [u64], pos_dev: u64, b: u64) needs { Gufo, Layer, Model, Dk, Hip } fails { std.Malformed } {
+priv fn decode_layers_batch(d: Dec, ws: [Blk], sts: [LState], positions: [u64], pos_dev: u64, gdn_items: u64, item_bytes: u64, gbfs: u64, b: u64) needs { Gufo, Layer, Model, Dk, Hip } fails { std.Malformed } {
     let pend: u32 = 0
     let il: u64 = 0
     while il < LAYERS {
-        pend = decode_layer_batch(d, ws[il], sts, il, positions, pos_dev, b, pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
+        pend = decode_layer_batch(d, ws[il], sts, il, positions, pos_dev, gdn_items, item_bytes, gbfs, b, pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
         il += 1
     }
 }
@@ -152,6 +145,26 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
         s_idx += 1
     }
 
+    let item_bytes = Dk.gdn_item_bytes()
+    let gdn_items = dev(LAYERS * b * item_bytes)?
+    let gbb = b * Dk.gdn_fused_state_bytes()
+    let gbfs = dev(gbb)?
+    hip_ok(Layer.hipMemset(gbfs, 0i32, gbb), 14)?
+    il = 0
+    while il < LAYERS {
+        if ws[il].linear {
+            let s: u64 = 0
+            while s < b {
+                let v = seg_view(d, s, 1, 4096)
+                let st_l = sts[s * LAYERS + il]
+                let sc = d.scratch + s * 5 * HC * 4
+                hip_ok(Dk.gdn_batch_set(gdn_items + il * b * item_bytes, s.to_u32(), v.qkvz, v.qkvz + 8192 * 4, v.ab, st_l.conv, sc, v.qn, v.kn, v.raw, st_l.state, v.gout, 1u32), 75)?
+                s += 1
+            }
+        }
+        il += 1
+    }
+
     let slot = host_mem(8)?
     let st: u64 = 0
     let exec: u64 = 0
@@ -171,8 +184,10 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
             wall0 = std.sys.Clock.now()
         }
         let p0 = std.sys.Clock.now()
-        // Hint all b n-gram lookups, then read embeddings + n-gram rows + positions.
-        let pb: Vec<u8> = Vec.new()
+        // Hint all b n-gram lookups, stage ids & positions, embed on GPU, read n-gram rows.
+        let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
+        let hpos = src.hres + 64
+        let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
         s_idx = 0
         while s_idx < b {
             let t = positions[s_idx]
@@ -180,30 +195,31 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
             let x1 = if t >= 1 { id_at(seqs[s_idx][..], t - 1) } else { src.ng.eos }
             let x2 = if t >= 2 && x1 != src.ng.eos { id_at(seqs[s_idx][..], t - 2) } else { src.ng.eos }
             ngram_hint(src.ng, x0, x1, x2, p0)?
+            hidp.write_at(s_idx, x0.to_u32())
+            hpp.write_at(s_idx * 2, t.to_u32())
+            hpp.write_at(s_idx * 2 + 1, (t / 4).to_u32())
             s_idx += 1
         }
+        hip_ok(Hip.copy_async(src.ids, src.hres, b * 4, 1i32), 83)?
+        hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, b.to_u32(), 4u32), 134)?
+        hip_ok(Hip.copy_async(pos_dev, hpos, b * 8, 1i32), 83)?
         s_idx = 0
         while s_idx < b {
             let t = positions[s_idx]
             let x0 = id_at(seqs[s_idx][..], t)
             let x1 = if t >= 1 { id_at(seqs[s_idx][..], t - 1) } else { src.ng.eos }
             let x2 = if t >= 2 && x1 != src.ng.eos { id_at(seqs[s_idx][..], t - 2) } else { src.ng.eos }
-            embed_row(src.path0.clone(), src.ebase, x0, src.hres + s_idx * HC * 4)?
             ngram_row(src.ng, x0, x1, x2, src.hple + s_idx * HID * 4)?
-            push_u32(mut pb, t.to_u32())
-            push_u32(mut pb, (t / 4).to_u32())
             s_idx += 1
         }
-        hip_ok(Hip.hipMemcpy(d.res, src.hres, b * HC * 4, 1i32), 83)?
-        hip_ok(Hip.hipMemcpy(d.ple_emb, src.hple, b * HID * 4, 1i32), 83)?
-        hip_ok(Hip.upload(pos_dev, pb[..], 1i32), 83)?
+        hip_ok(Hip.copy_async(d.ple_emb, src.hple, b * HID * 4, 1i32), 83)?
         let a = std.sys.Clock.now()
         prep_ns.push(a - p0)
 
         if graph != 0 {
             if j == 0 {
                 // Warm mmq scratch pools eagerly before capturing the graph.
-                decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, b)?
+                decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, b)?
                 decode_heads(d, h, tok_host)?
                 hip_ok(Graph.hipStreamSynchronize(st), 98)?
                 step_ns.push(std.sys.Clock.now() - a)
@@ -212,7 +228,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
                     Dk.prefetch_enable(0i32)
                     hip_ok(Graph.hipStreamBeginCapture(st, 1i32), 93)?
                     let captured = try {
-                        decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, b)?
+                        decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, b)?
                         true
                     } catch {
                         std.Malformed { .. } => false
@@ -239,7 +255,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
                 step_ns.push(std.sys.Clock.now() - ga)
             }
         } else {
-            decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, b)?
+            decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, b)?
             decode_heads(d, h, tok_host)?
             sync()?
             step_ns.push(std.sys.Clock.now() - a)

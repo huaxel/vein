@@ -406,6 +406,37 @@ void* gk_gdn_item(const F* qkv, const F* z, const F* alpha_beta, F* conv_state, 
   if (hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) != hipSuccess) return nullptr;
   return dev_item;
 }
+std::uint64_t gk_gdn_item_bytes() { return sizeof(q::GdnBatchItem); }
+std::int32_t gk_gdn_batch_set(void* dst, std::uint32_t idx, const F* qkv, const F* z,
+                              const F* alpha_beta, F* conv_state, F* conv_scratch, F* qn, F* kn,
+                              F* raw, F* state, F* out, std::uint32_t n) {
+  q::GdnBatchItem item{};
+  item.qkv = qkv;
+  item.z = z;
+  item.alpha_beta = alpha_beta;
+  item.conv_state = conv_state;
+  item.conv_scratch = conv_scratch;
+  item.qn = qn;
+  item.kn = kn;
+  item.raw = raw;
+  item.state = state;
+  item.out = out;
+  item.n_tokens = n;
+  return hipMemcpy(static_cast<q::GdnBatchItem*>(dst) + idx, &item, sizeof(item),
+                   hipMemcpyHostToDevice) == hipSuccess
+             ? 0
+             : -1;
+}
+std::int32_t gk_gdn_batch_fused(const void* items, std::uint32_t count, const F* conv_w,
+                                const F* a, const F* dt, const F* norm_w, F eps, const F* out_base,
+                                void* out_q8_1, void* fused_state) {
+  const std::uint32_t active = (1U << count) - 1U;
+  return q::GatedDeltaNetBatch(static_cast<const q::GdnBatchItem*>(items), count, 1, active, 12288,
+                               12288, conv_w, a, dt, norm_w, 16, 32, eps, g_stream, out_base,
+                               out_q8_1, fused_state)
+             ? 0
+             : -1;
+}
 // Gufo's decode prefetch (Executor::Prefetch / PrefetchStep): read weight
 // ranges on a side stream so the following kernels hit the cache. Best
 // effort: a fork event orders it after the work already queued on g_stream;
