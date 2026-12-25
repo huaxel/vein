@@ -437,6 +437,38 @@ std::int32_t gk_gdn_batch_fused(const void* items, std::uint32_t count, const F*
              ? 0
              : -1;
 }
+std::uint64_t gk_attn_batch_row_bytes() { return sizeof(q::AttentionBatchRow); }
+std::uint64_t gk_attn_batch_sess_bytes() { return sizeof(q::AttentionBatchSession); }
+std::int32_t gk_attn_batch_set_row(void* dst, std::uint32_t idx, const std::uint32_t* start_pos,
+                                   std::uint32_t local, std::uint32_t session) {
+  q::AttentionBatchRow r{start_pos, local, session};
+  return hipMemcpy(static_cast<q::AttentionBatchRow*>(dst) + idx, &r, sizeof(r),
+                   hipMemcpyHostToDevice) == hipSuccess
+             ? 0
+             : -1;
+}
+std::int32_t gk_attn_batch_set_sess(void* dst, std::uint32_t idx, H* keys, H* values, F* ring,
+                                    H* blocks, const std::uint32_t* start_pos,
+                                    const std::uint32_t* first_block, std::uint32_t n_tokens) {
+  q::AttentionBatchSession s{keys, values, ring, blocks, start_pos, first_block, n_tokens, 0};
+  return hipMemcpy(static_cast<q::AttentionBatchSession*>(dst) + idx, &s, sizeof(s),
+                   hipMemcpyHostToDevice) == hipSuccess
+             ? 0
+             : -1;
+}
+std::int32_t gk_attn_batch_dense(const F* packed, const F* q_norm, const F* k_norm, F* query,
+                                 F* qgate, F* ctx, void* out_q8, F* partials, std::uint32_t n_rows,
+                                 const void* rows_table, const void* sess_table, F eps) {
+  const q::AttentionBatchTable table{static_cast<const q::AttentionBatchRow*>(rows_table),
+                                     static_cast<const q::AttentionBatchSession*>(sess_table)};
+  if (!q::PrepareAttentionBatch(packed, 9216, q_norm, k_norm, query, qgate, n_rows, 16, 2, 256,
+                                kRotary, kTheta, eps, table, g_stream))
+    return -1;
+  q::AttentionBatch(query, nullptr, 0, ctx, partials, 8, n_rows, 16, 2, 256, kRatio, nullptr,
+                    nullptr, 0, kBudget, table, g_stream);
+  q::SigmoidMul(ctx, qgate, static_cast<std::size_t>(n_rows) * 4096, g_stream);
+  return qwen4exp_mmq_quantize_q8_1(ctx, out_q8, static_cast<int>(n_rows), 4096, g_stream);
+}
 // Gufo's decode prefetch (Executor::Prefetch / PrefetchStep): read weight
 // ranges on a side stream so the following kernels hit the cache. Best
 // effort: a fork event orders it after the work already queued on g_stream;
