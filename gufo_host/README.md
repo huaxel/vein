@@ -365,7 +365,7 @@ Details and open items: [DECODE_PLAN.md](DECODE_PLAN.md).
 
 ## Speculative decoding
 
-`blood-host spec-gen SHARD1 SHARD2 TOKENS N K 3 40` generates K tokens with the
+`blood-host spec-gen SHARD1 SHARD2 TOKENS N K 5 75` generates K tokens with the
 model file's own draft block. The text is exactly that of plain greedy
 decoding (`decode-gen`); it runs at 73-88 tokens/s on new text and
 142-204 when repeating earlier text, against about 57-58 without drafts (after

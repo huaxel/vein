@@ -406,6 +406,26 @@ Out of scope for the first loop: sparse attention past 2,048 context
       -> 0.00 ms); `graph=0` median 18.60/18.97 -> 17.48/17.41 ms. Matches
       Gufo 0.45.0's plain decode (58.9/57.5 t/s on N=1024 K=128).
 
+- [x] Prefill side-stream shared-expert overlap (Gufo's `DefaultMoeFfn`
+      `side_stream_` fork/join): TRIED, not used (2026-12-25). Overlapped
+      `sh_gate`/`sh_up`/`swiglu_half`/`sh_down` on a non-blocking side stream
+      with `route_tiles`/`compact`/`moe_gated`/`moe_down` on the main stream.
+      `model resident` N=1024 (2 interleaved rounds, 5 reps): bit-identical
+      logits (`logits_hash=8366448455846534915`), but neutral/slightly slower
+      (320.5/334.9 -> 322.3/353.3 ms) due to unified DRAM contention. Reverted.
+
+- [x] Solo-greedy per-proposal draft gate in `spec-gen` (Gufo's
+      `kMtpAloneGateProbability = 0.75F`, 2026-12-25): keep each draft already
+      computed by `mtp_draft` instead of discarding it on low chain confidence,
+      then stop extending the chain once a proposal's probability falls below
+      `conf` percent (`depth=5, conf=75`). VERIFIED on GPU (2 interleaved
+      rounds vs `depth=3, conf=40`): bit-identical outputs across all 4 prompts
+      (`code`, `readme`, `t1088`, `edit`); `readme` 131 -> 118 passes (1.95 ->
+      2.17 tok/pass, 80.5/79.3 -> 85.3/84.1 t/s, +6%), `code` 117 -> 111 passes
+      (2.18 -> 2.30 tok/pass, avg 84.8 -> 86.3 t/s, +1.8%), `t1088` 67 -> 64
+      passes (1.90 -> 1.98 tok/pass, avg 76.6 -> 77.4 t/s, draft 2.86 -> 2.15
+      ms/pass), `edit` 21 passes (12.76 -> 12.81 tok/pass, 234.8 t/s).
+
 GPU SAFETY: a deliberate-bug run (2026-12-24 11:40) wrote 12,000 tokens' block
 keys into prefill's 4,096-row scratch and reset the whole GPU. Planted bugs
 that touch a kernel pointer must stay inside the buffer it replaces.

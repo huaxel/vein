@@ -287,8 +287,9 @@ priv fn mtp_draft(m: Dec, x: Mtp) -> (u32, f32) needs { std.Unsafe, CMem, Hip, G
 }
 
 /// Greedy generation of at least K tokens with up to `depth` drafts per pass;
-/// With `copy`, text that repeats an earlier stretch is copied from there (up
-/// to ROWS - 1 tokens) instead of drafted; drafting stops once the chance that all drafts are right is under `conf` percent.
+/// with `copy`, text that repeats an earlier stretch is copied from there (up
+/// to ROWS - 1 tokens) instead of drafted. Each computed draft is kept, and
+/// drafting stops once a proposal's probability falls below `conf` percent.
 pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, depth: u64, conf: u64, copy: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     if n == 0 || n + k + ROWS > CACHE || depth == 0 || depth >= SEG || k == 0 {
         fail std.Malformed { at: 127u64 }
@@ -400,8 +401,6 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         let a0 = std.sys.Clock.now()
         let look = seq.clone()
         let nd: u64 = 0
-        // chance that every draft so far is accepted
-        let chain = 1.0
         let (start, matched) = if copy { find_copy(seq[..], n, resume) } else { (0u64, 0u64) }
         if matched != 0 {
             while nd < ROWS - 1 && start + nd < pos + 1 {
@@ -417,12 +416,13 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
                 mtp_pass(m, x, src, from, look[..], pos + nd, pos + nd - 1)?
             }
             let (id, prob) = mtp_draft(m, x)?
-            chain = chain * prob.to_f64()
-            if chain * 100.0 < conf.to_f64() {
-                break
-            }
+            // Keep the proposal we already paid to compute, then end the chain
+            // once a proposal falls below the confidence gate (Gufo's solo-greedy rule).
             push_u32(mut look, id)
             nd += 1
+            if prob.to_f64() * 100.0 < conf.to_f64() {
+                break
+            }
         }
         let a1 = std.sys.Clock.now()
         // verify: the unread token and the drafts
