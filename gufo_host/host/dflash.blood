@@ -1,0 +1,281 @@
+/// Single-user speculative decoding with the DFlash2 block drafter
+/// (Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf): one parallel 5-layer drafter pass
+/// proposes up to 7 tokens conditioned on the target's hc_mixed features at
+/// layers [20, 24, 28, 32, 36], verified in one HIP-graphed target pass
+/// (with 64-row wide copy verification on repeating stretches).
+namespace phase0
+
+pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, k: u64, depth: u64, copy: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    if n == 0 || n + k + ROWS > CACHE || depth == 0 || depth >= SEG || k == 0 {
+        fail std.Malformed { at: 150u64 }
+    }
+    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let prompt = read_all(tokens_path, n * 4)?
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws: Vec<Blk> = Vec.new()
+    let sts: Vec<LState> = Vec.new()
+    let il: u64 = 0
+    while il < LAYERS {
+        let b = load_block(cat, il)?
+        sts.push(new_state(b, true)?)
+        ws.push(b)
+        il += 1
+    }
+    let src = spec_src(cat)?
+    // Upload raw Q6_K output.weight and open DFlash2 BEFORE head_planarize
+    // converts output.weight in-place to q6_Kp (HeadToQ2K reads raw Q6_K;
+    // Rescore reads q6_Kp once planarized).
+    let h_norm = dev_from(fetch(cat, "output_hc_norm.weight", 0u32)?)?
+    let h_down = dev_from(fetch(cat, "output_hc_down.weight", 8u32)?)?
+    let h_up = dev_from(fetch(cat, "output_hc_up.weight", 8u32)?)?
+    let h_out = dev_from(fetch(cat, "output.weight", 14u32)?)?
+    let tlayers = host_mem(20)?
+    let d2h = D2.open(std.bytes.of_str(dflash_path)[..], src.toktab, h_out, 1i32, VOCAB.to_i32(), tlayers)
+    CMem.free(std.ffi.Ptr<u8>.from_raw(tlayers))
+    if d2h == 0u64 {
+        fail std.Malformed { at: 151u64 }
+    }
+    let pl = Model.head_planarize(h_out, VOCAB.to_i32(), HID.to_i32())
+    if pl < 0 {
+        fail std.Malformed { at: 138u64 }
+    }
+    let screened = false
+    if pl == 1 {
+        if Model.head_screen_prep(VOCAB.to_i32(), HID.to_i32()) != 0 {
+            fail std.Malformed { at: 139u64 }
+        }
+        screened = true
+    }
+    let h = Head { norm: h_norm, down: h_down, up: h_up, out: h_out, screened }
+    let d = alloc_dec()?
+    d.feats = dev(ROWS * 5 * HID * 2)?
+    let short = n < 96
+    let p_rows = if short { 128u64 } else { prefill_rows(n) }
+    let s = alloc_bufs(p_rows)?
+    s.d2_feats = dev(p_rows * 5 * HID * 2)?
+    let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
+    let first_logits = dev(VOCAB * 4)?
+    let seq: Vec<u8> = Vec.new()
+    for v in prompt.view_of() {
+        seq.push(v)
+    }
+    if !short {
+        let warm = s
+        warm.d2_feats = 0u64
+        prefill_pass(warm, ws[..], sts[..], src, prompt[0..96 * 4], 0, 96, 0, 0)?
+        sync()?
+    }
+    let c0 = std.sys.Clock.now()
+    let inject_ns: u64 = 0
+    let dev_ns: u64 = 0
+    if short {
+        let at0: u64 = 0
+        while at0 < n {
+            d.n = if n - at0 < SEG { n - at0 } else { SEG }
+            d.start = at0
+            spec_input(d, src, prompt[..], at0)?
+            decode_all(d, ws[..], sts[..], h)?
+            if at0 + d.n == n {
+                let (g0, _) = argmax_dev(d.logits + (d.n - 1) * VOCAB * 4)?
+                push_u32(mut seq, g0.to_u32())
+            }
+            hip_ok(D2.inject(d2h, d.feats, at0, d.n.to_u32()), 152)?
+            at0 += d.n
+        }
+        sync()?
+    } else {
+        for (at, len) in prefill_passes(n) {
+            let b0 = std.sys.Clock.now()
+            prefill_pass(s, ws[..], sts[..], src, prompt[..], at, len, 0, 0)?
+            sync()?
+            dev_ns += std.sys.Clock.now() - b0
+            if at + len == n {
+                run_head(s, h, s.res + (len - 1) * HC * 4, 1, hq, first_logits)?
+                sync()?
+                let (g0, _) = argmax_dev(first_logits)?
+                push_u32(mut seq, g0.to_u32())
+            }
+            let i0 = std.sys.Clock.now()
+            hip_ok(D2.inject(d2h, s.d2_feats, at, len.to_u32()), 152)?
+            sync()?
+            inject_ns += std.sys.Clock.now() - i0
+        }
+    }
+    let prompt_ms = (std.sys.Clock.now() - c0 - inject_ns).to_f64() / 1.0e6
+    let dev_ms = dev_ns.to_f64() / 1.0e6
+    let inj_ms = inject_ns.to_f64() / 1.0e6
+
+    let hids = host_mem(ROWS * 4)?
+    let ids = std.ffi.Ptr<u32>.from_raw(hids)
+    let out_toks = host_mem(SEG * 4)?
+    let out_confs = host_mem(SEG * 4)?
+    let dtp = std.ffi.Ptr<u32>.from_raw(out_toks)
+    let use_graph = n + k + ROWS <= 2048
+    let gslot = host_mem(8)?
+    let gst: u64 = 0
+    let execs: Vec<u64> = Vec.new()
+    let warmed: Vec<bool> = Vec.new()
+    let gi: u64 = 0
+    while gi <= ROWS {
+        execs.push(0u64)
+        warmed.push(false)
+        gi += 1
+    }
+    if use_graph {
+        hip_ok(Graph.hipStreamCreate(gslot), 92)?
+        gst = std.ffi.Ptr<u64>.from_raw(gslot).read()
+        Dk.set_stream(gst)
+        Dk.prefetch_enable(0i32)
+    }
+
+    let pos = n
+    let passes: u64 = 0
+    let drafted: u64 = 0
+    let accepted: u64 = 0
+    let draft_ns: u64 = 0
+    let input_ns: u64 = 0
+    let step_ns: u64 = 0
+    let after_ns: u64 = 0
+    let hist: Vec<u64> = Vec.new()
+    let hi: u64 = 0
+    while hi < ROWS {
+        hist.push(0u64)
+        hi += 1
+    }
+    let copy_w: u64 = 16
+    let resume = NO_RESUME
+    let copies: u64 = 0
+    let copy_ok: u64 = 0
+    let t0 = std.sys.Clock.now()
+
+    while seq.len() / 4 - n < k {
+        let a0 = std.sys.Clock.now()
+        let look = seq.clone()
+        let nd: u64 = 0
+        let (start, matched) = if copy { find_copy(seq[..], n, resume) } else { (0u64, 0u64) }
+        if matched != 0 {
+            while nd < copy_w - 1 && start + nd < pos + 1 {
+                push_u32(mut look, std.bytes.load_u32_le(seq, (start + nd) * 4))
+                nd += 1
+            }
+        }
+        let copied = nd
+        if matched == 0 {
+            let anchor = std.bytes.load_u32_le(seq, pos * 4).to_i32()
+            hip_ok(D2.propose(d2h, anchor, pos, depth.to_u32(), out_toks, out_confs), 153)?
+            let di: u64 = 0
+            while di < depth {
+                push_u32(mut look, dtp.read_at(di))
+                di += 1
+            }
+            nd = depth
+        }
+        let a1 = std.sys.Clock.now()
+        d.n = nd + 1
+        d.start = pos
+        spec_input(d, src, look[..], pos)?
+        let a2 = std.sys.Clock.now()
+        if use_graph {
+            let w = d.n
+            if execs[w] != 0 {
+                hip_ok(Graph.hipGraphLaunch(execs[w], gst), 97)?
+                decode_heads(d, h, hids)?
+            } else if !warmed[w] {
+                decode_all_screen(d, ws[..], sts[..], h, hids)?
+                warmed[w] = true
+            } else {
+                hip_ok(Graph.hipStreamBeginCapture(gst, 1i32), 93)?
+                decode_layers(d, ws[..], sts[..])?
+                hip_ok(Graph.hipStreamEndCapture(gst, gslot), 94)?
+                let g = std.ffi.Ptr<u64>.from_raw(gslot).read()
+                hip_ok(Graph.hipGraphInstantiate(gslot, g, 0u64, 0u64, 0u64), 95)?
+                let ex = std.ffi.Ptr<u64>.from_raw(gslot).read()
+                hip_ok(Graph.hipGraphDestroy(g), 96)?
+                execs[w] = ex
+                hip_ok(Graph.hipGraphLaunch(ex, gst), 97)?
+                decode_heads(d, h, hids)?
+            }
+        } else {
+            decode_all_screen(d, ws[..], sts[..], h, hids)?
+        }
+        let a3 = std.sys.Clock.now()
+        let keep: u64 = 0
+        let ok = true
+        while ok {
+            let id = ids.read_at(keep)
+            push_u32(mut seq, id)
+            keep += 1
+            ok = keep <= nd && id == std.bytes.load_u32_le(look, (pos + keep) * 4)
+        }
+        rollback(ws[..], sts[..], d.n, keep)?
+        hip_ok(D2.inject(d2h, d.feats, pos, keep.to_u32()), 152)?
+        let a4 = std.sys.Clock.now()
+        pos += keep
+        passes += 1
+        drafted += nd
+        accepted += keep - 1
+        if copied != 0 {
+            copies += copied
+            copy_ok += keep - 1
+            resume = if 2 * (keep - 1) < copied { NO_RESUME } else { start + keep - 1 }
+            if keep == d.n && d.n >= copy_w {
+                copy_w = if copy_w * 2 > ROWS { ROWS } else { copy_w * 2 }
+            } else if keep < d.n {
+                copy_w = 16
+            }
+        }
+        hist[keep - 1] = hist[keep - 1] + 1
+        draft_ns += a1 - a0
+        input_ns += a2 - a1
+        step_ns += a3 - a2
+        after_ns += a4 - a3
+    }
+    sync()?
+    let total = std.sys.Clock.now() - t0
+    if use_graph {
+        gi = 0
+        while gi <= ROWS {
+            if execs[gi] != 0 {
+                hip_ok(Graph.hipGraphExecDestroy(execs[gi]), 99)?
+            }
+            gi += 1
+        }
+        hip_ok(Graph.hipStreamDestroy(gst), 100)?
+        Dk.set_stream(0u64)
+    }
+    D2.close(d2h)
+    CMem.free(std.ffi.Ptr<u8>.from_raw(gslot))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(hids))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(out_toks))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(out_confs))
+
+    let made = seq.len() / 4 - n - 1
+    let o = "dflash-gen N=$n K=$k\ngenerated:"
+    let i: u64 = 0
+    while i < k {
+        let id = std.bytes.load_u32_le(seq, (n + i) * 4)
+        o.push(" $id")
+        i += 1
+    }
+    let ms = total.to_f64() / made.to_f64() / 1.0e6
+    let tps = 1000.0 / ms
+    let per = made.to_f64() / passes.to_f64()
+    let f = passes.to_f64() * 1.0e6
+    let dm = draft_ns.to_f64() / f
+    let im = input_ns.to_f64() / f
+    let sm = step_ns.to_f64() / f
+    let am = after_ns.to_f64() / f
+    o.push("\ndflash: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted, copied $copy_ok/$copies; mean $ms ms = $tps tokens/s (depth $depth)\n")
+    o.push("per pass ms: draft $dm input $im verify $sm rollback+inject $am; prompt $prompt_ms ms (passes $dev_ms ms), its inject $inj_ms ms; kept rows")
+    let hk: u64 = 0
+    while hk < ROWS {
+        if hist[hk] != 0 {
+            let kn = hk + 1
+            let hv = hist[hk]
+            o.push(" $kn:$hv")
+        }
+        hk += 1
+    }
+    o.push("\n")
+    std.sys.Stdio.write_out(o)?
+}

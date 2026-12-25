@@ -59,6 +59,24 @@ pub extern service Dk {
     fn attn_rows(query: u64, gate: u64, keys: u64, values: u64, out: u64, out_q8: u64, partials: u64, n: u32, pos: u64, start: u32, iq: u64, blocks: u64, mask: u64, mask_words: u32, scores: u64, lists: u64, counts: u64) -> i32 = "gk_attn_rows";
     fn set_stream(s: u64) = "gk_set_stream";
     fn curr_stream() -> u64 = "gk_curr_stream";
+    fn d2_capture_feat(mixed: u64, feats: u64, n: u32, slot: u32) = "gk_d2_capture_feat";
+}
+
+pub extern service D2 {
+    fn open(path: [u8], toktab: u64, head_out: u64, head_planar: i32, vocab: i32, target_layers_out: u64) -> u64 = "gk_d2_open";
+    fn inject(handle: u64, feats: u64, pos0: u64, n: u32) -> i32 = "gk_d2_inject";
+    fn propose(handle: u64, anchor: i32, pos: u64, n_draft: u32, out_tokens: u64, out_conf: u64) -> i32 = "gk_d2_propose";
+    fn truncate(handle: u64, pos: u64) = "gk_d2_truncate";
+    fn close(handle: u64) = "gk_d2_close";
+}
+
+priv fn d2_slot(il: u64) -> i32 {
+    if il == 20 { return 0i32 }
+    if il == 24 { return 1i32 }
+    if il == 28 { return 2i32 }
+    if il == 32 { return 3i32 }
+    if il == 36 { return 4i32 }
+    -1i32
 }
 
 const W_F16: u32 = 1u32
@@ -177,6 +195,9 @@ pub struct Dec {
     pub scores: u64,
     pub lists: u64,
     pub lcounts: u64,
+    /// Optional DFlash2 target feature capture buffer (FP16 [ROWS][5 * HID]) and active slot.
+    pub feats: u64,
+    pub feat_slot: i32,
 }
 
 priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk } fails { std.Malformed } {
@@ -215,6 +236,7 @@ priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk
         xqn: dev(Gufo.q8_1_bytes(ROWS, HC))?, lq: dev(Gufo.q8_1_bytes(ROWS, 256))?, hfs, rfs, mds, gfs,
         ifs, ik: dev(ROWS * 128 * 4)?, iq: dev(ROWS * 512 * 4)?, mask: dev(ROWS * MASK_WORDS.to_u64() * 4)?,
         scores: dev((ROWS * CACHE / 4 + Model.score_extra()) * 4)?, lists: dev(ROWS * 512 * 4)?, lcounts: dev(ROWS * 4)?,
+        feats: 0u64, feat_slot: -1i32,
     }
 }
 
@@ -315,6 +337,9 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
     } else {
         // layer 0: the embedding is already the residual, nothing to combine
         mixer(d, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
+    }
+    if d.feats != 0 && d.feat_slot >= 0 {
+        Dk.d2_capture_feat(d.mixed, d.feats, d.n.to_u32(), d.feat_slot.to_u32())
     }
     if w.linear {
         vec_pre(w.ssm_in, d.qkvz, 12288, HID, d)?
@@ -450,6 +475,9 @@ priv fn decode_layer_wide(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u3
             mixer(v, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
         }
     }
+    if d.feats != 0 && d.feat_slot >= 0 {
+        Dk.d2_capture_feat(d.mixed, d.feats, d.n.to_u32(), d.feat_slot.to_u32())
+    }
     if w.linear {
         vec_pre(w.ssm_in, d.qkvz, 12288, HID, d)?
         Dk.prefetch2(w.ffn_down, 2228224u64, w.mix_out, 8912896u64)
@@ -575,6 +603,7 @@ priv fn prefill_pass(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, tokens: [u
         let more = il + 1 < LAYERS && il != 0
         let res16_in = il >= 2
         let res16_out = more
+        b.d2_slot = d2_slot(il)
         run_block(b, ws[il], len, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 }, res16_in, res16_out)?
         // the next pass's rows, read by the disk while this one computes
         if ng_done && !warm_done && il > ple_last {
@@ -736,7 +765,9 @@ pub fn decode_layers(d: Dec, ws: [Blk], sts: [LState]) needs { Gufo, Layer, Mode
     let pend: u32 = 0
     let il: u64 = 0
     while il < LAYERS {
-        pend = decode_layer_wide(d, ws[il], sts[il], pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
+        let dl = d
+        dl.feat_slot = d2_slot(il)
+        pend = decode_layer_wide(dl, ws[il], sts[il], pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
         il += 1
     }
 }

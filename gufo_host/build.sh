@@ -19,12 +19,14 @@ r=$gufo/src/families/qwen/qwen4exp_engine/rocm; objs=(); pids=()
 cc() { local o=$out/$1.o; shift; objs+=("$o"); "$clr/bin/hipcc" -x hip "${flags[@]}" "$@" -c -o "$o" & pids+=($!); }
 for f in kernels kernels_gemm kernels_moe kernels_routed_gemm kernels_gdn kernels_small_gemm kernels_attention kernels_select kernels_regw_gemm; do cc $f "$r/$f.hip.cpp"; done
 cc w8a8_wave64 -mwavefrontsize64 "$r/w8a8_wave64.hip"
+cc dflash2 -Xclang -target-feature -Xclang -real-true16 "$r/dflash2.hip"
 # the Q6_K output head lives in Gufo's vendored llama.cpp tier (C interface)
 m=$gufo/src/families/qwen/qwen4exp_mmq
 for f in qwen4exp_ggml_stubs qwen4exp_mmq mmid head_screen q6k_head_screen mmvq moe_wave32 quantize; do
   cc mmq_$f -std=c++17 -DGGML_HIP_NO_VMM -Wno-unused-value -isystem "$m" "$m/$f.hip.cpp"
 done
 cc shim "$here/shim.cpp"
+cc dflash2_shim "$here/dflash2_shim.cpp"
 for x in "${pids[@]}"; do wait "$x"; done
 "$clr/bin/hipcc" -shared -Wl,-z,defs "${objs[@]}" -o "$out/libgufokernels.so"
 # the control's CPU oracle: Gufo's own dequantisers, built for the host only

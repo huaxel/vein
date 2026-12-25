@@ -30,6 +30,7 @@ pub extern service Model {
     fn head_screen_prep(m: i32, k: i32) -> i32 = "gk_head_screen_prep";
     fn head_screen(xq: u64, m: i32, n: i32, k: i32) -> i32 = "gk_head_screen";
     fn screen_kept_host() -> u64 = "gk_screen_kept_host";
+    fn d2_capture_feat16(mixed16: u64, feats: u64, n: u32, slot: u32) = "gk_d2_capture_feat16";
 }
 
 pub extern service LibLog {
@@ -324,6 +325,8 @@ pub struct Bufs {
     pub inject_bytes: u64,
     pub q8_bytes: u64,
     pub stride: u64,
+    pub d2_feats: u64,
+    pub d2_slot: i32,
 }
 
 priv fn alloc_bufs(n: u64) -> Bufs needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model } fails { std.Malformed } {
@@ -394,6 +397,8 @@ priv fn alloc_bufs(n: u64) -> Bufs needs { std.Unsafe, CMem, Hip, Gufo, Layer, M
         inject_bytes: ib,
         q8_bytes: qb,
         stride: Layer.padded_stride(n, HID, 4096),
+        d2_feats: 0u64,
+        d2_slot: -1i32,
     }
     hip_ok(Layer.hipMemset(b.zero, 0i32, 16), 14)?
     hip_ok(Layer.hipMemset(b.pos, 0i32, 16), 14)?
@@ -462,6 +467,9 @@ priv fn run_block(s: Bufs, w: Blk, n: u64, normed: bool, next_norm: u64, next_in
         hip_ok(Layer.dense_f16(w.attn_up, s.x_half, s.gate, n, HC, 256, 0), 21)?
         Layer.hc_epilogue(s.xn, s.gate, w.attn_inject, s.mixed, s.inject, n32)
         Layer.narrow(s.mixed, s.x_half, n * HID)
+    }
+    if s.d2_feats != 0 && s.d2_slot >= 0 {
+        Model.d2_capture_feat16(s.x_half, s.d2_feats, n32, s.d2_slot.to_u32())
     }
 
     if w.linear {
