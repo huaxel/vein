@@ -406,10 +406,13 @@ void* gk_gdn_item(const F* qkv, const F* z, const F* alpha_beta, F* conv_state, 
   if (hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) != hipSuccess) return nullptr;
   return dev_item;
 }
+static q::RollbackRows state_rows(F* base);
+static q::RollbackRows stride_rows(F* base, std::size_t stride);
 std::uint64_t gk_gdn_item_bytes() { return sizeof(q::GdnBatchItem); }
 std::int32_t gk_gdn_batch_set(void* dst, std::uint32_t idx, const F* qkv, const F* z,
                               const F* alpha_beta, F* conv_state, F* conv_scratch, F* qn, F* kn,
-                              F* raw, F* state, F* out, std::uint32_t n) {
+                              F* raw, F* state, F* out, F* snap_state, F* snap_conv,
+                              std::uint32_t n) {
   q::GdnBatchItem item{};
   item.qkv = qkv;
   item.z = z;
@@ -421,19 +424,21 @@ std::int32_t gk_gdn_batch_set(void* dst, std::uint32_t idx, const F* qkv, const 
   item.raw = raw;
   item.state = state;
   item.out = out;
+  item.state_snapshots = state_rows(snap_state);
+  item.conv_snapshots = stride_rows(snap_conv, 3 * kHc);
   item.n_tokens = n;
   return hipMemcpy(static_cast<q::GdnBatchItem*>(dst) + idx, &item, sizeof(item),
                    hipMemcpyHostToDevice) == hipSuccess
              ? 0
              : -1;
 }
-std::int32_t gk_gdn_batch_fused(const void* items, std::uint32_t count, const F* conv_w,
-                                const F* a, const F* dt, const F* norm_w, F eps, const F* out_base,
-                                void* out_q8_1, void* fused_state) {
+std::int32_t gk_gdn_batch_fused(const void* items, std::uint32_t count, std::uint32_t max_tokens,
+                                const F* conv_w, const F* a, const F* dt, const F* norm_w, F eps,
+                                const F* out_base, void* out_q8_1, void* fused_state) {
   const std::uint32_t active = (1U << count) - 1U;
-  return q::GatedDeltaNetBatch(static_cast<const q::GdnBatchItem*>(items), count, 1, active, 12288,
-                               12288, conv_w, a, dt, norm_w, 16, 32, eps, g_stream, out_base,
-                               out_q8_1, fused_state)
+  return q::GatedDeltaNetBatch(static_cast<const q::GdnBatchItem*>(items), count, max_tokens,
+                               active, 12288, 12288, conv_w, a, dt, norm_w, 16, 32, eps, g_stream,
+                               out_base, out_q8_1, fused_state)
              ? 0
              : -1;
 }
