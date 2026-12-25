@@ -121,8 +121,9 @@ Two things this settles:
    roughly 2%. Against Gufo's 1,084 ms the remaining ~4% is inside the kernels'
    configuration, not the language.
 2. **The routed down projection is the weakest large kernel.** Pair reaches
-   about 26 TF (2 x 512 x 2048 over 32,768 routed slots in 4.3 ms per layer);
-   down does about 18.5 TF (2048 x 512 in 3.0 ms per layer). Same slots, same
+   about 32 TF (4 x 512 x 2048 over 32,768 routed slots in 4.3 ms per layer);
+   down does about 23 TF (2 x 2048 x 512 in 3.0 ms per layer; this file first said
+   26 and 18.5). Same slots, same
    library - the shape, not the host, decides that.
 
 Tried and reverted: binding `qwen4exp_mmq_set_routed_tile_cols` and
@@ -417,3 +418,23 @@ to baseline on 19, 385, 1,230 and 15,977 tokens; decode-check KL
 (bit-exact prefill kernels, new argmax/SelectDraftToken API) verified
 identical outputs and small gains (198.0 / 431.3 / 5,407.6 ms). Details:
 [DECODE_PLAN.md](DECODE_PLAN.md).
+
+## MoE kernel bench
+
+`moe-bench SHARD TOKENS ROUNDS [LAYER GATE_TYPE GATE UP DOWN_TYPE DOWN]...`
+(`control/moe_bench.cpp`, built by `build.sh`; offsets from `vein tensors`)
+compares routed-expert kernels on real weights. Outputs are checked before
+anything is timed. 2026-12-25, exclusive GPU, layers 0 (Q5_K down) and 16
+(Q6_K down), uniform and skewed synthetic routing:
+
+| candidate | against the route the engine uses |
+|---|---|
+| Gufo in-place gate/up rows + padded output rows | bit-identical; 1,024 tokens 1-2% slower, 4,096 tokens 0-3% faster |
+| llama.cpp int8 kernel (`mmq`) | down 1.4-1.8x the time at 1,024 tokens, 2.3-2.9x at 4,096 |
+| Gufo's down kernel storing from registers instead of LDS | bit-identical, no gain (up to 4% slower); removed |
+
+Why: at 256 and 1,024 uniformly routed tokens the down step takes 0.99 and
+1.12 ms for 4x the work. Every expert is read once whatever the prompt length
+(185 MB down, 302 MB gate/up), and that read alone is 68-86% of the time at
+the 222.7 GB/s copy ceiling. Short prompts are bandwidth-bound here; at 4,096
+tokens the same read is 28%, and compute matters.

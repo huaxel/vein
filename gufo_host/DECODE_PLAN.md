@@ -353,11 +353,12 @@ Out of scope for the first loop: sparse attention past 2,048 context
       kernel events. Gain over the old pin is 1-2% (our padded row stride
       already avoided Gufo's 4 KiB pitch issue); still retained.
 
-- [ ] NOTE for rebuilds (2026-12-25): the Gufo checkout moved on to
-      87d79697 (another session), while `build.sh` pins 7490bb1e and exits if
-      HEAD differs. The shipped kernels are from 7490bb1e; rebuilding needs
-      either that commit (a `git archive` of it was used for the CPU
-      reference) or a deliberate re-pin with re-verification.
+- [x] rebuilds: the Gufo checkout moved on to 87d79697, but nothing under the
+      paths we compile changed since 7490bb1e. `build.sh` now compares those
+      paths with the pin instead of HEAD.
+- [x] MoE candidates benched (`moe-bench`, README): Gufo's current route
+      stays. Short prompts are bandwidth-bound in the expert steps, so a
+      faster kernel cannot help there; reading fewer bytes can.
 
 - [x] Screened Q6_K head for greedy verification (Gufo planar head):
       load_head converts output.weight in place with q6_Kp_convert (bit-

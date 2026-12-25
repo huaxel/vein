@@ -5,7 +5,9 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$(mkdir -p "$1" && cd "$1" && pwd)
 gufo=${GUFO:-$here/../../gufo}; pin=7490bb1e
-[ "$(git -C "$gufo" rev-parse --short=8 HEAD)" = "$pin" ] || { echo "gufo is not at $pin" >&2; exit 1; }
+# The checkout may move on; the code built here may not differ from the pin.
+git -C "$gufo" diff --quiet "$pin" -- src/families/qwen src/runtime/quant src/formats/gguf/include include ||
+  { echo "gufo's Qwen kernels differ from $pin" >&2; exit 1; }
 # first output path (no `| head`: with pipefail an early close can fail the build)
 p() { local o; o=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.$1"); echo "${o%%$'\n'*}"; }
 clr=$(p clr); inc=(); for x in hipblas hipblas-common hipcub rocprim; do inc+=(-isystem "$(p $x)/include"); done
@@ -30,6 +32,7 @@ gi=(-I"$gufo" -I"$gufo/include" -I"$gufo/src/formats/gguf/include")
 nix shell nixpkgs#gcc -c g++ -std=c++20 -O2 -mavx2 -mfma -mf16c "${gi[@]}" -c "$gufo/src/runtime/quant/ggml_dequant.cpp" -o "$out/ref_dequant.o"
 nix shell nixpkgs#gcc -c g++ -std=c++20 -O2 "${gi[@]}" -c "$here/control/moe_ref.cpp" -o "$out/ref_moe.o"
 "$clr/bin/hipcc" -std=c++20 -O3 "$here/control/control.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/cpp-host" -L"$out" -lgufokernels
+"$clr/bin/hipcc" "${flags[@]}" "$here/control/moe_bench.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/moe-bench" -L"$out" -lgufokernels
 rm -rf "$out/pkg"; mkdir "$out/pkg"
 cp "$here"/host/*.blood "$here/../gguf.blood" "$here/../q4k.blood" "$here/../lookup.blood" "$here/../passes.blood" "$out/pkg/"
 (cd "$out/pkg" && LIBRARY_PATH="$out:$clr/lib" blood build --release -o "$out/blood-host")
