@@ -107,6 +107,7 @@ pub struct Mtp {
     pub scratch: u64,
     pub ids: u64,
     pub hbuf: u64,
+    pub draft_in: u64,
     pub st: LState,
 }
 
@@ -198,6 +199,7 @@ priv fn load_mtp(cat: Catalog, out: u64) -> Mtp needs { std.Unsafe, CMem, Hip, G
         scratch: dev(ROWS * 64 * 16)?,
         ids: dev(ROWS * 8)?,
         hbuf: host_mem(8)?,
+        draft_in: dev(HC * 4)?,
         st: new_state(w, false)?,
     }
 }
@@ -309,15 +311,32 @@ priv fn mtp_prompt(s: Bufs, x: Mtp, src: SpecSrc, seq: [u8], at: u64, n: u64) ne
 }
 
 /// The draft from the last row of m.res: (token, its probability).
-priv fn mtp_draft(m: Dec, x: Mtp) -> (u32, f32) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, Mt } fails { std.Malformed } {
-    let last = m
-    last.n = 1
-    last.res = m.res + (m.n - 1) * HC * 4
-    decode_head_rows(last, x.head, DRAFT_VOCAB)?
-    Mt.draft_token(m.logits, x.scratch, x.ids, DRAFT_VOCAB.to_u32())
-    hip_ok(Hip.hipMemcpy(x.hbuf, x.ids, 8, 2i32), 126)?
+/// When `draft_exec != 0`, launches the captured 1-row draft head graph on `gst`.
+priv fn mtp_draft_g(m: Dec, x: Mtp, draft_exec: u64, gst: u64) -> (u32, f32) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, Mt, Graph } fails { std.Malformed } {
+    if draft_exec != 0 {
+        hip_ok(Hip.copy_async(x.draft_in, m.res + (m.n - 1) * HC * 4, HC * 4, 3i32), 126)?
+        hip_ok(Graph.hipGraphLaunch(draft_exec, gst), 97)?
+        hip_ok(Hip.copy_async(x.hbuf, x.ids, 8, 2i32), 126)?
+        hip_ok(Graph.hipStreamSynchronize(gst), 98)?
+    } else {
+        let last = m
+        last.n = 1
+        last.res = m.res + (m.n - 1) * HC * 4
+        decode_head_rows(last, x.head, DRAFT_VOCAB)?
+        Mt.draft_token(m.logits, x.scratch, x.ids, DRAFT_VOCAB.to_u32())
+        if gst != 0 {
+            hip_ok(Hip.copy_async(x.hbuf, x.ids, 8, 2i32), 126)?
+            hip_ok(Graph.hipStreamSynchronize(gst), 98)?
+        } else {
+            hip_ok(Hip.hipMemcpy(x.hbuf, x.ids, 8, 2i32), 126)?
+        }
+    }
     let p = std.ffi.Ptr<u32>.from_raw(x.hbuf)
     (p.read_at(0), f32.from_bits(p.read_at(1)))
+}
+
+priv fn mtp_draft(m: Dec, x: Mtp) -> (u32, f32) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, Mt, Graph } fails { std.Malformed } {
+    mtp_draft_g(m, x, 0u64, 0u64)?
 }
 
 /// Greedy generation of at least K tokens with up to `depth` drafts per pass;
@@ -443,6 +462,8 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         warmed.push(false)
         gi += 1
     }
+    let draft_exec: u64 = 0
+    let draft_warmed = false
     if use_graph {
         hip_ok(Graph.hipStreamCreate(gslot), 92)?
         gst = std.ffi.Ptr<u64>.from_raw(gslot).read()
@@ -472,7 +493,21 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
                 m.n = 1
                 mtp_pass(m, x, src, from, look[..], pos + nd, pos + nd - 1)?
             }
-            let (id, prob) = mtp_draft(m, x)?
+            if use_graph && draft_exec == 0 && draft_warmed {
+                hip_ok(Graph.hipStreamBeginCapture(gst, 1i32), 93)?
+                let d1 = m
+                d1.n = 1
+                d1.res = x.draft_in
+                decode_head_rows(d1, x.head, DRAFT_VOCAB)?
+                Mt.draft_token(m.logits, x.scratch, x.ids, DRAFT_VOCAB.to_u32())
+                hip_ok(Graph.hipStreamEndCapture(gst, gslot), 94)?
+                let g = std.ffi.Ptr<u64>.from_raw(gslot).read()
+                hip_ok(Graph.hipGraphInstantiate(gslot, g, 0u64, 0u64, 0u64), 95)?
+                draft_exec = std.ffi.Ptr<u64>.from_raw(gslot).read()
+                hip_ok(Graph.hipGraphDestroy(g), 96)?
+            }
+            let (id, prob) = mtp_draft_g(m, x, draft_exec, gst)?
+            draft_warmed = true
             // Keep the proposal we already paid to compute, then end the chain
             // once a proposal falls below the confidence gate (Gufo's solo-greedy rule).
             push_u32(mut look, id)
@@ -555,6 +590,9 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
                 hip_ok(Graph.hipGraphExecDestroy(execs[gi]), 99)?
             }
             gi += 1
+        }
+        if draft_exec != 0 {
+            hip_ok(Graph.hipGraphExecDestroy(draft_exec), 99)?
         }
         hip_ok(Graph.hipStreamDestroy(gst), 100)?
         Dk.set_stream(0u64)
