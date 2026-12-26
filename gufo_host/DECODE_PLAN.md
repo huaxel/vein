@@ -652,3 +652,14 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       - `code` (`N=1024 B=4 K=128`): 253.3 -> **253.8 tok/s**, `copied 0/0`,
         `508/512` agrees; `B=8`: 317.5 -> **318.6 tok/s**, `copied 0/0`,
         `1016/1024` agrees.
+- [x] Screened Q6_K draft head in `batch-spec-gen` (`b2ce5a4`) and clean
+      re-measurement of `vein off` and `vein spec` (2026-12-26, 0 foreign GPU
+      clients except `batch-gen` where a concurrent Vulkan bench did not
+      prevent full parity):
+      - `batch-gen` (`vein off`): `users4` **150.2 tok/s** (Gufo 149.4),
+        `users8` **215.7 tok/s** (Gufo 215.7) — exact parity after grouped MoE.
+      - `spec-gen` (`vein spec`): `code` **95.95**, `readme` **87.44**, `docs`
+        **374.87**, `edit` **330.13**, `s300` **103.56** tok/s.
+      - `batch-spec-gen` (`vein spec`, `depth=2`, screened head): `users4`
+        **192.75 tok/s** (Gufo 201.1; `depth=3` 184.7, `depth=4` 158.3),
+        `users8` **262.73 tok/s** (Gufo 270.1; `depth=3` 223.3, `depth=4` 176.6).
