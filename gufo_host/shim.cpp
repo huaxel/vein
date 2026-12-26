@@ -698,6 +698,9 @@ std::uint64_t gk_pinned(std::uint64_t bytes) {
   if (hipHostMalloc(&p, bytes, hipHostMallocDefault) != hipSuccess) return 0;
   return reinterpret_cast<std::uint64_t>(p);
 }
+std::int32_t gk_unpinned(std::uint64_t p) {
+  return p != 0 ? (hipHostFree(reinterpret_cast<void*>(p)) == hipSuccess ? 0 : -1) : 0;
+}
 std::int32_t gk_copy_async(std::uint64_t dst, std::uint64_t src, std::uint64_t bytes, std::int32_t kind) {
   return hipMemcpyAsync(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), bytes,
                         static_cast<hipMemcpyKind>(kind), g_stream) == hipSuccess

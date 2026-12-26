@@ -424,6 +424,7 @@ priv fn sr_generate(
     } else {
         let need_rows = prefill_rows(n)
         if need_rows > pbuf_rows {
+            free_bufs(pbuf)
             pbuf = alloc_bufs(need_rows)?
             pbuf_rows = need_rows
         }

@@ -740,3 +740,11 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       0.453 s (~33 ms / 7% faster); greedy outputs unchanged (`36a9e7f1c9` at
       1 token, `81e3f7d94a` at 128 tokens). Adds ~540 MB GTT to the plain
       server. `blood check` and 31/31 VM tests pass.
+
+- [x] Server prefill scratch growth leak fixed (2026-12-26): growing `pbuf`
+      when a longer prompt arrives now calls `free_bufs` (all device buffers,
+      pinned route-hint buffers, and `d2_feats` via new `gk_unpinned`) before
+      `alloc_bufs`; previously each growth leaked the entire previous scratch
+      set. Verified increasing prompt sizes (5, 385, 1230, 1370, 1542 tokens)
+      on one server process: correct outputs, no crash, no kernel events;
+      `blood check` and 31/31 VM tests pass.

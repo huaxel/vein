@@ -405,6 +405,35 @@ priv fn alloc_bufs(n: u64) -> Bufs needs { std.Unsafe, CMem, Hip, Gufo, Layer, M
     b
 }
 
+/// Release every device/pinned buffer owned by `b`. Pair with `alloc_bufs`
+/// when growing the server's prefill scratch; previously the old buffers were
+/// leaked.
+pub fn free_bufs(b: Bufs) needs { Hip } {
+    let ps: Vec<u64> = [b.res, b.res16, b.xn, b.xn_half, b.q8, b.x_half, b.lo, b.gate,
+        b.mixed, b.inject, b.block_out, b.defer_w, b.qkvz, b.conv, b.raw, b.gdn_out,
+        b.ab, b.conv_state, b.state, b.query, b.q_gate, b.keys, b.values, b.ctx, b.ctx_q8,
+        b.ik, b.iq, b.ring, b.blocks, b.mask, b.scores, b.zero, b.pos, b.router, b.ids,
+        b.weights, b.counts, b.sg, b.su, b.sh, b.so, b.bounds, b.cursors, b.rows_token,
+        b.rows_slot, b.tiles, b.up, b.down, b.ple_emb, b.ple_history, b.ple_scratch]
+    let i: u64 = 0
+    while i < ps.len() {
+        let p = ps[i]
+        if p != 0u64 {
+            let _r = Hip.hipFree(p)
+        }
+        i += 1
+    }
+    if b.d2_feats != 0u64 {
+        let _r = Hip.hipFree(b.d2_feats)
+    }
+    if b.tiles_h != 0u64 {
+        let _r = Hip.unpinned(b.tiles_h)
+    }
+    if b.counts_h != 0u64 {
+        let _r = Hip.unpinned(b.counts_h)
+    }
+}
+
 priv fn clear_state(s: Bufs) needs { Layer } fails { std.Malformed } {
     hip_ok(Layer.hipMemset(s.conv_state, 0i32, 3 * HC * 4), 14)?
     hip_ok(Layer.hipMemset(s.state, 0i32, 32 * 128 * 128 * 4), 14)?
