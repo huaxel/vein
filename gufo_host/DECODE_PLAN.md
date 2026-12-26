@@ -661,5 +661,11 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       - `spec-gen` (`vein spec`): `code` **95.95**, `readme` **87.44**, `docs`
         **374.87**, `edit` **330.13**, `s300` **103.56** tok/s.
       - `batch-spec-gen` (`vein spec`, `depth=2`, screened head): `users4`
-        **192.75 tok/s** (Gufo 201.1; `depth=3` 184.7, `depth=4` 158.3),
-        `users8` **262.73 tok/s** (Gufo 270.1; `depth=3` 223.3, `depth=4` 176.6).
+        **192.75-193.2 tok/s** (Gufo 201.1; `depth=3` 184.7, `depth=4` 158.3),
+        `users8` **260.9-262.7 tok/s** (Gufo 270.1; `depth=3` 223.3, `depth=4`
+        176.6). Also tested adaptive per-session confidence-gated MTP depths
+        (`depth=3..4`, `conf=75/80`, eager variable-width verify): exact
+        teacher-forced agreement (`508/512`, `1016/1024`), but slower than
+        fixed HIP-graphed `depth=2` (`users4` 184.2 / 175.1, `users8` 244.7 /
+        234.4) because each extra autoregressive MTP draft step costs +2.5-3.0
+        ms for only +0.07 tok/sess/pass; rejected and reverted.
