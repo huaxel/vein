@@ -153,7 +153,7 @@ def vein(host, mode, emit):
         o = r.stdout + r.stderr
         if r.returncode or resets(t0): sys.exit(f'vein {case} rc={r.returncode} resets={resets(t0)}\n{o[-600:]}')
         emit(case=case, foreign=sorted(w.seen), raw=o, agree=re.findall(r'agrees (?:on )?(\d+/\d+)', o),
-             tps=float((re.search(r'= ([\d.]+) aggregate', o) or re.search(r'= ([\d.]+) tokens/s', o))[1]))
+             tps=float((re.search(r'= ([\d.]+) aggregate', o) or re.search(r'aggregate = ([\d.]+)', o) or re.search(r'= ([\d.]+) tokens/s', o))[1]))
     for f in SOLO:
         n = len(ids(f))
         if mode == 'spec': run(f, 'spec-gen', S1, S2, f'{P}/{f}.i32', n, SOLO_K, 5, 75, 1)
@@ -161,6 +161,8 @@ def vein(host, mode, emit):
         else: run(f, 'decode-gen', S1, S2, f'{P}/{f}.i32', n, SOLO_K, 1)
     if mode == 'off':
         for b in (4, 8): run(f'users{b}', 'batch-gen', S1, S2, f'{P}/code.i32', BATCH_N, b, BATCH_K, 1)
+    elif mode == 'spec':
+        for b in (4, 8): run(f'users{b}', 'batch-spec-gen', S1, S2, f'{P}/code.i32', BATCH_N, b, BATCH_K, 2)
 
 
 def report(out):
