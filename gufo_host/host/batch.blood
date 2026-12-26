@@ -1439,6 +1439,10 @@ priv fn choose_dflash_widths(b: u64, depth: u64, confs: [f32], cal_seen: [f64], 
     out
 }
 
+priv fn look_id(seq: [u8], drafts: [u32], t0: u64, t: u64) -> u64 {
+    if t <= t0 { id_at(seq, t) } else { drafts[t - t0 - 1].to_u64() }
+}
+
 /// Multi-stream speculative DFlash2 decode: `b` independent sessions (`1 <= b <= 8`),
 /// each verifying `1 + k_s` tokens per pass inside one eager forward pass (or
 /// fixed `depth` drafts when `fixed != 0`). With adaptive widths, `k_s` is chosen
@@ -1695,53 +1699,28 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
         let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
         let hpos = src.hres + r * 4 + 64
         let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
-        let looks: Vec<Vec<u8>> = Vec.new()
         s_idx = 0
         while s_idx < b {
             let t0 = positions[s_idx]
             let w_s = w_sess[s_idx]
             let off_s = offs[s_idx]
-            let lk = seqs[s_idx].clone()
-            let di: u64 = 0
-            while di < k_sess[s_idx] {
-                push_u32(mut lk, drafts[s_idx][di])
-                di += 1
-            }
             hpp.write_at(s_idx * 2, t0.to_u32())
             hpp.write_at(s_idx * 2 + 1, (t0 / 4).to_u32())
             let li: u64 = 0
             while li < w_s {
                 let t = t0 + li
-                let x0 = id_at(lk[..], t)
-                let x1 = if t >= 1 { id_at(lk[..], t - 1) } else { src.ng.eos }
-                let x2 = if t >= 2 && x1 != src.ng.eos { id_at(lk[..], t - 2) } else { src.ng.eos }
+                let x0 = look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t)
+                let x1 = if t >= 1 { look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t - 1) } else { src.ng.eos }
+                let x2 = if t >= 2 && x1 != src.ng.eos { look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t - 2) } else { src.ng.eos }
                 ngram_hint(src.ng, x0, x1, x2, p0)?
                 hidp.write_at(off_s + li, x0.to_u32())
                 li += 1
             }
-            looks.push(lk)
             s_idx += 1
         }
         hip_ok(Hip.copy_async(src.ids, src.hres, r * 4, 1i32), 83)?
         hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, r.to_u32(), 4u32), 134)?
         hip_ok(Hip.copy_async(pos_dev, hpos, b * 8, 1i32), 83)?
-        s_idx = 0
-        while s_idx < b {
-            let t0 = positions[s_idx]
-            let w_s = w_sess[s_idx]
-            let off_s = offs[s_idx]
-            let li: u64 = 0
-            while li < w_s {
-                let t = t0 + li
-                let x0 = id_at(looks[s_idx][..], t)
-                let x1 = if t >= 1 { id_at(looks[s_idx][..], t - 1) } else { src.ng.eos }
-                let x2 = if t >= 2 && x1 != src.ng.eos { id_at(looks[s_idx][..], t - 2) } else { src.ng.eos }
-                ngram_row(src.ng, x0, x1, x2, src.hple + (off_s + li) * HID * 4)?
-                li += 1
-            }
-            s_idx += 1
-        }
-        hip_ok(Hip.copy_async(d.ple_emb, src.hple, r * HID * 4, 1i32), 83)?
 
         // Stage per-pass GDN / attention tables for this width partition.
         il = 0
@@ -1772,7 +1751,7 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
             }
             s_idx += 1
         }
-        hip_ok(Hip.copy_async(attn_rows_dev, attn_rows_host, attn_rows_bytes, 1i32), 83)?
+        hip_ok(Hip.copy_async(attn_rows_dev, attn_rows_host, r * Dk.attn_batch_row_bytes(), 1i32), 83)?
         il = 0
         while il < LAYERS {
             if !ws[il].linear {
@@ -1787,8 +1766,36 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
         }
         hip_ok(Hip.copy_async(attn_sess_dev, attn_sess_host, attn_sess_bytes, 1i32), 83)?
 
+        // Queue layer 0 first, then overlap n-gram row reads with layer 0's GPU
+        // execution before queuing the PLE layer (layer 1) and the rest.
         let v0 = std.sys.Clock.now()
-        decode_layers_batch_spec_var(d, ws[..], sts[..], gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w_sess[..], max_w, offs[..])?
+        let ng_done = false
+        let pend: u32 = 0
+        il = 0
+        while il < LAYERS {
+            if ws[il].ple_key != 0 && !ng_done {
+                s_idx = 0
+                while s_idx < b {
+                    let t0 = positions[s_idx]
+                    let w_s = w_sess[s_idx]
+                    let off_s = offs[s_idx]
+                    let li: u64 = 0
+                    while li < w_s {
+                        let t = t0 + li
+                        let x0 = look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t)
+                        let x1 = if t >= 1 { look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t - 1) } else { src.ng.eos }
+                        let x2 = if t >= 2 && x1 != src.ng.eos { look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t - 2) } else { src.ng.eos }
+                        ngram_row(src.ng, x0, x1, x2, src.hple + (off_s + li) * HID * 4)?
+                        li += 1
+                    }
+                    s_idx += 1
+                }
+                hip_ok(Hip.copy_async(d.ple_emb, src.hple, r * HID * 4, 1i32), 83)?
+                ng_done = true
+            }
+            pend = decode_layer_batch_spec(d, ws[il], sts[..], il, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w_sess[..], max_w, offs[..], pend, if il + 1 < LAYERS && ws[il + 1].ple_key == 0 { 1u32 } else { 0u32 })?
+            il += 1
+        }
         decode_heads(d, h, tok_host)?
         hip_ok(Graph.hipStreamSynchronize(st), 98)?
         let v1 = std.sys.Clock.now()

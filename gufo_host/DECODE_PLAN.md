@@ -652,6 +652,11 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       - `code` (`N=1024 B=4 K=128`): 253.3 -> **253.8 tok/s**, `copied 0/0`,
         `508/512` agrees; `B=8`: 317.5 -> **318.6 tok/s**, `copied 0/0`,
         `1016/1024` agrees.
+      - Follow-up input overlap: dropped per-pass `seqs` cloning (`look_id`)
+        and overlapped `ngram_row` reads + `d.ple_emb` upload behind layer 0's
+        GPU execution (before layer 1's PLE): unhidden host prep fell from
+        ~1.5-1.6 ms/pass to ~0.48-0.51 ms/pass (`users4` 251.9, `users8`
+        319.6-333.0 tok/s, exact agreement `508/512` / `1016/1024`).
 - [x] Screened Q6_K draft head in `batch-spec-gen` (`b2ce5a4`) and clean
       re-measurement of `vein off` and `vein spec` (2026-12-26, 0 foreign GPU
       clients except `batch-gen` where a concurrent Vulkan bench did not
