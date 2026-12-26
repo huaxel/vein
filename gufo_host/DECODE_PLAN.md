@@ -704,3 +704,14 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       (` Paris. The capital of France is not`, `qling-2-mini.md) |`), no kernel
       events; prefill 1024 tokens neutral within noise (old 330.9/328.7 ms vs
       new 326.6/329.1 ms over 5 reps, interleaved).
+
+- [x] HTTP server DFlash2 policy (2026-12-26): ported the calibrated
+      per-request width policy (priors + per-bin acceptance + rate EMA) from
+      `dflash-gen` into `serve.blood`; the server had still used the old naive
+      `19 + 1.9*w` cost heuristic. Added per-width HIP graph replay for dense
+      contexts (`n + max_tokens + 64 <= 2048`) on an explicit stream with
+      prefetch disabled during capture. Verified identical greedy outputs for
+      short and 1,230-token prompts across sequential requests; 128-token
+      greedy request on `code` went from 86.5 to ~95 tok/s total including
+      prefill (~115 -> ~128 decode-only tok/s). No kernel events; `blood
+      check` and 31/31 VM tests pass.

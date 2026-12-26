@@ -445,8 +445,9 @@ tokens the same read is 28%, and compute matters.
 (`host/serve.blood`) loads the model once and serves an OpenAI-compatible API
 on `127.0.0.1:PORT`, one request at a time. With `DFLASH_GGUF` and
 `temperature=0`, greedy decode uses DFlash2 speculative passes (up to 7
-drafts, trimmed by confidence cost); other sampling settings use plain
-full-head decode:
+drafts, calibrated per-request width policy ported from `dflash-gen`, and
+per-width HIP graph replay for dense contexts `n + max_tokens + 64 <= 2048`);
+other sampling settings use plain full-head decode:
 
 - `GET /health` → `{"status":"ok"}`
 - `GET /v1/models`
@@ -479,7 +480,13 @@ Streaming SSE was checked over a raw socket: ten `data:` events arrived
 incrementally (~17 ms apart), and the joined deltas equalled the non-stream
 text byte for byte (` Paris. The capital of France is not`). With `stop: "."`
 on the same stream, the holdback delivered the trimmed ` Paris` and stopped
-without emitting the stop byte. No GPU kernel errors or resets occurred. Note: the loaded weights use ~22.4 GiB GTT,
+without emitting the stop byte. The server's DFlash2 width policy was
+ported from `dflash-gen` on 2026-12-26 (previously it used the old naive
+`19 + 1.9*w` cost heuristic): on the 1,230-token `code` prompt, 128 greedy
+tokens improved from 86.5 to ~95 tok/s total including prompt prefill
+(~115 -> ~128 decode-only tok/s), with identical output text across
+sequential short and long requests and across graph capture/replay. No GPU
+kernel errors or resets occurred. Note: the loaded weights use ~22.4 GiB GTT,
 and with DFlash2 the token table plus snapshots push it higher, so running
 alongside another large GPU model under `gpu-mem-guard.py --min-gib 8` needs
 the other model unloaded first.
