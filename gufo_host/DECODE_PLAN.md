@@ -785,3 +785,16 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       compatible with Gufo/llama.cpp timing fields. Verified on the short
       prompt: output unchanged (`8085988e76`), chat response includes the same
       timing keys, no kernel events; `blood check` passes.
+
+- [x] HTTP server prompt-state reuse (2026-12-26): `sr_cache_prefix` tracks
+      the previous token sequence, and when the next prompt extends it, prefill
+      resumes from the cached state (recurrent/KV/PLE/DFlash ring) instead of
+      resetting. DFlash stop now rolls back/injects the kept rows so the cached
+      state is aligned. Exactness gate: for prompts >=96 tokens the cache is
+      used only when the remaining suffix is also >=96 tokens (prefill path);
+      shorter suffixes fall back to fresh prefill so cached and fresh outputs
+      are bit-identical. Verified: 1431-token extended prompt prompt_ms
+      553 -> 130 ms (4.26x) plain and 533 -> 134 ms (3.96x) DFlash, hashes
+      identical to fresh (`fb6b5817d3`); short-extension cached hash matches
+      fresh (`cfba25502c`); multi-turn chat n=75 matched fresh (`5ac4fc4adb`).
+      No kernel events; `blood check` and 31/31 VM tests pass.

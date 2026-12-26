@@ -374,6 +374,22 @@ priv fn sr_push_rate(mut out: str, n: u64, ns: u64) {
     }
 }
 
+/// Longest cached token prefix present at the start of `prompt_ids`, 0 if none.
+pub fn sr_cache_prefix(cache: [u8], prompt: [u32]) -> u64 {
+    let clen = cache.len / 4
+    if clen == 0u64 || prompt.len < clen {
+        return 0u64
+    }
+    let i: u64 = 0
+    while i < clen {
+        if std.bytes.load_u32_le(cache, i * 4) != prompt[i] {
+            return 0u64
+        }
+        i += 1
+    }
+    clen
+}
+
 /// Generate up to `max_tokens` tokens for `prompt_ids`; returns
 /// (generated ids, detokenized bytes excluding specials, finish reason).
 priv fn sr_generate(
@@ -383,13 +399,14 @@ priv fn sr_generate(
     seed: u64, ignore_eos: bool, stops: [str], d2h: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64,
     gslot: u64, gst: u64, mut execs: Vec<u64>, mut warmed: Vec<u8>,
-    stream_raw: i32, stream_chat: bool, model_id: str
-) -> (Vec<u32>, Vec<u8>, str, u64, u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    stream_raw: i32, stream_chat: bool, model_id: str, base_in: u64
+) -> (Vec<u32>, Vec<u8>, str, u64, u64, Vec<u8>) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
     let n = prompt_ids.len
     if max_tokens == 0 {
         let empty: Vec<u32> = Vec.new()
         let no: Vec<u8> = Vec.new()
-        return (empty, no, "length", 0u64, 0u64)
+        let seq0: Vec<u8> = Vec.new()
+        return (empty, no, "length", 0u64, 0u64, seq0)
     }
     let seq: Vec<u8> = Vec.new()
     let si: u64 = 0
@@ -397,7 +414,10 @@ priv fn sr_generate(
         push_u32(mut seq, prompt_ids[si])
         si += 1
     }
-    sr_reset_states(sts)?
+    let base = if base_in < n { base_in } else { 0u64 }
+    if base == 0u64 {
+        sr_reset_states(sts)?
+    }
     let greedy = temp == 0.0f32
     let use_d2 = d2h != 0u64 && greedy
     let hids: u64 = 0
@@ -414,8 +434,8 @@ priv fn sr_generate(
     let t_prompt0 = std.sys.Clock.now()
     let row_logits = logits_dev
     let first_id: u32 = 0
-    if n < 96 {
-        let at: u64 = 0
+    if n < 96 || n - base < 96 {
+        let at: u64 = base
         while at < n {
             let cnt = if n - at < SEG { n - at } else { SEG }
             d.n = cnt
@@ -440,17 +460,19 @@ priv fn sr_generate(
             hip_ok(Hip.hipMemcpy(logits_host, d.logits + off, VOCAB * 4, 2i32), 85)?
         }
     } else {
-        let need_rows = prefill_rows(n)
+        let rem = n - base
+        let need_rows = prefill_rows(rem)
         if need_rows > pbuf_rows {
             free_bufs(pbuf)
             pbuf = alloc_bufs(need_rows)?
             pbuf_rows = need_rows
         }
         if use_d2 {
-            pbuf.d2_feats = dev(prefill_rows(n) * 5 * HID * 2)?
+            pbuf.d2_feats = dev(prefill_rows(rem) * 5 * HID * 2)?
         }
         let last: u64 = 0
-        for (at, len) in prefill_passes(n) {
+        for (at0, len) in prefill_passes(rem) {
+            let at = base + at0
             prefill_pass(pbuf, ws, sts, src, seq[..], at, len, 0, 0)?
             last = len
             if use_d2 {
@@ -628,9 +650,9 @@ priv fn sr_generate(
                     copy_w = 16
                 }
             }
+            rollback(ws, sts, d.n, keep)?
+            hip_ok(D2.inject(d2h, d.feats, old_pos, keep.to_u32()), 152)?
             if !stopped {
-                rollback(ws, sts, d.n, keep)?
-                hip_ok(D2.inject(d2h, d.feats, old_pos, keep.to_u32()), 152)?
                 pos = old_pos + keep
             }
         }
@@ -745,7 +767,7 @@ priv fn sr_generate(
         sr_sse_final(stream_raw, stream_chat, model_id, finish)
     }
     let t_end = std.sys.Clock.now()
-    (out_ids, out_bytes, finish, t_prompt1 - t_prompt0, t_end - t_prompt1)
+    (out_ids, out_bytes, finish, t_prompt1 - t_prompt0, t_end - t_prompt1, seq)
 }
 
 priv fn sr_err(fd: std.os.Fd, code: u64, msg: str) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -878,6 +900,9 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
     hip_ok(Layer.hipMemset(d.res, 0i32, ROWS * HC * 4), 14)?
     hip_ok(Layer.hipMemset(d.ple_emb, 0i32, ROWS * HID * 4), 14)?
     hip_ok(Hip.upload(d.pos, zp[..], 1i32), 83)?
+    // Token sequence whose GPU state the previous request left in `sts`/`ws`
+    // (with the last token not yet processed by the layers).
+    let cache: Vec<u8> = Vec.new()
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.write_out("vein serve: listening on 127.0.0.1:$port\n")?
@@ -945,7 +970,22 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                         } else {
                             -1i32
                         }
-                        let (gids, gbytes, finish, t_prompt_ns, t_decode_ns) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..], d2h, mut pbuf, mut pbuf_rows, gslot, gst, mut execs, mut warmed, stream_raw, is_chat, model_id.clone())?
+                        let cached_n = sr_cache_prefix(cache[..], pids[..])
+                        let pbase = if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
+                        // A long prompt normally prefills with prefill kernels; if the
+                        // cached remainder is under 96 tokens we would fall back to the
+                        // decode tail, which rounds slightly differently. Use the cache
+                        // only when the remainder takes the same path as a fresh prefill.
+                        let base = if n_prompt >= 96u64 && n_prompt - pbase < 96u64 { 0u64 } else { pbase }
+                        let (gids, gbytes, finish, t_prompt_ns, t_decode_ns, seq_out) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..], d2h, mut pbuf, mut pbuf_rows, gslot, gst, mut execs, mut warmed, stream_raw, is_chat, model_id.clone(), base)?
+                        if gids.len() > 0u64 {
+                            cache.clear()
+                            let ci: u64 = 0
+                            while ci < seq_out.len() {
+                                cache.push(seq_out[ci])
+                                ci += 1
+                            }
+                        }
                         let text = try {
                             std.bytes.to_str(gbytes[..])?.clone()
                         } catch {
