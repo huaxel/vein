@@ -391,7 +391,6 @@ priv fn sr_generate(
     if use_d2 {
         out_toks = host_mem(SEG * 4)?
         out_confs = host_mem(SEG * 4)?
-        d.feats = dev(ROWS * 5 * HID * 2)?
     }
     // ---- prompt pass ----
     let row_logits = logits_dev
@@ -712,8 +711,6 @@ priv fn sr_generate(
     }
     lbs.rng_free(rng)
     if use_d2 {
-        hip_ok(Hip.hipFree(d.feats), 87)?
-        d.feats = 0u64
         CMem.free(std.ffi.Ptr<u8>.from_raw(out_toks))
         CMem.free(std.ffi.Ptr<u8>.from_raw(out_confs))
     }
@@ -785,6 +782,10 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
         h = Head { norm: h_norm, down: h_down, up: h_up, out: h_out, screened }
     }
     let d = alloc_dec()?
+    if use_d2 {
+        // Persistent feature buffer: verification graphs capture this pointer.
+        d.feats = dev(ROWS * 5 * HID * 2)?
+    }
     let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
     let logits_dev = dev(VOCAB * 4)?
     let logits_host = host_mem(VOCAB * 4)?
@@ -808,6 +809,51 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
         execs.push(0u64)
         warmed.push(0u8)
         wgi += 1
+    }
+    if use_d2 {
+        // Pre-warm and capture the same-width and copy-width graphs once, before
+        // accepting requests. d.feats stays allocated, so captured pointers
+        // remain valid across requests.
+        hip_ok(Layer.hipMemset(d.res, 0i32, ROWS * HC * 4), 14)?
+        hip_ok(Layer.hipMemset(d.ple_emb, 0i32, ROWS * HID * 4), 14)?
+        let zp: Vec<u8> = Vec.new()
+        let zpi: u64 = 0
+        while zpi < (MAX_SEGS + 1) * 16 {
+            zp.push(0u8)
+            zpi += 1
+        }
+        hip_ok(Hip.upload(d.pos, zp[..], 1i32), 83)?
+        let wlist: Vec<u64> = Vec.new()
+        wlist.push(64u64)
+        wlist.push(32u64)
+        wlist.push(16u64)
+        let wi: u64 = 8
+        while wi >= 2 {
+            wlist.push(wi)
+            wi -= 1
+        }
+        let wj: u64 = 0
+        while wj < wlist.len() {
+            let w = wlist[wj]
+            d.n = w
+            d.start = 0
+            decode_layers(d, ws[..], sts[..])?
+            sync()?
+            hip_ok(Graph.hipStreamBeginCapture(gst, 1i32), 93)?
+            decode_layers(d, ws[..], sts[..])?
+            hip_ok(Graph.hipStreamEndCapture(gst, gslot), 94)?
+            let g = std.ffi.Ptr<u64>.from_raw(gslot).read()
+            hip_ok(Graph.hipGraphInstantiate(gslot, g, 0u64, 0u64, 0u64), 95)?
+            let ex = std.ffi.Ptr<u64>.from_raw(gslot).read()
+            hip_ok(Graph.hipGraphDestroy(g), 96)?
+            execs[w] = ex
+            warmed[w] = 1u8
+            wj += 1
+        }
+        sr_reset_states(sts)?
+        hip_ok(Layer.hipMemset(d.res, 0i32, ROWS * HC * 4), 14)?
+        hip_ok(Layer.hipMemset(d.ple_emb, 0i32, ROWS * HID * 4), 14)?
+        hip_ok(Hip.upload(d.pos, zp[..], 1i32), 83)?
     }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)

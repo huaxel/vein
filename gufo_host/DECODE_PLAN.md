@@ -755,3 +755,16 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       prompt was accepted and answered in 5.97 s (~2,936 tok/s prefill),
       short greedy output unchanged (`8085988e76`), no kernel events;
       `blood check` and 31/31 VM tests pass.
+
+- [x] HTTP server DFlash2 graph pre-warm + persistent feature buffer
+      (2026-12-26): `d.feats` was allocated and freed per request while
+      captured verification graphs kept its pointer; moved to a persistent
+      allocation, and startup now pre-warms/captures the verify graphs
+      (64/32/16 then 8..2, matching `dflash-gen`). Verified sequential short
+      and 1,230-token requests: hashes unchanged (`81e3f7d94a`, short greedy
+      `8085988e76`), no kernel events. `code` 128-token server request total
+      1.337 s (prompt 407 ms, decode ~138 tok/s) vs previous 1.53 s (~114
+      tok/s). Same-window one-round server A/B on `code` (128 greedy tokens,
+      warm prompt): Gufo DFlash2 total 1.357/1.403 s, prompt 361/357 ms,
+      decode 129/123 tok/s; vein server total 1.337-1.53 s (before/after
+      prewarm), prompt 408-422 ms, decode 138 tok/s after prewarm.
