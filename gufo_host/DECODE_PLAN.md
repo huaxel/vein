@@ -798,3 +798,16 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       identical to fresh (`fb6b5817d3`); short-extension cached hash matches
       fresh (`cfba25502c`); multi-turn chat n=75 matched fresh (`5ac4fc4adb`).
       No kernel events; `blood check` and 31/31 VM tests pass.
+
+- [x] llama.cpp Web UI served by Blood server (2026-12-26): copied
+      llama.cpp's built `tools/server` chat UI dist (8.4 MB, MIT, attribution
+      in `gufo_host/webui/README.md`) and added `WEBUI_DIR` as the optional
+      7th `serve` argument. New endpoints `/props` (llama.cpp-compatible
+      props), `/slots` (`[]`), `/tokenize` (`content` -> token ids), and static
+      GET route mapping `/` to `index.html` with MIME types and bounded file
+      reads. Verified live on Qwen4: `/` returns the UI index (13,698 bytes),
+      JS asset 200, `/props` valid JSON (`role=model`, `n_ctx=32768`,
+      chat_template 11,373 chars), `/tokenize` returns ids, `/slots` `[]`; the
+      llama.cpp chat UI loaded in the terminal browser as "Llama Chat", saw
+      model `qwen4`, and sent a prompt through `/v1/chat/completions` with
+      streaming reply. `blood check` and 31/31 VM tests pass.

@@ -441,7 +441,7 @@ tokens the same read is 28%, and compute matters.
 
 ## HTTP server (`serve`)
 
-`blood-host serve SHARD1 SHARD2 [PORT=8000] [MODEL_ID=qwen4] [DFLASH_GGUF|-]`
+`blood-host serve SHARD1 SHARD2 [PORT=8000] [MODEL_ID=qwen4] [DFLASH_GGUF|-] [WEBUI_DIR|-]`
 (`host/serve.blood`) loads the model once and serves an OpenAI-compatible API
 on `127.0.0.1:PORT`, one request at a time. With `DFLASH_GGUF` and
 `temperature=0`, greedy decode uses DFlash2 speculative passes (up to 7
@@ -454,6 +454,12 @@ an explicit HIP stream with prefetch disabled during capture:
 
 - `GET /health` → `{"status":"ok"}`
 - `GET /v1/models`
+- `GET /props` (llama.cpp-compatible Web UI props: context size, default
+  sampling params, chat template, modalities, role/model)
+- `GET /slots` (empty list), `POST /tokenize` (`{"content":...}` →
+  `{"tokens":[...]}`)
+- static llama.cpp Web UI when `WEBUI_DIR` is passed (e.g. `gufo_host/webui`,
+  a copied llama.cpp UI build, MIT): `/` serves its `index.html` and assets
 - `POST /v1/completions` (raw `prompt` text)
 - `POST /v1/chat/completions` (Qwen4 chat template rendered in Blood by
   `chat_template.blood`, then tokenized with `tokenizer.blood`; supports

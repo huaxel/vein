@@ -64,3 +64,13 @@ pub fn tokenizer_open_file(path: str) -> u64 needs { std.sys.Fs, std.Unsafe, lbt
     let prefix = read_prefix(path)?
     tokenizer_open(prefix)?
 }
+
+/// Read the model's chat template string from the first shard's metadata (empty if absent).
+pub fn tokenizer_chat_template_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let prefix = read_prefix(path)?
+    if meta_get_str(prefix, "tokenizer.chat_template")? is .Some(s) {
+        s
+    } else {
+        ""
+    }
+}

@@ -374,6 +374,39 @@ priv fn sr_push_rate(mut out: str, n: u64, ns: u64) {
     }
 }
 
+priv fn sr_mime_for(path: str) -> str {
+    if path.ends_with(".html") { "text/html; charset=utf-8" }
+    else if path.ends_with(".js") || path.ends_with(".mjs") { "text/javascript; charset=utf-8" }
+    else if path.ends_with(".css") { "text/css; charset=utf-8" }
+    else if path.ends_with(".json") || path.ends_with(".webmanifest") { "application/json" }
+    else if path.ends_with(".svg") { "image/svg+xml" }
+    else if path.ends_with(".png") { "image/png" }
+    else if path.ends_with(".ico") { "image/x-icon" }
+    else if path.ends_with(".woff2") { "font/woff2" }
+    else if path.ends_with(".map") { "application/json" }
+    else { "application/octet-stream" }
+}
+
+/// Serve one static file from the Web UI directory, or 404.
+priv fn sr_serve_file(fd: std.os.Fd, path: str) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let data = try {
+        std.sys.Fs.read_regular_bounded(path, 16_777_216u64)?
+    } catch {
+        std.sys.IoError { .. } => {
+            sr_send(fd, 404u64, "text/plain", "not found")?
+            return ()
+        },
+    }
+    let v = data.view_of()
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: "
+    head.push(sr_mime_for(path))
+    head.push("\r\nContent-Length: ")
+    head.push_u64(v.len)
+    head.push("\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
+    std.sys.Net.send(fd, head)?
+    std.sys.Net.send(fd, v)?
+}
+
 /// Longest cached token prefix present at the start of `prompt_ids`, 0 if none.
 pub fn sr_cache_prefix(cache: [u8], prompt: [u32]) -> u64 {
     let clen = cache.len / 4
@@ -777,7 +810,25 @@ priv fn sr_err(fd: std.os.Fd, code: u64, msg: str) needs { std.sys.Net } fails {
     sr_send(fd, code, "application/json", body)?
 }
 
-pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+/// llama.cpp-compatible /props response for the Web UI.
+priv fn sr_props(model_id: str, chat_tmpl: str) -> str {
+    let b = "{\"default_generation_settings\":{\"id\":0,\"id_task\":0,\"n_ctx\":32768,\"speculative\":false,\"is_processing\":false,\"params\":{"
+    b.push("\"n_predict\":-1,\"seed\":-1,\"temperature\":0.8,\"dynatemp_range\":0.0,\"dynatemp_exponent\":1.0,\"top_k\":40,\"top_p\":0.95,\"min_p\":0.05,\"top_n_sigma\":-1.0,")
+    b.push("\"xtc_probability\":0.0,\"xtc_threshold\":0.1,\"typ_p\":1.0,\"repeat_last_n\":64,\"repeat_penalty\":1.0,\"presence_penalty\":0.0,\"frequency_penalty\":0.0,")
+    b.push("\"dry_multiplier\":0.0,\"dry_base\":1.75,\"dry_allowed_length\":2,\"dry_penalty_last_n\":-1,\"dry_sequence_breakers\":[\"\\n\",\":\",\"\\\"\",\"*\"],")
+    b.push("\"mirostat\":0,\"mirostat_tau\":5.0,\"mirostat_eta\":0.1,\"stop\":[],\"max_tokens\":-1,\"n_keep\":0,\"n_discard\":0,\"ignore_eos\":false,\"stream\":true,")
+    b.push("\"logit_bias\":[],\"n_probs\":0,\"min_keep\":0,\"grammar\":\"\",\"grammar_lazy\":false,\"grammar_triggers\":[],\"preserved_tokens\":[],\"chat_format\":\"\",\"reasoning_format\":\"none\",\"reasoning_in_content\":false,")
+    b.push("\"generation_prompt\":\"\",\"samplers\":[\"top_k\",\"top_p\",\"min_p\",\"temperature\"],\"backend_sampling\":false,\"speculative.n_max\":0,\"speculative.n_min\":0,\"speculative.p_min\":0.0,\"timings_per_token\":true,\"post_sampling_probs\":false,\"lora\":[]},")
+    b.push("\"prompt\":\"\",\"next_token\":{\"has_next_token\":false,\"has_new_line\":false,\"n_remain\":-1,\"n_decoded\":0,\"stopping_word\":\"\"}},")
+    b.push("\"total_slots\":1,\"model_path\":")
+    b.push(sr_json_str(model_id))
+    b.push(",\"role\":\"model\",\"modalities\":{\"vision\":false,\"audio\":false,\"video\":false},\"chat_template\":")
+    b.push(sr_json_str(chat_tmpl))
+    b.push(",\"chat_template_caps\":{\"reasoning_effort_levels\":[\"low\",\"medium\",\"high\"]},\"bos_token\":\"\",\"eos_token\":\"\",\"build_info\":\"vein\",\"ui_settings\":{}}")
+    b
+}
+
+pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
     hip_ok(Model.mmq_init(0i32), 45)?
     let use_d2 = dflash_path.len() > 0u64
@@ -834,6 +885,7 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
     let logits_host = host_mem(VOCAB * 4)?
     let pbuf_rows: u64 = 128
     let pbuf = alloc_bufs(128)?
+    let chat_tmpl = tokenizer_chat_template_file(path0.clone()) ?? ""
     let tok = tokenizer_open_file(path0.clone())?
     if tok == 0u64 {
         fail std.Malformed { at: 520u64 }
@@ -922,6 +974,35 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
             body.push(sr_json_str(model_id.clone()))
             body.push(",\"object\":\"model\",\"owned_by\":\"vein\"}]}")
             sr_send(conn, 200u64, "application/json", body)?
+        } else if req.method == "GET" && req.path == "/props" {
+            let body = sr_props(model_id.clone(), chat_tmpl.clone())
+            sr_send(conn, 200u64, "application/json", body)?
+        } else if req.method == "GET" && req.path == "/slots" {
+            sr_send(conn, 200u64, "application/json", "[]")?
+        } else if req.method == "POST" && req.path == "/tokenize" {
+            let parsed = try {
+                std.json.Value.parse_bytes(req.body[..])?
+            } catch {
+                std.json.Bad { .. } => std.json.Value.Null,
+            }
+            let content = match jget(parsed, "content") {
+                .Some(v) => match v {
+                    .Str { value } => value.clone(),
+                    _ => "".clone(),
+                },
+                .None => "".clone(),
+            }
+            let cb = std.bytes.of_str(content)
+            let ids = lbt.tokenize_text(tok, cb[..], true, true)?
+            let tb = "{\"tokens\":["
+            let ti: u64 = 0
+            while ti < ids.len() {
+                if ti > 0u64 { tb.push(",") }
+                tb.push_u64(ids[ti].to_u64())
+                ti += 1
+            }
+            tb.push("]}")
+            sr_send(conn, 200u64, "application/json", tb)?
         } else if req.method == "POST" && (req.path == "/v1/completions" || req.path == "/v1/chat/completions") {
             let is_chat = req.path == "/v1/chat/completions"
             let handled = try {
@@ -1071,6 +1152,11 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
             if !handled {
                 continue
             }
+        } else if req.method == "GET" && webui_path.len() > 0u64 {
+            let rp = if req.path == "/" { "/index.html".clone() } else { req.path.clone() }
+            let fp = webui_path.clone()
+            fp.push(rp)
+            sr_serve_file(conn, fp)?
         } else {
             sr_err(conn, 404u64, "not found")?
         }
