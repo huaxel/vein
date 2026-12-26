@@ -634,3 +634,21 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       identical draft counts (e.g. `code` 61 rounds / 251 drafts / 193
       accepted), so use `vein` 141.9 / 254.6 / 317.1 against Gufo's baseline
       medians (144.8 / 250.5 / 313.6) for a conservative comparison.
+- [x] Per-session prompt lookup copies in multi-user `batch-dflash-gen`
+      (2026-12-26): added `find_copy_min` / `COPY_LONG_MIN = 24` in
+      `lookup.blood` and per-session `resumes` + `copy_trust` EMA (0.7/0.3,
+      gating `resume` behind `copy_trust >= 0.5`) in `batch.blood`, matching
+      Gufo's long-match rule for strong DFlash2 drafters (12-token matches
+      false-triggered on `code.i32` at 12% acceptance and cost 22 tok/s; 24-
+      token gating eliminates false triggers). Skips `D2.propose_batch` when
+      all sessions copy, excludes copy sessions from DFlash2 calibration, and
+      commits copy widths inside `choose_dflash_widths`. Added optional CLI
+      `[copy 1]` flag. Clean GPU A/B (`copy=0` vs `copy=1`, exact teacher-
+      forced agreement on every case):
+      - `docs` (`N=1370 B=4 K=128`): 222.8 -> **245.2 tok/s (+10.0%)**,
+        `3.27 -> 3.59 tok/sess/pass`, `copied 406/413 (98.3%)`, `507/512` agrees.
+      - `edit` (`N=1073 B=4 K=128`): 272.0 -> **290.8 tok/s (+6.9%)**,
+        `4.89 -> 5.52 tok/sess/pass`, `copied 588/588 (100.0%)`, `508/512` agrees.
+      - `code` (`N=1024 B=4 K=128`): 253.3 -> **253.8 tok/s**, `copied 0/0`,
+        `508/512` agrees; `B=8`: 317.5 -> **318.6 tok/s**, `copied 0/0`,
+        `1016/1024` agrees.

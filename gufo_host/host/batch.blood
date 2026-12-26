@@ -1360,31 +1360,39 @@ priv fn d2_batch_draft_ms(sessions: u64) -> f64 {
 
 /// Gufo's ChooseDflash2BatchWidths for greedy drafts: greedily adds draft rows
 /// across sessions by expected survival gain, maximizing emitted tokens per
-/// (draft + verify) cost. Returns drafts per session `0..=depth`.
-priv fn choose_dflash_widths(b: u64, depth: u64, confs: [f32], cal_seen: [f64], cal_hit: [f64], ctx: u64) -> Vec<u64> {
+/// (draft + verify) cost. Copy-drafted sessions keep their `copy_lens[s]` rows.
+/// Returns drafts per session `0..=depth`.
+priv fn choose_dflash_widths(b: u64, depth: u64, confs: [f32], cal_seen: [f64], cal_hit: [f64], is_copy: [bool], copy_lens: [u64], ctx: u64) -> Vec<u64> {
     let order: Vec<u64> = Vec.new()
     let at: Vec<u64> = Vec.new()
     let survive: Vec<f64> = Vec.new()
+    let rows: u64 = b
+    let expect: f64 = b.to_f64()
+    let need_d2: u64 = 0
     let s: u64 = 0
     while s < b {
         at.push(0u64)
         survive.push(1.0)
+        if is_copy[s] {
+            rows = rows + copy_lens[s]
+            expect = expect + copy_lens[s].to_f64()
+        } else {
+            need_d2 = need_d2 + 1u64
+        }
         s += 1
     }
-    let rows: u64 = b
-    let expect: f64 = b.to_f64()
-    let dms = d2_batch_draft_ms(b)
+    let dms = if need_d2 > 0 { d2_batch_draft_ms(b) } else { 0.0 }
     let best_rate: f64 = expect / (dms + d2_batch_verify_ms(rows, b, ctx))
     let best_steps: u64 = 0
     let steps: u64 = 0
-    let go = true
+    let go = need_d2 > 0
     while go {
         let pick: i64 = -1i64
         let gain: f64 = 0.0
         let si: u64 = 0
         while si < b {
             let a = at[si]
-            if a < depth && rows + 1u64 <= ROWS {
+            if !is_copy[si] && a < depth && rows + 1u64 <= ROWS {
                 let p = confs[si * depth + a]
                 let bin = d2_bin(p)
                 let est = cal_hit[si * 14u64 + bin] / cal_seen[si * 14u64 + bin]
@@ -1420,7 +1428,7 @@ priv fn choose_dflash_widths(b: u64, depth: u64, confs: [f32], cal_seen: [f64], 
     let out: Vec<u64> = Vec.new()
     let z: u64 = 0
     while z < b {
-        out.push(0u64)
+        out.push(if is_copy[z] { copy_lens[z] } else { 0u64 })
         z += 1
     }
     let oi: u64 = 0
@@ -1436,8 +1444,10 @@ priv fn choose_dflash_widths(b: u64, depth: u64, confs: [f32], cal_seen: [f64], 
 /// each verifying `1 + k_s` tokens per pass inside one eager forward pass (or
 /// fixed `depth` drafts when `fixed != 0`). With adaptive widths, `k_s` is chosen
 /// from the drafter's confidences by Gufo's ChooseDflash2BatchWidths policy and
-/// per-session acceptance calibration.
-pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, b: u64, k: u64, depth: u64, prefix: u64, fixed: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+/// per-session acceptance calibration. With `copy`, per-session prompt lookup
+/// copies repeating stretches (up to `depth` tokens) and skips DFlash2 drafting
+/// when all sessions are copying.
+pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, b: u64, k: u64, depth: u64, prefix: u64, fixed: u64, copy: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     let max_w = depth + 1
     let max_r = b * max_w
     if b == 0 || b > SEG || depth == 0 || depth > 7 || max_w > SEG || max_r > ROWS || k == 0 || n < 96 + (b - 1) * 16 || n + k + max_w > 2048 {
@@ -1628,6 +1638,22 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     Dk.set_stream(st)
     Dk.prefetch_enable(0i32)
 
+    // Per-session prompt lookup copy state.
+    let resumes: Vec<u64> = Vec.new()
+    let copy_trust: Vec<f64> = Vec.new()
+    let is_copy: Vec<bool> = Vec.new()
+    let copy_starts: Vec<u64> = Vec.new()
+    let copy_lens: Vec<u64> = Vec.new()
+    s_idx = 0
+    while s_idx < b {
+        resumes.push(NO_RESUME)
+        copy_trust.push(1.0)
+        is_copy.push(false)
+        copy_starts.push(0u64)
+        copy_lens.push(0u64)
+        s_idx += 1
+    }
+
     let k_sess: Vec<u64> = if fixed != 0 {
         let v: Vec<u64> = Vec.new()
         let z: u64 = 0
@@ -1637,13 +1663,15 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
         }
         v
     } else {
-        choose_dflash_widths(b, depth, confs_flat[..], cal_seen[..], cal_hit[..], n)
+        choose_dflash_widths(b, depth, confs_flat[..], cal_seen[..], cal_hit[..], is_copy[..], copy_lens[..], n)
     }
 
     let passes: u64 = 0
     let timed_tokens: u64 = 0
     let total_accepted: u64 = 0
     let total_drafted: u64 = 0
+    let total_copies: u64 = 0
+    let total_copy_ok: u64 = 0
     let verify_ns: u64 = 0
     let draft_ns: u64 = 0
     let wall0: u64 = 0
@@ -1676,7 +1704,7 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
             let off_s = offs[s_idx]
             let lk = seqs[s_idx].clone()
             let di: u64 = 0
-            while di < depth {
+            while di < k_sess[s_idx] {
                 push_u32(mut lk, drafts[s_idx][di])
                 di += 1
             }
@@ -1783,24 +1811,34 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
                 ok = keep <= k_s && id == drafts[s_idx][keep - 1]
             }
             // Gufo observes the accepted drafts plus the first rejected one
-            // (or only accepted drafts when the session stops here).
-            let stop_here = old_pos - lens[s_idx] + keep >= k
-            let seen_raw = keep - 1u64 + (if stop_here { 0u64 } else { 1u64 })
-            let seen = if seen_raw < k_s { seen_raw } else { k_s }
-            let dj: u64 = 0
-            while dj < seen {
-                let p = confs_v[s_idx][dj]
-                let bin = d2_bin(p)
-                let idx = s_idx * 14u64 + bin
-                cal_seen[idx] = cal_seen[idx] + 1.0
-                if dj + 1u64 < keep {
-                    cal_hit[idx] = cal_hit[idx] + 1.0
+            // (or only accepted drafts when the session stops here), skipping
+            // copy-drafted sessions so copies do not skew DFlash2 calibration.
+            if !is_copy[s_idx] {
+                let stop_here = old_pos - lens[s_idx] + keep >= k
+                let seen_raw = keep - 1u64 + (if stop_here { 0u64 } else { 1u64 })
+                let seen = if seen_raw < k_s { seen_raw } else { k_s }
+                let dj: u64 = 0
+                while dj < seen {
+                    let p = confs_v[s_idx][dj]
+                    let bin = d2_bin(p)
+                    let idx = s_idx * 14u64 + bin
+                    cal_seen[idx] = cal_seen[idx] + 1.0
+                    if dj + 1u64 < keep {
+                        cal_hit[idx] = cal_hit[idx] + 1.0
+                    }
+                    if cal_seen[idx] > 1024.0 {
+                        cal_seen[idx] = cal_seen[idx] * 0.5
+                        cal_hit[idx] = cal_hit[idx] * 0.5
+                    }
+                    dj += 1
                 }
-                if cal_seen[idx] > 1024.0 {
-                    cal_seen[idx] = cal_seen[idx] * 0.5
-                    cal_hit[idx] = cal_hit[idx] * 0.5
+            } else {
+                total_copies += k_s
+                total_copy_ok += keep - 1
+                if k_s > 0 {
+                    copy_trust[s_idx] = 0.7 * copy_trust[s_idx] + 0.3 * (keep - 1).to_f64() / k_s.to_f64()
                 }
-                dj += 1
+                resumes[s_idx] = if 2 * (keep - 1) < k_s { NO_RESUME } else { copy_starts[s_idx] + keep - 1 }
             }
             if keep < w_s {
                 rollback(ws[..], sts[s_idx * LAYERS..(s_idx + 1) * LAYERS], w_s, keep)?
@@ -1822,26 +1860,70 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
             }
             s_idx += 1
         }
-        hip_ok(D2.propose_batch(b_handles, b.to_u32(), b_anchors, b_pos, depth.to_u32(), out_toks, out_confs), 153)?
-        s_idx = 0
-        while s_idx < b {
-            let ds: Vec<u32> = Vec.new()
-            let cs: Vec<f32> = Vec.new()
-            let di: u64 = 0
-            while di < depth {
-                let tok = otp.read_at(s_idx * depth + di).to_u32()
-                let c = ocp.read_at(s_idx * depth + di)
-                ds.push(tok)
-                cs.push(c)
-                confs_flat[s_idx * depth + di] = c
-                di += 1
+        if !all_done {
+            let need_d2: u64 = 0
+            s_idx = 0
+            while s_idx < b {
+                let matched_copy = false
+                if copy {
+                    let res_s = if copy_trust[s_idx] >= 0.5 { resumes[s_idx] } else { NO_RESUME }
+                    let (cstart, matched) = find_copy_min(seqs[s_idx][..], lens[s_idx], res_s, COPY_LONG_MIN)
+                    if matched != 0 {
+                        let pos_s = positions[s_idx]
+                        let ds: Vec<u32> = Vec.new()
+                        let nd: u64 = 0
+                        while nd < depth && cstart + nd < pos_s + 1 {
+                            ds.push(std.bytes.load_u32_le(seqs[s_idx][..], (cstart + nd) * 4))
+                            nd += 1
+                        }
+                        if nd > 0 {
+                            is_copy[s_idx] = true
+                            copy_starts[s_idx] = cstart
+                            copy_lens[s_idx] = nd
+                            drafts[s_idx] = ds
+                            matched_copy = true
+                        }
+                    }
+                }
+                if !matched_copy {
+                    is_copy[s_idx] = false
+                    copy_starts[s_idx] = 0u64
+                    copy_lens[s_idx] = 0u64
+                    need_d2 += 1
+                }
+                s_idx += 1
             }
-            drafts[s_idx] = ds
-            confs_v[s_idx] = cs
-            s_idx += 1
-        }
-        if fixed == 0 {
-            k_sess = choose_dflash_widths(b, depth, confs_flat[..], cal_seen[..], cal_hit[..], n)
+            if need_d2 > 0 {
+                hip_ok(D2.propose_batch(b_handles, b.to_u32(), b_anchors, b_pos, depth.to_u32(), out_toks, out_confs), 153)?
+                s_idx = 0
+                while s_idx < b {
+                    if !is_copy[s_idx] {
+                        let ds: Vec<u32> = Vec.new()
+                        let cs: Vec<f32> = Vec.new()
+                        let di: u64 = 0
+                        while di < depth {
+                            let tok = otp.read_at(s_idx * depth + di).to_u32()
+                            let c = ocp.read_at(s_idx * depth + di)
+                            ds.push(tok)
+                            cs.push(c)
+                            confs_flat[s_idx * depth + di] = c
+                            di += 1
+                        }
+                        drafts[s_idx] = ds
+                        confs_v[s_idx] = cs
+                    }
+                    s_idx += 1
+                }
+            }
+            if fixed == 0 {
+                k_sess = choose_dflash_widths(b, depth, confs_flat[..], cal_seen[..], cal_hit[..], is_copy[..], copy_lens[..], n)
+            } else {
+                s_idx = 0
+                while s_idx < b {
+                    k_sess[s_idx] = if is_copy[s_idx] { copy_lens[s_idx] } else { depth }
+                    s_idx += 1
+                }
+            }
         }
         let d1 = std.sys.Clock.now()
         if passes >= 1 {
@@ -1916,10 +1998,10 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     let tp_f = if passes > 1 { (passes - 1).to_f64() } else { 1.0 }
     let vms = verify_ns.to_f64() / tp_f / 1.0e6
     let dms = draft_ns.to_f64() / tp_f / 1.0e6
-    let o = "batch-dflash-gen N=$n B=$b K=$k depth=$depth fixed=$fixed\n"
+    let o = "batch-dflash-gen N=$n B=$b K=$k depth=$depth fixed=$fixed copy=$copy\n"
     o.push(per_s)
     o.push("teacher-forced prefill agrees on $total_agree/$total_check generated tokens across $b sessions\n")
-    o.push("dflash: $timed_tokens timed tokens in $passes passes = $tp_pass tok/session/pass; drafts accepted $total_accepted/$total_drafted\n")
+    o.push("dflash: $timed_tokens timed tokens in $passes passes = $tp_pass tok/session/pass; drafts accepted $total_accepted/$total_drafted, copied $total_copy_ok/$total_copies\n")
     o.push("per pass ms: verify $vms draft+inject $dms; aggregate = $agg_tps tok/s ($per_sess_tps tok/s/session)\n")
     std.sys.Stdio.write_out(o)?
 }
