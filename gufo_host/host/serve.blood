@@ -210,21 +210,38 @@ priv fn sr_sse_delta(raw: i32, chat: bool, model_id: str, text: str) needs { std
     let _ = sr_send_raw(raw, body)
 }
 
-priv fn sr_sse_final(raw: i32, chat: bool, model_id: str, finish: str) needs { std.sys.Net } {
+priv fn sr_sse_final(raw: i32, chat: bool, model_id: str, finish: str, prompt_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) needs { std.sys.Net } {
     let body = "data: {"
     if chat {
         body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
         body.push(sr_json_str(model_id))
         body.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
         body.push(sr_json_str(finish))
-        body.push("}]}\n\ndata: [DONE]\n\n")
+        body.push("}],")
     } else {
         body.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
         body.push(sr_json_str(model_id))
         body.push(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":")
         body.push(sr_json_str(finish))
-        body.push(",\"logprobs\":null}]}\n\ndata: [DONE]\n\n")
+        body.push(",\"logprobs\":null}],")
     }
+    body.push("\"usage\":{\"prompt_tokens\":")
+    body.push_u64(prompt_n)
+    body.push(",\"completion_tokens\":")
+    body.push_u64(pred_n)
+    body.push(",\"total_tokens\":")
+    body.push_u64(prompt_n + pred_n)
+    body.push("},\"timings\":{\"prompt_n\":")
+    body.push_u64(prompt_n)
+    body.push(",\"prompt_ms\":")
+    sr_push_ms(mut body, prompt_ns)
+    body.push(",\"predicted_n\":")
+    body.push_u64(pred_n)
+    body.push(",\"predicted_ms\":")
+    sr_push_ms(mut body, decode_ns)
+    body.push(",\"predicted_per_second\":")
+    sr_push_rate(mut body, pred_n, decode_ns)
+    body.push("}}\n\ndata: [DONE]\n\n")
     let _ = sr_send_raw(raw, body)
 }
 
@@ -792,14 +809,14 @@ priv fn sr_generate(
     if greedy || use_d2 {
         CMem.free(std.ffi.Ptr<u8>.from_raw(hids))
     }
+    let t_end = std.sys.Clock.now()
     if stream_raw >= 0 {
         if out_bytes.len() > sent_bytes {
             sr_sse_delta(stream_raw, stream_chat, model_id.clone(), std.bytes.to_str(out_bytes[sent_bytes..]) ?? "")
             sent_bytes = out_bytes.len()
         }
-        sr_sse_final(stream_raw, stream_chat, model_id, finish)
+        sr_sse_final(stream_raw, stream_chat, model_id.clone(), finish, n, out_ids.len(), t_prompt1 - t_prompt0, t_end - t_prompt1)
     }
-    let t_end = std.sys.Clock.now()
     (out_ids, out_bytes, finish, t_prompt1 - t_prompt0, t_end - t_prompt1, seq)
 }
 

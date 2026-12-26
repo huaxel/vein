@@ -482,7 +482,8 @@ an explicit HIP stream with prefetch disabled during capture:
   responses include a `timings` object
   (`prompt_n`, `prompt_ms`, `predicted_n`, `predicted_ms`,
   `predicted_per_second`) matching the Gufo/llama.cpp completion timing
-  fields.
+  fields; the streaming final chunk also carries `usage` and `timings` so the
+  Web UI statistics display works.
 
 Verified 2026-12-26 on Qwen4-35B-A3B UD-Q4_K_XL: `GET /health`,
 `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions`

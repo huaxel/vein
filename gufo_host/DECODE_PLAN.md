@@ -811,3 +811,12 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       llama.cpp chat UI loaded in the terminal browser as "Llama Chat", saw
       model `qwen4`, and sent a prompt through `/v1/chat/completions` with
       streaming reply. `blood check` and 31/31 VM tests pass.
+
+- [x] Streaming `usage` and `timings` in final SSE chunk (2026-12-26): the
+      final SSE chunk now carries `usage` and `timings` (matching the
+      non-streaming response and llama.cpp/Gufo shape), so the served Web UI
+      statistics display has token counts and rates. Verified: 4-token
+      streaming completion produced 6 SSE events; final JSON parsed with keys
+      `choices, created, id, model, object, timings, usage`, timings
+      `prompt_n=5, prompt_ms=36.0, predicted_n=4, predicted_ms=51.1,
+      predicted_per_second=78.1`. `blood check` and 31/31 VM tests pass.
