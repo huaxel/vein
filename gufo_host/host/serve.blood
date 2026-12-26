@@ -278,18 +278,22 @@ priv fn sr_generate(
         si += 1
     }
     sr_reset_states(sts)?
-    let use_d2 = d2h != 0u64 && temp == 0.0f32
+    let greedy = temp == 0.0f32
+    let use_d2 = d2h != 0u64 && greedy
     let hids: u64 = 0
     let out_toks: u64 = 0
     let out_confs: u64 = 0
-    if use_d2 {
+    if greedy || use_d2 {
         hids = host_mem(ROWS * 4)?
+    }
+    if use_d2 {
         out_toks = host_mem(SEG * 4)?
         out_confs = host_mem(SEG * 4)?
         d.feats = dev(ROWS * 5 * HID * 2)?
     }
     // ---- prompt pass ----
     let row_logits = logits_dev
+    let first_id: u32 = 0
     if n < 96 {
         let at: u64 = 0
         while at < n {
@@ -297,15 +301,24 @@ priv fn sr_generate(
             d.n = cnt
             d.start = at
             spec_input(d, src, seq[..], at)?
-            decode_all(d, ws, sts, h)?
+            if greedy {
+                decode_all_screen(d, ws, sts, h, hids)?
+            } else {
+                decode_all(d, ws, sts, h)?
+            }
             if use_d2 {
                 hip_ok(D2.inject(d2h, d.feats, at, cnt.to_u32()), 152)?
             }
             at += cnt
         }
-        sync()?
-        let off = (d.n - 1) * VOCAB * 4
-        hip_ok(Hip.hipMemcpy(logits_host, d.logits + off, VOCAB * 4, 2i32), 85)?
+        if greedy {
+            let hp = std.ffi.Ptr<u32>.from_raw(hids)
+            first_id = hp.read_at(d.n - 1)
+        } else {
+            sync()?
+            let off = (d.n - 1) * VOCAB * 4
+            hip_ok(Hip.hipMemcpy(logits_host, d.logits + off, VOCAB * 4, 2i32), 85)?
+        }
     } else {
         let need_rows = prefill_rows(n)
         if need_rows > pbuf_rows {
@@ -338,7 +351,11 @@ priv fn sr_generate(
     let produced: u64 = 0
     let finish = "length"
     // first token from the prompt's last row
-    let id0 = sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
+    let id0 = if greedy && n < 96 {
+        first_id
+    } else {
+        sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
+    }
     out_ids.push(id0)
     lbt.token_piece(tok, id0, mut out_bytes, true)
     push_u32(mut seq, id0)
@@ -424,6 +441,29 @@ priv fn sr_generate(
                 pos = old_pos + keep
             }
         }
+    } else if greedy {
+        let hp = std.ffi.Ptr<u32>.from_raw(hids)
+        while produced < max_tokens && finish == "length" && seq.len() / 4 < 16383u64 {
+            let pos = seq.len() / 4 - 1
+            d.n = 1
+            d.start = pos
+            spec_input(d, src, seq[..], pos)?
+            decode_layers(d, ws, sts)?
+            decode_heads(d, h, hids)?
+            let id = hp.read_at(0)
+            out_ids.push(id)
+            lbt.token_piece(tok, id, mut out_bytes, true)
+            push_u32(mut seq, id)
+            produced += 1
+            let e = id.to_u64() == eos && !ignore_eos
+            let sp = sr_stop_at(out_bytes[..], stops)
+            if e || sp >= 0 {
+                finish = "stop"
+                if sp >= 0 {
+                    out_bytes.truncate(sp.to_u64())
+                }
+            }
+        }
     } else {
         while produced < max_tokens && finish == "length" && seq.len() / 4 < 16383u64 {
             let pos = seq.len() / 4 - 1
@@ -453,9 +493,11 @@ priv fn sr_generate(
     if use_d2 {
         hip_ok(Hip.hipFree(d.feats), 87)?
         d.feats = 0u64
-        CMem.free(std.ffi.Ptr<u8>.from_raw(hids))
         CMem.free(std.ffi.Ptr<u8>.from_raw(out_toks))
         CMem.free(std.ffi.Ptr<u8>.from_raw(out_confs))
+    }
+    if greedy || use_d2 {
+        CMem.free(std.ffi.Ptr<u8>.from_raw(hids))
     }
     (out_ids, out_bytes, finish)
 }
