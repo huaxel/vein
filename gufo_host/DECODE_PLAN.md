@@ -580,3 +580,16 @@ that touch a kernel pointer must stay inside the buffer it replaces.
           aggregate 178.5 -> **217.6 tok/s** (+21.9%)
       - Wired `batch-spec-gen` (`depth=2`) into `tools/scoreboard.py` for
         `vein spec` `users4` and `users8`.
+- [x] Multi-user DFlash2 speculative decode (`batch-dflash-gen`,
+      `gk_d2_clone_session` in `dflash2_shim.cpp` + `run_batch_dflash_gen` in
+      `batch.blood` + `d2_capture_feat` in `decode_layer_batch_spec`):
+      per-session DFlash2 KV rings sharing weights/scratch, verifying `b * w`
+      rows in one HIP graph. Teacher-forced prefill agreement `508/512`
+      (`users4`) and `1016/1024` (`users8`), `rc=0`:
+      - `users4 depth=3` (`r=16`, clean load 2.8): **215.5 tok/s**
+        (`3.25 tok/sess/pass`, verify 51.8 ms, draft+inject 7.9 ms)
+      - `users8 depth=2/3` (heavy host CPU load 26-42): **235.4 / 233.5 tok/s**
+        (`2.60 / 3.25 tok/sess/pass`, draft+inject 15.2 / 15.8 ms; sequential
+        per-session `D2.propose` is the main remaining gap vs Gufo 251 / 313).
+      - Wired `batch-dflash-gen` (`depth=3`) into `tools/scoreboard.py` for
+        `vein dflash` `users4` and `users8` (all scoreboard cells now populated).

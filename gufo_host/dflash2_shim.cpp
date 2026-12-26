@@ -123,9 +123,10 @@ struct D2Handle {
   float *qs, *xs, *xs16, *c, *kraw, *vraw;
   _Float16* c16;
 
-  // Pinned host I/O
+  // Pinned host I/O (borrowed by cloned sessions when owns_host == false)
   int* h_in = nullptr;
   void* h_out = nullptr;
+  bool owns_host = true;
 
   // Single-session context ring
   std::array<_Float16*, kLayers> st_k{};
@@ -180,8 +181,10 @@ struct D2Handle {
 
   ~D2Handle() {
     ClearGraphs();
-    if (h_in) (void)hipHostFree(h_in);
-    if (h_out) (void)hipHostFree(h_out);
+    if (owns_host) {
+      if (h_in) (void)hipHostFree(h_in);
+      if (h_out) (void)hipHostFree(h_out);
+    }
     for (void* p : allocs) (void)hipFree(p);
   }
 };
@@ -628,6 +631,30 @@ void gk_d2_truncate(std::uint64_t handle, std::uint64_t pos) {
   if (!D) return;
   if (pos < D->st_valid) D->st_valid = pos;
   if (pos < D->st_first) D->st_first = pos;
+}
+
+std::uint64_t gk_d2_clone_session(std::uint64_t handle) {
+  auto* D = reinterpret_cast<D2Handle*>(handle);
+  if (!D) return 0;
+  auto* C = new D2Handle(*D);
+  C->allocs.clear();
+  C->graphs.clear();
+  C->owns_host = false;
+  C->st_first = 0;
+  C->st_valid = 0;
+  const std::size_t ring_kv = kRingRows * C->sh.kv();
+  auto* st_mem = C->Alloc<_Float16>(static_cast<std::size_t>(kLayers) * 2 * ring_kv +
+                                    kRingRows * static_cast<std::size_t>(C->sh.embd));
+  if (!st_mem) {
+    delete C;
+    return 0;
+  }
+  for (int l = 0; l < kLayers; ++l) {
+    C->st_k[l] = st_mem + (2 * l) * ring_kv;
+    C->st_v[l] = st_mem + (2 * l + 1) * ring_kv;
+  }
+  C->st_ctx = st_mem + 2 * kLayers * ring_kv;
+  return reinterpret_cast<std::uint64_t>(C);
 }
 
 void gk_d2_close(std::uint64_t handle) {

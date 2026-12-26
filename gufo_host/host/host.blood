@@ -925,6 +925,18 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         }
         return ()
     }
+    if args.len() >= 8 && args[0] == "batch-dflash-gen" {
+        // batch-dflash-gen SHARD1 SHARD2 DFLASH_GGUF TOKENS N B K [depth 4] [draft head rows, 98304; 0 = all]
+        let count = std.num.parse_u64(args[5].clone()) ?? 1024u64
+        let b = std.num.parse_u64(args[6].clone()) ?? 4u64
+        let steps = std.num.parse_u64(args[7].clone()) ?? 128u64
+        let depth = if args.len() >= 9 { std.num.parse_u64(args[8].clone()) ?? 4u64 } else { 4u64 }
+        let prefix = if args.len() >= 10 { std.num.parse_u64(args[9].clone()) ?? 98304u64 } else { 98304u64 }
+        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph } {
+            run_batch_dflash_gen(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, b, steps, depth, prefix)?
+        }
+        return ()
+    }
     if args.len() >= 6 && args[0] == "packed-prefill" {
         // packed-prefill SHARD1 SHARD2 TOKENS N B [reps]
         let count = std.num.parse_u64(args[4].clone()) ?? 128u64

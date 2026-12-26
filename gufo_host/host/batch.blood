@@ -763,6 +763,11 @@ priv fn decode_layer_batch_spec(d: Dec, w_blk: Blk, sts: [LState], il: u64, gdn_
         }
     }
 
+    let d2s = d2_slot(il)
+    if d.feats != 0 && d2s >= 0 {
+        Dk.d2_capture_feat(d.mixed, d.feats, r.to_u32(), d2s.to_u32())
+    }
+
     if w_blk.linear {
         vec_pre(w_blk.ssm_in, d.qkvz, 12288, HID, d)?
         Dk.prefetch2(w_blk.ffn_down, 2228224u64, w_blk.mix_out, 8912896u64)
@@ -1271,5 +1276,379 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     o.push("teacher-forced prefill agrees on $total_agree/$total_check generated tokens across $b sessions\n")
     o.push("spec: $timed_tokens timed tokens in $passes passes = $tp_pass tok/session/pass; drafts accepted $total_accepted/$total_drafted\n")
     o.push("per pass ms: verify $vms draft+catchup $dms; aggregate = $agg_tps tok/s ($per_sess_tps tok/s/session)\n")
+    std.sys.Stdio.write_out(o)?
+}
+
+/// Multi-stream speculative DFlash2 decode: `b` independent sessions (`1 <= b <= 8`),
+/// each verifying `1 + depth` tokens per step inside one captured HIP graph, with
+/// per-session DFlash2 context rings sharing weights.
+pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, b: u64, k: u64, depth: u64, prefix: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let w = depth + 1
+    let r = b * w
+    if b == 0 || b > SEG || depth == 0 || depth > 7 || w > SEG || r > ROWS || k == 0 || n < 96 + (b - 1) * 16 || n + k + w > 2048 {
+        fail std.Malformed { at: 150u64 }
+    }
+    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let prompt = read_all(tokens_path, n * 4)?
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws: Vec<Blk> = Vec.new()
+    let il: u64 = 0
+    while il < LAYERS {
+        ws.push(load_block(cat, il)?)
+        il += 1
+    }
+    let src = spec_src(cat)?
+    let h_norm = dev_from(fetch(cat, "output_hc_norm.weight", 0u32)?)?
+    let h_down = dev_from(fetch(cat, "output_hc_down.weight", 8u32)?)?
+    let h_up = dev_from(fetch(cat, "output_hc_up.weight", 8u32)?)?
+    let h_out = dev_from(fetch(cat, "output.weight", 14u32)?)?
+    let tlayers = host_mem(20)?
+    let d2h0 = D2.open(std.bytes.of_str(dflash_path)[..], src.toktab, h_out, 1i32, VOCAB.to_i32(), prefix.to_i32(), tlayers)
+    CMem.free(std.ffi.Ptr<u8>.from_raw(tlayers))
+    if d2h0 == 0u64 {
+        fail std.Malformed { at: 151u64 }
+    }
+    let pl = Model.head_planarize(h_out, VOCAB.to_i32(), HID.to_i32())
+    if pl < 0 {
+        fail std.Malformed { at: 138u64 }
+    }
+    let screened = false
+    if pl == 1 {
+        if Model.head_screen_prep(VOCAB.to_i32(), HID.to_i32()) != 0 {
+            fail std.Malformed { at: 139u64 }
+        }
+        screened = true
+    }
+    let h = Head { norm: h_norm, down: h_down, up: h_up, out: h_out, screened }
+
+    let d2hs: Vec<u64> = Vec.new()
+    d2hs.push(d2h0)
+    let s_idx: u64 = 1
+    while s_idx < b {
+        let ch = D2.clone_session(d2h0)
+        if ch == 0u64 {
+            fail std.Malformed { at: 151u64 }
+        }
+        d2hs.push(ch)
+        s_idx += 1
+    }
+
+    let d = alloc_dec()?
+    d.n = r
+    d.feats = dev(ROWS * 5 * HID * 2)?
+    let pos_dev = dev(b * 8)?
+    let tok_host = host_mem(r * 4)?
+    let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
+    let first_logits = dev(VOCAB * 4)?
+    let out_toks = host_mem(8 * 4)?
+    let out_confs = host_mem(8 * 4)?
+    let otp = std.ffi.Ptr<i32>.from_raw(out_toks)
+
+    let sts: Vec<LState> = Vec.new()
+    s_idx = 0
+    while s_idx < b {
+        il = 0
+        while il < LAYERS {
+            sts.push(new_state_1seg(ws[il])?)
+            il += 1
+        }
+        s_idx += 1
+    }
+
+    // Prefill each session, inject its prompt features into its DFlash2 ring, and propose initial drafts.
+    let p_rows = prefill_rows(n + k + w)
+    let buf = alloc_bufs(p_rows)?
+    buf.d2_feats = dev(p_rows * 5 * HID * 2)?
+    let seqs: Vec<Vec<u8>> = Vec.new()
+    let lens: Vec<u64> = Vec.new()
+    let positions: Vec<u64> = Vec.new()
+    let drafts: Vec<Vec<u32>> = Vec.new()
+    s_idx = 0
+    while s_idx < b {
+        let len_s = n - s_idx * 16
+        lens.push(len_s)
+        let seq_s: Vec<u8> = Vec.new()
+        let bi: u64 = 0
+        while bi < len_s * 4 {
+            seq_s.push(prompt[bi])
+            bi += 1
+        }
+        let base = s_idx * LAYERS
+        let d2h = d2hs[s_idx]
+        for (at, plen) in prefill_passes(len_s) {
+            prefill_pass(buf, ws[..], sts[base..base + LAYERS], src, seq_s[..], at, plen, 0, 0)?
+            sync()?
+            if at + plen == len_s {
+                run_head(buf, h, buf.res + (plen - 1) * HC * 4, 1, hq, first_logits)?
+                sync()?
+                let (g0, _) = argmax_dev(first_logits)?
+                push_u32(mut seq_s, g0.to_u32())
+            }
+            hip_ok(D2.inject(d2h, buf.d2_feats, at, plen.to_u32()), 152)?
+            sync()?
+        }
+        let anchor = id_at(seq_s[..], len_s).to_i32()
+        hip_ok(D2.propose(d2h, anchor, len_s, depth.to_u32(), out_toks, out_confs), 153)?
+        let ds: Vec<u32> = Vec.new()
+        let di: u64 = 0
+        while di < depth {
+            ds.push(otp.read_at(di).to_u32())
+            di += 1
+        }
+        seqs.push(seq_s)
+        positions.push(len_s)
+        drafts.push(ds)
+        s_idx += 1
+    }
+
+    // Stage GatedDeltaNetBatch items (with per-session rollback snapshots) and AttentionBatch tables.
+    let item_bytes = Dk.gdn_item_bytes()
+    let gdn_items = dev(LAYERS * b * item_bytes)?
+    let gbb = b * Dk.gdn_fused_state_bytes()
+    let gbfs = dev(gbb)?
+    hip_ok(Layer.hipMemset(gbfs, 0i32, gbb), 14)?
+    il = 0
+    while il < LAYERS {
+        if ws[il].linear {
+            let s: u64 = 0
+            while s < b {
+                let v = seg_view(d, s * w, w, 4096)
+                let st_l = sts[s * LAYERS + il]
+                let sc = d.scratch + s * (w + 4) * HC * 4
+                hip_ok(Dk.gdn_batch_set(gdn_items + il * b * item_bytes, s.to_u32(), v.qkvz, v.qkvz + 8192 * 4, v.ab, st_l.conv, sc, v.qn, v.kn, v.raw, st_l.state, v.gout, st_l.snap_state, st_l.snap_conv, w.to_u32()), 75)?
+                s += 1
+            }
+        }
+        il += 1
+    }
+    let sess_bytes = Dk.attn_batch_sess_bytes()
+    let attn_rows_dev = dev(r * Dk.attn_batch_row_bytes())?
+    let attn_sess_dev = dev(LAYERS * b * sess_bytes)?
+    s_idx = 0
+    while s_idx < b {
+        let loc: u64 = 0
+        while loc < w {
+            hip_ok(Dk.attn_batch_set_row(attn_rows_dev, (s_idx * w + loc).to_u32(), pos_dev + s_idx * 8, loc.to_u32(), s_idx.to_u32()), 76)?
+            loc += 1
+        }
+        s_idx += 1
+    }
+    il = 0
+    while il < LAYERS {
+        if !ws[il].linear {
+            let s2: u64 = 0
+            while s2 < b {
+                let st_l = sts[s2 * LAYERS + il]
+                hip_ok(Dk.attn_batch_set_sess(attn_sess_dev + il * b * sess_bytes, s2.to_u32(), st_l.keys, st_l.values, st_l.ring, st_l.blocks, pos_dev + s2 * 8, pos_dev + s2 * 8 + 4, w.to_u32()), 76)?
+                s2 += 1
+            }
+        }
+        il += 1
+    }
+
+    let slot = host_mem(8)?
+    hip_ok(Graph.hipStreamCreate(slot), 92)?
+    let st = std.ffi.Ptr<u64>.from_raw(slot).read()
+    Dk.set_stream(st)
+    let exec: u64 = 0
+
+    let passes: u64 = 0
+    let timed_tokens: u64 = 0
+    let total_accepted: u64 = 0
+    let total_drafted: u64 = 0
+    let verify_ns: u64 = 0
+    let draft_ns: u64 = 0
+    let wall0: u64 = 0
+    let done = false
+    while !done {
+        if passes == 1 {
+            wall0 = std.sys.Clock.now()
+        }
+        let p0 = std.sys.Clock.now()
+        let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
+        let hpos = src.hres + r * 4 + 64
+        let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
+        let looks: Vec<Vec<u8>> = Vec.new()
+        s_idx = 0
+        while s_idx < b {
+            let t0 = positions[s_idx]
+            let lk = seqs[s_idx].clone()
+            let di: u64 = 0
+            while di < depth {
+                push_u32(mut lk, drafts[s_idx][di])
+                di += 1
+            }
+            hpp.write_at(s_idx * 2, t0.to_u32())
+            hpp.write_at(s_idx * 2 + 1, (t0 / 4).to_u32())
+            let li: u64 = 0
+            while li < w {
+                let t = t0 + li
+                let x0 = id_at(lk[..], t)
+                let x1 = if t >= 1 { id_at(lk[..], t - 1) } else { src.ng.eos }
+                let x2 = if t >= 2 && x1 != src.ng.eos { id_at(lk[..], t - 2) } else { src.ng.eos }
+                ngram_hint(src.ng, x0, x1, x2, p0)?
+                hidp.write_at(s_idx * w + li, x0.to_u32())
+                li += 1
+            }
+            looks.push(lk)
+            s_idx += 1
+        }
+        hip_ok(Hip.copy_async(src.ids, src.hres, r * 4, 1i32), 83)?
+        hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, r.to_u32(), 4u32), 134)?
+        hip_ok(Hip.copy_async(pos_dev, hpos, b * 8, 1i32), 83)?
+        s_idx = 0
+        while s_idx < b {
+            let t0 = positions[s_idx]
+            let li: u64 = 0
+            while li < w {
+                let t = t0 + li
+                let x0 = id_at(looks[s_idx][..], t)
+                let x1 = if t >= 1 { id_at(looks[s_idx][..], t - 1) } else { src.ng.eos }
+                let x2 = if t >= 2 && x1 != src.ng.eos { id_at(looks[s_idx][..], t - 2) } else { src.ng.eos }
+                ngram_row(src.ng, x0, x1, x2, src.hple + (s_idx * w + li) * HID * 4)?
+                li += 1
+            }
+            s_idx += 1
+        }
+        hip_ok(Hip.copy_async(d.ple_emb, src.hple, r * HID * 4, 1i32), 83)?
+
+        let v0 = std.sys.Clock.now()
+        if passes == 0 {
+            decode_layers_batch_spec(d, ws[..], sts[..], gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w)?
+            decode_heads(d, h, tok_host)?
+            hip_ok(Graph.hipStreamSynchronize(st), 98)?
+            Dk.prefetch_enable(0i32)
+            hip_ok(Graph.hipStreamBeginCapture(st, 1i32), 93)?
+            decode_layers_batch_spec(d, ws[..], sts[..], gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w)?
+            let gp = host_mem(8)?
+            hip_ok(Graph.hipStreamEndCapture(st, gp), 94)?
+            let g = std.ffi.Ptr<u64>.from_raw(gp).read_at(0)
+            CMem.free(std.ffi.Ptr<u8>.from_raw(gp))
+            let ep = host_mem(8)?
+            hip_ok(Graph.hipGraphInstantiate(ep, g, 0u64, 0u64, 0u64), 95)?
+            exec = std.ffi.Ptr<u64>.from_raw(ep).read_at(0)
+            CMem.free(std.ffi.Ptr<u8>.from_raw(ep))
+            hip_ok(Graph.hipGraphDestroy(g), 96)?
+        } else {
+            hip_ok(Graph.hipGraphLaunch(exec, st), 97)?
+            decode_heads(d, h, tok_host)?
+            hip_ok(Graph.hipStreamSynchronize(st), 98)?
+        }
+        let v1 = std.sys.Clock.now()
+
+        let tp = std.ffi.Ptr<u32>.from_raw(tok_host)
+        let all_done = true
+        s_idx = 0
+        while s_idx < b {
+            let old_pos = positions[s_idx]
+            let keep: u64 = 0
+            let ok = true
+            while ok {
+                let id = tp.read_at(s_idx * w + keep)
+                push_u32(mut seqs[s_idx], id)
+                keep += 1
+                ok = keep <= depth && id == drafts[s_idx][keep - 1]
+            }
+            if keep < w {
+                rollback(ws[..], sts[s_idx * LAYERS..(s_idx + 1) * LAYERS], w, keep)?
+            }
+            let d2h = d2hs[s_idx]
+            hip_ok(D2.inject(d2h, d.feats + s_idx * w * 5 * HID * 2, old_pos, keep.to_u32()), 152)?
+            let new_pos = old_pos + keep
+            positions[s_idx] = new_pos
+            if passes >= 1 {
+                timed_tokens += keep
+            }
+            total_accepted += keep - 1
+            total_drafted += depth
+            let anchor = id_at(seqs[s_idx][..], new_pos).to_i32()
+            hip_ok(D2.propose(d2h, anchor, new_pos, depth.to_u32(), out_toks, out_confs), 153)?
+            let ds: Vec<u32> = Vec.new()
+            let di: u64 = 0
+            while di < depth {
+                ds.push(otp.read_at(di).to_u32())
+                di += 1
+            }
+            drafts[s_idx] = ds
+            if new_pos - lens[s_idx] < k {
+                all_done = false
+            }
+            s_idx += 1
+        }
+        let d1 = std.sys.Clock.now()
+        if passes >= 1 {
+            verify_ns += v1 - v0
+            draft_ns += d1 - v1
+        }
+        passes += 1
+        done = all_done
+    }
+    hip_ok(Graph.hipStreamSynchronize(st), 98)?
+    let wall_ns = std.sys.Clock.now() - wall0
+    if exec != 0 {
+        hip_ok(Graph.hipGraphExecDestroy(exec), 99)?
+    }
+    hip_ok(Graph.hipStreamDestroy(st), 100)?
+    CMem.free(std.ffi.Ptr<u8>.from_raw(slot))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(out_toks))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(out_confs))
+    Dk.set_stream(0u64)
+
+    // Close cloned DFlash2 sessions before closing parent handle d2h0.
+    s_idx = b
+    while s_idx > 1 {
+        s_idx -= 1
+        D2.close(d2hs[s_idx])
+    }
+    D2.close(d2h0)
+
+    // Verify every session's generated tokens against teacher-forced prefill.
+    let vbuf = buf
+    vbuf.d2_feats = 0u64
+    let total_agree: u64 = 0
+    let total_check: u64 = 0
+    let per_s = ""
+    s_idx = 0
+    while s_idx < b {
+        let len_s = lens[s_idx]
+        let gen_s = positions[s_idx] - len_s
+        let check_k = if gen_s < k { gen_s } else { k }
+        let base = s_idx * LAYERS
+        let _ = prefill_all(vbuf, ws[..], sts[base..base + LAYERS], cat, seqs[s_idx][0..(len_s + check_k) * 4], len_s + check_k, 0)?
+        let pl2 = prefill_passes(len_s + check_k)
+        let last_len = pl2[pl2.len() - 1].1
+        let last_start = len_s + check_k - last_len
+        let agree_s: u64 = 0
+        let ti: u64 = 0
+        while ti < check_k {
+            let pos = len_s + ti
+            if pos >= last_start {
+                run_head(vbuf, h, vbuf.res + (pos - last_start) * HC * 4, 1, hq, first_logits)?
+                sync()?
+                let (want, _) = argmax_dev(first_logits)?
+                if want == id_at(seqs[s_idx][..], pos + 1) {
+                    agree_s += 1
+                }
+            }
+            ti += 1
+        }
+        total_agree += agree_s
+        total_check += check_k
+        per_s.push("  session $s_idx (N=$len_s, gen=$gen_s): teacher-forced agrees $agree_s/$check_k\n")
+        s_idx += 1
+    }
+
+    let wall_ms = wall_ns.to_f64() / 1.0e6
+    let agg_tps = timed_tokens.to_f64() * 1000.0 / wall_ms
+    let per_sess_tps = agg_tps / b.to_f64()
+    let tp_pass = (total_accepted + passes * b).to_f64() / (passes * b).to_f64()
+    let tp_f = if passes > 1 { (passes - 1).to_f64() } else { 1.0 }
+    let vms = verify_ns.to_f64() / tp_f / 1.0e6
+    let dms = draft_ns.to_f64() / tp_f / 1.0e6
+    let o = "batch-dflash-gen N=$n B=$b K=$k depth=$depth\n"
+    o.push(per_s)
+    o.push("teacher-forced prefill agrees on $total_agree/$total_check generated tokens across $b sessions\n")
+    o.push("dflash: $timed_tokens timed tokens in $passes passes = $tp_pass tok/session/pass; drafts accepted $total_accepted/$total_drafted\n")
+    o.push("per pass ms: verify $vms draft+inject $dms; aggregate = $agg_tps tok/s ($per_sess_tps tok/s/session)\n")
     std.sys.Stdio.write_out(o)?
 }
