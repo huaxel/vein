@@ -476,3 +476,11 @@ kernel errors or resets occurred. Note: the loaded weights use ~22.4 GiB GTT,
 and with DFlash2 the token table plus snapshots push it higher, so running
 alongside another large GPU model under `gpu-mem-guard.py --min-gib 8` needs
 the other model unloaded first.
+
+Multi-user long context: `batch-spec-gen` and `batch-dflash-gen` now run
+prompts beyond 2,048 tokens (up to the 32,768 cache) by falling back per
+session to the sparse `attn_prepare`/`index_fused`/`attn_rows` attention path
+once a session crosses 2,048, while keeping shared batched projections/MoE.
+Verified 2026-12-26 on `long.i32` prefix `n=2200, b=2, k=16, depth=2`:
+`batch-spec-gen` 31/32 and `batch-dflash-gen` (adaptive widths) 31/32
+teacher-forced agreement, 105.7 / 131.6 aggregate tok/s, 0 kernel events.

@@ -674,3 +674,23 @@ that touch a kernel pointer must stay inside the buffer it replaces.
         fixed HIP-graphed `depth=2` (`users4` 184.2 / 175.1, `users8` 244.7 /
         234.4) because each extra autoregressive MTP draft step costs +2.5-3.0
         ms for only +0.07 tok/sess/pass; rejected and reverted.
+
+- [x] Long-context multi-user speculative decode (2026-12-26): removed the
+      `n + k + w <= 2048` limit from `batch-spec-gen` and `batch-dflash-gen`.
+      `decode_layer_batch_spec` and `mtp_pass_batch` now detect sessions whose
+      current position passes 2,048 and fall back per session to
+      `attn_prepare` + `index_fused` + `attn_rows` (same sparse path as
+      single-stream wide decode), keeping shared batched projections, MoE and
+      MTP/DFlash proposal; `batch-spec-gen` runs eager (no graph capture) when
+      long. Verified on `n=2200` (tokens from `long.i32`, `b=2`, `k=16`,
+      `depth=2`, `rc=0`, 0 kernel events): `batch-spec-gen` 31/32 and
+      `batch-dflash-gen` (adaptive widths) 31/32 teacher-forced agreement,
+      105.7 / 131.6 aggregate tok/s; short-context `N=1024 B=4 K=16` regression
+      unchanged (63/64 agrees each, 185.6 / 187.1 tok/s).
+- [x] HTTP server speculation and screened-head greedy: optional DFlash2
+      drafter argument to `blood-host serve`, confidence-trimmed 7-draft
+      speculative greedy with screened head, prefilled-buffer reuse,
+      screened-head greedy decode even without a drafter, CPU-embedding
+      fallback (no 540 MB token table) and 16,384-token context cap.
+      Verified greedy token-for-token against `dflash-gen` at short (385) and
+      >2048 (3,053) token prompts and basic chat/completions/SSE endpoints.
