@@ -102,4 +102,299 @@ pub fn main() {
     let _ = std.f32.black_box(std.simd.f32x8.lane(c, 0))
     let q = k_q8(a, b, c, y)
     let _ = std.f32.black_box(k_q8_scale(a, b, c, y) + std.simd.i32x8.lane(q, 0).to_f32())
+    provide { GpuDev } {
+        k_blocksum(0u64, 0u64, 0)
+        k_blocksum_wave(0u64, 0u64, 0)
+        k_i8gemm(0u64, 0u64, 0u64, 0, 0, 0)
+        k_f32sum(0u64, 0u64, 0)
+        k_f32gemm(0u64, 0u64, 0u64, 0, 0, 0)
+        k_rmsnorm(0u64, 0u64, 0u64, 0, 0.0f32)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GPU device primitives (see blood_gpu/README.md). `GpuDev` is never linked on the host: the
+// Blood-to-GPU rewriter gives each `__vein_gpu_*` symbol a device definition per target.
+// ---------------------------------------------------------------------------------------------
+
+pub extern service GpuDev {
+    fn tid() -> i32 = "__vein_gpu_tid";
+    fn ntid() -> i32 = "__vein_gpu_ntid";
+    fn bid_x() -> i32 = "__vein_gpu_bid_x";
+    fn bid_y() -> i32 = "__vein_gpu_bid_y";
+    fn sync() = "__vein_gpu_sync";
+    fn launch_bounds(max_threads: i32, min_blocks: i32) = "__vein_gpu_launch_bounds";
+    fn ld_u32(base: u64, idx: u64) -> u32 = "__vein_gpu_ld_u32";
+    fn st_u32(base: u64, idx: u64, val: u32) = "__vein_gpu_st_u32";
+    fn ld_byte(base: u64, idx: u64) -> u32 = "__vein_gpu_ld_byte";
+    fn ld_i32(base: u64, idx: u64) -> i32 = "__vein_gpu_ld_i32";
+    fn st_i32(base: u64, idx: u64, val: i32) = "__vein_gpu_st_i32";
+    fn ld_f32(base: u64, idx: u64) -> f32 = "__vein_gpu_ld_f32";
+    fn st_f32(base: u64, idx: u64, val: f32) = "__vein_gpu_st_f32";
+    fn smem_ld_f32(idx: i32) -> f32 = "__vein_gpu_smem_ld_f32";
+    fn smem_st_f32(idx: i32, val: f32) = "__vein_gpu_smem_st_f32";
+    fn fdiv_f32(a: f32, b: f32) -> f32 = "__vein_gpu_fdiv_f32";
+    fn sqrt_f32(a: f32) -> f32 = "__vein_gpu_sqrt_f32";
+    fn rsqrt_f32(a: f32) -> f32 = "__vein_gpu_rsqrt_f32";
+    fn smem_ld_u32(idx: i32) -> u32 = "__vein_gpu_smem_ld_u32";
+    fn smem_st_u32(idx: i32, val: u32) = "__vein_gpu_smem_st_u32";
+    fn wave_sum_u32(v: u32) -> u32 = "__vein_gpu_wave_sum_u32";
+    fn wave_readlane_u32(v: u32, lane: i32) -> u32 = "__vein_gpu_wave_readlane_u32";
+}
+
+/// This thread's index in its workgroup.
+pub fn tid() -> i32 needs { GpuDev } {
+    GpuDev.tid()
+}
+
+/// Threads per workgroup.
+pub fn ntid() -> i32 needs { GpuDev } {
+    GpuDev.ntid()
+}
+
+/// This workgroup's index in the grid (x).
+pub fn bid_x() -> i32 needs { GpuDev } {
+    GpuDev.bid_x()
+}
+
+/// This workgroup's index in the grid (y).
+pub fn bid_y() -> i32 needs { GpuDev } {
+    GpuDev.bid_y()
+}
+
+/// Workgroup barrier: shared-memory writes before it are visible after it.
+pub fn sync() needs { GpuDev } {
+    GpuDev.sync()
+}
+
+/// The workgroup size this kernel is launched with (a compile-time directive).
+pub fn launch_bounds(max_threads: i32, min_blocks: i32) needs { GpuDev } {
+    GpuDev.launch_bounds(max_threads, min_blocks)
+}
+
+/// Sum of `v` over every lane of this wave/subgroup (reduction instruction).
+pub fn wave_sum_u32(v: u32) -> u32 needs { GpuDev } {
+    GpuDev.wave_sum_u32(v)
+}
+
+/// The value `v` held by `lane` of this wave/subgroup, on every lane.
+pub fn wave_readlane_u32(v: u32, lane: i32) -> u32 needs { GpuDev } {
+    GpuDev.wave_readlane_u32(v, lane)
+}
+
+/// Sum each 256-thread workgroup's slice of a u32 array into `out[block]`.
+/// `x` and `out` are the numeric tags of bindings 0 and 1; `out` is binding 1.
+@overflow(wrap)
+@export("k_blocksum")
+pub fn k_blocksum(x: u64, out: u64, n: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let b = bid_x()
+    let gid = b * 256 + t
+    let v = if gid < n { GpuDev.ld_u32(x, gid.to_u64()) } else { 0u32 }
+    GpuDev.smem_st_u32(t, v)
+    sync()
+    let stride: i32 = 128
+    while stride > 0 {
+        if t < stride {
+            GpuDev.smem_st_u32(t, GpuDev.smem_ld_u32(t) + GpuDev.smem_ld_u32(t + stride))
+        }
+        sync()
+        stride = stride / 2
+    }
+    if t == 0 {
+        GpuDev.st_u32(out, b.to_u64(), GpuDev.smem_ld_u32(0))
+    }
+}
+
+/// Wave-level block sum: each wave reduces with `wave_sum_u32`; only the first lane of each wave
+/// (`wave_readlane_u32(tid, 0) == tid`) writes its wave's sum to `smem[tid]`, after all slots were
+/// zeroed; thread 0 then sums all 256 slots. No subgroup size is needed, so it is portable.
+@overflow(wrap)
+@export("k_blocksum_wave")
+pub fn k_blocksum_wave(x: u64, out: u64, n: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let b = bid_x()
+    let gid = b * 256 + t
+    let v = if gid < n { GpuDev.ld_u32(x, gid.to_u64()) } else { 0u32 }
+    GpuDev.smem_st_u32(t, 0u32)
+    sync()
+    let s = GpuDev.wave_sum_u32(v)
+    let first = GpuDev.wave_readlane_u32(t.to_u32(), 0)
+    if first == t.to_u32() {
+        GpuDev.smem_st_u32(t, s)
+    }
+    sync()
+    if t == 0 {
+        let total: u32 = 0u32
+        let i: i32 = 0
+        while i < 256 {
+            total += GpuDev.smem_ld_u32(i)
+            i += 1
+        }
+        GpuDev.st_u32(out, b.to_u64(), total)
+    }
+}
+
+/// Loads a 4-byte little-endian chunk of an i8 matrix row into one u32 word: byte `c` of the row
+/// occupies bits 8*c..8*c+7. Reads outside `rows` x `width` are zero.
+@overflow(wrap)
+fn load_pack(base: u64, row_base: i32, rows: i32, width: i32, col_base: i32) -> u32 needs { GpuDev } {
+    let out: u32 = 0u32
+    let i: i32 = 0
+    while i < 4 {
+        let c = col_base + i
+        let v: u32 = if row_base < rows && c < width {
+            GpuDev.ld_byte(base, (row_base * width + c).to_u64())
+        } else {
+            0u32
+        }
+        out |= v << (i.to_u32() * 8u32)
+        i += 1
+    }
+    out
+}
+
+/// Tiled scalar INT8 GEMM: y[m, n] = sum_k a[m, k] * w[n, k], with i8 operands (sign-extended from
+/// bytes) and i32 accumulation. 16x16 output tile per 256-thread workgroup; each k step stages a
+/// 16x16 A tile (64 packed u32 words at smem[0..64]) and a 16x16 W tile (smem[64..128]) with a
+/// barrier, then each thread accumulates its output element from shared memory.
+@overflow(wrap)
+@export("k_i8gemm")
+pub fn k_i8gemm(a: u64, w: u64, y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let tr = t >> 4
+    let tc = t & 15
+    let row = bid_y() * 16 + tr
+    let col = bid_x() * 16 + tc
+    let acc: i32 = 0
+    let kt: i32 = 0
+    while kt < k {
+        if t < 64 {
+            let r = t >> 2
+            let chunk = t & 3
+            let c0 = kt + chunk * 4
+            GpuDev.smem_st_u32(t, load_pack(a, bid_y() * 16 + r, m, k, c0))
+            GpuDev.smem_st_u32(64 + t, load_pack(w, bid_x() * 16 + r, n, k, c0))
+        }
+        sync()
+        if row < m && col < n {
+            let kk: i32 = 0
+            while kk < 16 {
+                let aw = GpuDev.smem_ld_u32(tr * 4 + (kk >> 2))
+                let bw = GpuDev.smem_ld_u32(64 + tc * 4 + (kk >> 2))
+                let sh = (kk & 3).to_u32() * 8u32
+                let av = ((aw >> sh) & 255u32).to_i32()
+                let bv = ((bw >> sh) & 255u32).to_i32()
+                let sa = (av << 24) >> 24
+                let sb = (bv << 24) >> 24
+                acc += sa * sb
+                kk += 1
+            }
+        }
+        sync()
+        kt += 16
+    }
+    if row < m && col < n {
+        GpuDev.st_i32(y, (row * n + col).to_u64(), acc)
+    }
+}
+
+/// Deterministic f32 block reduction: out[bid] is the shared-memory tree sum (stride 128, 64, ...,
+/// 1) of x over that 256-thread workgroup's slice, with out-of-range lanes zero. Same addition
+/// order as the host reference, so the result is bit-exact (float adds stay NoContraction).
+@overflow(wrap)
+@export("k_f32sum")
+pub fn k_f32sum(x: u64, out: u64, n: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let gid = bid_x() * 256 + t
+    let v: f32 = if gid < n { GpuDev.ld_f32(x, gid.to_u64()) } else { 0.0f32 }
+    GpuDev.smem_st_f32(t, v)
+    sync()
+    let stride: i32 = 128
+    while stride > 0 {
+        if t < stride {
+            let s = GpuDev.smem_ld_f32(t) + GpuDev.smem_ld_f32(t + stride)
+            GpuDev.smem_st_f32(t, s)
+        }
+        sync()
+        stride = stride / 2
+    }
+    if t == 0 {
+        GpuDev.st_f32(out, bid_x().to_u64(), GpuDev.smem_ld_f32(0))
+    }
+}
+
+/// Tiled scalar f32 GEMM: y[m, n] = sum_k a[m, k] * w[n, k], i32-accumulated? No: f32 multiply and
+/// add, kept uncontracted (Blood emits separate fmul/fadd; the SPIR-V post-pass marks them
+/// NoContraction), accumulated in ascending k order. 16x16 output tile per 256-thread workgroup;
+/// each k step stages 16x16 f32 A (smem[0..256]) and W (smem[256..512]) with a barrier.
+@overflow(wrap)
+@export("k_f32gemm")
+pub fn k_f32gemm(a: u64, w: u64, y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let tr = t >> 4
+    let tc = t & 15
+    let row = bid_y() * 16 + tr
+    let col = bid_x() * 16 + tc
+    let acc: f32 = 0.0f32
+    let kt: i32 = 0
+    while kt < k {
+        let wrow = bid_x() * 16 + tr
+        let alk: f32 = if row < m && kt + tc < k { GpuDev.ld_f32(a, (row * k + kt + tc).to_u64()) } else { 0.0f32 }
+        let wlk: f32 = if wrow < n && kt + tc < k { GpuDev.ld_f32(w, (wrow * k + kt + tc).to_u64()) } else { 0.0f32 }
+        GpuDev.smem_st_f32(t, alk)
+        GpuDev.smem_st_f32(256 + t, wlk)
+        sync()
+        if row < m && col < n {
+            let kk: i32 = 0
+            while kk < 16 {
+                let av = GpuDev.smem_ld_f32(tr * 16 + kk)
+                let bv = GpuDev.smem_ld_f32(256 + tc * 16 + kk)
+                acc = acc + av * bv
+                kk += 1
+            }
+        }
+        sync()
+        kt += 16
+    }
+    if row < m && col < n {
+        GpuDev.st_f32(y, (row * n + col).to_u64(), acc)
+    }
+}
+
+/// Row-wise RMSNorm for rows of 256 f32 values in ascending order? No: sum of squares through the
+/// shared-memory tree (stride 128..1), mean = sum / 256, inv = 1 / sqrt(mean + eps), y = (x * inv)
+/// * w. Device divide and sqrt are the exact (correctly rounded) helpers, matching the host.
+@overflow(wrap)
+@export("k_rmsnorm")
+pub fn k_rmsnorm(x: u64, w: u64, y: u64, rows: i32, eps: f32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let r = bid_x()
+    let v: f32 = if r < rows { GpuDev.ld_f32(x, (r * 256 + t).to_u64()) } else { 0.0f32 }
+    GpuDev.smem_st_f32(t, v)
+    GpuDev.smem_st_f32(256 + t, v * v)
+    sync()
+    let stride: i32 = 128
+    while stride > 0 {
+        if t < stride {
+            let s = GpuDev.smem_ld_f32(256 + t) + GpuDev.smem_ld_f32(256 + t + stride)
+            GpuDev.smem_st_f32(256 + t, s)
+        }
+        sync()
+        stride = stride / 2
+    }
+    if r < rows {
+        let sum = GpuDev.smem_ld_f32(256)
+        let mean = GpuDev.fdiv_f32(sum, 256.0f32)
+        let inv = GpuDev.rsqrt_f32(mean + eps)
+        let xv = GpuDev.smem_ld_f32(t)
+        let wv = GpuDev.ld_f32(w, t.to_u64())
+        GpuDev.st_f32(y, (r * 256 + t).to_u64(), (xv * inv) * wv)
+    }
 }

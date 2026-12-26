@@ -4,10 +4,17 @@
 // output bit for bit against an independent C reference written from the
 // Blood source (IEEE ops in Blood's order; built with -ffp-contract=off).
 // usage: run_native simd8.hsaco|escape8.hsaco norm|escape [n]
+//        run_native blocksum.hsaco blocksum [n]   (or blocksum_wave.hsaco wave [n])
+//        run_native i8gemm.hsaco gemm [m n k]
+//        run_native f32sum.hsaco f32sum [n]
+//        run_native f32gemm.hsaco f32gemm [m n k]
+//        run_native rmsnorm.hsaco rmsnorm [rows]
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -45,7 +52,256 @@ static void Escape8(const float* cx, const float* cy, float* out) {
   std::memcpy(out, c, sizeof c);
 }
 
+// Runs the gfx1151 build of the cooperative Blood kernel k_blocksum / k_blocksum_wave
+// (blocksum*.hsaco): args (u32* x, u32* out, i32 n), 256 threads per workgroup.
+// out[block] must equal the exact CPU sum of that block's 256 inputs.
+static int RunBlocksum(const char* module, const char* symbol, size_t n) {
+  const size_t blocks = (n + 255) / 256;
+  std::vector<uint32_t> x(n), out(blocks);
+  uint64_t s = 0xB10C5;
+  for (size_t i = 0; i < n; ++i) {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    x[i] = uint32_t(s >> 40);  // < 2^24: a 256-element block sum stays below 2^32
+  }
+  Ok(hipInit(0), "init");
+  hipModule_t mod; hipFunction_t fn;
+  Ok(hipModuleLoad(&mod, module), "module load");
+  Ok(hipModuleGetFunction(&fn, mod, symbol), "get function");
+  uint32_t *dx, *dout;
+  Ok(hipMalloc(&dx, n * 4), "malloc"); Ok(hipMalloc(&dout, blocks * 4), "malloc");
+  Ok(hipMemcpy(dx, x.data(), n * 4, hipMemcpyHostToDevice), "h2d");
+  struct { uint32_t* x; uint32_t* out; int32_t n; } args{dx, dout, int32_t(n)};
+  size_t size = sizeof args;
+  void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
+  hipEvent_t a, b; Ok(hipEventCreate(&a), "event"); Ok(hipEventCreate(&b), "event");
+  Ok(hipEventRecord(a), "record");
+  Ok(hipModuleLaunchKernel(fn, unsigned(blocks), 1, 1, 256, 1, 1, 0, nullptr, nullptr, cfg), "launch");
+  Ok(hipEventRecord(b), "record");
+  Ok(hipDeviceSynchronize(), "sync");
+  float ms = 0; Ok(hipEventElapsedTime(&ms, a, b), "elapsed");
+  Ok(hipMemcpy(out.data(), dout, blocks * 4, hipMemcpyDeviceToHost), "d2h");
+  size_t bad = 0;
+  for (size_t blk = 0; blk < blocks; ++blk) {
+    uint32_t want = 0;
+    const size_t end = std::min(n, (blk + 1) * 256);
+    for (size_t i = blk * 256; i < end; ++i) want += x[i];
+    bad += out[blk] != want;
+  }
+  std::printf("native gfx1151 %s: n=%zu blocks=%zu bad=%zu ms=%.3f %s\n", symbol, n, blocks, bad, ms,
+              bad == 0 ? "PASS" : "FAIL");
+  return bad != 0;
+}
+
+// Runs the gfx1151 build of the tiled INT8 GEMM kernel k_i8gemm_kernel (i8gemm.hsaco):
+// args (u8* a, u8* w, i32* y, i32 m, i32 n, i32 k), grid (ceil(n/16), ceil(m/16)),
+// 256 threads. Every y[m,n] is checked exactly against the CPU int32 dot product.
+static int RunGemm(const char* module, size_t m, size_t n, size_t k) {
+  std::vector<int8_t> a(m * k), w(n * k);
+  std::vector<int32_t> y(m * n);
+  uint64_t s = 0x1A8E5;
+  auto next_byte = [&]() {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    return int8_t(s & 0xFF);
+  };
+  for (auto& v : a) v = next_byte();
+  for (auto& v : w) v = next_byte();
+  Ok(hipInit(0), "init");
+  hipModule_t mod; hipFunction_t fn;
+  Ok(hipModuleLoad(&mod, module), "module load");
+  Ok(hipModuleGetFunction(&fn, mod, "k_i8gemm_kernel"), "get function");
+  int8_t *da, *dw; int32_t* dy;
+  Ok(hipMalloc(&da, m * k), "malloc"); Ok(hipMalloc(&dw, n * k), "malloc");
+  Ok(hipMalloc(&dy, m * n * 4), "malloc");
+  Ok(hipMemcpy(da, a.data(), m * k, hipMemcpyHostToDevice), "h2d");
+  Ok(hipMemcpy(dw, w.data(), n * k, hipMemcpyHostToDevice), "h2d");
+  struct { int8_t* a; int8_t* w; int32_t* y; int32_t m; int32_t n; int32_t k; } args{
+      da, dw, dy, int32_t(m), int32_t(n), int32_t(k)};
+  size_t size = sizeof args;
+  void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
+  hipEvent_t e0, e1; Ok(hipEventCreate(&e0), "event"); Ok(hipEventCreate(&e1), "event");
+  Ok(hipEventRecord(e0), "record");
+  Ok(hipModuleLaunchKernel(fn, unsigned((n + 15) / 16), unsigned((m + 15) / 16), 1, 256, 1, 1, 0, nullptr, nullptr, cfg), "launch");
+  Ok(hipEventRecord(e1), "record");
+  Ok(hipDeviceSynchronize(), "sync");
+  float ms = 0; Ok(hipEventElapsedTime(&ms, e0, e1), "elapsed");
+  Ok(hipMemcpy(y.data(), dy, m * n * 4, hipMemcpyDeviceToHost), "d2h");
+  size_t bad = 0;
+  for (size_t row = 0; row < m; ++row)
+    for (size_t col = 0; col < n; ++col) {
+      int32_t want = 0;
+      for (size_t t = 0; t < k; ++t) want += int32_t(a[row * k + t]) * int32_t(w[col * k + t]);
+      bad += y[row * n + col] != want;
+    }
+  std::printf("native gfx1151 k_i8gemm_kernel: m=%zu n=%zu k=%zu bad=%zu ms=%.3f %s\n", m, n, k, bad, ms,
+              bad == 0 ? "PASS" : "FAIL");
+  return bad != 0;
+}
+
+// Runs the gfx1151 build of the deterministic f32 reduction kernel k_f32sum_kernel
+// (f32sum.hsaco): args (float* x, float* out, i32 n), 256 threads per workgroup.
+// out[b] must match the host tree sum (stride 128..1) bit for bit.
+static int RunF32Sum(const char* module, size_t n) {
+  const size_t blocks = (n + 255) / 256;
+  std::vector<float> x(n), out(blocks);
+  uint64_t s = 0xF325;
+  for (size_t i = 0; i < n; ++i) {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    x[i] = float((s >> 11) / 9007199254740992.0 * 8.0 - 4.0);
+  }
+  Ok(hipInit(0), "init");
+  hipModule_t mod; hipFunction_t fn;
+  Ok(hipModuleLoad(&mod, module), "module load");
+  Ok(hipModuleGetFunction(&fn, mod, "k_f32sum_kernel"), "get function");
+  float *dx, *dout;
+  Ok(hipMalloc(&dx, n * 4), "malloc"); Ok(hipMalloc(&dout, blocks * 4), "malloc");
+  Ok(hipMemcpy(dx, x.data(), n * 4, hipMemcpyHostToDevice), "h2d");
+  struct { float* x; float* out; int32_t n; } args{dx, dout, int32_t(n)};
+  size_t size = sizeof args;
+  void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
+  hipEvent_t e0, e1; Ok(hipEventCreate(&e0), "event"); Ok(hipEventCreate(&e1), "event");
+  Ok(hipEventRecord(e0), "record");
+  Ok(hipModuleLaunchKernel(fn, unsigned(blocks), 1, 1, 256, 1, 1, 0, nullptr, nullptr, cfg), "launch");
+  Ok(hipEventRecord(e1), "record");
+  Ok(hipDeviceSynchronize(), "sync");
+  float ms = 0; Ok(hipEventElapsedTime(&ms, e0, e1), "elapsed");
+  Ok(hipMemcpy(out.data(), dout, blocks * 4, hipMemcpyDeviceToHost), "d2h");
+  size_t bad = 0;
+  for (size_t b = 0; b < blocks; ++b) {
+    float t[256];
+    for (size_t k = 0; k < 256; ++k) { const size_t i = b * 256 + k; t[k] = i < n ? x[i] : 0.0f; }
+    for (size_t stride = 128; stride > 0; stride /= 2)
+      for (size_t j = 0; j < stride; ++j) t[j] = t[j] + t[j + stride];
+    bad += Bits(t[0]) != Bits(out[b]);
+  }
+  std::printf("native gfx1151 k_f32sum_kernel: n=%zu blocks=%zu bad=%zu ms=%.3f %s\n", n, blocks, bad, ms,
+              bad == 0 ? "PASS" : "FAIL");
+  return bad != 0;
+}
+
+// Runs the gfx1151 build of the tiled f32 GEMM kernel k_f32gemm_kernel (f32gemm.hsaco):
+// args (float* a, float* w, float* y, i32 m, i32 n, i32 k), grid (ceil(n/16), ceil(m/16)),
+// 256 threads. Every y[m,n] is checked bit for bit against the CPU ascending-k sum.
+static int RunF32Gemm(const char* module, size_t m, size_t n, size_t k) {
+  std::vector<float> a(m * k), w(n * k), y(m * n);
+  uint64_t s = 0xF86E1;
+  auto next_f = [&]() {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    return float((s >> 11) / 9007199254740992.0 * 4.0 - 2.0);
+  };
+  for (auto& v : a) v = next_f();
+  for (auto& v : w) v = next_f();
+  Ok(hipInit(0), "init");
+  hipModule_t mod; hipFunction_t fn;
+  Ok(hipModuleLoad(&mod, module), "module load");
+  Ok(hipModuleGetFunction(&fn, mod, "k_f32gemm_kernel"), "get function");
+  float *da, *dw, *dy;
+  Ok(hipMalloc(&da, m * k * 4), "malloc"); Ok(hipMalloc(&dw, n * k * 4), "malloc");
+  Ok(hipMalloc(&dy, m * n * 4), "malloc");
+  Ok(hipMemcpy(da, a.data(), m * k * 4, hipMemcpyHostToDevice), "h2d");
+  Ok(hipMemcpy(dw, w.data(), n * k * 4, hipMemcpyHostToDevice), "h2d");
+  struct { float* a; float* w; float* y; int32_t m; int32_t n; int32_t k; } args{
+      da, dw, dy, int32_t(m), int32_t(n), int32_t(k)};
+  size_t size = sizeof args;
+  void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
+  hipEvent_t e0, e1; Ok(hipEventCreate(&e0), "event"); Ok(hipEventCreate(&e1), "event");
+  Ok(hipEventRecord(e0), "record");
+  Ok(hipModuleLaunchKernel(fn, unsigned((n + 15) / 16), unsigned((m + 15) / 16), 1, 256, 1, 1, 0, nullptr, nullptr, cfg), "launch");
+  Ok(hipEventRecord(e1), "record");
+  Ok(hipDeviceSynchronize(), "sync");
+  float ms = 0; Ok(hipEventElapsedTime(&ms, e0, e1), "elapsed");
+  Ok(hipMemcpy(y.data(), dy, m * n * 4, hipMemcpyDeviceToHost), "d2h");
+  size_t bad = 0;
+  for (size_t row = 0; row < m; ++row)
+    for (size_t col = 0; col < n; ++col) {
+      float want = 0.0f;
+      for (size_t t = 0; t < k; ++t) want = want + a[row * k + t] * w[col * k + t];
+      bad += Bits(want) != Bits(y[row * n + col]);
+    }
+  std::printf("native gfx1151 k_f32gemm_kernel: m=%zu n=%zu k=%zu bad=%zu ms=%.3f %s\n", m, n, k, bad, ms,
+              bad == 0 ? "PASS" : "FAIL");
+  return bad != 0;
+}
+
+// Runs the gfx1151 build of the row-wise RMSNorm kernel k_rmsnorm_kernel (rmsnorm.hsaco):
+// args (float* x, float* w, float* y, i32 rows, float eps), grid rows blocks of 256 threads.
+// y[row,t] must equal ((x * 1/sqrt(sum(x^2)/256 + eps)) * w) bit for bit, with the same tree
+// sum order (stride 128..1) as the kernel.
+static int RunRmsNorm(const char* module, size_t rows) {
+  const size_t h = 256;
+  const float eps = 1e-6f;
+  std::vector<float> x(rows * h), w(h), y(rows * h);
+  uint64_t s = 0x5253;
+  auto next_f = [&]() {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    return float((s >> 11) / 9007199254740992.0 * 4.0 - 2.0);
+  };
+  for (auto& v : x) v = next_f();
+  for (auto& v : w) v = float((next_f() + 2.0) * 0.5 - 0.0);  // keep in a small range
+  for (auto& v : w) v = v * 0.5f;
+  Ok(hipInit(0), "init");
+  hipModule_t mod; hipFunction_t fn;
+  Ok(hipModuleLoad(&mod, module), "module load");
+  Ok(hipModuleGetFunction(&fn, mod, "k_rmsnorm_kernel"), "get function");
+  float *dx, *dw, *dy;
+  Ok(hipMalloc(&dx, rows * h * 4), "malloc"); Ok(hipMalloc(&dw, h * 4), "malloc");
+  Ok(hipMalloc(&dy, rows * h * 4), "malloc");
+  Ok(hipMemcpy(dx, x.data(), rows * h * 4, hipMemcpyHostToDevice), "h2d");
+  Ok(hipMemcpy(dw, w.data(), h * 4, hipMemcpyHostToDevice), "h2d");
+  struct { float* x; float* w; float* y; int32_t rows; float eps; } args{
+      dx, dw, dy, int32_t(rows), eps};
+  size_t size = sizeof args;
+  void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
+  hipEvent_t e0, e1; Ok(hipEventCreate(&e0), "event"); Ok(hipEventCreate(&e1), "event");
+  Ok(hipEventRecord(e0), "record");
+  Ok(hipModuleLaunchKernel(fn, unsigned(rows), 1, 1, 256, 1, 1, 0, nullptr, nullptr, cfg), "launch");
+  Ok(hipEventRecord(e1), "record");
+  Ok(hipDeviceSynchronize(), "sync");
+  float ms = 0; Ok(hipEventElapsedTime(&ms, e0, e1), "elapsed");
+  Ok(hipMemcpy(y.data(), dy, rows * h * 4, hipMemcpyDeviceToHost), "d2h");
+  size_t bad = 0;
+  for (size_t row = 0; row < rows; ++row) {
+    float t[256];
+    for (size_t k = 0; k < h; ++k) t[k] = x[row * h + k] * x[row * h + k];
+    for (size_t stride = 128; stride > 0; stride /= 2)
+      for (size_t j = 0; j < stride; ++j) t[j] = t[j] + t[j + stride];
+    const float r = t[0] / 256.0f + eps;
+    const float inv = 1.0f / std::sqrt(r);
+    for (size_t k = 0; k < h; ++k) {
+      const float want = (x[row * h + k] * inv) * w[k];
+      bad += Bits(want) != Bits(y[row * h + k]);
+    }
+  }
+  std::printf("native gfx1151 k_rmsnorm_kernel: rows=%zu bad=%zu ms=%.3f %s\n", rows, bad, ms,
+              bad == 0 ? "PASS" : "FAIL");
+  return bad != 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc >= 3 && std::strcmp(argv[2], "rmsnorm") == 0) {
+    const size_t rows = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 64u;
+    return RunRmsNorm(argv[1], rows);
+  }
+  if (argc >= 3 && std::strcmp(argv[2], "f32gemm") == 0) {
+    const size_t m = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 64u;
+    const size_t n = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 64u;
+    const size_t k = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 64u;
+    return RunF32Gemm(argv[1], m, n, k);
+  }
+  if (argc >= 3 && std::strcmp(argv[2], "f32sum") == 0) {
+    const size_t n = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 65537u;
+    return RunF32Sum(argv[1], n);
+  }
+  if (argc >= 3 && std::strcmp(argv[2], "gemm") == 0) {
+    const size_t m = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 64u;
+    const size_t n = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 64u;
+    const size_t k = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 64u;
+    return RunGemm(argv[1], m, n, k);
+  }
+  if (argc >= 3 && (std::strcmp(argv[2], "blocksum") == 0 || std::strcmp(argv[2], "wave") == 0)) {
+    const size_t n = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 65537u;
+    const char* symbol = std::strcmp(argv[2], "wave") == 0 ? "k_blocksum_wave_kernel" : "k_blocksum_kernel";
+    return RunBlocksum(argv[1], symbol, n);
+  }
   if (argc < 3) return 2;
   const bool escape = std::strcmp(argv[2], "escape") == 0;
   const size_t n = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : (escape ? 1u << 20 : 1u << 20);

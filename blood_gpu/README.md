@@ -137,8 +137,9 @@ be group-uniform (true for Blood: vector code branches only on `any`/`all`
 style masks), a group must be 8 aligned lanes of one subgroup, the exact
 divide/sqrt need f64 on the device,
 Blood's std scalarises some ops (`abs`), so absmax8 computes |x| 8x
-redundantly per lane, and there is still no Blood access to shared memory
-or the matrix units, which a GEMM needs.
+redundantly per lane. This SIMD-lane path has no access to shared memory or
+the matrix units; the `GpuDev` path below adds workgroup shared memory,
+barriers and thread ids (matrix units are still missing).
 
 ## Native gfx1151 runs (`native/run_native.cpp`)
 
@@ -157,3 +158,153 @@ Build: `HIP_PATH=$clr ROCM_PATH=$clr HIP_DEVICE_LIB_PATH=<rocm-device-libs>/amdg
 $clr/bin/hipcc -O2 -ffp-contract=off native/run_native.cpp`; run
 `run_native OUT/simd8.hsaco norm` / `run_native OUT/escape8.hsaco escape`.
 q8 has no native shim yet.
+
+
+
+## Cooperative kernels in Blood (`GpuDev` service)
+
+`kern/kern.blood` declares a `pub extern service GpuDev` with the device
+primitives a real kernel needs, following tusk's design: `tid`, `ntid`,
+`bid_x`, `sync`, `launch_bounds(max_threads, min_blocks)`,
+`bid_y`, `smem_ld_u32`/`smem_st_u32` (workgroup shared memory),
+`ld_u32`/`st_u32`/`ld_i32`/`st_i32`/`ld_byte`,
+`ld_f32`/`st_f32`/`smem_ld_f32`/`smem_st_f32` (storage/shared-buffer access),
+`fdiv_f32`/`sqrt_f32`/`rsqrt_f32` (exact IEEE f32 division/sqrt), and
+`wave_sum_u32`/`wave_readlane_u32` (subgroup reduction and shuffle).
+Six 256-thread kernels use them:
+
+- `k_blocksum`: each workgroup sums its slice through shared memory with an
+  8-level barrier tree.
+- `k_blocksum_wave`: each wave reduces with `wave_sum_u32`; only the first
+  lane of each wave (found by `wave_readlane_u32(tid, 0) == tid`, so no
+  subgroup-size intrinsic is needed) writes `smem[tid]`; thread 0 sums the
+  256 slots. Both compute `out[bid]` exactly.
+- `k_i8gemm`: tiled scalar INT8 GEMM `y[m,n] = sum_k a[m,k]*w[n,k]` (i8 bytes
+  sign-extended in Blood, i32 accumulation). Each 256-thread workgroup owns a
+  16x16 output tile; every K step stages 16x16 A and W tiles as 128 packed
+  u32 words in shared memory with two barriers, then each thread accumulates
+  its element from shared memory. Not tensor cores, but a real GEMM in Blood.
+- `k_f32sum`: deterministic f32 block reduction through shared memory in a
+  fixed tree order (stride 128, 64, ..., 1); out-of-range lanes are 0.0.
+  Slim float adds stay uncontracted, so results match the host reference bit
+  for bit.
+- `k_f32gemm`: tiled scalar f32 GEMM `y[m,n] = sum_k a[m,k]*w[n,k]`, 16x16
+  output tile per 256-thread workgroup, 16x16 f32 A and W tiles staged in
+  shared memory (skew = 256), two barriers per K step. Each product and add
+  is exact and uncontracted (`NoContraction` in SPIR-V), accumulated in
+  ascending k order: bit-for-bit identical to the host reference.
+- `k_rmsnorm`: row-wise RMSNorm over 256-wide rows (`y[r,k] = x[r,k] * (1 / sqrt(mean(x^2) + eps)) * w[k]`).
+  Stages `x` and `x^2` in shared memory, runs an 8-level deterministic tree
+  reduction for `sum(x^2)`, then applies exact `fdiv_f32` and `rsqrt_f32`
+  (correctly rounded via f64 midpoint refinement on Vulkan; IEEE f32 `sqrt` +
+  `fdiv` on amdgcn): bit-for-bit identical to the host reference.
+
+`retarget.py` builds both targets from the linked `blood build --emit ir`
+module (`vulkan-kernel` / `amdgcn-kernel`):
+
+1. Follow the kernel's call graph and drop everything else; fail the build if
+   the kernel reaches any host symbol (allocator, runtime, another effect).
+2. Strip host attributes and `inlinehint` -> `alwaysinline`, then run LLVM 22
+   `opt -passes='always-inline,function(sroa,instcombine<no-verify-fixpoint>,simplifycfg)'`
+   so wrappers disappear and directive arguments become constants.
+3. Remove `launch_bounds(a, b)` and take the workgroup size from its constant
+   argument (non-constant or missing -> build error).
+4. Lower the `__vein_gpu_*` symbols:
+   - Vulkan: `llvm.spv.flattened.thread.id.in.group` (LocalInvocationIndex),
+     `llvm.spv.group.id.i32` (x or y), `llvm.spv.group.memory.barrier.with.group.sync`,
+     `llvm.spv.wave.reduce.sum.i32`, `llvm.spv.wave.readlane.i32`, an
+     addrspace(3) shared array, and per-binding-tag `getpointer` loads/stores.
+     Byte loads are a u32 load plus shift/mask. Buffer pointers stay inside
+     their binding branch: Vulkan logical addressing forbids selecting a
+     pointer across branches (the SPIR-V backend crashes on it).
+   - amdgcn: `llvm.amdgcn.workitem.id.x`, `workgroup.id.x`/`.y`,
+     `fence syncscope("workgroup") release` + `s.barrier` + `fence syncscope("workgroup") acquire`
+     (ensuring `s_waitcnt lgkmcnt(0)` before every `s_barrier` so LDS stores are visible across waves),
+     `wave.reduce.add.i32`, `readlane.i32`, an addrspace(3)
+     shared array, and `inttoptr`/addrspace(1) accesses. The entry kernel
+     takes real pointers and passes them as `i64` to the Blood kernel.
+   - Entry ABI is derived directly from each Blood kernel's LLVM IR signature:
+     leading `i64` parameters are bindings 0..N-1; trailing `i32`/`float`
+     parameters come from one params binding at index N (u32 array, bitcast for
+     `f32`), and `launch_bounds` sets the workgroup size. amdgcn passes them as
+     ordinary kernel arguments.
+   - `retarget.py emit-launchers` generates typed Blood Vulkan launchers in
+     `blood_kernels_gen.blood` (`launch_k_*`); `build.sh` verifies the repo copy
+     stays in sync with `kern.blood` (refresh with `UPDATE_LAUNCHERS=1`).
+5. `exact_spv.py` marks float ALU ops `NoContraction`, fixes LLVM's `OpControlBarrier`
+   semantics from SequentiallyConsistent (16) to AcquireRelease|WorkgroupMemory (0x108),
+   and moves any `OpSelectionMerge`/`OpLoopMerge` scheduled before non-terminators to sit
+   directly before the block's branch (required by Vulkan validation).
+6. `check_spills.py` runs in `build.sh` across every compiled `gfx1151` `.hsaco`
+   via `llvm-readobj --notes` and fails the build if any kernel reports
+   `vgpr_spill_count > 0` or `sgpr_spill_count > 0`.
+
+LLVM 22.1.8 SPIR-V backend limits worked around: WorkgroupSize must be a
+constant in Vulkan (the shim uses the launch_bounds constant instead of
+`llvm.spv.workgroup.size`); `llvm.spv.subgroup.size`, `.subgroup.id`,
+`.subgroup.local.invocation.id` and `.wave.ballot` crash or emit invalid
+imports, so the wave kernel derives the first lane via `wave.readlane` and
+avoids needing the subgroup size. amdgcn needs `undef` (not `zeroinitializer`)
+for a static addrspace(3) global and allocas moved to addrspace(5) before
+`opt`.
+
+```sh
+bash blood_gpu/build.sh OUT   # emits blocksum.spv, blocksum_wave.spv, i8gemm.spv,
+                              # blocksum.hsaco, blocksum_wave.hsaco, i8gemm.hsaco (+ existing outputs)
+./vein blood-blocksum OUT/blocksum.spv [n]        # or blocksum_wave.spv
+./vein blood-i8gemm OUT/i8gemm.spv [M] [N] [K]    # defaults 64 64 64
+./vein blood-f32sum OUT/f32sum.spv [n]             # defaults 65537
+./vein blood-f32gemm OUT/f32gemm.spv [M] [N] [K]   # defaults 64 64 64
+./vein blood-rmsnorm OUT/rmsnorm.spv [rows]        # defaults 64 (256-wide rows)
+```
+
+Vulkan host ABI: binding 0 = x (`u32[n]`), binding 1 = out (`u32[ceil(n/256)]`),
+binding 2 = params (`i32` n), 256 threads per workgroup. Every block sum is
+checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
+
+| device | k_blocksum | k_blocksum_wave | k_i8gemm (64x64x64, 17x23x50) | k_f32sum (65537, 1000, 255) | k_f32gemm (64x64x64, 17x23x50) | k_rmsnorm (64, 1) |
+|---|---|---|---|---|---|---|
+| lavapipe | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS |
+| RADV gfx1151 | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS |
+| native HIP gfx1151 (hsaco) | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS (100/100 stress) |
+
+Edge sizes n=1,255,256,257,4096,100000 pass for the tree kernel on both
+Vulkan devices and n=65537 passes for both kernels everywhere above. GEMM
+outputs are checked exactly against the CPU int32 dot product; byte operands
+cover the full -128..127 range.
+Native runner (extend `native/run_native.cpp`):
+
+```sh
+CLR=/nix/store/5hxg4scxq7143gxyir24g8r2hp53c3dx-clr-7.2.4
+DEVLIBS=/nix/store/19jjpyhf3s3g0gdgmz2r3svy66riwyf4-rocm-device-libs-22.0.0-rocm
+HIP_PATH=$CLR ROCM_PATH=$CLR HIP_DEVICE_LIB_PATH=$DEVLIBS/amdgcn/bitcode \
+  $CLR/bin/hipcc -O2 -ffp-contract=off blood_gpu/native/run_native.cpp -o run_native
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/blocksum.hsaco blocksum 65537
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/blocksum_wave.hsaco wave 65537
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/i8gemm.hsaco gemm 64 64 64
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/f32sum.hsaco f32sum 65537
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/f32gemm.hsaco f32gemm 64 64 64
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/rmsnorm.hsaco rmsnorm 64
+```
+
+Host-symbol rejection is exercised with a synthetic kernel that calls
+`__blood_alloc`: the build stops with `kernel reaches host symbol __blood_alloc:
+not allowed in device code`. A missing/non-constant `launch_bounds` fails too.
+
+Static gfx1151 build facts: all kernels use the same 4096 B static LDS array
+(`group_segment_fixed_size`, 1024 i32; tree kernels only touch the first 256
+slots), wavefront 32, no spills; blocksum: 4 VGPR / 10 SGPR and 9 `s_barrier`;
+blocksum_wave: 10 VGPR / 10 SGPR and 2 `s_barrier`; i8gemm: 32 VGPR / 22 SGPR
+and 2 `s_barrier`; f32sum: 2 `s_barrier` and one NoContraction `OpFAdd`;
+f32gemm: 33 VGPR / 17 SGPR, 2 `s_barrier`, 2 NoContraction float ops;
+rmsnorm: 10 VGPR / 14 SGPR, 9 `s_barrier`, 18 NoContraction float ops.
+
+Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
+scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
+exact f32 divide/sqrt on Vulkan require f64 support on the device; Vulkan buffer indices truncate to i32 in
+`getpointer`; i8gemm is scalar (no tensor cores) and 16x16 tiled, not tuned;
+no cooperative-matrix intrinsics in LLVM 22's SPIR-V backend
+(`OpCooperativeMatrixMulAddKHR` is unreachable from LLVM IR), so GEMM still
+needs another route for the matrix op; LLVM's SPIR-V subgroup-size builtins are
+unusable, so any kernel needing them must derive them from shared memory or
+wave operations.

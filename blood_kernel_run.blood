@@ -438,3 +438,356 @@ pub fn run_blood_q8(spv: str, blocks: u64, placement: u64) -> str needs { std.Un
     let verdict = if ok { "PASS" } else { "FAIL" }
     "blood-q8 blocks=$blocks code-word mismatches vs CPU Blood=$bad_codes scale mismatches=$bad_scale codes vs scalar ggml formula=$bad_ggml trap_flag=$trapped ms=$ms $verdict\n"
 }
+
+/// Runs blood_gpu's cooperative Blood kernel `blocksum.spv` (kern/kern.blood `k_blocksum`):
+/// binding 0 = x (u32), binding 1 = out (u32 per block), binding 2 = params [n as i32],
+/// 256 threads per workgroup, out[b] = sum of x over block b's 256 elements. Every block sum is
+/// checked exactly against the CPU sum (inputs < 2^24, so no u32 block sum wraps).
+pub fn run_blood_blocksum(spv: str, n: u64, placement: u64) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let blocks = (n + 255) / 256
+    let ctx = vk_ctx_new_placed(placement)?
+    let xb = vk_buf(ctx, n * 4, 430)?
+    let ob = vk_buf(ctx, blocks * 4, 431)?
+    let xp = std.ffi.MutPtr<u32>.from_raw(xb.mapped)
+    let state = 0xB10C5u64
+    let i: u64 = 0
+    while i < n {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        xp.write_at(i, (r >> 40).to_u32())
+        i += 1
+    }
+    let ns = launch_k_blocksum(ctx, spv, xb, ob, n.to_i32(), blocks.to_u32(), 1u32, 1u32)?
+    let xr = std.ffi.Ptr<u32>.from_raw(xb.mapped)
+    let rp = std.ffi.Ptr<u32>.from_raw(ob.mapped)
+    let bad: u64 = 0
+    let b: u64 = 0
+    while b < blocks {
+        let want: u32 = 0
+        let k = b * 256
+        let end = if k + 256 < n { k + 256 } else { n }
+        while k < end {
+            want = want + xr.read_at(k)
+            k += 1
+        }
+        if rp.read_at(b) != want {
+            bad += 1
+        }
+        b += 1
+    }
+    vk_buf_free(ctx, xb)
+    vk_buf_free(ctx, ob)
+    vk_ctx_free(ctx)
+    let out = "blood-blocksum n="
+    out.push_u64(n)
+    out.push(" blocks=")
+    out.push_u64(blocks)
+    out.push(" bad=")
+    out.push_u64(bad)
+    out.push(" ms=")
+    std.text.push_f64(mut out, ns.to_f64() / 1.0e6, 3u8)
+    out.push(if bad == 0 { " PASS\n" } else { " FAIL\n" })
+    if bad != 0 {
+        fail std.Malformed { at: 40_400u64 }
+    }
+    out
+}
+
+/// Runs blood_gpu's tiled INT8 GEMM kernel `i8gemm.spv` (kern/kern.blood `k_i8gemm`):
+/// binding 0 = a (i8 m*k), binding 1 = w (i8 n*k), binding 2 = y (i32 m*n),
+/// binding 3 = params [m, n, k], grid = (ceil(n/16), ceil(m/16)), 256 threads.
+/// Every y[m,n] is checked exactly against the CPU int32 dot product.
+pub fn run_blood_i8gemm(spv: str, m: u64, n: u64, k: u64, placement: u64) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let abytes = ((m * k + 3) / 4) * 4
+    let wbytes = ((n * k + 3) / 4) * 4
+    let ctx = vk_ctx_new_placed(placement)?
+    let ab = vk_buf(ctx, abytes, 440)?
+    let wb = vk_buf(ctx, wbytes, 441)?
+    let yb = vk_buf(ctx, m * n * 4, 442)?
+    let ap = std.ffi.MutPtr<u8>.from_raw(ab.mapped)
+    let wp = std.ffi.MutPtr<u8>.from_raw(wb.mapped)
+    let z: u64 = 0
+    while z < abytes {
+        ap.write_at(z, 0u8)
+        z += 1
+    }
+    z = 0
+    while z < wbytes {
+        wp.write_at(z, 0u8)
+        z += 1
+    }
+    let state = 0x1A8E5u64
+    let i: u64 = 0
+    while i < m * k {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        ap.write_at(i, (r & 255u64).to_u8())
+        i += 1
+    }
+    i = 0
+    while i < n * k {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        wp.write_at(i, (r & 255u64).to_u8())
+        i += 1
+    }
+    let ns = launch_k_i8gemm(ctx, spv, ab, wb, yb, m.to_i32(), n.to_i32(), k.to_i32(), ((n + 15) / 16).to_u32(), ((m + 15) / 16).to_u32(), 1u32)?
+    let ar = std.ffi.Ptr<u8>.from_raw(ab.mapped)
+    let wr = std.ffi.Ptr<u8>.from_raw(wb.mapped)
+    let yr = std.ffi.Ptr<i32>.from_raw(yb.mapped)
+    let bad: u64 = 0
+    let row: u64 = 0
+    while row < m {
+        let col: u64 = 0
+        while col < n {
+            let want: i32 = 0
+            let t: u64 = 0
+            while t < k {
+                let av = ar.read_at(row * k + t).to_i32()
+                let bv = wr.read_at(col * k + t).to_i32()
+                let sa = if av >= 128 { av - 256 } else { av }
+                let sb = if bv >= 128 { bv - 256 } else { bv }
+                want += sa * sb
+                t += 1
+            }
+            if yr.read_at(row * n + col) != want {
+                bad += 1
+            }
+            col += 1
+        }
+        row += 1
+    }
+    vk_buf_free(ctx, ab)
+    vk_buf_free(ctx, wb)
+    vk_buf_free(ctx, yb)
+    vk_ctx_free(ctx)
+    let out = "blood-i8gemm m="
+    out.push_u64(m)
+    out.push(" n=")
+    out.push_u64(n)
+    out.push(" k=")
+    out.push_u64(k)
+    out.push(" bad=")
+    out.push_u64(bad)
+    out.push(" ms=")
+    std.text.push_f64(mut out, ns.to_f64() / 1.0e6, 3u8)
+    out.push(if bad == 0 { " PASS\n" } else { " FAIL\n" })
+    if bad != 0 {
+        fail std.Malformed { at: 40_600u64 }
+    }
+    out
+}
+
+/// Runs blood_gpu's deterministic f32 block-sum kernel `f32sum.spv` (kern/kern.blood `k_f32sum`):
+/// binding 0 = x (f32), binding 1 = out (f32 per block), binding 2 = params [n as i32].
+/// out[b] must equal the host shared-memory tree sum bit for bit: same addition order
+/// (a[t] + a[t+stride], stride 128..1), Blood keeps float adds uncontracted.
+pub fn run_blood_f32sum(spv: str, n: u64, placement: u64) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let blocks = (n + 255) / 256
+    let ctx = vk_ctx_new_placed(placement)?
+    let xb = vk_buf(ctx, n * 4, 450)?
+    let ob = vk_buf(ctx, blocks * 4, 451)?
+    let xp = std.ffi.MutPtr<f32>.from_raw(xb.mapped)
+    let state = 0xF325u64
+    let i: u64 = 0
+    while i < n {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        let v = ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 8.0 - 4.0).to_f32()
+        xp.write_at(i, v)
+        i += 1
+    }
+    let ns = launch_k_f32sum(ctx, spv, xb, ob, n.to_i32(), blocks.to_u32(), 1u32, 1u32)?
+    let xr = std.ffi.Ptr<f32>.from_raw(xb.mapped)
+    let rp = std.ffi.Ptr<f32>.from_raw(ob.mapped)
+    let bad: u64 = 0
+    let b: u64 = 0
+    while b < blocks {
+        let tmp: Vec<f32> = Vec.with_capacity(256)
+        let k: u64 = 0
+        while k < 256 {
+            let idx = b * 256 + k
+            tmp.push(if idx < n { xr.read_at(idx) } else { 0.0f32 })
+            k += 1
+        }
+        let stride: u64 = 128
+        while stride > 0 {
+            let j: u64 = 0
+            while j < stride {
+                tmp[j] = tmp[j] + tmp[j + stride]
+                j += 1
+            }
+            stride = stride / 2
+        }
+        if rp.read_at(b).to_bits() != tmp[0].to_bits() {
+            bad += 1
+        }
+        b += 1
+    }
+    vk_buf_free(ctx, xb)
+    vk_buf_free(ctx, ob)
+    vk_ctx_free(ctx)
+    let out = "blood-f32sum n="
+    out.push_u64(n)
+    out.push(" blocks=")
+    out.push_u64(blocks)
+    out.push(" bad=")
+    out.push_u64(bad)
+    out.push(" ms=")
+    std.text.push_f64(mut out, ns.to_f64() / 1.0e6, 3u8)
+    out.push(if bad == 0 { " PASS\n" } else { " FAIL\n" })
+    if bad != 0 {
+        fail std.Malformed { at: 40_800u64 }
+    }
+    out
+}
+
+/// Runs blood_gpu's tiled f32 GEMM kernel `f32gemm.spv` (kern/kern.blood `k_f32gemm`):
+/// binding 0 = a (f32 m*k), binding 1 = w (f32 n*k), binding 2 = y (f32 m*n),
+/// binding 3 = params [m, n, k], grid = (ceil(n/16), ceil(m/16)), 256 threads.
+/// Every y[m,n] is checked bit for bit against the CPU sum in ascending k order
+/// (acc = acc + a[row,k]*w[col,k], uncontracted; same order as the kernel).
+pub fn run_blood_f32gemm(spv: str, m: u64, n: u64, k: u64, placement: u64) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let ctx = vk_ctx_new_placed(placement)?
+    let ab = vk_buf(ctx, m * k * 4, 460)?
+    let wb = vk_buf(ctx, n * k * 4, 461)?
+    let yb = vk_buf(ctx, m * n * 4, 462)?
+    let ap = std.ffi.MutPtr<f32>.from_raw(ab.mapped)
+    let wp = std.ffi.MutPtr<f32>.from_raw(wb.mapped)
+    let state = 0xF86E1u64
+    let i: u64 = 0
+    while i < m * k {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        ap.write_at(i, ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 4.0 - 2.0).to_f32())
+        i += 1
+    }
+    i = 0
+    while i < n * k {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        wp.write_at(i, ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 4.0 - 2.0).to_f32())
+        i += 1
+    }
+    let ns = launch_k_f32gemm(ctx, spv, ab, wb, yb, m.to_i32(), n.to_i32(), k.to_i32(), ((n + 15) / 16).to_u32(), ((m + 15) / 16).to_u32(), 1u32)?
+    let ar = std.ffi.Ptr<f32>.from_raw(ab.mapped)
+    let wr = std.ffi.Ptr<f32>.from_raw(wb.mapped)
+    let yr = std.ffi.Ptr<f32>.from_raw(yb.mapped)
+    let bad: u64 = 0
+    let row: u64 = 0
+    while row < m {
+        let col: u64 = 0
+        while col < n {
+            let want: f32 = 0.0f32
+            let t: u64 = 0
+            while t < k {
+                want = want + ar.read_at(row * k + t) * wr.read_at(col * k + t)
+                t += 1
+            }
+            if yr.read_at(row * n + col).to_bits() != want.to_bits() {
+                bad += 1
+            }
+            col += 1
+        }
+        row += 1
+    }
+    vk_buf_free(ctx, ab)
+    vk_buf_free(ctx, wb)
+    vk_buf_free(ctx, yb)
+    vk_ctx_free(ctx)
+    let out = "blood-f32gemm m="
+    out.push_u64(m)
+    out.push(" n=")
+    out.push_u64(n)
+    out.push(" k=")
+    out.push_u64(k)
+    out.push(" bad=")
+    out.push_u64(bad)
+    out.push(" ms=")
+    std.text.push_f64(mut out, ns.to_f64() / 1.0e6, 3u8)
+    out.push(if bad == 0 { " PASS\n" } else { " FAIL\n" })
+    if bad != 0 {
+        fail std.Malformed { at: 41_000u64 }
+    }
+    out
+}
+
+/// Runs blood_gpu's row-wise RMSNorm kernel `rmsnorm.spv` (kern/kern.blood `k_rmsnorm`):
+/// binding 0 = x (f32 rows*256), binding 1 = w (f32 256), binding 2 = y (f32 rows*256),
+/// binding 3 = params [rows (i32), eps (f32 bits)], grid = rows blocks of 256 threads.
+/// Every output is checked bit for bit against the CPU: sum of squares in the same tree
+/// order (stride 128..1), mean = sum/256, inv = 1/sqrt(mean + eps), y = (x * inv) * w.
+pub fn run_blood_rmsnorm(spv: str, rows: u64, eps: f32, placement: u64) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let h: u64 = 256
+    let ctx = vk_ctx_new_placed(placement)?
+    let xb = vk_buf(ctx, rows * h * 4, 470)?
+    let wb = vk_buf(ctx, h * 4, 471)?
+    let yb = vk_buf(ctx, rows * h * 4, 472)?
+    let xp = std.ffi.MutPtr<f32>.from_raw(xb.mapped)
+    let wp = std.ffi.MutPtr<f32>.from_raw(wb.mapped)
+    let state = 0x5253u64
+    let i: u64 = 0
+    while i < rows * h {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        xp.write_at(i, ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 4.0 - 2.0).to_f32())
+        i += 1
+    }
+    i = 0
+    while i < h {
+        let (s2, r) = splitmix64(state)
+        state = s2
+        wp.write_at(i, ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 2.0 - 1.0).to_f32())
+        i += 1
+    }
+    let ns = launch_k_rmsnorm(ctx, spv, xb, wb, yb, rows.to_i32(), eps, rows.to_u32(), 1u32, 1u32)?
+    let xr = std.ffi.Ptr<f32>.from_raw(xb.mapped)
+    let wr = std.ffi.Ptr<f32>.from_raw(wb.mapped)
+    let yr = std.ffi.Ptr<f32>.from_raw(yb.mapped)
+    let bad: u64 = 0
+    let row: u64 = 0
+    while row < rows {
+        let tmp: Vec<f32> = Vec.with_capacity(256)
+        let k: u64 = 0
+        while k < 256 {
+            let v = xr.read_at(row * 256 + k)
+            tmp.push(v * v)
+            k += 1
+        }
+        let stride: u64 = 128
+        while stride > 0 {
+            let j: u64 = 0
+            while j < stride {
+                tmp[j] = tmp[j] + tmp[j + stride]
+                j += 1
+            }
+            stride = stride / 2
+        }
+        let mean = tmp[0] / 256.0f32
+        let inv = 1.0f32 / (mean + eps).sqrt()
+        k = 0
+        while k < 256 {
+            let want = (xr.read_at(row * 256 + k) * inv) * wr.read_at(k)
+            if yr.read_at(row * 256 + k).to_bits() != want.to_bits() {
+                bad += 1
+            }
+            k += 1
+        }
+        row += 1
+    }
+    vk_buf_free(ctx, xb)
+    vk_buf_free(ctx, wb)
+    vk_buf_free(ctx, yb)
+    vk_ctx_free(ctx)
+    let out = "blood-rmsnorm rows="
+    out.push_u64(rows)
+    out.push(" bad=")
+    out.push_u64(bad)
+    out.push(" ms=")
+    std.text.push_f64(mut out, ns.to_f64() / 1.0e6, 3u8)
+    out.push(if bad == 0 { " PASS\n" } else { " FAIL\n" })
+    if bad != 0 {
+        fail std.Malformed { at: 41_200u64 }
+    }
+    out
+}

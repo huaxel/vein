@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Automated register-spill gate for compiled AMDGPU (.hsaco) kernels.
+
+usage: check_spills.py LLVM_READOBJ HSACO [HSACO ...]
+
+Parses AMDGPU HSA metadata notes from each .hsaco, prints a compact resource
+summary (VGPR, SGPR, LDS, private/scratch, spills), and exits non-zero if any
+kernel has sgpr_spill_count > 0 or vgpr_spill_count > 0 (or if no kernels are
+found in a .hsaco).
+"""
+import os
+import re
+import subprocess
+import sys
+
+
+def parse_kernels(notes_text):
+    kernels = []
+    cur = None
+    in_kernels = False
+    for line in notes_text.splitlines():
+        if re.match(r'^amdhsa\.kernels:\s*$', line):
+            in_kernels = True
+            continue
+        if in_kernels and line and not line.startswith(' '):
+            in_kernels = False
+            continue
+        if not in_kernels:
+            continue
+        m_start = re.match(r'^  -\s+\.(\w+):\s*(.*)$', line)
+        if m_start:
+            cur = {m_start.group(1): m_start.group(2).strip()}
+            kernels.append(cur)
+            continue
+        if cur is not None:
+            m_kv = re.match(r'^    \.(\w+):\s*(.*)$', line)
+            if m_kv:
+                cur[m_kv.group(1)] = m_kv.group(2).strip()
+    return kernels
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit('usage: check_spills.py LLVM_READOBJ HSACO [HSACO ...]')
+    readobj = sys.argv[1]
+    hsacos = sys.argv[2:]
+    failures = []
+    for path in hsacos:
+        r = subprocess.run([readobj, '--notes', path], capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f'check_spills.py: llvm-readobj failed on {path}:\n{r.stderr}')
+        kernels = parse_kernels(r.stdout)
+        if not kernels:
+            sys.exit(f'check_spills.py: no amdhsa.kernels metadata found in {path}')
+        base = os.path.basename(path)
+        for k in kernels:
+            name = k.get('name', '<unknown>')
+            vgpr = int(k.get('vgpr_count', '0'))
+            sgpr = int(k.get('sgpr_count', '0'))
+            vspill = int(k.get('vgpr_spill_count', '0'))
+            sspill = int(k.get('sgpr_spill_count', '0'))
+            lds = int(k.get('group_segment_fixed_size', '0'))
+            priv = int(k.get('private_segment_fixed_size', '0'))
+            status = 'FAIL(spill)' if (vspill > 0 or sspill > 0) else 'ok'
+            print(f'spill-gate: {base}::{name} vgpr={vgpr} sgpr={sgpr} lds={lds}B priv={priv}B spill=(v:{vspill},s:{sspill}) {status}',
+                  file=sys.stderr)
+            if vspill > 0 or sspill > 0:
+                failures.append((base, name, vspill, sspill))
+    if failures:
+        detail = ', '.join(f'{b}::{n}(vgpr_spill={v},sgpr_spill={s})' for b, n, v, s in failures)
+        sys.exit(f'check_spills.py: register spill gate failed: {detail}')
+
+
+if __name__ == '__main__':
+    main()

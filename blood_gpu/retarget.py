@@ -154,6 +154,805 @@ done:
 '''
 
 
+
+
+# =============================================================================================
+# Kernels written in Blood with the `GpuDev` service (tusk-style device primitives).
+#
+#   retarget.py vulkan-kernel ALL.ll KERNEL OUT.ll
+#   retarget.py amdgcn-kernel ALL.ll KERNEL AMDGCN_DATALAYOUT OUT.ll
+#
+# Takes the internal Blood function `kern.<KERNEL>` from a linked `--emit ir` module, follows
+# everything it calls, strips host attributes, inlines the Blood wrappers with LLVM's `opt` (so
+# wrapper calls and constant directives become visible), and lowers the `__vein_gpu_*` symbols:
+#
+#   __vein_gpu_tid / ntid / bid_x   -> thread / workgroup ids and the launch_bounds size
+#   __vein_gpu_sync                 -> Workgroup barrier (SPIR-V OpControlBarrier / s_barrier)
+#   __vein_gpu_smem_ld/st_u32       -> Workgroup-storage array (addrspace(3))
+#   __vein_gpu_launch_bounds(a, b)  -> workgroup size (call removed)
+#   __vein_gpu_ld_u32/st_u32        -> storage buffer access (Vulkan: binding tag; ROCm: pointer)
+#   __vein_gpu_wave_sum/readlane    -> subgroup reduction / shuffle
+#
+# Any other undefined symbol the kernel reaches (host runtime, TLS, allocator, another effect)
+# fails the build: the device restriction is enforced by the callee closure, not by convention.
+# =============================================================================================
+import os
+import subprocess
+import tempfile
+
+DATALAYOUT = 'e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-n8:16:32:64-G10'
+GPU_PREFIX = '__vein_gpu_'
+TRAP_SYMS = ('__blood_trap_',)
+
+BUF_TY = 'target("spirv.VulkanBuffer", [0 x i32], 12, 1)'
+HB = '@llvm.spv.resource.handlefrombinding.tspirv.VulkanBuffer_a0i32_12_1t'
+GP = '@llvm.spv.resource.getpointer.p11.tspirv.VulkanBuffer_a0i32_12_1t'
+
+# Entry ABI is derived directly from each Blood kernel's LLVM IR signature:
+# leading `i64` parameters are storage buffer bindings 0..nb-1, and trailing
+# `i32`/`float` parameters are packed into the params buffer at binding nb
+# (Vulkan) or passed as scalar kernel arguments (AMDGCN). Thread count comes
+# from the kernel's `launch_bounds(max_threads, min_blocks)` directive.
+def derive_abi(kernel_body, short):
+    header = kernel_body.splitlines()[0]
+    m = re.search(r'\(([^)]*)\)', header)
+    if not m:
+        sys.exit(f'cannot parse parameter list for kernel {short}: {header}')
+    raw = m.group(1).strip()
+    params = [p.strip() for p in raw.split(',')] if raw else []
+    buffers = 0
+    scalars = []
+    seen_scalar = False
+    for p in params:
+        ty = p.split()[0]
+        if ty == 'i64':
+            if seen_scalar:
+                sys.exit(f'kernel {short}: buffer (i64) parameter cannot follow scalar parameters')
+            buffers += 1
+        elif ty == 'i32':
+            seen_scalar = True
+            scalars.append('i32')
+        elif ty == 'float':
+            seen_scalar = True
+            scalars.append('f32')
+        else:
+            sys.exit(f'kernel {short}: unsupported parameter type {ty!r} in {header}')
+    if buffers == 0:
+        sys.exit(f'kernel {short}: expected at least one buffer (i64) parameter')
+    return {'buffers': buffers, 'scalars': scalars}
+
+
+EXACT_TYPES = {'llvm.fabs.f32', 'llvm.sqrt.f64'}
+
+EXACT_IR = r"""
+define internal float @__vein_round_fix(float %q0, i1 %up, i1 %dn) #901 {
+  %qb = bitcast float %q0 to i32
+  %ub = add i32 %qb, 1
+  %db = sub i32 %qb, 1
+  %t = select i1 %dn, i32 %db, i32 %qb
+  %rb = select i1 %up, i32 %ub, i32 %t
+  %r = bitcast i32 %rb to float
+  ret float %r
+}
+define internal float @__vein_fdiv(float %a, float %b) #901 {
+entry:
+  %da = fpext float %a to double
+  %db = fpext float %b to double
+  %dq = fdiv double %da, %db
+  %q0s = fptrunc double %dq to float
+  %aa = call float @llvm.fabs.f32(float %a)
+  %ab = call float @llvm.fabs.f32(float %b)
+  %aq = call float @llvm.fabs.f32(float %q0s)
+  %f1 = fcmp one float %aa, 0x7FF0000000000000
+  %f2 = fcmp one float %ab, 0x7FF0000000000000
+  %f3 = fcmp one float %aq, 0x7FF0000000000000
+  %z1 = fcmp one float %aa, 0.0
+  %z2 = fcmp one float %ab, 0.0
+  %z3 = fcmp one float %aq, 0.0
+  %k1 = and i1 %f1, %f2
+  %k2 = and i1 %f3, %z1
+  %k3 = and i1 %z2, %z3
+  %k4 = and i1 %k1, %k2
+  %ok = and i1 %k4, %k3
+  br i1 %ok, label %fix, label %done
+fix:
+  %qb = bitcast float %aq to i32
+  %ub = add i32 %qb, 1
+  %lb = sub i32 %qb, 1
+  %fu = bitcast i32 %ub to float
+  %fl = bitcast i32 %lb to float
+  %dqf = fpext float %aq to double
+  %dfu = fpext float %fu to double
+  %dfl = fpext float %fl to double
+  %sh = fadd double %dqf, %dfu
+  %sl = fadd double %dfl, %dqf
+  %mh = fmul double %sh, 5.000000e-01
+  %ml = fmul double %sl, 5.000000e-01
+  %daa = fpext float %aa to double
+  %dab = fpext float %ab to double
+  %ph = fmul double %mh, %dab
+  %pl = fmul double %ml, %dab
+  %odd = trunc i32 %qb to i1
+  %gt = fcmp ogt double %daa, %ph
+  %eh = fcmp oeq double %daa, %ph
+  %lt = fcmp olt double %daa, %pl
+  %el = fcmp oeq double %daa, %pl
+  %eho = and i1 %eh, %odd
+  %elo = and i1 %el, %odd
+  %up = or i1 %gt, %eho
+  %dn = or i1 %lt, %elo
+  %m = call float @__vein_round_fix(float %aq, i1 %up, i1 %dn)
+  %mb = bitcast float %m to i32
+  %sa = bitcast float %a to i32
+  %sb = bitcast float %b to i32
+  %sx = xor i32 %sa, %sb
+  %sg = and i32 %sx, -2147483648
+  %rb = or i32 %mb, %sg
+  %rf = bitcast i32 %rb to float
+  br label %done
+done:
+  %res = phi float [ %q0s, %entry ], [ %rf, %fix ]
+  ret float %res
+}
+define internal float @__vein_sqrt(float %a) #901 {
+entry:
+  %da = fpext float %a to double
+  %ds = call double @llvm.sqrt.f64(double %da)
+  %q0 = fptrunc double %ds to float
+  %pos = fcmp ogt float %a, 0.0
+  %fin = fcmp one float %a, 0x7FF0000000000000
+  %ok = and i1 %pos, %fin
+  br i1 %ok, label %fix, label %done
+fix:
+  %qb = bitcast float %q0 to i32
+  %ub = add i32 %qb, 1
+  %lb = sub i32 %qb, 1
+  %fu = bitcast i32 %ub to float
+  %fl = bitcast i32 %lb to float
+  %dqf = fpext float %q0 to double
+  %dfu = fpext float %fu to double
+  %dfl = fpext float %fl to double
+  %sh = fadd double %dqf, %dfu
+  %sl = fadd double %dfl, %dqf
+  %mh = fmul double %sh, 5.000000e-01
+  %ml = fmul double %sl, 5.000000e-01
+  %hh = fmul double %mh, %mh
+  %ll = fmul double %ml, %ml
+  %up = fcmp olt double %hh, %da
+  %dn = fcmp ogt double %ll, %da
+  %m = call float @__vein_round_fix(float %q0, i1 %up, i1 %dn)
+  br label %done
+done:
+  %res = phi float [ %q0, %entry ], [ %m, %fix ]
+  ret float %res
+}
+"""
+
+def parse_module(src):
+    lines = src.splitlines()
+    defs = {}
+    decls = {}
+    attrs = {}
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = re.match(r'define\s.*?@(?:"([^"]+)"|([^\(\s]+))\(', line)
+        if m:
+            name = m.group(1) or m.group(2)
+            body = [line]
+            i += 1
+            while i < len(lines) and lines[i] != '}':
+                body.append(lines[i])
+                i += 1
+            if i < len(lines):
+                body.append(lines[i])
+            else:
+                sys.exit(f'unterminated function {name}')
+            defs[name] = '\n'.join(body)
+            i += 1
+            continue
+        m = re.match(r'declare\s.*?@(?:"([^"]+)"|([^\(\s]+))\(', line)
+        if m:
+            decls[m.group(1) or m.group(2)] = line
+            i += 1
+            continue
+        m = re.match(r'attributes #(\d+) = (.*)$', line)
+        if m:
+            attrs[m.group(1)] = line
+        i += 1
+    return defs, decls, attrs
+
+
+def calls_in(body):
+    return [a or b for a, b in re.findall(r'@(?:"([^"]+)"|([A-Za-z0-9_$.]+))\s*\(', body)]
+
+
+def closure(defs, decls, root):
+    """Everything `root` calls, transitively, plus the extern declarations it reaches."""
+    if root not in defs:
+        sys.exit(f'no function {root} in input')
+    seen = {}
+    ext = {}
+    todo = [root]
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        body = defs[name]
+        seen[name] = body
+        for callee in calls_in(body):
+            if callee.startswith('llvm.'):
+                if callee in decls:
+                    ext[callee] = decls[callee]
+                continue
+            if callee.startswith(GPU_PREFIX):
+                if callee in decls:
+                    ext[callee] = decls[callee]
+                continue
+            if callee.startswith(TRAP_SYMS):
+                if callee in decls:
+                    ext[callee] = decls[callee]
+                continue
+            if callee in defs:
+                todo.append(callee)
+            elif callee in decls:
+                sys.exit(f'kernel reaches host symbol {callee}: not allowed in device code')
+            else:
+                sys.exit(f'kernel references unresolved symbol {callee}')
+    return seen, ext
+
+
+def strip_host(text):
+    for a in HOST_ATTRS:
+        text = re.sub(a, '', text)
+    return text.replace('inlinehint', 'alwaysinline')
+
+
+def emit_attrs(attrs, bodies):
+    ids = set()
+    for b in bodies:
+        ids.update(re.findall(r'#(\d+)', b))
+    lines = []
+    for i in sorted(ids, key=int):
+        if i in attrs:
+            lines.append(strip_host(attrs[i]))
+    return lines
+
+
+def prepare_kernel(src, short, triple):
+    """Front end shared by the targets: closure, inline, directive, host-symbol rejection."""
+    defs, decls, attrs = parse_module(src)
+    roots = [n for n in defs
+             if re.match(r'blood\$kern_kern\.' + re.escape(short) + r'\$[0-9a-f]+$', n)]
+    if len(roots) != 1:
+        sys.exit(f'expected one blood$kern_kern.{short} definition, found {roots}')
+    root = roots[0]
+    abi = derive_abi(defs[root], short)
+    seen, ext = closure(defs, decls, root)
+    bodies = [strip_host(b) for b in seen.values()]
+    bodies = [re.sub(r'ptr @\.site_[\w.]+', 'ptr null', b) for b in bodies]
+    bodies = [re.sub(r', !prof !\d+', '', b) for b in bodies]
+    if triple.startswith('amdgcn'):
+        def priv(m):
+            ind, reg, rest = m.group(1), m.group(2), m.group(3)
+            return f'{ind}{reg}.p = alloca {rest}, addrspace(5)\n{ind}{reg} = addrspacecast ptr addrspace(5) {reg}.p to ptr'
+        bodies = [re.sub(r'^(\s*)(%[\w.]+) = alloca (.*)$', priv, b, flags=re.M) for b in bodies]
+    stage = '\n\n'.join([
+        'source_filename = "blood"',
+        f'target datalayout = "{DATALAYOUT}"',
+        f'target triple = "{triple}"',
+        *bodies,
+        *emit_attrs(attrs, bodies),
+        *ext.values(),
+    ]) + '\n'
+    opt = os.environ.get('BLOOD_GPU_OPT', 'opt')
+    passes = 'always-inline,function(sroa,instcombine<no-verify-fixpoint>,simplifycfg)'
+    with tempfile.TemporaryDirectory(prefix='vein-gpu.') as d:
+        a = os.path.join(d, 'stage.ll')
+        b = os.path.join(d, 'inl.ll')
+        open(a, 'w').write(stage)
+        r = subprocess.run([opt, f'-passes={passes}', a, '-S', '-o', b],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f'opt failed:\n{r.stderr}')
+        inl = open(b).read()
+    defs2, decls2, attrs2 = parse_module(inl)
+    seen2, ext2 = closure(defs2, decls2, root)
+    kernel = seen2[root]
+    # directive: launch_bounds(max_threads, min_blocks) is consumed here
+    m = re.search(r'^\s*(?:%[\w.]+\s*=\s*)?call\b[^@\n]*@__vein_gpu_launch_bounds\(i32 (\d+), i32 \d+\)[^\n]*\n?', kernel, re.M)
+    if not m:
+        if '__vein_gpu_launch_bounds' in kernel:
+            sys.exit('launch_bounds arguments must fold to compile-time constants')
+        sys.exit(f'kernel {short} has no launch_bounds(max_threads, min_blocks) directive')
+    threads = int(m.group(1))
+    if threads <= 0 or threads > 1024:
+        sys.exit(f'kernel {short} launch_bounds threads={threads} out of range 1..1024')
+    kernel = kernel[:m.start()] + kernel[m.end():]
+    seen2[root] = kernel
+    used = [re.sub(r'ptr @\.site_[\w.]+', 'ptr null', u) for u in seen2.values()]
+    trap_defs = []
+    for line in ext2.values():
+        if line.startswith('declare') and any(sym in line for sym in TRAP_SYMS):
+            proto = re.sub(r'\s+#\d+.*$', '', line).replace('declare ', 'define internal ', 1)
+            trap_defs.append(f'{proto} {{\nentry:\n  call void @llvm.trap()\n  unreachable\n}}')
+    return {
+        'root': root,
+        'abi': abi,
+        'bodies': used,
+        'attrs': attrs2,
+        'threads': threads,
+        'trap_defs': trap_defs,
+        'llvm_decls': [v for k, v in ext2.items() if k.startswith('llvm.')],
+    }
+
+
+def vulkan_defs(n_buffers, threads):
+    names = '\n'.join(f'@.b{k} = private unnamed_addr constant [3 x i8] c"b{k}\\00", align 1'
+                      for k in range(n_buffers))
+    cases = ' '.join(f'i64 {k}, label %b{k}' for k in range(n_buffers))
+
+    def access(kind):
+        """Load/store through binding tag `%base`; pointers stay in their binding branch
+        (Vulkan logical addressing forbids selecting a pointer across branches)."""
+        out = []
+        for k in range(n_buffers):
+            out.append(f'''b{k}:
+  %h{k} = call {BUF_TY} {HB}(i32 0, i32 {k}, i32 1, i32 0, ptr @.b{k})
+  %q{k} = call ptr addrspace(11) {GP}({BUF_TY} %h{k}, i32 %idx32)''')
+            if kind == 'ld':
+                out.append(f'  %v{k} = load i32, ptr addrspace(11) %q{k}, align 4')
+            else:
+                out.append(f'  store i32 %val, ptr addrspace(11) %q{k}, align 4')
+            out.append('  br label %join')
+        return '\n'.join(out)
+
+    join_ld = '  %v = phi i32 ' + ', '.join(f'[ %v{k}, %b{k} ]' for k in range(n_buffers))
+    ld = f'''define internal i32 @__vein_gpu_ld_u32(i64 %base, i64 %idx) #901 {{
+entry:
+  %idx32 = trunc i64 %idx to i32
+  switch i64 %base, label %bad [ {cases} ]
+{access('ld')}
+join:
+{join_ld}
+  ret i32 %v
+bad:
+  call void @llvm.trap()
+  unreachable
+}}'''
+    st = f'''define internal void @__vein_gpu_st_u32(i64 %base, i64 %idx, i32 %val) #902 {{
+entry:
+  %idx32 = trunc i64 %idx to i32
+  switch i64 %base, label %bad [ {cases} ]
+{access('st')}
+join:
+  ret void
+bad:
+  call void @llvm.trap()
+  unreachable
+}}'''
+    byte_out = []
+    for k in range(n_buffers):
+        byte_out.append(f'''b{k}:
+  %h{k} = call {BUF_TY} {HB}(i32 0, i32 {k}, i32 1, i32 0, ptr @.b{k})
+  %q{k} = call ptr addrspace(11) {GP}({BUF_TY} %h{k}, i32 %word32)
+  %w{k} = load i32, ptr addrspace(11) %q{k}, align 4
+  %s{k} = lshr i32 %w{k}, %shift
+  %v{k} = and i32 %s{k}, 255
+  br label %join''')
+    byte_join = '  %v = phi i32 ' + ', '.join(f'[ %v{k}, %b{k} ]' for k in range(n_buffers))
+    ld_byte = f'''define internal i32 @__vein_gpu_ld_byte(i64 %base, i64 %idx) #901 {{
+entry:
+  %idx32 = trunc i64 %idx to i32
+  %word32 = ashr i32 %idx32, 2
+  %sh32 = shl i32 %idx32, 1
+  %rem2 = and i32 %sh32, 6
+  %shift = shl i32 %rem2, 2
+  switch i64 %base, label %bad [ {cases} ]
+{chr(10).join(byte_out)}
+join:
+{byte_join}
+  ret i32 %v
+bad:
+  call void @llvm.trap()
+  unreachable
+}}'''
+    return f'''{names}
+@__vein_smem = internal addrspace(3) global [1024 x i32] zeroinitializer, align 4
+
+define internal i32 @__vein_gpu_tid() #901 {{
+  %t = call i32 @llvm.spv.flattened.thread.id.in.group()
+  ret i32 %t
+}}
+
+define internal i32 @__vein_gpu_ntid() #901 {{
+  ret i32 {threads}
+}}
+
+define internal i32 @__vein_gpu_bid_x() #901 {{
+  %b = call i32 @llvm.spv.group.id.i32(i32 0)
+  ret i32 %b
+}}
+
+define internal i32 @__vein_gpu_bid_y() #901 {{
+  %b = call i32 @llvm.spv.group.id.i32(i32 1)
+  ret i32 %b
+}}
+
+define internal void @__vein_gpu_sync() #902 {{
+  call void @llvm.spv.group.memory.barrier.with.group.sync()
+  ret void
+}}
+
+define internal i32 @__vein_gpu_wave_sum_u32(i32 %v) #901 {{
+  %s = call i32 @llvm.spv.wave.reduce.sum.i32(i32 %v)
+  ret i32 %s
+}}
+
+define internal i32 @__vein_gpu_wave_readlane_u32(i32 %v, i32 %lane) #901 {{
+  %r = call i32 @llvm.spv.wave.readlane.i32(i32 %v, i32 %lane)
+  ret i32 %r
+}}
+
+{ld}
+
+{st}
+
+define internal float @__vein_gpu_fdiv_f32(float %a, float %b) #901 {{
+  %q = call float @__vein_fdiv(float %a, float %b)
+  ret float %q
+}}
+
+define internal float @__vein_gpu_sqrt_f32(float %a) #901 {{
+  %q = call float @__vein_sqrt(float %a)
+  ret float %q
+}}
+
+define internal float @__vein_gpu_rsqrt_f32(float %a) #901 {{
+  %s = call float @__vein_sqrt(float %a)
+  %q = call float @__vein_fdiv(float 1.0, float %s)
+  ret float %q
+}}
+
+define internal i32 @__vein_gpu_ld_i32(i64 %base, i64 %idx) #901 {{
+  %v = call i32 @__vein_gpu_ld_u32(i64 %base, i64 %idx)
+  ret i32 %v
+}}
+
+define internal void @__vein_gpu_st_i32(i64 %base, i64 %idx, i32 %val) #902 {{
+  call void @__vein_gpu_st_u32(i64 %base, i64 %idx, i32 %val)
+  ret void
+}}
+
+define internal float @__vein_gpu_ld_f32(i64 %base, i64 %idx) #901 {{
+  %w = call i32 @__vein_gpu_ld_u32(i64 %base, i64 %idx)
+  %v = bitcast i32 %w to float
+  ret float %v
+}}
+
+define internal void @__vein_gpu_st_f32(i64 %base, i64 %idx, float %val) #902 {{
+  %w = bitcast float %val to i32
+  call void @__vein_gpu_st_u32(i64 %base, i64 %idx, i32 %w)
+  ret void
+}}
+
+define internal float @__vein_gpu_smem_ld_f32(i32 %idx) #901 {{
+  %w = call i32 @__vein_gpu_smem_ld_u32(i32 %idx)
+  %v = bitcast i32 %w to float
+  ret float %v
+}}
+
+define internal void @__vein_gpu_smem_st_f32(i32 %idx, float %val) #902 {{
+  %w = bitcast float %val to i32
+  call void @__vein_gpu_smem_st_u32(i32 %idx, i32 %w)
+  ret void
+}}
+
+{ld_byte}
+
+define internal i32 @__vein_gpu_smem_ld_u32(i32 %idx) #901 {{
+  %q = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %idx
+  %v = load i32, ptr addrspace(3) %q, align 4
+  ret i32 %v
+}}
+
+define internal void @__vein_gpu_smem_st_u32(i32 %idx, i32 %val) #902 {{
+  %q = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %idx
+  store i32 %val, ptr addrspace(3) %q, align 4
+  ret void
+}}
+
+attributes #901 = {{ alwaysinline nounwind }}
+attributes #902 = {{ alwaysinline nounwind }}
+declare i32 @llvm.spv.flattened.thread.id.in.group()
+declare i32 @llvm.spv.group.id.i32(i32)
+declare void @llvm.spv.group.memory.barrier.with.group.sync()
+declare i32 @llvm.spv.wave.reduce.sum.i32(i32)
+declare i32 @llvm.spv.wave.readlane.i32(i32, i32)
+declare void @llvm.trap()
+declare float @llvm.fabs.f32(float)
+declare double @llvm.sqrt.f64(double)
+{EXACT_IR}'''
+
+
+VULKAN_SHIM_DECLS = {'llvm.spv.flattened.thread.id.in.group', 'llvm.spv.group.id.i32',
+                     'llvm.spv.group.memory.barrier.with.group.sync',
+                     'llvm.spv.wave.reduce.sum.i32', 'llvm.spv.wave.readlane.i32', 'llvm.trap',
+                     'llvm.fabs.f32', 'llvm.sqrt.f64'}
+
+
+def vulkan_kernel(src, short, out_path):
+    prep = prepare_kernel(src, short, 'spirv1.6-unknown-vulkan1.3-compute')
+    abi = prep['abi']
+    root, threads = prep['root'], prep['threads']
+    llvm_decls = [l for l in prep['llvm_decls']
+                  if not any(f'@{n}(' in l for n in VULKAN_SHIM_DECLS)]
+    nb, ns = abi['buffers'], len(abi['scalars'])
+    nbind = nb + 1
+    params_list = []
+    call_vals = []
+    for j, ty in enumerate(abi['scalars']):
+        params_list.append(
+            f'  %p{j} = call ptr addrspace(11) {GP}({BUF_TY} %h, i32 {j})\n'
+            f'  %w{j} = load i32, ptr addrspace(11) %p{j}, align 4')
+        irty = 'float' if ty == 'f32' else 'i32'
+        if ty == 'f32':
+            params_list.append(f'  %v{j} = bitcast i32 %w{j} to float')
+        else:
+            params_list.append(f'  %v{j} = add i32 %w{j}, 0')
+        call_vals.append(f'{irty} %v{j}')
+    params = '\n'.join(params_list)
+    call_args = ', '.join([f'i64 {k}' for k in range(nb)] + call_vals)
+    main_fn = f'''define void @main() #999 {{
+entry:
+  %h = call {BUF_TY} {HB}(i32 0, i32 {nb}, i32 1, i32 0, ptr @.b{nb})
+{params}
+  %r = call fastcc i8 @{root}({call_args})
+  ret void
+}}
+attributes #999 = {{ "hlsl.shader"="compute" "hlsl.numthreads"="{threads},1,1" }}'''
+    module = '\n\n'.join([
+        'source_filename = "blood"',
+        f'target datalayout = "{DATALAYOUT}"',
+        'target triple = "spirv1.6-unknown-vulkan1.3-compute"',
+        *prep['bodies'],
+        *llvm_decls,
+        *prep['trap_defs'],
+        vulkan_defs(nbind, threads),
+        *emit_attrs(prep['attrs'], prep['bodies']),
+        main_fn,
+    ]) + '\n'
+    open(out_path, 'w').write(module)
+
+
+def amdgcn_defs(threads):
+    return f'''@__vein_smem = internal addrspace(3) global [1024 x i32] undef, align 4
+
+define internal i32 @__vein_gpu_tid() #901 {{
+  %t = call i32 @llvm.amdgcn.workitem.id.x()
+  ret i32 %t
+}}
+
+define internal i32 @__vein_gpu_ntid() #901 {{
+  ret i32 {threads}
+}}
+
+define internal i32 @__vein_gpu_bid_x() #901 {{
+  %b = call i32 @llvm.amdgcn.workgroup.id.x()
+  ret i32 %b
+}}
+
+define internal i32 @__vein_gpu_bid_y() #901 {{
+  %b = call i32 @llvm.amdgcn.workgroup.id.y()
+  ret i32 %b
+}}
+
+define internal void @__vein_gpu_sync() #902 {{
+  fence syncscope("workgroup") release
+  call void @llvm.amdgcn.s.barrier()
+  fence syncscope("workgroup") acquire
+  ret void
+}}
+
+define internal i32 @__vein_gpu_wave_sum_u32(i32 %v) #901 {{
+  %s = call i32 @llvm.amdgcn.wave.reduce.add.i32(i32 %v, i32 0)
+  ret i32 %s
+}}
+
+define internal i32 @__vein_gpu_wave_readlane_u32(i32 %v, i32 %lane) #901 {{
+  %r = call i32 @llvm.amdgcn.readlane.i32(i32 %v, i32 %lane)
+  ret i32 %r
+}}
+
+define internal i32 @__vein_gpu_ld_u32(i64 %base, i64 %idx) #901 {{
+  %p = inttoptr i64 %base to ptr addrspace(1)
+  %q = getelementptr i32, ptr addrspace(1) %p, i64 %idx
+  %v = load i32, ptr addrspace(1) %q, align 4
+  ret i32 %v
+}}
+
+define internal void @__vein_gpu_st_u32(i64 %base, i64 %idx, i32 %val) #902 {{
+  %p = inttoptr i64 %base to ptr addrspace(1)
+  %q = getelementptr i32, ptr addrspace(1) %p, i64 %idx
+  store i32 %val, ptr addrspace(1) %q, align 4
+  ret void
+}}
+
+define internal i32 @__vein_gpu_ld_i32(i64 %base, i64 %idx) #901 {{
+  %v = call i32 @__vein_gpu_ld_u32(i64 %base, i64 %idx)
+  ret i32 %v
+}}
+
+define internal void @__vein_gpu_st_i32(i64 %base, i64 %idx, i32 %val) #902 {{
+  call void @__vein_gpu_st_u32(i64 %base, i64 %idx, i32 %val)
+  ret void
+}}
+
+define internal float @__vein_gpu_ld_f32(i64 %base, i64 %idx) #901 {{
+  %w = call i32 @__vein_gpu_ld_u32(i64 %base, i64 %idx)
+  %v = bitcast i32 %w to float
+  ret float %v
+}}
+
+define internal void @__vein_gpu_st_f32(i64 %base, i64 %idx, float %val) #902 {{
+  %w = bitcast float %val to i32
+  call void @__vein_gpu_st_u32(i64 %base, i64 %idx, i32 %w)
+  ret void
+}}
+
+define internal float @__vein_gpu_smem_ld_f32(i32 %idx) #901 {{
+  %w = call i32 @__vein_gpu_smem_ld_u32(i32 %idx)
+  %v = bitcast i32 %w to float
+  ret float %v
+}}
+
+define internal void @__vein_gpu_smem_st_f32(i32 %idx, float %val) #902 {{
+  %w = bitcast float %val to i32
+  call void @__vein_gpu_smem_st_u32(i32 %idx, i32 %w)
+  ret void
+}}
+
+define internal float @__vein_gpu_fdiv_f32(float %a, float %b) #901 {{
+  %q = fdiv float %a, %b
+  ret float %q
+}}
+
+define internal float @__vein_gpu_sqrt_f32(float %a) #901 {{
+  %q = call float @llvm.sqrt.f32(float %a)
+  ret float %q
+}}
+
+define internal float @__vein_gpu_rsqrt_f32(float %a) #901 {{
+  %s = call float @llvm.sqrt.f32(float %a)
+  %q = fdiv float 1.0, %s
+  ret float %q
+}}
+
+define internal i32 @__vein_gpu_ld_byte(i64 %base, i64 %idx) #901 {{
+  %p = inttoptr i64 %base to ptr addrspace(1)
+  %q = getelementptr i8, ptr addrspace(1) %p, i64 %idx
+  %v = load i8, ptr addrspace(1) %q, align 1
+  %z = zext i8 %v to i32
+  ret i32 %z
+}}
+
+define internal i32 @__vein_gpu_smem_ld_u32(i32 %idx) #901 {{
+  %q = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %idx
+  %v = load i32, ptr addrspace(3) %q, align 4
+  ret i32 %v
+}}
+
+define internal void @__vein_gpu_smem_st_u32(i32 %idx, i32 %val) #902 {{
+  %q = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %idx
+  store i32 %val, ptr addrspace(3) %q, align 4
+  ret void
+}}
+
+attributes #901 = {{ alwaysinline nounwind }}
+attributes #902 = {{ alwaysinline nounwind }}
+declare i32 @llvm.amdgcn.workitem.id.x()
+declare i32 @llvm.amdgcn.workgroup.id.x()
+declare i32 @llvm.amdgcn.workgroup.id.y()
+declare void @llvm.amdgcn.s.barrier()
+declare i32 @llvm.amdgcn.wave.reduce.add.i32(i32, i32)
+declare i32 @llvm.amdgcn.readlane.i32(i32, i32)
+declare float @llvm.sqrt.f32(float)
+declare void @llvm.trap()'''
+
+
+AMDGPU_SHIM_DECLS = {'llvm.amdgcn.workitem.id.x', 'llvm.amdgcn.workgroup.id.x', 'llvm.amdgcn.workgroup.id.y',
+                     'llvm.amdgcn.s.barrier', 'llvm.amdgcn.wave.reduce.add.i32',
+                     'llvm.amdgcn.readlane.i32', 'llvm.sqrt.f32', 'llvm.trap'}
+
+
+def amdgcn_kernel(src, short, datalayout, out_path):
+    prep = prepare_kernel(src, short, 'amdgcn-amd-amdhsa')
+    abi = prep['abi']
+    root, threads = prep['root'], prep['threads']
+
+    def priv(m):
+        ind, reg, rest = m.group(1), m.group(2), m.group(3)
+        return f'{ind}{reg}.p = alloca {rest}, addrspace(5)\n{ind}{reg} = addrspacecast ptr addrspace(5) {reg}.p to ptr'
+
+    bodies = [re.sub(r'^(\s*)(%[\w.]+) = alloca (.*)$', priv, b, flags=re.M)
+              for b in prep['bodies']]
+    llvm_decls = [l for l in prep['llvm_decls']
+                  if not any(f'@{n}(' in l for n in AMDGPU_SHIM_DECLS)]
+    nb, ns = abi['buffers'], len(abi['scalars'])
+    ptr_args = ', '.join(f'ptr addrspace(1) %a{k}' for k in range(nb))
+    if ptr_args and ns:
+        ptr_args += ', '
+    irtypes = ['float' if ty == 'f32' else 'i32' for ty in abi['scalars']]
+    ptr_args += ', '.join(f'{ty} %s{j}' for j, ty in enumerate(irtypes))
+    to_i64 = '\n'.join(f'  %xi{k} = ptrtoint ptr addrspace(1) %a{k} to i64' for k in range(nb))
+    call_args = ', '.join([f'i64 %xi{k}' for k in range(nb)]
+                          + [f'{ty} %s{j}' for j, ty in enumerate(irtypes)])
+    module = '\n\n'.join([
+        'source_filename = "blood"',
+        f'target datalayout = "{datalayout}"',
+        'target triple = "amdgcn-amd-amdhsa"',
+        *bodies,
+        *llvm_decls,
+        *prep['trap_defs'],
+        amdgcn_defs(threads),
+        *emit_attrs(prep['attrs'], bodies),
+        f'''define amdgpu_kernel void @{short}_kernel({ptr_args}) #998 {{
+entry:
+{to_i64}
+  %r = call fastcc i8 @{root}({call_args})
+  ret void
+}}
+attributes #998 = {{ "amdgpu-flat-work-group-size"="1,{threads}" }}''',
+    ]) + '\n'
+    open(out_path, 'w').write(module)
+
+
+def emit_launchers(src, kernels, out_path):
+    """Generate typed Blood Vulkan launchers directly from kernel LLVM IR signatures."""
+    lines = [
+        '// AUTO-GENERATED by blood_gpu/retarget.py emit-launchers — do not edit by hand.',
+        '// Re-generate via: bash blood_gpu/build.sh <OUT_DIR>',
+        'namespace phase0',
+        '',
+    ]
+    for idx, short in enumerate(kernels):
+        prep = prepare_kernel(src, short, 'spirv1.6-unknown-vulkan1.3-compute')
+        abi = prep['abi']
+        threads = prep['threads']
+        nb = abi['buffers']
+        scalars = abi['scalars']
+        ns = len(scalars)
+        nbind = nb + 1
+        pbytes = max(ns, 1) * 4
+        sig_parts = [f'ctx: VkCtx', f'spv: str']
+        sig_parts += [f'b{k}: VkBuf' for k in range(nb)]
+        sig_parts += [f's{j}: {ty}' for j, ty in enumerate(scalars)]
+        sig_parts += ['gx: u32', 'gy: u32', 'gz: u32']
+        sig = ', '.join(sig_parts)
+        buf_list = ', '.join([f'b{k}' for k in range(nb)] + ['pb'])
+        writes = []
+        for j, ty in enumerate(scalars):
+            expr = f's{j}.to_bits()' if ty == 'f32' else f's{j}.to_u32()'
+            writes.append(f'    pp.write_at({j}, {expr})')
+        if not writes:
+            writes.append('    pp.write_at(0, 0u32)')
+        tag = 900 + idx
+        lines.append(f'/// Typed launcher for `{short}` (threads={threads}, buffers={nb}, scalars={scalars}).')
+        lines.append(f'pub fn launch_{short}({sig}) -> u64 needs {{ std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs }} fails {{ std.Malformed, std.sys.IoError }} {{')
+        lines.append(f'    let pb = vk_buf(ctx, {pbytes}u64, {tag})?')
+        lines.append('    let pp = std.ffi.MutPtr<u32>.from_raw(pb.mapped)')
+        lines.extend(writes)
+        lines.append(f'    let pipe = vk_pipe(ctx, spv, {nbind}u64, 0u32, 0u64, 0u32)?')
+        lines.append(f'    vk_pipe_bind(ctx, pipe, [{buf_list}])?')
+        lines.append('    let ns = vk_dispatch(ctx, pipe, 0u64, gx, gy, gz)?')
+        lines.append('    vk_pipe_free(ctx, pipe)')
+        lines.append('    vk_buf_free(ctx, pb)')
+        lines.append('    ns')
+        lines.append('}')
+        lines.append('')
+    open(out_path, 'w').write('\n'.join(lines))
+
+
 if __name__ == '__main__':
     mode = sys.argv[1]
     src = open(sys.argv[2]).read()
@@ -161,5 +960,11 @@ if __name__ == '__main__':
         open(sys.argv[3], 'w').write(vulkan(src))
     elif mode == 'amdgcn':
         open(sys.argv[4], 'w').write(amdgcn(src, sys.argv[3]))
+    elif mode == 'vulkan-kernel':
+        vulkan_kernel(src, sys.argv[3], sys.argv[4])
+    elif mode == 'amdgcn-kernel':
+        amdgcn_kernel(src, sys.argv[3], sys.argv[4], sys.argv[5])
+    elif mode == 'emit-launchers':
+        emit_launchers(src, sys.argv[4:], sys.argv[3])
     else:
-        sys.exit('mode must be vulkan or amdgcn')
+        sys.exit('mode must be vulkan, amdgcn, vulkan-kernel, amdgcn-kernel or emit-launchers')

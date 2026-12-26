@@ -17,11 +17,41 @@ shard=$(grep -l 'kern_kern\.k_saxpy\$' "$work"/ir/*.ll | head -1)
 python3 -I "$here/retarget.py" vulkan "$shard" "$out/saxpy_vk.ll"
 "$LLVM22/llc" -O2 -filetype=obj "$out/saxpy_vk.ll" -o "$out/saxpy_blood.spv"
 nix shell nixpkgs#spirv-tools -c spirv-val --target-env vulkan1.3 "$out/saxpy_blood.spv"
+# Cooperative Blood kernels: thread ids, workgroup memory, barriers, wave reduce (GpuDev service).
+# Linked all-shards module -> reachable-callee closure (rejects host runtime) -> opt always-inline
+# -> __vein_gpu_* device ops lowered to LLVM SPIR-V intrinsics.
+"$LLVM22/llvm-link" "$work"/ir/*.ll -S -o "$work/all.ll" 2>/dev/null
+COOP_KERNELS=(k_blocksum:blocksum k_blocksum_wave:blocksum_wave k_i8gemm:i8gemm k_f32sum:f32sum k_f32gemm:f32gemm k_rmsnorm:rmsnorm)
+COOP_NAMES=()
+for k in "${COOP_KERNELS[@]}"; do
+  kname=${k%%:*}; outname=${k##*:}
+  COOP_NAMES+=("$kname")
+  BLOOD_GPU_OPT="$LLVM22/opt" python3 -I "$here/retarget.py" vulkan-kernel "$work/all.ll" "$kname" "$out/${outname}_vk.ll"
+  "$LLVM22/llc" -O2 -filetype=obj "$out/${outname}_vk.ll" -o "$out/${outname}.raw.spv"
+  nix shell nixpkgs#spirv-tools -c sh -c "spirv-dis '$out/${outname}.raw.spv' -o '$out/${outname}.raw.spvasm' && python3 -I '$here/exact_spv.py' '$out/${outname}.raw.spvasm' '$out/${outname}.spvasm' && spirv-as --target-env vulkan1.3 '$out/${outname}.spvasm' -o '$out/${outname}.spv' && spirv-val --target-env vulkan1.3 '$out/${outname}.spv'"
+done
+# Generate typed Blood Vulkan launchers directly from kernel IR and verify repo copy stays in sync
+BLOOD_GPU_OPT="$LLVM22/opt" python3 -I "$here/retarget.py" emit-launchers "$work/all.ll" "$out/blood_kernels_gen.blood" "${COOP_NAMES[@]}"
+gen_repo="$here/../blood_kernels_gen.blood"
+if [[ "${UPDATE_LAUNCHERS:-0}" == "1" || ! -f "$gen_repo" ]]; then
+  cp "$out/blood_kernels_gen.blood" "$gen_repo"
+elif ! diff -u "$gen_repo" "$out/blood_kernels_gen.blood"; then
+  echo "error: blood_kernels_gen.blood is out of sync with kern.blood; re-run with UPDATE_LAUNCHERS=1" >&2
+  exit 1
+fi
 # AMD gfx1151
 echo 'void f(void){}' > "$work/e.c"
 "$ROCM/clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -nogpulib -S -emit-llvm "$work/e.c" -o "$work/e.ll"
 dl=$(sed -n 's/^target datalayout = "\(.*\)"/\1/p' "$work/e.ll")
 python3 -I "$here/retarget.py" amdgcn "$shard" "$dl" "$out/blood_amdgcn.ll"
+for k in "${COOP_KERNELS[@]}"; do
+  kname=${k%%:*}; outname=${k##*:}
+  BLOOD_GPU_OPT="$LLVM22/opt" python3 -I "$here/retarget.py" amdgcn-kernel "$work/all.ll" "$kname" "$dl" "$out/${outname}_amd.ll"
+  "$ROCM/opt" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 "$out/${outname}_amd.ll" -o "$out/${outname}_amd.bc"
+  "$ROCM/llc" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$out/${outname}_amd.bc" -o "$out/${outname}.o"
+  "$ROCM/ld.lld" -shared "$out/${outname}.o" -o "$out/${outname}.hsaco"
+  "$ROCM/llvm-objdump" -d --mcpu=gfx1151 "$out/${outname}.hsaco" > "$out/${outname}.gfx1151.s"
+done
 "$ROCM/opt" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 "$out/blood_amdgcn.ll" -o "$out/blood_amdgcn.bc"
 "$ROCM/llc" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$out/blood_amdgcn.bc" -o "$out/blood.o"
 "$ROCM/ld.lld" -shared "$out/blood.o" -o "$out/blood.hsaco"
@@ -69,5 +99,10 @@ python3 -I "$here/simd_shim.py" vulkan:q8 "$out/q8_lanes.ll" "$out/q8_vk.ll"
 "$LLVM22/opt" -passes='always-inline,function(instcombine,early-cse,dce)' "$out/q8_vk.ll" -S -o "$out/q8_vk.opt.ll"
 "$LLVM22/llc" -O2 -filetype=obj "$out/q8_vk.opt.ll" -o "$out/q8.raw.spv"
 nix shell nixpkgs#spirv-tools -c sh -c "spirv-dis '$out/q8.raw.spv' -o '$out/q8.raw.spvasm' && python3 -I '$here/exact_spv.py' '$out/q8.raw.spvasm' '$out/q8.spvasm' && spirv-as --target-env vulkan1.3 '$out/q8.spvasm' -o '$out/q8.spv' && spirv-val --target-env vulkan1.3 '$out/q8.spv'"
+# Automated register-spill gate across all gfx1151 code objects
+python3 -I "$here/check_spills.py" "$ROCM/llvm-readobj" \
+  "$out/blocksum.hsaco" "$out/blocksum_wave.hsaco" "$out/i8gemm.hsaco" \
+  "$out/f32sum.hsaco" "$out/f32gemm.hsaco" "$out/rmsnorm.hsaco" \
+  "$out/blood.hsaco" "$out/simd8.hsaco" "$out/escape8.hsaco"
 rm -rf "$work"
-echo "built $out/saxpy_blood.spv $out/blood.hsaco $out/simd8.spv $out/simd8.hsaco"
+echo "built $out/saxpy_blood.spv $out/blocksum.spv $out/blocksum_wave.spv $out/i8gemm.spv $out/f32sum.spv $out/f32gemm.spv $out/rmsnorm.spv $out/blocksum.hsaco $out/blocksum_wave.hsaco $out/i8gemm.hsaco $out/f32sum.hsaco $out/f32gemm.hsaco $out/rmsnorm.hsaco $out/blood.hsaco $out/simd8.spv $out/simd8.hsaco"
