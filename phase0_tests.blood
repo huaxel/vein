@@ -488,3 +488,99 @@ test "prefill_passes cover the prompt in wide passes and a last one of 1024" {
     // 12,288 is three full passes
     assert prefill_passes(12288).len() == 3
 }
+
+priv fn gguf_push_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 255u32).to_u8())
+    b.push(((v >> 8) & 255u32).to_u8())
+    b.push(((v >> 16) & 255u32).to_u8())
+    b.push(((v >> 24) & 255u32).to_u8())
+}
+
+priv fn gguf_push_u64(mut b: Vec<u8>, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        b.push(((v >> (i * 8)) & 255u64).to_u8())
+        i += 1
+    }
+}
+
+priv fn gguf_push_str(mut b: Vec<u8>, s: str) {
+    let bytes = std.bytes.of_str(s)
+    gguf_push_u64(mut b, bytes.len())
+    for x in bytes.view_of() {
+        b.push(x)
+    }
+}
+
+test "GGUF metadata getters read strings, string arrays, int arrays and bools" {
+    let b: Vec<u8> = Vec.new()
+    gguf_push_u32(mut b, 0x4655_4747u32)
+    gguf_push_u32(mut b, 3u32)
+    gguf_push_u64(mut b, 0u64)
+    gguf_push_u64(mut b, 6u64)
+    gguf_push_str(mut b, "general.architecture")
+    gguf_push_u32(mut b, 8u32)
+    gguf_push_str(mut b, "qwen4exp")
+    gguf_push_str(mut b, "tokenizer.chat_template")
+    gguf_push_u32(mut b, 8u32)
+    gguf_push_str(mut b, "<|im_start|>{{ 'x' }}")
+    gguf_push_str(mut b, "tokenizer.ggml.tokens")
+    gguf_push_u32(mut b, 9u32)
+    gguf_push_u32(mut b, 8u32)
+    gguf_push_u64(mut b, 3u64)
+    gguf_push_str(mut b, "hello")
+    gguf_push_str(mut b, "world")
+    gguf_push_str(mut b, "<|im_end|>")
+    gguf_push_str(mut b, "tokenizer.ggml.token_type")
+    gguf_push_u32(mut b, 9u32)
+    gguf_push_u32(mut b, 5u32)
+    gguf_push_u64(mut b, 3u64)
+    gguf_push_u32(mut b, 1u32)
+    gguf_push_u32(mut b, 3u32)
+    gguf_push_u32(mut b, 5u32)
+    gguf_push_str(mut b, "tokenizer.ggml.add_bos_token")
+    gguf_push_u32(mut b, 7u32)
+    b.push(0u8)
+    gguf_push_str(mut b, "tokenizer.ggml.eos_token_id")
+    gguf_push_u32(mut b, 4u32)
+    gguf_push_u32(mut b, 248046u32)
+
+    if meta_get_str(b[..], "general.architecture")? is .Some(s) {
+        assert s == "qwen4exp"
+    } else {
+        assert false
+    }
+    if meta_get_str(b[..], "tokenizer.chat_template")? is .Some(s) {
+        assert s == "<|im_start|>{{ 'x' }}"
+    } else {
+        assert false
+    }
+    if meta_get_strs(b[..], "tokenizer.ggml.tokens")? is .Some(xs) {
+        assert xs.len() == 3
+        assert xs[0] == "hello" && xs[1] == "world" && xs[2] == "<|im_end|>"
+    } else {
+        assert false
+    }
+    if meta_get_ints(b[..], "tokenizer.ggml.token_type")? is .Some(ts) {
+        assert ts.len() == 3
+        assert ts[0] == 1i64 && ts[1] == 3i64 && ts[2] == 5i64
+    } else {
+        assert false
+    }
+    if meta_get_ints(b[..], "tokenizer.ggml.eos_token_id")? is .Some(es) {
+        assert es.len() == 1 && es[0] == 248046i64
+    } else {
+        assert false
+    }
+    if meta_get_bool(b[..], "tokenizer.ggml.add_bos_token")? is .Some(flag) {
+        assert !flag
+    } else {
+        assert false
+    }
+    if meta_get_str(b[..], "missing.key")? is .Some(_) {
+        assert false
+    }
+    if meta_get_strs(b[..], "general.architecture")? is .Some(_) {
+        assert false
+    }
+}

@@ -21,7 +21,10 @@ kill criteria live in the sibling experiment at
 | `q4k.blood` | Pure reference math: f16 decode, ggml Q4_K dequant, deterministic routes compacted into 64-row expert tiles |
 | `routed_probe.blood` + `shaders/routed_q4k.comp` | Routed MoE Q4_K GEMM (v1, correctness first) on real GGUF expert weights, timed and checked against the reference |
 | `jsonout.blood` | Deterministic JSON/float serialization helpers |
-| `main.blood` | Subcommands: ledger/analysis build, `vk-probe`, `prefix-probe` |
+| `tokenizer.blood` + `unicode_flags.blood` | Blood port of llama.cpp's Qwen4/Qwen35 byte-level BPE tokenizer (pre-tokenizer split, merges, special-token partition, byte map) |
+| `tokenizer_gguf.blood` | Reads the GGUF tokenizer metadata (`tokenizer.ggml.*`) and builds the tokenizer handle |
+| `sampler_llama.blood` | Blood port of llama.cpp's CPU samplers (greedy/top-k/top-p/min-p/temp/dist), MT19937 and uniform draws, plus a logits-row `sample` wrapper |
+| `main.blood` | Subcommands: ledger/analysis build, `tokenize`, `vk-probe`, `prefix-probe` |
 | `phase0_tests.blood` | Unit tests for parsers, JSON helpers, and prefix arithmetic |
 
 ## Toolchain
@@ -70,6 +73,10 @@ blood run phase0.main -- coop-probe 2560 256 4096 0 5
 # Tensor table and Q4_K block sanity (CPU only)
 blood run phase0.main -- tensors MODEL.gguf _exps
 blood run phase0.main -- q4k-check MODEL.gguf blk.0.ffn_gate_exps.weight
+
+# Tokenize raw text with the model's tokenizer (llama.cpp-compatible; prints IDs)
+blood run phase0.main -- tokenize MODEL.gguf PROMPT.txt
+# flags: --add-special, --no-parse-special
 
 # Routed Q4_K MoE GEMM on one layer's experts: GGUF [tensor] [tokens] [top_k] [reps]
 # Prints useful TFLOPS (padding excluded) and fails unless all 512 sampled
@@ -292,6 +299,35 @@ LD_LIBRARY_PATH="$REL/bin:$LD_LIBRARY_PATH" \
 
 `prefix-probe` only reads the local model file and serves on the requested
 loopback port; it never touches the live `halo-box` service on `:8000`.
+
+## Tokenizer and sampling
+
+`tokenizer.blood` / `unicode_flags.blood` port llama.cpp's Qwen4/Qwen35 BPE
+path (the `llama_vocab_regex_split` pre-tokenizer, byte encoding, merge heap,
+text→id lookups) from the `blood-sampler` branch of umallama
+(`e69f5f739`, MIT-derived). `tokenizer_gguf.blood` builds it from the GGUF
+metadata (`tokenizer.ggml.{model,pre,tokens,merges,token_type,eos_token_id,
+add_bos_token,add_eos_token}`, the string-array reader is in `gguf.blood`).
+Special tokens (token_type 2/3/4) are matched longest-first as llama.cpp's
+special-token cache does, and `add_special` follows the model's BOS/EOS flags.
+
+`sampler_llama.blood` ports llama.cpp's CPU samplers (greedy, top-k, top-p,
+min-p, temp, dist), MT19937 and its P0952 uniform draw from the same branch;
+`lbs.sample(logits, temp, top_k, top_p, min_p, rng)` runs the default chain
+order (top_k → top_p → min_p → temp → dist).
+
+Verified 2026-12-26 against `llama-tokenize` (`--ids --no-bos --no-escape`)
+on the real Qwen4 vocabulary:
+
+- prompt fixtures `code/readme/docs/edit/s300/needle/long/d6/d6p/s16`, with
+  specials on and off: **20/20 equal over 128,544 tokens**;
+- 47 adversarial texts mixing special tokens (`<|im_start|>`, `<|im_end|>`,
+  `<|endoftext|>`, tools, partials, unicode/random byte patterns), specials
+  on and off: **94/94 equal**;
+- sampler chain vs llama.cpp's C++ sampler chain on 10 configs × 32 rows of
+  distinct synthetic logits: **bit-identical chosen tokens** (ties in logits
+  are the documented difference: C++ sorts equal logits arbitrarily, Blood
+  keeps original order).
 
 ## Tests
 

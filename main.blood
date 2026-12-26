@@ -355,6 +355,42 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         std.sys.Stdio.write_out(out)?
         return ()
     }
+    if args.len() >= 3 && args[0] == "tokenize" {
+        // tokenize MODEL TEXT_FILE [--add-special] [--no-parse-special]
+        let add_special = false
+        let parse_special = true
+        let ai: u64 = 3
+        while ai < args.len() {
+            if args[ai] == "--add-special" {
+                add_special = true
+            } else if args[ai] == "--no-parse-special" {
+                parse_special = false
+            }
+            ai += 1
+        }
+        let text = std.sys.Fs.read(args[2].clone())?
+        let result = provide { std.Unsafe, lbt.CAlloc } {
+            let st = tokenizer_open_file(args[1].clone())?
+            if st == 0u64 {
+                "unsupported-tokenizer\n"
+            } else {
+                let ids = lbt.tokenize_text(st, text[..], add_special, parse_special)?
+                let o = "["
+                let k: u64 = 0
+                while k < ids.len() {
+                    if k > 0u64 {
+                        o.push(", ")
+                    }
+                    o.push(ju(ids[k].to_u64()))
+                    k += 1
+                }
+                o.push("]\n")
+                o
+            }
+        }
+        std.sys.Stdio.write_out(result)?
+        return ()
+    }
     if args.len() >= 3 && args[0] == "q4k-check" {
         // q4k-check GGUF TENSOR: block-header sanity of a Q4_K tensor at its parsed offset
         for t in read_tensors(args[1].clone())? {

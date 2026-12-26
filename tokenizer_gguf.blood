@@ -1,0 +1,66 @@
+/// Build a llama.cpp-equivalent tokenizer from a GGUF metadata prefix
+/// (`gguf.blood`'s `read_prefix`). Only the Qwen4 / Qwen35 byte-level GPT-2
+/// BPE vocabularies are covered by the ported pre-tokenizer (`lbt`).
+namespace phase0
+
+/// Handle to the tokenizer built from `prefix`, or 0 when the file is not a
+/// supported `gpt2` vocab with `tokenizer.ggml.pre` = "qwen4" / "qwen35".
+pub fn tokenizer_open(prefix: [u8]) -> u64 needs { std.Unsafe, lbt.CAlloc } fails { std.Malformed } {
+    if meta_get_str(prefix, "tokenizer.ggml.model")? is .Some(model) {
+        if model != "gpt2" {
+            return 0u64
+        }
+    } else {
+        return 0u64
+    }
+    let pre = ""
+    if meta_get_str(prefix, "tokenizer.ggml.pre")? is .Some(p) {
+        pre = p
+    }
+    if pre != "qwen4" && pre != "qwen35" {
+        return 0u64
+    }
+    let tokens: Vec<str> = Vec.new()
+    if meta_get_strs(prefix, "tokenizer.ggml.tokens")? is .Some(xs) {
+        tokens = xs
+    }
+    if tokens.len() == 0u64 {
+        fail std.Malformed { at: 62u64 }
+    }
+    let merges: Vec<str> = Vec.new()
+    if meta_get_strs(prefix, "tokenizer.ggml.merges")? is .Some(xs) {
+        merges = xs
+    }
+    let types: Vec<i64> = Vec.new()
+    if meta_get_ints(prefix, "tokenizer.ggml.token_type")? is .Some(xs) {
+        types = xs
+    }
+    let bos: u64 = 0xFFFF_FFFFu64
+    if meta_get_ints(prefix, "tokenizer.ggml.bos_token_id")? is .Some(xs) {
+        if xs.len() > 0u64 {
+            bos = xs[0].to_u64()
+        }
+    }
+    let eos: u64 = 0xFFFF_FFFFu64
+    if meta_get_ints(prefix, "tokenizer.ggml.eos_token_id")? is .Some(xs) {
+        if xs.len() > 0u64 {
+            eos = xs[0].to_u64()
+        }
+    }
+    let add_bos = false
+    if meta_get_bool(prefix, "tokenizer.ggml.add_bos_token")? is .Some(v) {
+        add_bos = v
+    }
+    let add_eos = false
+    if meta_get_bool(prefix, "tokenizer.ggml.add_eos_token")? is .Some(v) {
+        add_eos = v
+    }
+    let ignore_merges = pre == "qwen4"
+    lbt.create(tokens[..], merges[..], types[..], ignore_merges, true, bos, eos, add_bos, add_eos)?
+}
+
+/// Same as `tokenizer_open`, reading the first shard's metadata from disk.
+pub fn tokenizer_open_file(path: str) -> u64 needs { std.sys.Fs, std.Unsafe, lbt.CAlloc } fails { std.sys.IoError, std.Malformed } {
+    let prefix = read_prefix(path)?
+    tokenizer_open(prefix)?
+}

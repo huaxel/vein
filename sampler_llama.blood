@@ -1,0 +1,617 @@
+/// Blood port of llama.cpp's CPU samplers (src/llama-sampler.cpp at umallama
+/// 6276ba82e): greedy, top-k, top-p, min-p, temperature and the dist draw.
+/// Each `lbs_*` export takes a `llama_token_data_array *` and does what the
+/// matching C++ `apply` does, in place.
+///
+/// Layouts (x86-64): llama_token_data { i32 id @0, f32 logit @4, f32 p @8 }
+/// (12 bytes); llama_token_data_array { data* @0, size_t size @8,
+/// int64 selected @16, bool sorted @24 }.
+///
+/// Known difference: C++ sorts with std::sort/std::partial_sort, which order
+/// equal logits arbitrarily; Blood breaks ties by original position. Outputs
+/// match exactly when the kept logits are distinct.
+namespace lbs
+
+/// Keeps this module (and its @export symbols) reachable from `llama.main`.
+pub fn reachable() {
+}
+
+pub extern service LibM {
+    fn expf(x: f32) -> f32 = "expf";
+    fn logf(x: f32) -> f32 = "logf";
+}
+
+@derive(Copy)
+pub struct Td {
+    pub id: i32,
+    pub logit: f32,
+    pub p: f32,
+}
+
+// ---- llama_token_data_array access ----
+
+priv fn arr_data(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr<u64>.from_raw(a).read() }
+priv fn arr_size(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr<u64>.from_raw(a + 8).read() }
+priv fn arr_sorted(a: u64) -> bool needs { std.Unsafe } { std.ffi.Ptr<u8>.from_raw(a + 24).read() != 0u8 }
+priv fn set_size(a: u64, n: u64) needs { std.Unsafe } { std.ffi.MutPtr<u64>.from_raw(a + 8).write(n) }
+priv fn set_selected(a: u64, s: i64) needs { std.Unsafe } { std.ffi.MutPtr<i64>.from_raw(a + 16).write(s) }
+priv fn set_sorted(a: u64) needs { std.Unsafe } { std.ffi.MutPtr<u8>.from_raw(a + 24).write(1u8) }
+
+@inline @overflow(wrap) priv fn logit_at(d: u64, i: u64) -> f32 needs { std.Unsafe } { std.ffi.Ptr<f32>.from_raw(d + 12 * i + 4).read() }
+@inline @overflow(wrap) priv fn set_logit(d: u64, i: u64, v: f32) needs { std.Unsafe } { std.ffi.MutPtr<f32>.from_raw(d + 12 * i + 4).write(v) }
+@inline @overflow(wrap) priv fn p_at(d: u64, i: u64) -> f32 needs { std.Unsafe } { std.ffi.Ptr<f32>.from_raw(d + 12 * i + 8).read() }
+@inline @overflow(wrap) priv fn set_p(d: u64, i: u64, v: f32) needs { std.Unsafe } { std.ffi.MutPtr<f32>.from_raw(d + 12 * i + 8).write(v) }
+@inline @overflow(wrap) priv fn td_at(d: u64, i: u64) -> Td needs { std.Unsafe } {
+    Td { id: std.ffi.Ptr<i32>.from_raw(d + 12 * i).read(), logit: logit_at(d, i), p: p_at(d, i) }
+}
+@inline @overflow(wrap) priv fn set_td(d: u64, i: u64, t: Td) needs { std.Unsafe } {
+    std.ffi.MutPtr<i32>.from_raw(d + 12 * i).write(t.id)
+    set_logit(d, i, t.logit)
+    set_p(d, i, t.p)
+}
+
+// ---- sorting (llama_token_data_array_partial_sort) ----
+
+@derive(Copy)
+priv struct Ix {
+    t: Td,
+    at: u64,
+}
+
+priv fn desc(a: Ix, b: Ix) -> std.Ordering {
+    if a.t.logit > b.t.logit { std.Ordering.Less } else if a.t.logit < b.t.logit { std.Ordering.Greater } else if a.at < b.at { std.Ordering.Less } else if a.at > b.at { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+/// The `npartial` largest of the first `n` entries at `d`, sorted by logit
+/// descending: the 128-bucket histogram of llama_token_data_array_partial_sort
+/// over [-10, 10], whole buckets sorted, the last one cut at npartial.
+priv fn top_sorted(d: u64, n: u64, npartial: u64) -> Vec<Td> needs { std.Unsafe } {
+    if npartial <= 128 {
+        return top_small(d, n, npartial)
+    }
+    let scale = 128.0f32 / 20.0f32
+    let inter = 10.0f32 * scale
+    let hist: Vec<u64> = Vec.with_capacity(128)
+    let b: u64 = 0
+    while b < 128 {
+        hist.push(0u64)
+        b += 1
+    }
+    let bucket: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let f = scale * logit_at(d, i) + inter
+        let ib = if f >= 127.0f32 { 127u64 } else if f < 1.0f32 { 0u64 } else { f.to_u64() }
+        bucket.push(ib.to_u8())
+        hist[ib] = hist[ib] + 1
+        i += 1
+    }
+    let have: u64 = 0
+    let ib: u64 = 127
+    loop {
+        have += hist[ib]
+        if have >= npartial || ib == 0 {
+            break
+        }
+        ib -= 1
+    }
+    let picked: Vec<Ix> = Vec.with_capacity(have)
+    let j: u64 = 0
+    while j < n {
+        if bucket[j].to_u64() >= ib {
+            picked.push(Ix { t: td_at(d, j), at: j })
+        }
+        j += 1
+    }
+    picked.sort_unstable_by { x, y => desc(x, y) }
+    let out: Vec<Td> = Vec.with_capacity(npartial)
+    let k: u64 = 0
+    while k < npartial && k < picked.len() {
+        out.push(picked[k].t)
+        k += 1
+    }
+    out
+}
+
+/// Small k (C++: std::partial_sort over the whole array): a heap of the k
+/// best ordered so its root is the worst kept (`desc` order), like the heap
+/// std::partial_sort keeps; each value is compared once with the root.
+priv fn top_small(d: u64, n: u64, k: u64) -> Vec<Td> needs { std.Unsafe } {
+    if k == 0 {
+        return Vec.new()
+    }
+    let heap: Vec<Ix> = Vec.with_capacity(k)
+    let i: u64 = 0
+    while i < n {
+        if heap.len() < k {
+            heap.push(Ix { t: td_at(d, i), at: i })
+            // sift up: parent must be worse (Greater in desc) than child
+            let c = heap.len() - 1
+            while c > 0 {
+                let pa = (c - 1) / 2
+                if desc(heap[pa], heap[c]) == std.Ordering.Less {
+                    heap.swap(pa, c)
+                    c = pa
+                } else {
+                    break
+                }
+            }
+        } else if logit_at(d, i) > heap[0].t.logit {
+            // strictly better than the worst kept (later index loses ties)
+            heap[0] = Ix { t: td_at(d, i), at: i }
+            let c: u64 = 0
+            loop {
+                let l = 2 * c + 1
+                if l >= k {
+                    break
+                }
+                let r = l + 1
+                let w = if r < k && desc(heap[r], heap[l]) == std.Ordering.Greater { r } else { l }
+                if desc(heap[w], heap[c]) == std.Ordering.Greater {
+                    heap.swap(w, c)
+                    c = w
+                } else {
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    heap.sort_unstable_by { x, y => desc(x, y) }
+    let out: Vec<Td> = Vec.with_capacity(heap.len())
+    for x in heap {
+        out.push(x.t)
+    }
+    out
+}
+
+// ---- samplers ----
+
+priv fn greedy(a: u64) needs { std.Unsafe } {
+    let d = arr_data(a)
+    let n = arr_size(a)
+    let sel: u64 = 0
+    let i: u64 = 1
+    while i < n {
+        if logit_at(d, i) > logit_at(d, sel) {
+            sel = i
+        }
+        i += 1
+    }
+    set_selected(a, sel.to_i64())
+}
+
+priv fn top_k_apply(a: u64, k: i32) needs { std.Unsafe } {
+    if k <= 0 {
+        return ()
+    }
+    let n = arr_size(a)
+    let kk = if k.to_u64() < n { k.to_u64() } else { n }
+    if !arr_sorted(a) {
+        let d = arr_data(a)
+        let top = top_sorted(d, n, kk)
+        let i: u64 = 0
+        while i < kk {
+            set_td(d, i, top[i])
+            i += 1
+        }
+        set_sorted(a)
+    }
+    set_size(a, kk)
+}
+
+/// llama_sampler_softmax_impl(cur_p, false): float exps and float sum.
+priv fn softmax_nosort(a: u64) needs { std.Unsafe, LibM } {
+    let d = arr_data(a)
+    let n = arr_size(a)
+    let max_l = logit_at(d, 0)
+    if !arr_sorted(a) {
+        let i: u64 = 1
+        while i < n {
+            let l = logit_at(d, i)
+            max_l = if max_l < l { l } else { max_l }
+            i += 1
+        }
+    }
+    let cum = 0.0f32
+    let i: u64 = 0
+    while i < n {
+        let p = LibM.expf(logit_at(d, i) - max_l)
+        set_p(d, i, p)
+        cum = cum + p
+        i += 1
+    }
+    let j: u64 = 0
+    while j < n {
+        set_p(d, j, p_at(d, j) / cum)
+        j += 1
+    }
+}
+
+priv fn top_p_apply(a: u64, p: f32, min_keep: u64) needs { std.Unsafe, LibM } {
+    if p >= 1.0f32 {
+        return ()
+    }
+    softmax_nosort(a)
+    let d = arr_data(a)
+    let n = arr_size(a)
+    let sorted = arr_sorted(a)
+    let k = n
+    let buf: Vec<Td> = Vec.new()
+    let use_buf = false
+    if !sorted && n > 1024 {
+        k = if n < 256 { n } else { 256u64 }
+        buf = top_sorted(d, n, k)
+        use_buf = true
+    } else if !sorted {
+        // small: sort in place (C++ partial_sort_inplace with npartial = size)
+        let all = top_sorted(d, n, n)
+        let i: u64 = 0
+        while i < n {
+            set_td(d, i, all[i])
+            i += 1
+        }
+        set_sorted(a)
+    }
+    let cum = 0.0f32
+    let last = n
+    let i: u64 = 0
+    while i < n {
+        cum = cum + (if use_buf { buf[i].p } else { p_at(d, i) })
+        if cum >= p && i + 1 >= min_keep {
+            last = i + 1
+            break
+        }
+        if !sorted && use_buf && i == k - 1 {
+            k = n
+            buf = top_sorted(d, n, k)
+        }
+        i += 1
+    }
+    if !arr_sorted(a) {
+        let j: u64 = 0
+        while j < last {
+            set_td(d, j, buf[j])
+            j += 1
+        }
+        set_sorted(a)
+    }
+    set_size(a, last)
+}
+
+priv fn min_p_apply(a: u64, p: f32, min_keep: u64) needs { std.Unsafe, LibM } {
+    let n = arr_size(a)
+    if p <= 0.0f32 || n == 0 {
+        return ()
+    }
+    let d = arr_data(a)
+    let applied = false
+    if !arr_sorted(a) {
+        let max_logit = -3.4028234663852886e38f32
+        let i: u64 = 0
+        while i < n {
+            let l = logit_at(d, i)
+            max_logit = if max_logit < l { l } else { max_logit }
+            i += 1
+        }
+        let min_logit = max_logit + LibM.logf(p)
+        let kept: Vec<Td> = Vec.new()
+        let j: u64 = 0
+        while j < n {
+            if logit_at(d, j) >= min_logit {
+                kept.push(td_at(d, j))
+            }
+            j += 1
+        }
+        if kept.len() > 0 && kept.len() >= min_keep {
+            let k: u64 = 0
+            while k < kept.len() {
+                set_td(d, k, kept[k])
+                k += 1
+            }
+            set_size(a, kept.len())
+            applied = true
+        }
+    }
+    if !applied {
+        if !arr_sorted(a) {
+            let all = top_sorted(d, n, n)
+            let i: u64 = 0
+            while i < n {
+                set_td(d, i, all[i])
+                i += 1
+            }
+            set_sorted(a)
+        }
+        let min_logit = logit_at(d, 0) + LibM.logf(p)
+        let i: u64 = 1
+        while i < n {
+            if logit_at(d, i) < min_logit && i >= min_keep {
+                break
+            }
+            i += 1
+        }
+        set_size(a, i)
+    }
+}
+
+priv fn temp_apply(a: u64, t: f32) needs { std.Unsafe } {
+    let n = arr_size(a)
+    if n == 0 {
+        return ()
+    }
+    let d = arr_data(a)
+    let neg_inf = -1.0f32 / 0.0f32
+    if t <= 0.0f32 {
+        let max_i: u64 = 0
+        let max_l = logit_at(d, 0)
+        let i: u64 = 1
+        while i < n {
+            if logit_at(d, i) > max_l {
+                set_logit(d, max_i, neg_inf)
+                max_i = i
+                max_l = logit_at(d, i)
+            } else {
+                set_logit(d, i, neg_inf)
+            }
+            i += 1
+        }
+        return ()
+    }
+    let i: u64 = 0
+    while i < n {
+        set_logit(d, i, logit_at(d, i) / t)
+        i += 1
+    }
+}
+
+/// llama_sampler_dist_apply with the uniform draw `rnd` supplied by the
+/// caller (the C++ side keeps its std::mt19937 for now).
+priv fn dist_apply(a: u64, rnd: f64) needs { std.Unsafe, LibM } {
+    let n = arr_size(a)
+    if n == 0 {
+        set_selected(a, -1i64)
+        return ()
+    }
+    set_selected(a, 0i64)
+    let d = arr_data(a)
+    if n == 1 {
+        set_p(d, 0, 1.0f32)
+        return ()
+    }
+    let max_l = logit_at(d, 0)
+    if !arr_sorted(a) {
+        let i: u64 = 1
+        while i < n {
+            let l = logit_at(d, i)
+            max_l = if max_l < l { l } else { max_l }
+            i += 1
+        }
+    }
+    let sum_cum = 0.0
+    let i: u64 = 0
+    while i < n {
+        let p = LibM.expf(logit_at(d, i) - max_l)
+        set_p(d, i, p)
+        sum_cum = sum_cum + p.to_f64()
+        i += 1
+    }
+    let sum_tgt = sum_cum * rnd
+    let sum_run = 0.0
+    let found = false
+    let j: u64 = 0
+    while j < n {
+        if !found {
+            sum_run = sum_run + p_at(d, j).to_f64()
+            if sum_run >= sum_tgt {
+                set_selected(a, j.to_i64())
+                found = true
+            }
+        }
+        set_p(d, j, (p_at(d, j).to_f64() / sum_cum).to_f32())
+        j += 1
+    }
+    if !found {
+        set_selected(a, (n - 1).to_i64())
+    }
+}
+
+// ---- C ABI ----
+
+pub fn impl_lbs_greedy(cur_p: u64) needs { std.Unsafe } {
+     greedy(cur_p) 
+}
+
+pub fn impl_lbs_top_k(cur_p: u64, k: i32) needs { std.Unsafe } {
+     top_k_apply(cur_p, k) 
+}
+
+pub fn impl_lbs_top_p(cur_p: u64, p: f32, min_keep: u64) needs { std.Unsafe, LibM } {
+     top_p_apply(cur_p, p, min_keep) 
+}
+
+pub fn impl_lbs_min_p(cur_p: u64, p: f32, min_keep: u64) needs { std.Unsafe, LibM } {
+     min_p_apply(cur_p, p, min_keep) 
+}
+
+pub fn impl_lbs_temp(cur_p: u64, t: f32) needs { std.Unsafe } {
+     temp_apply(cur_p, t) 
+}
+
+pub fn impl_lbs_dist(cur_p: u64, rnd: f64) needs { std.Unsafe, LibM } {
+     dist_apply(cur_p, rnd) 
+}
+
+
+// ---- MT19937 (std::mt19937) and the uniform draws libstdc++ makes from it ----
+//
+// State, shared with the C++ wrapper `lbs_mt19937`: u32 mt[624] @0,
+// u64 index @2496 (2504 bytes).
+
+priv const MT_N: u64 = 624
+priv const MT_IDX: u64 = 2496
+
+@inline @overflow(wrap) priv fn mt_at(s: u64, i: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr<u32>.from_raw(s + 4 * i).read() }
+@inline @overflow(wrap) priv fn mt_set(s: u64, i: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr<u32>.from_raw(s + 4 * i).write(v) }
+
+@overflow(wrap)
+priv fn mt_seed(s: u64, seed: u32) needs { std.Unsafe } {
+    mt_set(s, 0, seed)
+    let i: u64 = 1
+    while i < MT_N {
+        let p = mt_at(s, i - 1)
+        mt_set(s, i, 1812433253u32 * (p ^ (p >> 30)) + i.to_u32())
+        i += 1
+    }
+    std.ffi.MutPtr<u64>.from_raw(s + MT_IDX).write(MT_N)
+}
+
+@overflow(wrap)
+priv fn mt_twist(s: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < MT_N {
+        let y = (mt_at(s, i) & 0x8000_0000u32) | (mt_at(s, (i + 1) % MT_N) & 0x7fff_ffffu32)
+        let v = mt_at(s, (i + 397) % MT_N) ^ (y >> 1)
+        mt_set(s, i, if (y & 1u32) != 0u32 { v ^ 0x9908_b0dfu32 } else { v })
+        i += 1
+    }
+    std.ffi.MutPtr<u64>.from_raw(s + MT_IDX).write(0u64)
+}
+
+@overflow(wrap)
+priv fn mt_next(s: u64) -> u32 needs { std.Unsafe } {
+    if std.ffi.Ptr<u64>.from_raw(s + MT_IDX).read() >= MT_N {
+        mt_twist(s)
+    }
+    let idx = std.ffi.Ptr<u64>.from_raw(s + MT_IDX).read()
+    let y = mt_at(s, idx)
+    std.ffi.MutPtr<u64>.from_raw(s + MT_IDX).write(idx + 1)
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c_5680u32)
+    y = y ^ ((y << 15) & 0xefc6_0000u32)
+    y ^ (y >> 18)
+}
+
+/// std::generate_canonical<double, 53> as libstdc++ (GCC 16, P0952 pow2
+/// path) computes it from a 32-bit generator: two draws make one 64-bit
+/// integer (first draw low), converted to double and divided by 2^64;
+/// a result that rounds to 1.0 is drawn again.
+priv fn mt_uniform01(s: u64) -> f64 needs { std.Unsafe } {
+    loop {
+        let lo = mt_next(s).to_u64()
+        let hi = mt_next(s).to_u64()
+        let r = (lo | (hi << 32)).to_f64() / 18_446_744_073_709_551_616.0
+        if r < 1.0 {
+            return r
+        }
+    }
+}
+
+pub fn impl_lbs_mt_seed(state: u64, seed: u32) needs { std.Unsafe } {
+     mt_seed(state, seed) 
+}
+
+pub fn impl_lbs_mt_next(state: u64) -> u32 needs { std.Unsafe } {
+     mt_next(state) 
+}
+
+pub fn impl_lbs_mt_uniform01(state: u64) -> f64 needs { std.Unsafe } {
+    mt_uniform01(state)
+}
+
+/// llama_sampler_dist_apply with the draw taken from the Blood MT19937 at
+/// `state`: one uniform per call with size >= 1, as the C++ code draws.
+pub fn impl_lbs_dist_rng(cur_p: u64, state: u64) needs { std.Unsafe, LibM } {
+    
+        if arr_size(cur_p) == 0 {
+            set_selected(cur_p, -1i64)
+        } else {
+            dist_apply(cur_p, mt_uniform01(state))
+        }
+    
+}
+
+// ---- Blood-native API: MT19937 state and a logits-row sampler ----
+
+pub extern service CAlloc {
+    fn malloc(n: u64) -> u64 = "malloc";
+    fn free(p: u64) = "free";
+}
+
+/// Allocate a seeded MT19937 state (2504 bytes) for `sample`/`rng_next`.
+pub fn rng_new(seed: u32) -> u64 needs { CAlloc, std.Unsafe } fails { std.Malformed } {
+    let p = CAlloc.malloc(2504u64)
+    if p == 0u64 {
+        fail std.Malformed { at: 9100u64 }
+    }
+    mt_seed(p, seed)
+    p
+}
+
+pub fn rng_free(state: u64) needs { CAlloc } {
+    if state != 0u64 {
+        CAlloc.free(state)
+    }
+}
+
+pub fn rng_next(state: u64) -> u32 needs { std.Unsafe } {
+    mt_next(state)
+}
+
+pub fn rng_uniform(state: u64) -> f64 needs { std.Unsafe } {
+    mt_uniform01(state)
+}
+
+/// Sample one token from `logits` with llama.cpp's default chain order:
+/// top_k, top_p, min_p, temperature, then dist (one MT19937 uniform draw).
+/// `top_k <= 0` or `top_p >= 1` or `min_p <= 0` disable that stage;
+/// `temp == 0` makes the draw deterministic (argmax).
+pub fn sample(logits: [f32], temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed } {
+    let n = logits.len
+    if n == 0u64 {
+        return 0u32
+    }
+    let data = CAlloc.malloc(n * 12u64)
+    let hdr = CAlloc.malloc(32u64)
+    if data == 0u64 || hdr == 0u64 {
+        if data != 0u64 {
+            CAlloc.free(data)
+        }
+        if hdr != 0u64 {
+            CAlloc.free(hdr)
+        }
+        fail std.Malformed { at: 9101u64 }
+    }
+    let i: u64 = 0
+    while i < n {
+        std.ffi.MutPtr<i32>.from_raw(data + 12u64 * i).write(i.to_i32())
+        std.ffi.MutPtr<f32>.from_raw(data + 12u64 * i + 4u64).write(logits[i])
+        std.ffi.MutPtr<f32>.from_raw(data + 12u64 * i + 8u64).write(0.0f32)
+        i += 1
+    }
+    std.ffi.MutPtr<u64>.from_raw(hdr).write(data)
+    std.ffi.MutPtr<u64>.from_raw(hdr + 8u64).write(n)
+    std.ffi.MutPtr<i64>.from_raw(hdr + 16u64).write(-1i64)
+    std.ffi.MutPtr<u8>.from_raw(hdr + 24u64).write(0u8)
+    if top_k > 0i32 {
+        top_k_apply(hdr, top_k)
+    }
+    if top_p < 1.0f32 {
+        top_p_apply(hdr, top_p, 0u64)
+    }
+    if min_p > 0.0f32 {
+        min_p_apply(hdr, min_p, 0u64)
+    }
+    temp_apply(hdr, temp)
+    dist_apply(hdr, mt_uniform01(rng))
+    let sel = std.ffi.Ptr<i64>.from_raw(hdr + 16u64).read()
+    let d = std.ffi.Ptr<u64>.from_raw(hdr).read()
+    let tok = if sel >= 0i64 {
+        std.ffi.Ptr<i32>.from_raw(d + 12u64 * sel.to_u64()).read().to_u32()
+    } else {
+        0u32
+    }
+    CAlloc.free(data)
+    CAlloc.free(hdr)
+    tok
+}
