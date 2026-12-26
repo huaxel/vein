@@ -468,3 +468,94 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       draft vocab (Gufo MTP's prefix) cuts draft time 20-35% and accepted
       the same drafts. Single rounds swing up to 15% (code 121 vs 137), so
       the code ordering between "trim" and "both" is inside the noise.
+- [x] Same-window scoreboard vs Gufo 0.45.0 DFlash2 (3 rounds, 36 runs:
+      `tools/scoreboard.py $TMPDIR/gh/board2 $TMPDIR/gh/wide64 3
+      'gufo dflash2,vein dflash'`, 1 run flagged foreign; medians in tok/s):
+
+      | prompt | gufo dflash2 | vein dflash | ratio |
+      |---|---:|---:|---:|
+      | code   | 154.8 | 124.6 | 0.80 |
+      | readme | 108.0 |  96.0 | 0.89 |
+      | docs   | 335.5 | 359.0 | 1.07 |
+      | edit   | 358.5 | 378.0 | 1.05 |
+      | s300   |  99.3 | 137.4 | 1.38 |
+
+      `code` and `readme` are the real remaining deficits. Note `code`
+      round-0 Vein used the pre-trim/prefix binary (124.3); the new binary
+      gave 124.6 and 129.9, so the defaults help code only ~4%.
+- [x] Verify cost per fixed width (shape `code`, 128 tokens, pre-warmed
+      graphs, `fixed_w` = drafts, `depth+1` = one row; ms per pass):
+      rows 1..8 = 17.8, 20.9, 22.2, 24.4, 27.4, 27.1, 29.7, 32.7 (row 8 under
+      load 11; single runs, ±0.5). Slope ≈ 2.0 ms/row, fixed ≈ 17.8 ms.
+      Gufo's model table (`Dflash2PolicyTable`, Qwen4 traits.cpp) is
+      15.4..28.1 (slope 1.81, fixed 15.4): ours is ~2.3 ms fixed + ~0.2
+      ms/row slower, but that table may predate Gufo's newer kernels and its
+      exact inclusion (head screen) is not documented.
+- [x] Pre-warm graph capture before the timer (`dflash-gen`): captures
+      verify graphs for rows 64/32/16/8..2 at position 0 right after load
+      (eager pass first at the largest width so mmq scratch pools settle,
+      capture in descending width order so recorded pointers stay valid),
+      then zeroes conv/state/ple/ring/blocks and lets the prompt pass
+      overwrite the rest. Removes per-width HIP graph instantiation from the
+      timed loop; all widths 1..8 now produce identical token hashes
+      (`ids=35c4dc0e` at K=128). Lazy-vs-prewarm timing A/B is queued
+      (`$TMPDIR/gh/diag/run.sh`, blocked on other sessions' CPU/GPU jobs).
+- [x] Port of Gufo's calibrated long-run-rate width rule
+      (`d2_width_at_rate`, priors + per-bin acceptance + rate EMA) behind
+      `pol=1`, with `fixed_w` diagnostic override. A/B (pol 0 vs 1) queued.
+- [x] Pre-warmed graphs A/B (2 interleaved rounds, clean; `lazy` = wide64
+      before pre-warm, `prew` = diag with pre-warm; same hashes
+      `1a132810`/`826e3a2c`/`5701d067`, zero kernel events):
+
+      | prompt | lazy tok/s | prew tok/s | lazy verify ms | prew verify ms |
+      |---|---:|---:|---:|---:|
+      | code   | 113.3 / 132.0 | 145.1 / 145.1 | 35.4 / 28.7 | 26.9 / 27.1 |
+      | readme | 101.6 / 103.1 | 109.8 / 110.1 | 26.4 / 25.6 | 24.4 / 24.3 |
+      | s300   | 139.3 / 140.2 | 155.1 / 147.4 | 32.4 / 32.3 | 29.0 / 30.6 |
+
+      Closing ~10-30% of `code`/`s300`: width-varying graph instantiation had
+      been inside the timed loop every run (Gufo's server keeps its graphs
+      across requests).
+- [x] Calibrated width policy A/B (`pol=0` raw rate rule vs `pol=1` Gufo's
+      long-run-rate + priors; 2 rounds, same hashes): `code`
+      149.5/143.7 vs 145.2/147.8 (tie, drafts 266 vs 303, verify 25.5 vs
+      26.9), `readme` 110.6/110.1 vs 111.4/111.8 (+1.1%), `s300`
+      147.9/150.2 vs 150.9/153.1 (+2.0%). Default now `pol=1`.
+      Drafter graph pre-warm (one `D2.propose` at the decode position before
+      the timer) added on top: `code` 144.9, `readme` 111.3, `s300` 158.2
+      (one run each, hashes unchanged).
+- [x] Gufo 0.45.0 DFlash2 draft stats (`/v1/completions` timings, one clean
+      round on `board3`): `code` rounds 61, draft_n 251, accepted 193
+      (4.11 drafts/round, 76.9%), no lookup; `readme` 91 rounds, 262, 153;
+      `docs` lookup 233/233; `edit` lookup 232/232; `s300` lookup 22/36.
+      Vein `pol=1` on code: 63 rounds, 266 drafts, 197 accepted (74.1%):
+      same tokens/pass (4.13 vs 4.20); remaining gap is ~1 ms verify +
+      ~0.5 ms draft per pass (Gufo per-pass 27.0 ms, Vein 28.2 ms after the
+      grouped-MoE change below).
+- [x] Grouped 4..8-row MoE route enabled (2026-12-25): `gk_moe_rows_grouped`
+      had an out-of-bounds scratch base (`groups + slots*256 floats`, ~102 KB
+      for n=8 against a 73 KB `d.rgroups`) — that made the 2026-12-24 A/B
+      read neutral/slower. Now a dedicated 64x576-byte scratch and the masks
+      at `groups + slots*kRouterDownOffset`; `RouterFused(..., d.rgroups)` +
+      grouped gate/up + down masks for gate types Q4_K/Q5_K and down
+      Q5_K/Q6_K, `n` 4..8. Clean 3-round A/B on `code` (load 2.5-3, same
+      hash `1a132810`, zero kernel events): 145.6/140.3/142.7 ->
+      **148.8/144.1/146.3 tok/s** (+2.2/+2.7/+2.6%); verify 25.8/26.7/25.5
+      -> 24.8/26.0/25.5 ms/pass.
+- [x] Kernel trace of a fixed-width `code` verify run (`rocprofv3
+      --kernel-trace`, `$TMPDIR/gh/diag/prof`): per-pass kernel time is
+      dominated by dense Q8 GEMV (~7.6 ms), MoE gate/up (~8.4), MoE down
+      (~5.0), fused mixers (~5.0), GDN (~1.5), attention (~0.9), head screen
+      (~0.9), i.e. the same bandwidth-bound kernels Gufo runs; no single
+      host-side inefficiency remains.
+- [x] Pre-warmed verify graphs for `spec-gen` (MTP) in `mtp.blood`, matching
+      `dflash.blood` (pre-capture widths 64, 32, 16, 8..2 before prompt,
+      zeroing state afterward). 2-round interleaved A/B (`specnopre` vs
+      `specpre`, identical token hashes `0b1db13a`/`322cfa8b`/`f424ac4e`,
+      `rc=0`):
+      - `code`: 89.5/88.5 -> **94.7/89.5 tok/s** (earlier r0: 89.7 -> **95.1**;
+        verify 22.6/23.2 -> 21.6/22.9 ms/pass)
+      - `readme`: 86.0/88.7 -> **90.3/90.8 tok/s** (+5.0/+2.4%; verify
+        22.1/21.5 -> 21.0/20.9 ms/pass)
+      - `s300`: 100.1/103.4 -> **106.4/102.6 tok/s** (r1 +6.3%, r2 noise;
+        prompt catch-up drops 8.7-32.6 -> 2.7-2.8 ms)

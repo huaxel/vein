@@ -584,10 +584,16 @@ std::int32_t gk_moe_rows_grouped(int gt, const void* gate, const void* up, const
       gt, gate, up, x, xq, ids, static_cast<std::int32_t*>(groups), gated, 512, kHidden, t,
       kExperts, kUsed, g_stream);
   if (rc != 0) return rc;
-  auto* bytes = static_cast<std::uint8_t*>(groups);
-  void* scratch = bytes + static_cast<std::size_t>(slots) * 256 * sizeof(F);
+  // RouterFused wrote the slot masks at the start of `groups`; the down
+  // kernel's Q8_1 scratch is separate (576 bytes per slot, 64 slots max).
+  static void* grouped_scratch = nullptr;
+  if (grouped_scratch == nullptr) {
+    if (hipMalloc(&grouped_scratch, std::size_t{64} * 576 + 256) != hipSuccess)
+      return -3;
+  }
+  void* scratch = grouped_scratch;
   const auto* masks = reinterpret_cast<const std::int32_t*>(
-      bytes + static_cast<std::size_t>(slots) * q::kRouterDownOffset * sizeof(std::int32_t));
+      static_cast<const std::int32_t*>(groups) + static_cast<std::size_t>(slots) * q::kRouterDownOffset);
   return qwen4exp_mmq_moe_down_vec_masks(dt, down, gated, scratch, masks, out, slots,
                                          g_stream);
 }

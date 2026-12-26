@@ -359,14 +359,19 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
     // combine the mixer's block output into res and run the FFN mixer
     fused_mix(d, d.block_out, w.ffn_norm, w.ffn_down, w.ffn_up, w.ffn_inject, 0, w.router)?
     // Gufo's grouped 4..8-row MoE route (RouterFused groups + routed gate/up
-    // + down masks) measured neutral-to-slower here (2026-12-24 A/B), so the
-    // per-slot route stays; gk_moe_rows_grouped remains in the shim.
-    hip_ok(Dk.router_fused(d.rfs, w.router, W_F16, d.mixed, d.router, d.ids, d.weights, d.counts, d.n.to_u32(), 257u32, HID.to_u32(), EXPERTS.to_u32(), USED.to_u32(), 0u64), 78)?
-    // routed experts: reads mixed's Q8_1 rows while d.xq still holds them
-    if d.n == 1 {
-        hip_ok(Dk.moe_gated_down(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.xq, d.ids, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, d.mds), 79)?
+    // + down masks) for the expert formats it supports; per-slot elsewhere.
+    let grouped = d.n >= 4 && d.n <= 8 && (w.gate_type == 12u32 || w.gate_type == 13u32) && (w.down_type == 13u32 || w.down_type == 14u32)
+    if grouped {
+        hip_ok(Dk.router_fused(d.rfs, w.router, W_F16, d.mixed, d.router, d.ids, d.weights, d.counts, d.n.to_u32(), 257u32, HID.to_u32(), EXPERTS.to_u32(), USED.to_u32(), d.rgroups), 78)?
+        hip_ok(Dk.moe_rows_grouped(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.mixed, d.xq, d.ids, d.rgroups, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, d.n.to_u32()), 79)?
     } else {
-        hip_ok(Dk.moe_rows(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.xq, d.ids, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, d.n.to_u32()), 79)?
+        hip_ok(Dk.router_fused(d.rfs, w.router, W_F16, d.mixed, d.router, d.ids, d.weights, d.counts, d.n.to_u32(), 257u32, HID.to_u32(), EXPERTS.to_u32(), USED.to_u32(), 0u64), 78)?
+        // routed experts: reads mixed's Q8_1 rows while d.xq still holds them
+        if d.n == 1 {
+            hip_ok(Dk.moe_gated_down(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.xq, d.ids, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, d.mds), 79)?
+        } else {
+            hip_ok(Dk.moe_rows(w.gate_type.to_i32(), w.ex_gate, w.ex_up, d.xq, d.ids, d.gated, w.down_type.to_i32(), w.ex_down, d.mo, d.n.to_u32()), 79)?
+        }
     }
     vec_gated_pre(w.sh_up, w.sh_gate, d.sg, 512, HID, d)?
     vec(w.sh_down, d.sg, d.so, HID, 512, d)?

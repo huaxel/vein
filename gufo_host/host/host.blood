@@ -889,15 +889,17 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         return ()
     }
     if args.len() >= 7 && args[0] == "dflash-gen" {
-        // dflash-gen SHARD1 SHARD2 DFLASH_GGUF TOKENS N K [depth 7] [copy 1] [trim 1|0] [draft head rows, 98304; 0 = all]
+        // dflash-gen SHARD1 SHARD2 DFLASH_GGUF TOKENS N K [depth 7] [copy 1] [trim 1|0] [draft head rows, 98304; 0 = all] [fixed verify drafts, 0 = policy] [calibrated rate policy 1|0]
         let count = std.num.parse_u64(args[5].clone()) ?? 1024u64
         let steps = std.num.parse_u64(args[6].clone()) ?? 256u64
         let depth = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 7u64 } else { 7u64 }
         let copy = args.len() < 9 || args[8] != "0"
         let trim = args.len() < 10 || args[9] != "0"
         let prefix = if args.len() >= 11 { std.num.parse_u64(args[10].clone()) ?? 98304u64 } else { 98304u64 }
+        let fixed_w = if args.len() >= 12 { std.num.parse_u64(args[11].clone()) ?? 0u64 } else { 0u64 }
+        let policy_cal = args.len() < 13 || args[12] != "0"
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph } {
-            run_dflash_gen(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, steps, depth, copy, trim, prefix)?
+            run_dflash_gen(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, steps, depth, copy, trim, prefix, fixed_w, policy_cal)?
         }
         return ()
     }

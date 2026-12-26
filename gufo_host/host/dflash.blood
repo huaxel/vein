@@ -5,7 +5,113 @@
 /// (with 64-row wide copy verification on repeating stretches).
 namespace phase0
 
-pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, k: u64, depth: u64, copy: bool, trim: bool, prefix: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+
+/// Gufo's DFlash2 width rule constants for Qwen4 (dflash2_policy.hpp,
+/// src/models/qwen4_35b_a3b/traits.cpp): one session's verify pass cost in
+/// ms at 1..8 rows, the drafter's pass, and P(accepted | top probability)
+/// priors per calibration bin (tenths below 0.9, then 0.95, 0.98, 0.99, 0.998).
+priv fn d2_verify_ms(rows: u64, ctx: u64) -> f64 {
+    let base: f64 = if rows <= 1 {
+        15.4
+    } else if rows == 2 {
+        17.3
+    } else if rows == 3 {
+        19.1
+    } else if rows == 4 {
+        20.8
+    } else if rows == 5 {
+        22.7
+    } else if rows == 6 {
+        24.5
+    } else if rows == 7 {
+        26.0
+    } else {
+        28.1
+    }
+    let cap = if ctx < 262144u64 { ctx } else { 262144u64 }
+    base + cap.to_f64() / 4096.0 * (0.1 + 0.02 * (rows - 1).to_f64())
+}
+
+priv fn d2_draft_ms() -> f64 {
+    1.6
+}
+
+/// Bin of a top-candidate probability (Gufo's Dflash2Calibration::Bin).
+priv fn d2_bin(p: f32) -> u64 {
+    let q = if p != p { 0.0f32 } else { p }
+    if q < 0.9f32 {
+        let v = q * 10.0f32
+        let c = if v < 0.0f32 { 0.0f32 } else if v > 8.0f32 { 8.0f32 } else { v }
+        c.to_f64().to_u64()
+    } else {
+        let b: u64 = 9
+        let a: u64 = if q >= 0.95f32 { 1u64 } else { 0u64 }
+        let c: u64 = if q >= 0.98f32 { 1u64 } else { 0u64 }
+        let d: u64 = if q >= 0.99f32 { 1u64 } else { 0u64 }
+        let e: u64 = if q >= 0.998f32 { 1u64 } else { 0u64 }
+        b + a + c + d + e
+    }
+}
+
+/// Prior acceptance of the greedy calibration bin.
+priv fn d2_prior(b: u64) -> f64 {
+    if b == 0 {
+        0.10
+    } else if b == 1 {
+        0.10
+    } else if b == 2 {
+        0.17
+    } else if b == 3 {
+        0.25
+    } else if b == 4 {
+        0.36
+    } else if b == 5 {
+        0.45
+    } else if b == 6 {
+        0.53
+    } else if b == 7 {
+        0.63
+    } else if b == 8 {
+        0.72
+    } else if b == 9 {
+        0.83
+    } else if b == 10 {
+        0.91
+    } else if b == 11 {
+        0.95
+    } else if b == 12 {
+        0.97
+    } else {
+        0.995
+    }
+}
+
+/// Gufo's long-run-rate width (ChooseDflash2WidthAtRate): the number of
+/// drafts 0..depth whose cumulative survival gain pays the long-run rate
+/// times the extra verify rows. Calibrated: `est` is P(accepted | p bin).
+priv fn d2_width_at_rate(p: [f32], depth: u64, seen: [f64], hit: [f64], rate: f64, ctx: u64) -> u64 {
+    let survive: f64 = 1.0
+    let gain: f64 = 0.0
+    let best_gain: f64 = 0.0
+    let best: u64 = 0
+    let w: u64 = 1
+    while w <= depth {
+        let b = d2_bin(p[w - 1])
+        let est = hit[b] / seen[b]
+        survive = survive * est
+        let rows = w + 1
+        let dcost = d2_verify_ms(rows, ctx) - d2_verify_ms(rows - 1, ctx)
+        gain = gain + survive - rate * dcost
+        if gain > best_gain {
+            best_gain = gain
+            best = w
+        }
+        w += 1
+    }
+    best
+}
+
+pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, k: u64, depth: u64, copy: bool, trim: bool, prefix: u64, fixed_w: u64, policy_cal: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     if n == 0 || n + k + ROWS > CACHE || depth == 0 || depth >= SEG || k == 0 {
         fail std.Malformed { at: 150u64 }
     }
@@ -49,6 +155,86 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     let h = Head { norm: h_norm, down: h_down, up: h_up, out: h_out, screened }
     let d = alloc_dec()?
     d.feats = dev(ROWS * 5 * HID * 2)?
+    let use_graph = n + k + ROWS <= 2048
+    let gslot = host_mem(8)?
+    let gst: u64 = 0
+    let execs: Vec<u64> = Vec.new()
+    let warmed: Vec<bool> = Vec.new()
+    let gi: u64 = 0
+    while gi <= ROWS {
+        execs.push(0u64)
+        warmed.push(false)
+        gi += 1
+    }
+    if use_graph {
+        hip_ok(Graph.hipStreamCreate(gslot), 92)?
+        gst = std.ffi.Ptr<u64>.from_raw(gslot).read()
+        Dk.set_stream(gst)
+        Dk.prefetch_enable(0i32)
+        // Pre-warm and capture the verify graphs the decode loop will use
+        // (copies 64/32/16, then draft widths 2..8), largest first so the mmq
+        // scratch pools grow before any graph records their pointers. The
+        // warm pass writes caches and carried state; the prompt pass that
+        // follows overwrites every position it later reads, and the state is
+        // zeroed here again.
+        hip_ok(Layer.hipMemset(d.res, 0i32, ROWS * HC * 4), 14)?
+        hip_ok(Layer.hipMemset(d.ple_emb, 0i32, ROWS * HID * 4), 14)?
+        let zp: Vec<u8> = Vec.new()
+        let zpi: u64 = 0
+        while zpi < (MAX_SEGS + 1) * 16 {
+            zp.push(0u8)
+            zpi += 1
+        }
+        hip_ok(Hip.upload(d.pos, zp[..], 1i32), 83)?
+        let wlist: Vec<u64> = Vec.new()
+        wlist.push(64u64)
+        wlist.push(32u64)
+        wlist.push(16u64)
+        let wi: u64 = 8
+        while wi >= 2 {
+            wlist.push(wi)
+            wi -= 1
+        }
+        let wj: u64 = 0
+        while wj < wlist.len() {
+            let w = wlist[wj]
+            d.n = w
+            d.start = 0
+            decode_layers(d, ws[..], sts[..])?
+            sync()?
+            hip_ok(Graph.hipStreamBeginCapture(gst, 1i32), 93)?
+            decode_layers(d, ws[..], sts[..])?
+            hip_ok(Graph.hipStreamEndCapture(gst, gslot), 94)?
+            let g = std.ffi.Ptr<u64>.from_raw(gslot).read()
+            hip_ok(Graph.hipGraphInstantiate(gslot, g, 0u64, 0u64, 0u64), 95)?
+            let ex = std.ffi.Ptr<u64>.from_raw(gslot).read()
+            hip_ok(Graph.hipGraphDestroy(g), 96)?
+            execs[w] = ex
+            warmed[w] = true
+            wj += 1
+        }
+        let ri: u64 = 0
+        while ri < LAYERS {
+            let st = sts[ri]
+            if st.conv != 0 {
+                hip_ok(Layer.hipMemset(st.conv, 0i32, 3 * HC * 4), 14)?
+            }
+            if st.state != 0 {
+                hip_ok(Layer.hipMemset(st.state, 0i32, 32 * 128 * 128 * 4), 14)?
+            }
+            if st.ple != 0 {
+                hip_ok(Layer.hipMemset(st.ple, 0i32, 9 * HC * 4), 14)?
+            }
+            if st.ring != 0 {
+                hip_ok(Layer.hipMemset(st.ring, 0i32, RING.to_u64() * 128 * 4), 14)?
+            }
+            if st.blocks != 0 {
+                hip_ok(Layer.hipMemset(st.blocks, 0i32, CACHE / 4 * 128 * 2), 14)?
+            }
+            ri += 1
+        }
+        sync()?
+    }
     let short = n < 96
     let p_rows = if short { 128u64 } else { prefill_rows(n) }
     let s = alloc_bufs(p_rows)?
@@ -111,24 +297,6 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     let out_confs = host_mem(SEG * 4)?
     let dtp = std.ffi.Ptr<u32>.from_raw(out_toks)
     let dcp = std.ffi.Ptr<f32>.from_raw(out_confs)
-    let use_graph = n + k + ROWS <= 2048
-    let gslot = host_mem(8)?
-    let gst: u64 = 0
-    let execs: Vec<u64> = Vec.new()
-    let warmed: Vec<bool> = Vec.new()
-    let gi: u64 = 0
-    while gi <= ROWS {
-        execs.push(0u64)
-        warmed.push(false)
-        gi += 1
-    }
-    if use_graph {
-        hip_ok(Graph.hipStreamCreate(gslot), 92)?
-        gst = std.ffi.Ptr<u64>.from_raw(gslot).read()
-        Dk.set_stream(gst)
-        Dk.prefetch_enable(0i32)
-    }
-
     let pos = n
     let passes: u64 = 0
     let drafted: u64 = 0
@@ -145,8 +313,22 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     }
     let copy_w: u64 = 16
     let resume = NO_RESUME
+    let cal_seen: Vec<f64> = Vec.new()
+    let cal_hit: Vec<f64> = Vec.new()
+    let cb: u64 = 0
+    while cb < 14 {
+        cal_seen.push(16.0)
+        cal_hit.push(16.0 * d2_prior(cb))
+        cb += 1
+    }
+    let d2_rate: f64 = 2.0 / (d2_draft_ms() + d2_verify_ms(2, 0))
     let copies: u64 = 0
     let copy_ok: u64 = 0
+    // Warm the drafter's own graph cache at the decode position (one key:
+    // depth, first, full-window splits) before the timer. Propose only reads
+    // its window and state; the scratch proposal is discarded.
+    let warm_anchor = std.bytes.load_u32_le(seq, pos * 4).to_i32()
+    hip_ok(D2.propose(d2h, warm_anchor, pos, depth.to_u32(), out_toks, out_confs), 153)?
     let t0 = std.sys.Clock.now()
 
     while seq.len() / 4 - n < k {
@@ -161,30 +343,42 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
             }
         }
         let copied = nd
+        let pv: Vec<f32> = Vec.new()
         if matched == 0 {
             let anchor = std.bytes.load_u32_le(seq, pos * 4).to_i32()
             hip_ok(D2.propose(d2h, anchor, pos, depth.to_u32(), out_toks, out_confs), 153)?
-            // Choose prefix width W in 1..depth maximizing expected tokens / verify+draft ms.
-            let best_w: u64 = 1
-            let best_rate: f64 = 0.0
-            let surv: f64 = 1.0
-            let exp_tok: f64 = 1.0
             let di: u64 = 0
             while di < depth {
-                let p = dcp.read_at(di).to_f64()
-                surv = surv * p
-                exp_tok = exp_tok + surv
-                let w_try = di + 1
-                let cost = 19.0 + 1.9 * w_try.to_f64()
-                let rate = exp_tok / cost
-                if rate > best_rate {
-                    best_rate = rate
-                    best_w = w_try
-                }
+                pv.push(dcp.read_at(di))
                 di += 1
             }
-            if !trim {
+            let best_w: u64 = 0
+            if trim && !policy_cal {
+                let best_rate: f64 = 0.0
+                let surv: f64 = 1.0
+                let exp_tok: f64 = 1.0
+                di = 0
+                while di < depth {
+                    let p = dcp.read_at(di).to_f64()
+                    surv = surv * p
+                    exp_tok = exp_tok + surv
+                    let w_try = di + 1
+                    let cost = 19.0 + 1.9 * w_try.to_f64()
+                    let rate = exp_tok / cost
+                    if rate > best_rate {
+                        best_rate = rate
+                        best_w = w_try
+                    }
+                    di += 1
+                }
+            } else if trim && policy_cal {
+                best_w = d2_width_at_rate(pv[..], depth, cal_seen[..], cal_hit[..], d2_rate, pos)
+            } else {
                 best_w = depth
+            }
+            if fixed_w != 0 {
+                // 1..depth draft rows; depth + 1 selects zero drafts (width 1)
+                best_w = if fixed_w <= depth { fixed_w } else { 0u64 }
             }
             di = 0
             while di < best_w {
@@ -193,6 +387,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
             }
             nd = best_w
         }
+        let base_pos = pos
         let a1 = std.sys.Clock.now()
         d.n = nd + 1
         d.start = pos
@@ -233,6 +428,25 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
         rollback(ws[..], sts[..], d.n, keep)?
         hip_ok(D2.inject(d2h, d.feats, pos, keep.to_u32()), 152)?
         let a4 = std.sys.Clock.now()
+        if trim && policy_cal && matched == 0 {
+            let seen_n = if nd < keep { nd } else { keep }
+            let j: u64 = 0
+            while j < seen_n {
+                let b = d2_bin(pv[j])
+                cal_seen[b] = cal_seen[b] + 1.0
+                if j + 1 < keep {
+                    cal_hit[b] = cal_hit[b] + 1.0
+                }
+                if cal_seen[b] > 1024.0 {
+                    cal_seen[b] = cal_seen[b] * 0.5
+                    cal_hit[b] = cal_hit[b] * 0.5
+                }
+                j += 1
+            }
+            let emitted = if keep < 1 + nd { keep } else { 1 + nd }
+            let ms = d2_draft_ms() + d2_verify_ms(1 + nd, base_pos)
+            d2_rate = d2_rate + 0.05 * (emitted.to_f64() / ms - d2_rate)
+        }
         pos += keep
         passes += 1
         drafted += nd
@@ -288,7 +502,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     let im = input_ns.to_f64() / f
     let sm = step_ns.to_f64() / f
     let am = after_ns.to_f64() / f
-    o.push("\ntrim=$trim prefix=$prefix\ndflash: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted, copied $copy_ok/$copies; mean $ms ms = $tps tokens/s (depth $depth)\n")
+    o.push("\ntrim=$trim prefix=$prefix fixed_w=$fixed_w pol=$policy_cal\ndflash: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted, copied $copy_ok/$copies; mean $ms ms = $tps tokens/s (depth $depth)\n")
     o.push("per pass ms: draft $dm input $im verify $sm rollback+inject $am; prompt $prompt_ms ms (passes $dev_ms ms), its inject $inj_ms ms; kept rows")
     let hk: u64 = 0
     while hk < ROWS {
