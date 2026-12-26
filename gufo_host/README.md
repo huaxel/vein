@@ -479,11 +479,15 @@ an explicit HIP stream with prefetch disabled during capture:
   PLE history, DFlash ring) is reused when the next prompt starts with the
   previous token sequence: prefill resumes after the cached prefix (multi-turn
   chat or continued prompt), saving the repeated prompt pass. Non-streaming
-  responses include a `timings` object
-  (`prompt_n`, `prompt_ms`, `predicted_n`, `predicted_ms`,
+  responses and the streaming final SSE chunk include `usage` and `timings`
+  (`cache_n`, `prompt_n`, `prompt_ms`, `predicted_n`, `predicted_ms`,
   `predicted_per_second`) matching the Gufo/llama.cpp completion timing
-  fields; the streaming final chunk also carries `usage` and `timings` so the
-  Web UI statistics display works.
+  fields. `/v1/chat/completions` defaults `add_generation_prompt` to `true`,
+  honors `chat_template_kwargs` and `reasoning_effort` aliases
+  (`medium` -> `high`, `none` -> `off`), splits `<think>...</think>` into
+  `reasoning_content` and `content` (streaming and non-streaming), treats
+  negative `max_tokens`/`n_predict` as context-bounded unlimited generation,
+  and aborts active SSE streams on client disconnect.
 
 Verified 2026-12-26 on Qwen4-35B-A3B UD-Q4_K_XL: `GET /health`,
 `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions`

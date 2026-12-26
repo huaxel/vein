@@ -192,12 +192,19 @@ priv fn sr_send_raw(raw: i32, body: str) -> bool needs { std.sys.Net } {
     ok
 }
 
-priv fn sr_sse_delta(raw: i32, chat: bool, model_id: str, text: str) needs { std.sys.Net } {
+priv fn sr_sse_delta(raw: i32, chat: bool, model_id: str, text: str, reasoning: bool) -> bool needs { std.sys.Net } {
+    if text.len() == 0u64 {
+        return true
+    }
     let body = "data: {"
     if chat {
         body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
         body.push(sr_json_str(model_id))
-        body.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+        if reasoning {
+            body.push(",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":")
+        } else {
+            body.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+        }
         body.push(sr_json_str(text))
         body.push("},\"finish_reason\":null}]}\n\n")
     } else {
@@ -207,10 +214,11 @@ priv fn sr_sse_delta(raw: i32, chat: bool, model_id: str, text: str) needs { std
         body.push(sr_json_str(text))
         body.push(",\"index\":0,\"finish_reason\":null,\"logprobs\":null}]}\n\n")
     }
-    let _ = sr_send_raw(raw, body)
+    sr_send_raw(raw, body)
 }
 
-priv fn sr_sse_final(raw: i32, chat: bool, model_id: str, finish: str, prompt_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) needs { std.sys.Net } {
+priv fn sr_sse_final(raw: i32, chat: bool, model_id: str, finish: str, prompt_n: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) needs { std.sys.Net } {
+    let eval_n = if prompt_n > cache_n { prompt_n - cache_n } else { 0u64 }
     let body = "data: {"
     if chat {
         body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
@@ -231,8 +239,10 @@ priv fn sr_sse_final(raw: i32, chat: bool, model_id: str, finish: str, prompt_n:
     body.push_u64(pred_n)
     body.push(",\"total_tokens\":")
     body.push_u64(prompt_n + pred_n)
-    body.push("},\"timings\":{\"prompt_n\":")
-    body.push_u64(prompt_n)
+    body.push("},\"timings\":{\"cache_n\":")
+    body.push_u64(cache_n)
+    body.push(",\"prompt_n\":")
+    body.push_u64(eval_n)
     body.push(",\"prompt_ms\":")
     sr_push_ms(mut body, prompt_ns)
     body.push(",\"predicted_n\":")
@@ -364,13 +374,204 @@ priv fn sr_safe_stream_len(bytes: [u8], hold: u64) -> u64 {
     safe
 }
 
-priv fn sr_stream_push(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, hold: u64) -> u64 needs { std.sys.Net } {
-    let safe = sr_safe_stream_len(bytes, hold)
-    if safe > from {
-        sr_sse_delta(raw, chat, model_id, std.bytes.to_str(bytes[from..safe]) ?? "")
-        return safe
+/// Stream safe bytes from `bytes[from..]`, splitting `<think>...</think>` into
+/// `reasoning_content` vs `content` for chat responses. Returns
+/// `(new_from, new_in_think, client_alive)`.
+priv fn sr_stream_push(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, hold: u64, in_think: bool) -> (u64, bool, bool) needs { std.sys.Net } {
+    if !chat || !in_think {
+        let safe = sr_safe_stream_len(bytes, hold)
+        if safe > from {
+            let ok = sr_sse_delta(raw, chat, model_id, std.bytes.to_str(bytes[from..safe]) ?? "", false)
+            return (safe, false, ok)
+        }
+        return (from, false, true)
     }
-    from
+    let rel = sr_find(bytes[from..], "</think>")
+    if rel >= 0 {
+        let end_r = from + rel.to_u64()
+        let ok = true
+        if end_r > from {
+            ok = sr_sse_delta(raw, chat, model_id.clone(), std.bytes.to_str(bytes[from..end_r]) ?? "", true)
+        }
+        let next = end_r + 8u64
+        while next < bytes.len && bytes[next] == 10u8 {
+            next += 1
+        }
+        if !ok {
+            return (next, false, false)
+        }
+        let safe = sr_safe_stream_len(bytes, hold)
+        if safe > next {
+            let ok2 = sr_sse_delta(raw, chat, model_id, std.bytes.to_str(bytes[next..safe]) ?? "", false)
+            return (safe, false, ok2)
+        }
+        return (next, false, true)
+    }
+    let thold = if hold > 8u64 { hold } else { 8u64 }
+    let safe = sr_safe_stream_len(bytes, thold)
+    if safe > from {
+        let ok = sr_sse_delta(raw, chat, model_id, std.bytes.to_str(bytes[from..safe]) ?? "", true)
+        return (safe, true, ok)
+    }
+    (from, true, true)
+}
+
+priv fn sr_stream_flush(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, in_think: bool) -> bool needs { std.sys.Net } {
+    if from >= bytes.len {
+        return true
+    }
+    if !chat || !in_think {
+        return sr_sse_delta(raw, chat, model_id, std.bytes.to_str(bytes[from..]) ?? "", false)
+    }
+    let rel = sr_find(bytes[from..], "</think>")
+    if rel >= 0 {
+        let end_r = from + rel.to_u64()
+        if end_r > from {
+            if !sr_sse_delta(raw, chat, model_id.clone(), std.bytes.to_str(bytes[from..end_r]) ?? "", true) {
+                return false
+            }
+        }
+        let next = end_r + 8u64
+        while next < bytes.len && bytes[next] == 10u8 {
+            next += 1
+        }
+        if next < bytes.len {
+            return sr_sse_delta(raw, chat, model_id, std.bytes.to_str(bytes[next..]) ?? "", false)
+        }
+        return true
+    }
+    sr_sse_delta(raw, chat, model_id, std.bytes.to_str(bytes[from..]) ?? "", true)
+}
+
+/// Split generated bytes into `(reasoning_content, content)` when the chat
+/// prompt left `<think>` open.
+pub fn sr_split_think(bytes: [u8], thinking_open: bool) -> (str, str) {
+    if !thinking_open {
+        let content = try {
+            std.bytes.to_str(bytes)?.clone()
+        } catch {
+            std.Malformed { .. } => "".clone(),
+        }
+        return ("".clone(), content)
+    }
+    let pos = sr_find(bytes, "</think>")
+    if pos < 0 {
+        let reasoning = try {
+            std.bytes.to_str(bytes)?.clone()
+        } catch {
+            std.Malformed { .. } => "".clone(),
+        }
+        return (reasoning, "".clone())
+    }
+    let end_r = pos.to_u64()
+    let reasoning = try {
+        std.bytes.to_str(bytes[..end_r])?.clone()
+    } catch {
+        std.Malformed { .. } => "".clone(),
+    }
+    let next = end_r + 8u64
+    while next < bytes.len && bytes[next] == 10u8 {
+        next += 1
+    }
+    let content = try {
+        std.bytes.to_str(bytes[next..])?.clone()
+    } catch {
+        std.Malformed { .. } => "".clone(),
+    }
+    (reasoning, content)
+}
+
+/// Render an OpenAI `/v1/chat/completions` JSON request with Qwen4's chat
+/// template. `add_generation_prompt` defaults to `true`, `chat_template_kwargs`
+/// is honored as a fallback for thinking flags, and OpenAI/WebUI
+/// `reasoning_effort` aliases ("medium" -> "high", "none" -> "off") are accepted.
+/// Returns `(prompt, thinking_open)`.
+pub fn sr_chat_prompt(root: std.json.Value) -> (str, bool) fails { std.Malformed } {
+    let ok_obj = match root.clone() {
+        .Object { .. } => true,
+        _ => false,
+    }
+    if !ok_obj {
+        fail std.Malformed { at: 407u64 }
+    }
+    let messages = match jget(root.clone(), "messages") {
+        .Some(v) => v,
+        .None => fail std.Malformed { at: 408u64 },
+    }
+    let tools = match jget(root.clone(), "tools") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let kwargs = match jget(root.clone(), "chat_template_kwargs") {
+        .Some(v) => match v.clone() {
+            .Object { .. } => v,
+            _ => std.json.Value.Null,
+        },
+        .None => std.json.Value.Null,
+    }
+    let et_val: Option<std.json.Value> = match jget(root.clone(), "enable_thinking") {
+        .Some(v) => .Some(v),
+        .None => jget(kwargs.clone(), "enable_thinking"),
+    }
+    let et: Option<bool> = match et_val {
+        .None => .None,
+        .Some(v) => match v {
+            .Null => .None,
+            .Bool { value } => .Some(value),
+            _ => fail std.Malformed { at: 409u64 },
+        },
+    }
+    let re_val: Option<std.json.Value> = match jget(root.clone(), "reasoning_effort") {
+        .Some(v) => .Some(v),
+        .None => jget(kwargs.clone(), "reasoning_effort"),
+    }
+    let re: Option<str> = match re_val {
+        .None => .None,
+        .Some(v) => match v {
+            .Null => .None,
+            .Str { value } => {
+                if value == "xhigh" || value == "high" || value == "low" || value == "off" {
+                    .Some(value)
+                } else if value == "medium" {
+                    .Some("high".clone())
+                } else if value == "none" {
+                    .Some("off".clone())
+                } else {
+                    fail std.Malformed { at: 410u64 }
+                }
+            },
+            _ => fail std.Malformed { at: 411u64 },
+        },
+    }
+    let pt_val: Option<std.json.Value> = match jget(root.clone(), "preserve_thinking") {
+        .Some(v) => .Some(v),
+        .None => jget(kwargs, "preserve_thinking"),
+    }
+    let pt: Option<bool> = match pt_val {
+        .None => .None,
+        .Some(v) => match v {
+            .Null => .None,
+            .Bool { value } => .Some(value),
+            _ => fail std.Malformed { at: 412u64 },
+        },
+    }
+    let agp = match jget(root, "add_generation_prompt") {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            .Null => true,
+            _ => true,
+        },
+        .None => true,
+    }
+    let opts = ChatOpts {
+        add_generation_prompt: agp,
+        enable_thinking: et,
+        reasoning_effort: re,
+        preserve_thinking: pt,
+    }
+    let prompt = chat_qwen4(messages, tools, opts)?
+    let thinking_open = agp && prompt.ends_with("<think>")
+    (prompt, thinking_open)
 }
 
 priv fn sr_push_tenths(mut out: str, tenths: u64) {
@@ -440,23 +641,36 @@ pub fn sr_cache_prefix(cache: [u8], prompt: [u32]) -> u64 {
     clen
 }
 
+priv fn sr_append_piece(tok: u64, id: u32, think_end_id: u64, thinking_open: bool, mut out_bytes: Vec<u8>) needs { std.Unsafe } {
+    let before = out_bytes.len()
+    lbt.token_piece(tok, id, mut out_bytes, true)
+    if thinking_open && think_end_id != 0u64 && id.to_u64() == think_end_id && out_bytes.len() == before {
+        let tag = std.bytes.of_str("</think>")
+        let ti: u64 = 0
+        while ti < tag.len() {
+            out_bytes.push(tag[ti])
+            ti += 1
+        }
+    }
+}
+
 /// Generate up to `max_tokens` tokens for `prompt_ids`; returns
 /// (generated ids, detokenized bytes excluding specials, finish reason).
 priv fn sr_generate(
     cat: Catalog, ws: [Blk], sts: [LState], h: Head, src: SpecSrc, mut d: Dec,
-    hq: u64, logits_dev: u64, logits_host: u64, tok: u64, eos: u64,
+    hq: u64, logits_dev: u64, logits_host: u64, tok: u64, eos: u64, think_end_id: u64,
     prompt_ids: [u32], max_tokens: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32,
     seed: u64, ignore_eos: bool, stops: [str], d2h: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64,
     gslot: u64, gst: u64, mut execs: Vec<u64>, mut warmed: Vec<u8>,
-    stream_raw: i32, stream_chat: bool, model_id: str, base_in: u64
-) -> (Vec<u32>, Vec<u8>, str, u64, u64, Vec<u8>) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    stream_raw: i32, stream_chat: bool, thinking_open: bool, model_id: str, base_in: u64
+) -> (Vec<u32>, Vec<u8>, str, u64, u64, Vec<u8>, bool) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
     let n = prompt_ids.len
     if max_tokens == 0 {
         let empty: Vec<u32> = Vec.new()
         let no: Vec<u8> = Vec.new()
         let seq0: Vec<u8> = Vec.new()
-        return (empty, no, "length", 0u64, 0u64, seq0)
+        return (empty, no, "length", 0u64, 0u64, seq0, true)
     }
     let seq: Vec<u8> = Vec.new()
     let si: u64 = 0
@@ -546,6 +760,8 @@ priv fn sr_generate(
     let t_prompt1 = std.sys.Clock.now()
     let hold = sr_stream_hold(stops)
     let sent_bytes: u64 = 0
+    let in_think = stream_chat && thinking_open
+    let alive = true
     // first token from the prompt's last row
     let id0 = if greedy && n < 96 {
         first_id
@@ -553,9 +769,15 @@ priv fn sr_generate(
         sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
     }
     out_ids.push(id0)
-    lbt.token_piece(tok, id0, mut out_bytes, true)
+    sr_append_piece(tok, id0, think_end_id, thinking_open, mut out_bytes)
     if stream_raw >= 0 {
-        sent_bytes = sr_stream_push(stream_raw, stream_chat, model_id.clone(), out_bytes[..], sent_bytes, hold)
+        let (ns, nt, ok) = sr_stream_push(stream_raw, stream_chat, model_id.clone(), out_bytes[..], sent_bytes, hold, in_think)
+        sent_bytes = ns
+        in_think = nt
+        if !ok {
+            alive = false
+            finish = "stop"
+        }
     }
     push_u32(mut seq, id0)
     produced = 1
@@ -649,16 +871,21 @@ priv fn sr_generate(
             while ok {
                 let id = ids_p.read_at(keep)
                 out_ids.push(id)
-                lbt.token_piece(tok, id, mut out_bytes, true)
-                if stream_raw >= 0 {
-                    sent_bytes = sr_stream_push(stream_raw, stream_chat, model_id.clone(), out_bytes[..], sent_bytes, hold)
+                sr_append_piece(tok, id, think_end_id, thinking_open, mut out_bytes)
+                if stream_raw >= 0 && alive {
+                    let (ns, nt, ok) = sr_stream_push(stream_raw, stream_chat, model_id.clone(), out_bytes[..], sent_bytes, hold, in_think)
+                    sent_bytes = ns
+                    in_think = nt
+                    if !ok {
+                        alive = false
+                    }
                 }
                 push_u32(mut seq, id)
                 produced += 1
                 keep += 1
                 let e = id.to_u64() == eos && !ignore_eos
                 let sp = sr_stop_at(out_bytes[..], stops)
-                if e || sp >= 0 {
+                if e || sp >= 0 || !alive {
                     finish = "stop"
                     if sp >= 0 {
                         out_bytes.truncate(sp.to_u64())
@@ -739,15 +966,20 @@ priv fn sr_generate(
             }
             let id = hp.read_at(0)
             out_ids.push(id)
-            lbt.token_piece(tok, id, mut out_bytes, true)
-            if stream_raw >= 0 {
-                sent_bytes = sr_stream_push(stream_raw, stream_chat, model_id.clone(), out_bytes[..], sent_bytes, hold)
+            sr_append_piece(tok, id, think_end_id, thinking_open, mut out_bytes)
+            if stream_raw >= 0 && alive {
+                let (ns, nt, ok) = sr_stream_push(stream_raw, stream_chat, model_id.clone(), out_bytes[..], sent_bytes, hold, in_think)
+                sent_bytes = ns
+                in_think = nt
+                if !ok {
+                    alive = false
+                }
             }
             push_u32(mut seq, id)
             produced += 1
             let e = id.to_u64() == eos && !ignore_eos
             let sp = sr_stop_at(out_bytes[..], stops)
-            if e || sp >= 0 {
+            if e || sp >= 0 || !alive {
                 finish = "stop"
                 if sp >= 0 {
                     out_bytes.truncate(sp.to_u64())
@@ -785,15 +1017,20 @@ priv fn sr_generate(
             hip_ok(Hip.hipMemcpy(logits_host, d.logits, VOCAB * 4, 2i32), 85)?
             let id = sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
             out_ids.push(id)
-            lbt.token_piece(tok, id, mut out_bytes, true)
-            if stream_raw >= 0 {
-                sent_bytes = sr_stream_push(stream_raw, stream_chat, model_id.clone(), out_bytes[..], sent_bytes, hold)
+            sr_append_piece(tok, id, think_end_id, thinking_open, mut out_bytes)
+            if stream_raw >= 0 && alive {
+                let (ns, nt, ok) = sr_stream_push(stream_raw, stream_chat, model_id.clone(), out_bytes[..], sent_bytes, hold, in_think)
+                sent_bytes = ns
+                in_think = nt
+                if !ok {
+                    alive = false
+                }
             }
             push_u32(mut seq, id)
             produced += 1
             let e = id.to_u64() == eos && !ignore_eos
             let sp = sr_stop_at(out_bytes[..], stops)
-            if e || sp >= 0 {
+            if e || sp >= 0 || !alive {
                 finish = "stop"
                 if sp >= 0 {
                     out_bytes.truncate(sp.to_u64())
@@ -810,14 +1047,13 @@ priv fn sr_generate(
         CMem.free(std.ffi.Ptr<u8>.from_raw(hids))
     }
     let t_end = std.sys.Clock.now()
-    if stream_raw >= 0 {
-        if out_bytes.len() > sent_bytes {
-            sr_sse_delta(stream_raw, stream_chat, model_id.clone(), std.bytes.to_str(out_bytes[sent_bytes..]) ?? "")
-            sent_bytes = out_bytes.len()
+    if stream_raw >= 0 && alive {
+        alive = sr_stream_flush(stream_raw, stream_chat, model_id.clone(), out_bytes[..], sent_bytes, in_think)
+        if alive {
+            sr_sse_final(stream_raw, stream_chat, model_id.clone(), finish, n, base, out_ids.len(), t_prompt1 - t_prompt0, t_end - t_prompt1)
         }
-        sr_sse_final(stream_raw, stream_chat, model_id.clone(), finish, n, out_ids.len(), t_prompt1 - t_prompt0, t_end - t_prompt1)
     }
-    (out_ids, out_bytes, finish, t_prompt1 - t_prompt0, t_end - t_prompt1, seq)
+    (out_ids, out_bytes, finish, t_prompt1 - t_prompt0, t_end - t_prompt1, seq, alive)
 }
 
 priv fn sr_err(fd: std.os.Fd, code: u64, msg: str) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -841,7 +1077,7 @@ priv fn sr_props(model_id: str, chat_tmpl: str) -> str {
     b.push(sr_json_str(model_id))
     b.push(",\"role\":\"model\",\"modalities\":{\"vision\":false,\"audio\":false,\"video\":false},\"chat_template\":")
     b.push(sr_json_str(chat_tmpl))
-    b.push(",\"chat_template_caps\":{\"reasoning_effort_levels\":[\"low\",\"medium\",\"high\"]},\"bos_token\":\"\",\"eos_token\":\"\",\"build_info\":\"vein\",\"ui_settings\":{}}")
+    b.push(",\"chat_template_caps\":{\"reasoning_effort_levels\":[\"low\",\"high\",\"xhigh\"]},\"bos_token\":\"\",\"eos_token\":\"\",\"build_info\":\"vein\",\"ui_settings\":{}}")
     b
 }
 
@@ -909,6 +1145,8 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
     }
     let sp = lbt.special_ids(tok)
     let eos = sp.1
+    let te_ids = lbt.tokenize_text(tok, std.bytes.of_str("</think>")[..], false, true)?
+    let think_end_id: u64 = if te_ids.len() == 1u64 { te_ids[0].to_u64() } else { 0u64 }
     let gslot: u64 = host_mem(8)?
     hip_ok(Graph.hipStreamCreate(gslot), 92)?
     let gst: u64 = std.ffi.Ptr<u64>.from_raw(gslot).read()
@@ -1031,16 +1269,17 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                 if !ok_obj {
                     sr_err(conn, 400u64, "request body must be a JSON object")?
                 } else {
-                    let prompt_text = if is_chat {
-                        chat_qwen4_root(parsed.clone())?
+                    let (prompt_text, thinking_open) = if is_chat {
+                        sr_chat_prompt(parsed.clone())?
                     } else {
-                        match jget(parsed.clone(), "prompt") {
+                        let pt = match jget(parsed.clone(), "prompt") {
                             .Some(v) => match v {
                                 .Str { value } => value.clone(),
                                 _ => fail std.Malformed { at: 530u64 },
                             },
                             .None => fail std.Malformed { at: 531u64 },
                         }
+                        (pt, false)
                     }
                     let pb = std.bytes.of_str(prompt_text)
                     let pids = lbt.tokenize_text(tok, pb[..], true, true)?
@@ -1049,9 +1288,15 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                         sr_err(conn, 400u64, "prompt too long for the 32768-token context")?
                     } else {
                         let m_tok = sr_get_i64(parsed.clone(), "max_tokens", sr_get_i64(parsed.clone(), "n_predict", 128i64))
-                        let max_tokens = if m_tok <= 0i64 { 0u64 } else { m_tok.to_u64() }
                         let max_fit = 32768u64 - n_prompt - 1
-                        let mt = if max_tokens > max_fit { max_fit } else { max_tokens }
+                        let mt = if m_tok < 0i64 {
+                            max_fit
+                        } else if m_tok == 0i64 {
+                            0u64
+                        } else {
+                            let u = m_tok.to_u64()
+                            if u > max_fit { max_fit } else { u }
+                        }
                         let temp = sr_get_f64(parsed.clone(), "temperature", 1.0).to_f32()
                         let top_k64 = sr_get_i64(parsed.clone(), "top_k", 0i64)
                         let top_k = if top_k64 > 2147483647i64 { 2147483647i32 } else if top_k64 < -2147483648i64 { -2147483648i32 } else { top_k64.to_i32() }
@@ -1075,8 +1320,10 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                         // decode tail, which rounds slightly differently. Use the cache
                         // only when the remainder takes the same path as a fresh prefill.
                         let base = if n_prompt >= 96u64 && n_prompt - pbase < 96u64 { 0u64 } else { pbase }
-                        let (gids, gbytes, finish, t_prompt_ns, t_decode_ns, seq_out) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..], d2h, mut pbuf, mut pbuf_rows, gslot, gst, mut execs, mut warmed, stream_raw, is_chat, model_id.clone(), base)?
-                        if gids.len() > 0u64 {
+                        let (gids, gbytes, finish, t_prompt_ns, t_decode_ns, seq_out, alive) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, think_end_id, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..], d2h, mut pbuf, mut pbuf_rows, gslot, gst, mut execs, mut warmed, stream_raw, is_chat, thinking_open, model_id.clone(), base)?
+                        if !alive {
+                            cache.clear()
+                        } else if gids.len() > 0u64 {
                             cache.clear()
                             let ci: u64 = 0
                             while ci < seq_out.len() {
@@ -1084,12 +1331,9 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                                 ci += 1
                             }
                         }
-                        let text = try {
-                            std.bytes.to_str(gbytes[..])?.clone()
-                        } catch {
-                            std.Malformed { .. } => "",
-                        }
+                        let (reasoning, text) = sr_split_think(gbytes[..], is_chat && thinking_open)
                         let n_comp = gids.len()
+                        let eval_n = if n_prompt > base { n_prompt - base } else { 0u64 }
                         if realtime {
                             // SSE chunks and [DONE] were sent while generating.
                         } else if stream {
@@ -1123,6 +1367,10 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                                 body.push(sr_json_str(model_id.clone()))
                                 body.push(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
                                 body.push(sr_json_str(text.clone()))
+                                if reasoning.len() > 0u64 {
+                                    body.push(",\"reasoning_content\":")
+                                    body.push(sr_json_str(reasoning.clone()))
+                                }
                                 body.push("},\"finish_reason\":")
                                 body.push(sr_json_str(finish))
                                 body.push("}],")
@@ -1141,8 +1389,10 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                             body.push_u64(n_comp)
                             body.push(",\"total_tokens\":")
                             body.push_u64(n_prompt + n_comp)
-                            body.push("},\"timings\":{\"prompt_n\":")
-                            body.push_u64(n_prompt)
+                            body.push("},\"timings\":{\"cache_n\":")
+                            body.push_u64(base)
+                            body.push(",\"prompt_n\":")
+                            body.push_u64(eval_n)
                             body.push(",\"prompt_ms\":")
                             sr_push_ms(mut body, t_prompt_ns)
                             body.push(",\"predicted_n\":")
@@ -1170,10 +1420,14 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                 continue
             }
         } else if req.method == "GET" && webui_path.len() > 0u64 {
-            let rp = if req.path == "/" { "/index.html".clone() } else { req.path.clone() }
-            let fp = webui_path.clone()
-            fp.push(rp)
-            sr_serve_file(conn, fp)?
+            if sr_find(std.bytes.of_str(req.path.clone())[..], "..") >= 0 {
+                sr_err(conn, 404u64, "not found")?
+            } else {
+                let rp = if req.path == "/" { "/index.html".clone() } else { req.path.clone() }
+                let fp = webui_path.clone()
+                fp.push(rp)
+                sr_serve_file(conn, fp)?
+            }
         } else {
             sr_err(conn, 404u64, "not found")?
         }

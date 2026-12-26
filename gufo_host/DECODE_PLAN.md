@@ -820,3 +820,21 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       `choices, created, id, model, object, timings, usage`, timings
       `prompt_n=5, prompt_ms=36.0, predicted_n=4, predicted_ms=51.1,
       predicted_per_second=78.1`. `blood check` and 31/31 VM tests pass.
+
+- [x] Chat reasoning split, `max_tokens=-1`, `cache_n`, disconnect abort
+      (2026-12-26): fixed `/v1/chat/completions` to default
+      `add_generation_prompt` to `true` (with `chat_template_kwargs` fallback
+      and `medium`/`none` `reasoning_effort` aliases, `/props` levels updated
+      to `low/high/xhigh`), preserved the special `</think>` token boundary so
+      streaming and non-streaming chat split `reasoning_content` vs `content`,
+      treated negative `max_tokens`/`n_predict` as context-bounded unlimited,
+      reported `cache_n` and uncached `prompt_n` in `timings`, aborted active
+      SSE streams on client disconnect (clearing prompt cache on abort), and
+      rejected `..` in static Web UI paths. Verified live on Qwen4+DFlash2:
+      non-streaming and streaming chat matched identically (`reasoning_content`
+      `'The user asks a simple question and wants just the number.'`, `content`
+      `'4'`, 138.6 tok/s); `max_tokens=-1` + `enable_thinking=false` finished
+      cleanly (`'Greetings'`); extending prompt reported `cache_n=8,
+      prompt_n=4` (`usage.prompt_tokens=12`); closing a 1024-token SSE stream
+      aborted and answered `/health` in 31 ms; `GET /../README.md` returned
+      404. `blood check` and 31/31 VM tests pass.
