@@ -364,8 +364,9 @@ priv fn sr_generate(
     prompt_ids: [u32], max_tokens: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32,
     seed: u64, ignore_eos: bool, stops: [str], d2h: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64,
+    gslot: u64, gst: u64, mut execs: Vec<u64>, mut warmed: Vec<u8>,
     stream_raw: i32, stream_chat: bool, model_id: str
-) -> (Vec<u32>, Vec<u8>, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+) -> (Vec<u32>, Vec<u8>, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
     let n = prompt_ids.len
     if max_tokens == 0 {
         let empty: Vec<u32> = Vec.new()
@@ -480,41 +481,61 @@ priv fn sr_generate(
         let dtp = std.ffi.Ptr<u32>.from_raw(out_toks)
         let dcp = std.ffi.Ptr<f32>.from_raw(out_confs)
         let ids_p = std.ffi.Ptr<u32>.from_raw(hids)
+        let cal_seen: Vec<f64> = Vec.new()
+        let cal_hit: Vec<f64> = Vec.new()
+        let cb: u64 = 0
+        while cb < 14 {
+            cal_seen.push(16.0)
+            cal_hit.push(16.0 * d2_prior(cb))
+            cb += 1
+        }
+        let d2_rate: f64 = 2.0 / (d2_draft_ms() + d2_verify_ms(2, 0))
         let pos = seq.len() / 4 - 1
+        let use_graph = gst != 0 && n + max_tokens + ROWS <= 2048
         while produced < max_tokens && finish == "length" && pos < 16383u64 {
             let anchor = std.bytes.load_u32_le(seq[..], pos * 4).to_i32()
             hip_ok(D2.propose(d2h, anchor, pos, depth.to_u32(), out_toks, out_confs), 153)?
-            let best_w: u64 = 0
-            let best_rate: f64 = 0.0
-            let surv: f64 = 1.0
-            let exp_tok: f64 = 1.0
+            let pv: Vec<f32> = Vec.new()
             let di: u64 = 0
             while di < depth {
-                let p = dcp.read_at(di).to_f64()
-                surv = surv * p
-                exp_tok = exp_tok + surv
-                let w_try = di + 1
-                let cost = 19.0 + 1.9 * w_try.to_f64()
-                let rate = exp_tok / cost
-                if rate > best_rate {
-                    best_rate = rate
-                    best_w = w_try
-                }
+                pv.push(dcp.read_at(di))
                 di += 1
             }
+            let nd = d2_width_at_rate(pv[..], depth, cal_seen[..], cal_hit[..], d2_rate, pos)
             let look = seq.clone()
             di = 0
-            while di < best_w {
+            while di < nd {
                 push_u32(mut look, dtp.read_at(di))
                 di += 1
             }
-            let nd = best_w
             let old_pos = pos
             d.n = nd + 1
             d.start = old_pos
             spec_input(d, src, look[..], old_pos)?
-            decode_layers(d, ws, sts)?
-            decode_heads(d, h, hids)?
+            if use_graph {
+                let w = d.n
+                if execs[w] != 0 {
+                    hip_ok(Graph.hipGraphLaunch(execs[w], gst), 97)?
+                    decode_heads(d, h, hids)?
+                } else if warmed[w] == 0u8 {
+                    decode_all_screen(d, ws, sts, h, hids)?
+                    warmed[w] = 1u8
+                } else {
+                    hip_ok(Graph.hipStreamBeginCapture(gst, 1i32), 93)?
+                    decode_layers(d, ws, sts)?
+                    hip_ok(Graph.hipStreamEndCapture(gst, gslot), 94)?
+                    let g = std.ffi.Ptr<u64>.from_raw(gslot).read()
+                    hip_ok(Graph.hipGraphInstantiate(gslot, g, 0u64, 0u64, 0u64), 95)?
+                    let ex = std.ffi.Ptr<u64>.from_raw(gslot).read()
+                    hip_ok(Graph.hipGraphDestroy(g), 96)?
+                    execs[w] = ex
+                    hip_ok(Graph.hipGraphLaunch(ex, gst), 97)?
+                    decode_heads(d, h, hids)?
+                }
+            } else {
+                decode_layers(d, ws, sts)?
+                decode_heads(d, h, hids)?
+            }
             let keep: u64 = 0
             let ok = true
             let stopped = false
@@ -544,6 +565,25 @@ priv fn sr_generate(
                     ok = keep <= nd && id == std.bytes.load_u32_le(look[..], (old_pos + keep) * 4)
                 }
             }
+            // Gufo's Dflash2Calibration update: count each draft that was
+            // actually checked (up to the first rejection) and the long-run rate.
+            let seen_n = if nd < keep { nd } else { keep }
+            let cj: u64 = 0
+            while cj < seen_n {
+                let b = d2_bin(pv[cj])
+                cal_seen[b] = cal_seen[b] + 1.0
+                if cj + 1 < keep {
+                    cal_hit[b] = cal_hit[b] + 1.0
+                }
+                if cal_seen[b] > 1024.0 {
+                    cal_seen[b] = cal_seen[b] * 0.5
+                    cal_hit[b] = cal_hit[b] * 0.5
+                }
+                cj += 1
+            }
+            let emitted = if keep < 1 + nd { keep } else { 1 + nd }
+            let ms = d2_draft_ms() + d2_verify_ms(1 + nd, old_pos)
+            d2_rate = d2_rate + 0.05 * (emitted.to_f64() / ms - d2_rate)
             if !stopped {
                 rollback(ws, sts, d.n, keep)?
                 hip_ok(D2.inject(d2h, d.feats, old_pos, keep.to_u32()), 152)?
@@ -631,7 +671,7 @@ priv fn sr_err(fd: std.os.Fd, code: u64, msg: str) needs { std.sys.Net } fails {
     sr_send(fd, code, "application/json", body)?
 }
 
-pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
     hip_ok(Model.mmq_init(0i32), 45)?
     let use_d2 = dflash_path.len() > 0u64
@@ -692,6 +732,24 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
     }
     let sp = lbt.special_ids(tok)
     let eos = sp.1
+    let gslot: u64 = if use_d2 { host_mem(8)? } else { 0u64 }
+    let gst: u64 = if use_d2 {
+        hip_ok(Graph.hipStreamCreate(gslot), 92)?
+        let s0 = std.ffi.Ptr<u64>.from_raw(gslot).read()
+        Dk.set_stream(s0)
+        Dk.prefetch_enable(0i32)
+        s0
+    } else {
+        0u64
+    }
+    let execs: Vec<u64> = Vec.new()
+    let warmed: Vec<u8> = Vec.new()
+    let wgi: u64 = 0
+    while wgi <= ROWS {
+        execs.push(0u64)
+        warmed.push(0u8)
+        wgi += 1
+    }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.write_out("vein serve: listening on 127.0.0.1:$port\n")?
@@ -759,7 +817,7 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                         } else {
                             -1i32
                         }
-                        let (gids, gbytes, finish) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..], d2h, mut pbuf, mut pbuf_rows, stream_raw, is_chat, model_id.clone())?
+                        let (gids, gbytes, finish) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..], d2h, mut pbuf, mut pbuf_rows, gslot, gst, mut execs, mut warmed, stream_raw, is_chat, model_id.clone())?
                         let text = try {
                             std.bytes.to_str(gbytes[..])?.clone()
                         } catch {
