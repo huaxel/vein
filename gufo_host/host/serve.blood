@@ -262,8 +262,9 @@ priv fn sr_generate(
     cat: Catalog, ws: [Blk], sts: [LState], h: Head, src: SpecSrc, mut d: Dec,
     hq: u64, logits_dev: u64, logits_host: u64, tok: u64, eos: u64,
     prompt_ids: [u32], max_tokens: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32,
-    seed: u64, ignore_eos: bool, stops: [str]
-) -> (Vec<u32>, Vec<u8>, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    seed: u64, ignore_eos: bool, stops: [str], d2h: u64,
+    mut pbuf: Bufs, mut pbuf_rows: u64
+) -> (Vec<u32>, Vec<u8>, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let n = prompt_ids.len
     if max_tokens == 0 {
         let empty: Vec<u32> = Vec.new()
@@ -277,6 +278,16 @@ priv fn sr_generate(
         si += 1
     }
     sr_reset_states(sts)?
+    let use_d2 = d2h != 0u64 && temp == 0.0f32
+    let hids: u64 = 0
+    let out_toks: u64 = 0
+    let out_confs: u64 = 0
+    if use_d2 {
+        hids = host_mem(ROWS * 4)?
+        out_toks = host_mem(SEG * 4)?
+        out_confs = host_mem(SEG * 4)?
+        d.feats = dev(ROWS * 5 * HID * 2)?
+    }
     // ---- prompt pass ----
     let row_logits = logits_dev
     if n < 96 {
@@ -287,22 +298,39 @@ priv fn sr_generate(
             d.start = at
             spec_input(d, src, seq[..], at)?
             decode_all(d, ws, sts, h)?
+            if use_d2 {
+                hip_ok(D2.inject(d2h, d.feats, at, cnt.to_u32()), 152)?
+            }
             at += cnt
         }
         sync()?
         let off = (d.n - 1) * VOCAB * 4
         hip_ok(Hip.hipMemcpy(logits_host, d.logits + off, VOCAB * 4, 2i32), 85)?
     } else {
-        let pbuf = alloc_bufs(prefill_rows(n))?
+        let need_rows = prefill_rows(n)
+        if need_rows > pbuf_rows {
+            pbuf = alloc_bufs(need_rows)?
+            pbuf_rows = need_rows
+        }
+        if use_d2 {
+            pbuf.d2_feats = dev(prefill_rows(n) * 5 * HID * 2)?
+        }
         let last: u64 = 0
         for (at, len) in prefill_passes(n) {
             prefill_pass(pbuf, ws, sts, src, seq[..], at, len, 0, 0)?
             last = len
+            if use_d2 {
+                hip_ok(D2.inject(d2h, pbuf.d2_feats, at, len.to_u32()), 152)?
+            }
         }
         sync()?
         run_head(pbuf, h, pbuf.res + (last - 1) * HC * 4, 1, hq, row_logits)?
         sync()?
         hip_ok(Hip.hipMemcpy(logits_host, row_logits, VOCAB * 4, 2i32), 85)?
+        if use_d2 {
+            hip_ok(Hip.hipFree(pbuf.d2_feats), 88)?
+            pbuf.d2_feats = 0u64
+        }
     }
     let rng = lbs.rng_new(seed.to_u32())?
     let out_ids: Vec<u32> = Vec.new()
@@ -324,30 +352,111 @@ priv fn sr_generate(
         let cut = sr_stop_at(out_bytes[..], stops)
         out_bytes.truncate(cut.to_u64())
     }
-    while produced < max_tokens && finish == "length" && seq.len() / 4 < 16383u64 {
+    if use_d2 {
+        let depth: u64 = 7
+        let dtp = std.ffi.Ptr<u32>.from_raw(out_toks)
+        let dcp = std.ffi.Ptr<f32>.from_raw(out_confs)
+        let ids_p = std.ffi.Ptr<u32>.from_raw(hids)
         let pos = seq.len() / 4 - 1
-        d.n = 1
-        d.start = pos
-        spec_input(d, src, seq[..], pos)?
-        decode_layers(d, ws, sts)?
-        decode_head(d, h)?
-        sync()?
-        hip_ok(Hip.hipMemcpy(logits_host, d.logits, VOCAB * 4, 2i32), 85)?
-        let id = sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
-        out_ids.push(id)
-        lbt.token_piece(tok, id, mut out_bytes, true)
-        push_u32(mut seq, id)
-        produced += 1
-        let e = id.to_u64() == eos && !ignore_eos
-        let sp = sr_stop_at(out_bytes[..], stops)
-        if e || sp >= 0 {
-            finish = "stop"
-            if sp >= 0 {
-                out_bytes.truncate(sp.to_u64())
+        while produced < max_tokens && finish == "length" && pos < 16383u64 {
+            let anchor = std.bytes.load_u32_le(seq[..], pos * 4).to_i32()
+            hip_ok(D2.propose(d2h, anchor, pos, depth.to_u32(), out_toks, out_confs), 153)?
+            let best_w: u64 = 0
+            let best_rate: f64 = 0.0
+            let surv: f64 = 1.0
+            let exp_tok: f64 = 1.0
+            let di: u64 = 0
+            while di < depth {
+                let p = dcp.read_at(di).to_f64()
+                surv = surv * p
+                exp_tok = exp_tok + surv
+                let w_try = di + 1
+                let cost = 19.0 + 1.9 * w_try.to_f64()
+                let rate = exp_tok / cost
+                if rate > best_rate {
+                    best_rate = rate
+                    best_w = w_try
+                }
+                di += 1
+            }
+            let look = seq.clone()
+            di = 0
+            while di < best_w {
+                push_u32(mut look, dtp.read_at(di))
+                di += 1
+            }
+            let nd = best_w
+            let old_pos = pos
+            d.n = nd + 1
+            d.start = old_pos
+            spec_input(d, src, look[..], old_pos)?
+            decode_layers(d, ws, sts)?
+            decode_heads(d, h, hids)?
+            let keep: u64 = 0
+            let ok = true
+            let stopped = false
+            while ok {
+                let id = ids_p.read_at(keep)
+                out_ids.push(id)
+                lbt.token_piece(tok, id, mut out_bytes, true)
+                push_u32(mut seq, id)
+                produced += 1
+                keep += 1
+                let e = id.to_u64() == eos && !ignore_eos
+                let sp = sr_stop_at(out_bytes[..], stops)
+                if e || sp >= 0 {
+                    finish = "stop"
+                    if sp >= 0 {
+                        out_bytes.truncate(sp.to_u64())
+                    }
+                    stopped = true
+                    ok = false
+                } else if produced >= max_tokens {
+                    stopped = true
+                    ok = false
+                } else {
+                    ok = keep <= nd && id == std.bytes.load_u32_le(look[..], (old_pos + keep) * 4)
+                }
+            }
+            if !stopped {
+                rollback(ws, sts, d.n, keep)?
+                hip_ok(D2.inject(d2h, d.feats, old_pos, keep.to_u32()), 152)?
+                pos = old_pos + keep
+            }
+        }
+    } else {
+        while produced < max_tokens && finish == "length" && seq.len() / 4 < 16383u64 {
+            let pos = seq.len() / 4 - 1
+            d.n = 1
+            d.start = pos
+            spec_input(d, src, seq[..], pos)?
+            decode_layers(d, ws, sts)?
+            decode_head(d, h)?
+            sync()?
+            hip_ok(Hip.hipMemcpy(logits_host, d.logits, VOCAB * 4, 2i32), 85)?
+            let id = sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
+            out_ids.push(id)
+            lbt.token_piece(tok, id, mut out_bytes, true)
+            push_u32(mut seq, id)
+            produced += 1
+            let e = id.to_u64() == eos && !ignore_eos
+            let sp = sr_stop_at(out_bytes[..], stops)
+            if e || sp >= 0 {
+                finish = "stop"
+                if sp >= 0 {
+                    out_bytes.truncate(sp.to_u64())
+                }
             }
         }
     }
     lbs.rng_free(rng)
+    if use_d2 {
+        hip_ok(Hip.hipFree(d.feats), 87)?
+        d.feats = 0u64
+        CMem.free(std.ffi.Ptr<u8>.from_raw(hids))
+        CMem.free(std.ffi.Ptr<u8>.from_raw(out_toks))
+        CMem.free(std.ffi.Ptr<u8>.from_raw(out_confs))
+    }
     (out_ids, out_bytes, finish)
 }
 
@@ -358,24 +467,61 @@ priv fn sr_err(fd: std.os.Fd, code: u64, msg: str) needs { std.sys.Net } fails {
     sr_send(fd, code, "application/json", body)?
 }
 
-pub fn run_serve(path0: str, path1: str, port: u16, model_id: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
     hip_ok(Model.mmq_init(0i32), 45)?
+    let use_d2 = dflash_path.len() > 0u64
+    let src = if use_d2 {
+        spec_src(cat)?
+    } else {
+        spec_src_no_table(cat)?
+    }
     let ws: Vec<Blk> = Vec.new()
     let sts: Vec<LState> = Vec.new()
     let il: u64 = 0
     while il < LAYERS {
         let b = load_block(cat, il)?
         ws.push(b)
-        sts.push(new_state_srv(b, 16384u64)?)
+        if use_d2 {
+            sts.push(new_state(b, true)?)
+        } else {
+            sts.push(new_state_srv(b, 16384u64)?)
+        }
         il += 1
     }
-    let h = load_head(cat)?
-    let src = spec_src_no_table(cat)?
+    let h: Head = load_head(cat)?
+    let d2h: u64 = 0
+    if use_d2 {
+        // Open DFlash2 on the raw Q6_K output head before planarizing it in place
+        let h_norm = dev_from(fetch(cat, "output_hc_norm.weight", 0u32)?)?
+        let h_down = dev_from(fetch(cat, "output_hc_down.weight", 8u32)?)?
+        let h_up = dev_from(fetch(cat, "output_hc_up.weight", 8u32)?)?
+        let h_out = dev_from(fetch(cat, "output.weight", 14u32)?)?
+        let tlayers = host_mem(20)?
+        d2h = D2.open(std.bytes.of_str(dflash_path.clone())[..], src.toktab, h_out, 1i32, VOCAB.to_i32(), 98304i32, tlayers)
+        CMem.free(std.ffi.Ptr<u8>.from_raw(tlayers))
+        if d2h == 0u64 {
+            fail std.Malformed { at: 151u64 }
+        }
+        let pl = Model.head_planarize(h_out, VOCAB.to_i32(), HID.to_i32())
+        if pl < 0 {
+            fail std.Malformed { at: 138u64 }
+        }
+        let screened = false
+        if pl == 1 {
+            if Model.head_screen_prep(VOCAB.to_i32(), HID.to_i32()) != 0 {
+                fail std.Malformed { at: 139u64 }
+            }
+            screened = true
+        }
+        h = Head { norm: h_norm, down: h_down, up: h_up, out: h_out, screened }
+    }
     let d = alloc_dec()?
     let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
     let logits_dev = dev(VOCAB * 4)?
     let logits_host = host_mem(VOCAB * 4)?
+    let pbuf_rows: u64 = 128
+    let pbuf = alloc_bufs(128)?
     let tok = tokenizer_open_file(path0.clone())?
     if tok == 0u64 {
         fail std.Malformed { at: 520u64 }
@@ -442,7 +588,7 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str) needs { std.U
                         let ignore_eos = sr_get_bool(parsed.clone(), "ignore_eos", false)
                         let stream = sr_get_bool(parsed.clone(), "stream", false)
                         let stops = sr_stops(parsed.clone())
-                        let (gids, gbytes, finish) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..])?
+                        let (gids, gbytes, finish) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..], d2h, mut pbuf, mut pbuf_rows)?
                         let text = try {
                             std.bytes.to_str(gbytes[..])?.clone()
                         } catch {

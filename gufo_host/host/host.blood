@@ -860,11 +860,12 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
         return ()
     }
     if args.len() >= 3 && args[0] == "serve" {
-        // serve SHARD1 SHARD2 [port 8000] [model_id qwen4]
+        // serve SHARD1 SHARD2 [port 8000] [model_id qwen4] [dflash_gguf or -]
         let port = if args.len() >= 4 { std.num.parse_u16(args[3].clone()) ?? 8000u16 } else { 8000u16 }
         let mid = if args.len() >= 5 { args[4].clone() } else { "qwen4".clone() }
-        provide { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
-            run_serve(args[1].clone(), args[2].clone(), port, mid)?
+        let dpath = if args.len() >= 6 && args[5] != "-" { args[5].clone() } else { "".clone() }
+        provide { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
+            run_serve(args[1].clone(), args[2].clone(), port, mid, dpath)?
         }
         return ()
     }
