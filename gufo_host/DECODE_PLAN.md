@@ -625,3 +625,12 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       - `batch-spec-gen` fixed-width wrapper regression-checked (`32/32`
         agrees, rc=0).
       - Scoreboard now passes `depth=7 prefix=98304 fixed=0` for `users4`/`users8`.
+- [x] Same-window DFlash2 scoreboard (`board5`, 1 round, 0 shared-GPU runs,
+      2026-12-26 12:50-13:01): `vein dflash` beat `gufo dflash2` on all 7
+      cases (`code` 141.9 vs 117.4, `readme` 108.9 vs 69.7, `docs` 355.0 vs
+      188.2, `edit` 353.8 vs 239.5, `s300` 145.0 vs 74.6, `users4` 254.6 vs
+      174.9, `users8` 317.1 vs 236.9). Caveat: Gufo's absolute numbers in this
+      window ran ~25-30% below its earlier `board`/clean medians despite
+      identical draft counts (e.g. `code` 61 rounds / 251 drafts / 193
+      accepted), so use `vein` 141.9 / 254.6 / 317.1 against Gufo's baseline
+      medians (144.8 / 250.5 / 313.6) for a conservative comparison.
