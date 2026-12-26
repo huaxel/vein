@@ -476,6 +476,7 @@ priv fn sr_generate(
         let cut = sr_stop_at(out_bytes[..], stops)
         out_bytes.truncate(cut.to_u64())
     }
+    let use_graph = gst != 0 && n + max_tokens + ROWS <= 2048
     if use_d2 {
         let depth: u64 = 7
         let dtp = std.ffi.Ptr<u32>.from_raw(out_toks)
@@ -491,7 +492,6 @@ priv fn sr_generate(
         }
         let d2_rate: f64 = 2.0 / (d2_draft_ms() + d2_verify_ms(2, 0))
         let pos = seq.len() / 4 - 1
-        let use_graph = gst != 0 && n + max_tokens + ROWS <= 2048
         let copy_w: u64 = 16
         let resume = NO_RESUME
         while produced < max_tokens && finish == "length" && pos < 16383u64 {
@@ -621,8 +621,30 @@ priv fn sr_generate(
             d.n = 1
             d.start = pos
             spec_input(d, src, seq[..], pos)?
-            decode_layers(d, ws, sts)?
-            decode_heads(d, h, hids)?
+            if use_graph {
+                if execs[1] != 0 {
+                    hip_ok(Graph.hipGraphLaunch(execs[1], gst), 97)?
+                    decode_heads(d, h, hids)?
+                } else if warmed[1] == 0u8 {
+                    decode_layers(d, ws, sts)?
+                    warmed[1] = 1u8
+                    decode_heads(d, h, hids)?
+                } else {
+                    hip_ok(Graph.hipStreamBeginCapture(gst, 1i32), 93)?
+                    decode_layers(d, ws, sts)?
+                    hip_ok(Graph.hipStreamEndCapture(gst, gslot), 94)?
+                    let g = std.ffi.Ptr<u64>.from_raw(gslot).read()
+                    hip_ok(Graph.hipGraphInstantiate(gslot, g, 0u64, 0u64, 0u64), 95)?
+                    let ex = std.ffi.Ptr<u64>.from_raw(gslot).read()
+                    hip_ok(Graph.hipGraphDestroy(g), 96)?
+                    execs[1] = ex
+                    hip_ok(Graph.hipGraphLaunch(ex, gst), 97)?
+                    decode_heads(d, h, hids)?
+                }
+            } else {
+                decode_layers(d, ws, sts)?
+                decode_heads(d, h, hids)?
+            }
             let id = hp.read_at(0)
             out_ids.push(id)
             lbt.token_piece(tok, id, mut out_bytes, true)
@@ -646,7 +668,26 @@ priv fn sr_generate(
             d.n = 1
             d.start = pos
             spec_input(d, src, seq[..], pos)?
-            decode_layers(d, ws, sts)?
+            if use_graph {
+                if execs[1] != 0 {
+                    hip_ok(Graph.hipGraphLaunch(execs[1], gst), 97)?
+                } else if warmed[1] == 0u8 {
+                    decode_layers(d, ws, sts)?
+                    warmed[1] = 1u8
+                } else {
+                    hip_ok(Graph.hipStreamBeginCapture(gst, 1i32), 93)?
+                    decode_layers(d, ws, sts)?
+                    hip_ok(Graph.hipStreamEndCapture(gst, gslot), 94)?
+                    let g = std.ffi.Ptr<u64>.from_raw(gslot).read()
+                    hip_ok(Graph.hipGraphInstantiate(gslot, g, 0u64, 0u64, 0u64), 95)?
+                    let ex = std.ffi.Ptr<u64>.from_raw(gslot).read()
+                    hip_ok(Graph.hipGraphDestroy(g), 96)?
+                    execs[1] = ex
+                    hip_ok(Graph.hipGraphLaunch(ex, gst), 97)?
+                }
+            } else {
+                decode_layers(d, ws, sts)?
+            }
             decode_head(d, h)?
             sync()?
             hip_ok(Hip.hipMemcpy(logits_host, d.logits, VOCAB * 4, 2i32), 85)?
@@ -756,16 +797,11 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
     }
     let sp = lbt.special_ids(tok)
     let eos = sp.1
-    let gslot: u64 = if use_d2 { host_mem(8)? } else { 0u64 }
-    let gst: u64 = if use_d2 {
-        hip_ok(Graph.hipStreamCreate(gslot), 92)?
-        let s0 = std.ffi.Ptr<u64>.from_raw(gslot).read()
-        Dk.set_stream(s0)
-        Dk.prefetch_enable(0i32)
-        s0
-    } else {
-        0u64
-    }
+    let gslot: u64 = host_mem(8)?
+    hip_ok(Graph.hipStreamCreate(gslot), 92)?
+    let gst: u64 = std.ffi.Ptr<u64>.from_raw(gslot).read()
+    Dk.set_stream(gst)
+    Dk.prefetch_enable(0i32)
     let execs: Vec<u64> = Vec.new()
     let warmed: Vec<u8> = Vec.new()
     let wgi: u64 = 0

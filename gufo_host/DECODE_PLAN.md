@@ -723,3 +723,12 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       plain HTTP server on `docs` and `edit` (128 tokens; identical hashes
       `adc97cc053` / `f4192b4396`). No kernel events; `blood check` and 31/31
       VM tests pass.
+
+- [x] HTTP server width-1 graph replay for plain decode (2026-12-26):
+      `serve.blood` now always creates an explicit HIP stream and captures a
+      width-1 graph for the plain greedy and non-greedy loops (for dense
+      contexts `n + max_tokens + 64 <= 2048`), sharing the same per-width
+      `execs`/`warmed` table as DFlash verification. Verified identical greedy
+      and seeded-sample (`temperature=0.7, seed=42`) outputs before/after on
+      both drafter and no-drafter servers (`8085988e76` / `3a166ea92e` hashes),
+      no kernel events; `blood check` and 31/31 VM tests pass.

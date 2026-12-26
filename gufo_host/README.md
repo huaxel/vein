@@ -448,7 +448,9 @@ on `127.0.0.1:PORT`, one request at a time. With `DFLASH_GGUF` and
 drafts, calibrated per-request width policy ported from `dflash-gen`,
 prompt-lookup copy verification with adaptive width up to 64 rows, and
 per-width HIP graph replay for dense contexts `n + max_tokens + 64 <= 2048`);
-other sampling settings use plain full-head decode:
+other sampling settings use plain full-head decode, with the 40 layer launches
+also graph-replayed at width 1 for dense contexts. The server always runs on
+an explicit HIP stream with prefetch disabled during capture:
 
 - `GET /health` → `{"status":"ok"}`
 - `GET /v1/models`
