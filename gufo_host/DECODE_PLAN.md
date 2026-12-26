@@ -748,3 +748,10 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       set. Verified increasing prompt sizes (5, 385, 1230, 1370, 1542 tokens)
       on one server process: correct outputs, no crash, no kernel events;
       `blood check` and 31/31 VM tests pass.
+
+- [x] HTTP server context raised to 32,768 (2026-12-26): server KV/state
+      allocation and all loop/prompt guards now match the engine's 32,768 cap
+      (16,384 -> 32,768; ~+330 MB GTT). Verified on Qwen4: a 17,530-token
+      prompt was accepted and answered in 5.97 s (~2,936 tok/s prefill),
+      short greedy output unchanged (`8085988e76`), no kernel events;
+      `blood check` and 31/31 VM tests pass.

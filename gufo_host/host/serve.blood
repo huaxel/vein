@@ -495,7 +495,7 @@ priv fn sr_generate(
         let pos = seq.len() / 4 - 1
         let copy_w: u64 = 16
         let resume = NO_RESUME
-        while produced < max_tokens && finish == "length" && pos < 16383u64 {
+        while produced < max_tokens && finish == "length" && pos < 32767u64 {
             let look = seq.clone()
             let (cstart, matched) = find_copy(seq[..], n, resume)
             let copied: u64 = 0
@@ -617,7 +617,7 @@ priv fn sr_generate(
         }
     } else if greedy {
         let hp = std.ffi.Ptr<u32>.from_raw(hids)
-        while produced < max_tokens && finish == "length" && seq.len() / 4 < 16383u64 {
+        while produced < max_tokens && finish == "length" && seq.len() / 4 < 32767u64 {
             let pos = seq.len() / 4 - 1
             d.n = 1
             d.start = pos
@@ -664,7 +664,7 @@ priv fn sr_generate(
             }
         }
     } else {
-        while produced < max_tokens && finish == "length" && seq.len() / 4 < 16383u64 {
+        while produced < max_tokens && finish == "length" && seq.len() / 4 < 32767u64 {
             let pos = seq.len() / 4 - 1
             d.n = 1
             d.start = pos
@@ -753,7 +753,7 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
         if use_d2 {
             sts.push(new_state(b, true)?)
         } else {
-            sts.push(new_state_srv(b, 16384u64)?)
+            sts.push(new_state_srv(b, 32768u64)?)
         }
         il += 1
     }
@@ -853,12 +853,12 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                     let pb = std.bytes.of_str(prompt_text)
                     let pids = lbt.tokenize_text(tok, pb[..], true, true)?
                     let n_prompt = pids.len()
-                    if n_prompt >= 16384u64 {
-                        sr_err(conn, 400u64, "prompt too long for the 16384-token context")?
+                    if n_prompt >= 32768u64 {
+                        sr_err(conn, 400u64, "prompt too long for the 32768-token context")?
                     } else {
                         let m_tok = sr_get_i64(parsed.clone(), "max_tokens", sr_get_i64(parsed.clone(), "n_predict", 128i64))
                         let max_tokens = if m_tok <= 0i64 { 0u64 } else { m_tok.to_u64() }
-                        let max_fit = 16384u64 - n_prompt - 1
+                        let max_fit = 32768u64 - n_prompt - 1
                         let mt = if max_tokens > max_fit { max_fit } else { max_tokens }
                         let temp = sr_get_f64(parsed.clone(), "temperature", 1.0).to_f32()
                         let top_k64 = sr_get_i64(parsed.clone(), "top_k", 0i64)
