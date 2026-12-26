@@ -118,7 +118,7 @@ struct D2Handle {
   float *x, *h, *q, *k, *v, *y, *g, *u, *coef, *hid, *logits, *wsa, *tk_ws, *tk_vals, *mask;
   float *succ_f, *pred_f, *panc_f, *cand_v, *cand_x;
   int *tk_ids, *cand_i;
-  _Float16 *h16, *a16, *o16;
+  _Float16 *h16, *h16_d, *a16, *o16;
   void* qa;
   float *qs, *xs, *xs16, *c, *kraw, *vraw;
   _Float16* c16;
@@ -134,9 +134,11 @@ struct D2Handle {
   _Float16* st_ctx = nullptr;
   std::size_t st_first = 0, st_valid = 0;
 
-  // Captured propose graphs keyed by (n_draft, first, nsplits)
+  // Captured propose graphs keyed by (n_draft, first, nsplits) or (b, nd, packed_nsplits)
   using GraphKey = std::tuple<int, int, int>;
+  using BatchGraphKey = std::tuple<int, int, std::uint64_t>;
   std::map<GraphKey, hipGraphExec_t> graphs;
+  std::map<BatchGraphKey, hipGraphExec_t> batch_graphs;
 
   template <class T>
   T* Alloc(std::size_t n) {
@@ -177,6 +179,8 @@ struct D2Handle {
   void ClearGraphs() {
     for (auto& [k, ex] : graphs) (void)hipGraphExecDestroy(ex);
     graphs.clear();
+    for (auto& [k, ex] : batch_graphs) (void)hipGraphExecDestroy(ex);
+    batch_graphs.clear();
   }
 
   ~D2Handle() {
@@ -371,17 +375,19 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
 
   const d2::Shape& sh = D->sh;
   const int E = sh.embd;
-  constexpr std::size_t R = kBlock;
+  constexpr std::size_t Bmax = d2::kMaxSelect;
+  constexpr std::size_t R = Bmax * kBlock;
   D->x = D->Alloc<float>(R * E);
   D->h = D->Alloc<float>(R * E);
   D->y = D->Alloc<float>(R * E);
   D->h16 = D->Alloc<_Float16>(R * E);
+  D->h16_d = D->Alloc<_Float16>(R * E);
   D->a16 = D->Alloc<_Float16>(R * sh.ff);
   D->q = D->Alloc<float>(R * sh.q());
   D->o16 = D->Alloc<_Float16>(R * sh.q());
   D->succ_f = D->Alloc<float>(R * kTopK * d2::kRank);
   D->pred_f = D->Alloc<float>(R * kTopK * d2::kRank);
-  D->panc_f = D->Alloc<float>(d2::kRank);
+  D->panc_f = D->Alloc<float>(Bmax * d2::kRank);
   D->k = D->Alloc<float>(R * sh.kv());
   D->v = D->Alloc<float>(R * sh.kv());
   D->g = D->Alloc<float>(R * sh.ff);
@@ -394,7 +400,7 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
   D->cand_v = D->Alloc<float>(R * d2::kShortlist);
   D->cand_x = D->Alloc<float>(R * d2::kShortlist);
   D->cand_i = D->Alloc<int>(R * d2::kShortlist);
-  D->wsa = D->Alloc<float>(AttnWs(sh));
+  D->wsa = D->Alloc<float>(Bmax * AttnWs(sh));
   D->tk_ws = D->Alloc<float>(d2::TopKWorkspace(static_cast<int>(R), D->head_rows));
   D->tk_vals = D->Alloc<float>(R * kTopK);
   D->tk_ids = D->Alloc<int>(R * kTopK);
@@ -419,7 +425,7 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
   D->st_ctx = st_mem + 2 * kLayers * ring_kv;
 
   constexpr unsigned kShared = hipHostMallocMapped | hipHostMallocCoherent;
-  if (hipHostMalloc(reinterpret_cast<void**>(&D->h_in), 4 * sizeof(int), kShared) != hipSuccess ||
+  if (hipHostMalloc(reinterpret_cast<void**>(&D->h_in), 2 * Bmax * sizeof(int), kShared) != hipSuccess ||
       hipHostMalloc(&D->h_out, R * (3 * sizeof(int) + kTopK * 2 * sizeof(int)), kShared) !=
           hipSuccess) {
     delete D;
@@ -626,6 +632,178 @@ std::int32_t gk_d2_propose(std::uint64_t handle, std::int32_t anchor, std::uint6
   return 0;
 }
 
+std::int32_t gk_d2_propose_batch(const std::uint64_t* handles, std::uint32_t b,
+                                 const std::int32_t* anchors, const std::uint64_t* positions,
+                                 std::uint32_t n_draft, std::int32_t* out_tokens,
+                                 float* out_conf) {
+  if (!handles || b == 0 || b > d2::kMaxSelect) return -1;
+  auto* D = reinterpret_cast<D2Handle*>(handles[0]);
+  if (!D) return -1;
+  const int B = static_cast<int>(b);
+  const int nd = std::clamp(static_cast<int>(n_draft), 1, kMaxDraft);
+  const int rows = B * kBlock;
+  const int d_rows = B * nd;
+  hipStream_t s = gk_curr_stream();
+  const d2::Shape& sh = D->sh;
+  const int E = sh.embd;
+
+  D2Handle* S[d2::kMaxSelect];
+  int first_i[d2::kMaxSelect];
+  int nsplits[d2::kMaxSelect];
+  std::uint64_t split_key = 0;
+  bool any_first = false;
+  int* dev_anchor = D->h_in;
+  int* dev_pos = D->h_in + d2::kMaxSelect;
+  for (int g = 0; g < B; ++g) {
+    S[g] = reinterpret_cast<D2Handle*>(handles[g]);
+    if (!S[g]) return -1;
+    dev_anchor[g] = anchors[g];
+    const int pos_i = static_cast<int>(positions[g]);
+    dev_pos[g] = pos_i;
+    first_i[g] = static_cast<int>(S[g]->st_first);
+    if (first_i[g] != 0) any_first = true;
+    const int lo = std::max(first_i[g], std::max(0, pos_i - (static_cast<int>(kWindow) - 1)));
+    nsplits[g] = d2::AttnSplits(std::max(0, pos_i - lo) + kBlock);
+    split_key |= (static_cast<std::uint64_t>(nsplits[g] & 0x3f) << (g * 6));
+  }
+
+  auto run_body = [&]() {
+    d2::Embed(s, sh, D->token_embd, d2::RowFormat::kQ8_0, dev_anchor, D->mask,
+              D->layer[0].attn_norm, D->x, D->h, nullptr, B, D->eps, D->Kq());
+    const std::size_t ws_stride = AttnWs(sh);
+    for (int l = 0; l < kLayers; ++l) {
+      const auto& Y = D->layer[l];
+      D->Gemv(s, Y.aconv, sh.conv_coef(), E, D->h16, D->coef, rows, true, false);
+      d2::DynConv(s, sh, D->h, D->coef, Y.aconv_base, 0, nullptr, nullptr, rows, D->Kq());
+      {
+        const Mat w[3] = {Y.wq, Y.wk, Y.wv};
+        const int m[3] = {sh.q(), sh.kv(), sh.kv()};
+        float* y[3] = {D->q, D->k, D->v};
+        D->Gemv(s, 3, w, m, E, D->a16, y, rows, true, false);
+      }
+      d2::QkNormRope(s, sh, D->q, D->k, Y.q_norm, Y.k_norm, dev_pos, D->theta, D->eps, B);
+      d2::AttnBatch ab{};
+      ab.count = B;
+      for (int g = 0; g < B; ++g) {
+        auto& aa = ab.a[g];
+        aa.q = D->q + static_cast<std::size_t>(g) * kBlock * sh.q();
+        aa.k = D->k + static_cast<std::size_t>(g) * kBlock * sh.kv();
+        aa.v = D->v + static_cast<std::size_t>(g) * kBlock * sh.kv();
+        aa.kc = S[g]->st_k[l];
+        aa.vc = S[g]->st_v[l];
+        aa.cap = static_cast<int>(kRingRows);
+        aa.pos = dev_pos + g;
+        aa.window = static_cast<int>(kWindow) - 1;
+        aa.first = first_i[g];
+        aa.ws = D->wsa + static_cast<std::size_t>(g) * ws_stride;
+        aa.out16 = nullptr;
+        aa.kq = D->Kq();
+        aa.nsplits = nsplits[g];
+        aa.row0 = g * kBlock;
+        aa.causal = D->causal;
+      }
+      d2::Attn(s, sh, ab);
+      D->Gemv(s, Y.wo, E, sh.q(), D->o16, D->y, rows, true, false);
+      d2::ConvAddNorm(s, sh, D->y, D->coef, Y.aconv_base, D->x, Y.ffn_norm, D->h, nullptr, rows,
+                      D->eps, D->Kq());
+      D->Gemv(s, Y.fconv, sh.conv_coef(), E, D->h16, D->coef, rows, true, false);
+      d2::DynConv(s, sh, D->h, D->coef, Y.fconv_base, 0, nullptr, nullptr, rows, D->Kq());
+      {
+        const Mat w[2] = {Y.wg, Y.wu};
+        const int m[2] = {sh.ff, sh.ff};
+        float* y[2] = {D->g, D->u};
+        D->Gemv(s, 2, w, m, E, D->a16, y, rows, true, false);
+      }
+      d2::Swiglu(s, sh, D->g, D->u, nullptr, rows * sh.ff, D->Kq());
+      D->Gemv(s, Y.wd, E, sh.ff, D->a16, D->y, rows, true, false);
+      const bool last = (l + 1 == kLayers);
+      d2::ConvAddNorm(s, sh, D->y, D->coef, Y.fconv_base, D->x,
+                      last ? D->out_norm : D->layer[l + 1].attn_norm, D->h,
+                      last ? D->h16 : nullptr, rows, D->eps, last ? d2::KqOut{} : D->Kq());
+    }
+    (void)hipMemcpy2DAsync(D->h16_d, static_cast<std::size_t>(nd) * E * sizeof(_Float16),
+                           D->h16 + E, static_cast<std::size_t>(kBlock) * E * sizeof(_Float16),
+                           static_cast<std::size_t>(nd) * E * sizeof(_Float16), B,
+                           hipMemcpyDeviceToDevice, s);
+    const _Float16* hh = D->h16_d;
+    const void* w = D->head2;
+    float* y = D->logits;
+    const int m = D->head_rows;
+    d2::GemvK(s, 10, 1, &w, &m, E, hh, &y, d_rows, D->qa, D->qs, D->xs, D->xs16, false, false);
+    d2::TopK(s, D->logits, m, D->head_rows, d_rows, D->tk_ws, D->cand_v, D->cand_i, d2::kShortlist);
+    d2::Rescore(s, sh, D->head_out, d2::RowFormat::kQ6_K, D->head_planar, hh, D->cand_i, d_rows,
+                D->cand_x);
+    d2::Top16OfList(s, D->cand_x, D->cand_i, d_rows, D->tk_vals, D->tk_ids);
+    D->Gemv(s, D->sel_hidden, d2::kRank, E, hh, D->hid, d_rows, true, false);
+    d2::DequantRows256(s, D->scb.type, D->scb.w, D->tk_ids, d_rows * kTopK, D->succ_f);
+    d2::DequantRows256(s, D->pcb.type, D->pcb.w, D->tk_ids, d_rows * kTopK, D->pred_f);
+    d2::DequantRows256(s, D->pcb.type, D->pcb.w, dev_anchor, B, D->panc_f);
+  };
+
+  if (!any_first && s != nullptr) {
+    const D2Handle::BatchGraphKey key{B, nd, split_key};
+    auto it = D->batch_graphs.find(key);
+    if (it == D->batch_graphs.end()) {
+      if (D->batch_graphs.size() >= 32) {
+        for (auto& [k, ex] : D->batch_graphs) (void)hipGraphExecDestroy(ex);
+        D->batch_graphs.clear();
+      }
+      hipGraph_t graph = nullptr;
+      if (hipStreamBeginCapture(s, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+        run_body();
+        if (hipStreamEndCapture(s, &graph) == hipSuccess && graph != nullptr) {
+          hipGraphExec_t ex = nullptr;
+          if (hipGraphInstantiate(&ex, graph, nullptr, nullptr, 0) == hipSuccess && ex != nullptr) {
+            it = D->batch_graphs.emplace(key, ex).first;
+          }
+          (void)hipGraphDestroy(graph);
+        }
+      }
+    }
+    if (it != D->batch_graphs.end()) {
+      if (hipGraphLaunch(it->second, s) != hipSuccess) return -1;
+    } else {
+      run_body();
+    }
+  } else {
+    run_body();
+  }
+
+  int* out_tok = reinterpret_cast<int*>(D->h_out);
+  float* out_c = reinterpret_cast<float*>(out_tok + d_rows);
+  float* out_head = out_c + d_rows;
+  int* out_ids = reinterpret_cast<int*>(out_head + d_rows);
+  unsigned* out_mass = reinterpret_cast<unsigned*>(out_ids + d_rows * kTopK);
+  d2::SelectBatch sb{};
+  sb.count = B;
+  for (int g = 0; g < B; ++g) {
+    auto& sq = sb.seq[g];
+    const std::size_t row_off = static_cast<std::size_t>(g) * nd;
+    sq.vals = D->tk_vals + row_off * kTopK;
+    sq.ids = D->tk_ids + row_off * kTopK;
+    sq.hid = D->hid + row_off * d2::kRank;
+    sq.sf = D->succ_f + row_off * kTopK * d2::kRank;
+    sq.pf = D->pred_f + row_off * kTopK * d2::kRank;
+    sq.pa = D->panc_f + static_cast<std::size_t>(g) * d2::kRank;
+    sq.tokens = out_tok + row_off;
+    sq.conf = out_c + row_off;
+    sq.head = out_head + row_off;
+    sq.candidates = out_ids + row_off * kTopK;
+    sq.mass = out_mass + row_off * kTopK;
+    sq.n = nd;
+    sq.temperature = 0.0f;
+    sq.top_p = 1.0f;
+    sq.min_p = 0.0f;
+  }
+  d2::Select(s, D->softcap, sb);
+  if (hipStreamSynchronize(s) != hipSuccess) return -1;
+  for (int j = 0; j < d_rows; ++j) {
+    out_tokens[j] = out_tok[j];
+    if (out_conf) out_conf[j] = out_c[j];
+  }
+  return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+
 void gk_d2_truncate(std::uint64_t handle, std::uint64_t pos) {
   auto* D = reinterpret_cast<D2Handle*>(handle);
   if (!D) return;
@@ -639,6 +817,7 @@ std::uint64_t gk_d2_clone_session(std::uint64_t handle) {
   auto* C = new D2Handle(*D);
   C->allocs.clear();
   C->graphs.clear();
+  C->batch_graphs.clear();
   C->owns_host = false;
   C->st_first = 0;
   C->st_valid = 0;

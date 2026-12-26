@@ -1340,8 +1340,19 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     let tok_host = host_mem(r * 4)?
     let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
     let first_logits = dev(VOCAB * 4)?
-    let out_toks = host_mem(8 * 4)?
-    let out_confs = host_mem(8 * 4)?
+    let out_toks = host_mem(b * 8 * 4)?
+    let out_confs = host_mem(b * 8 * 4)?
+    let b_handles = host_mem(b * 8)?
+    let b_anchors = host_mem(b * 4)?
+    let b_pos = host_mem(b * 8)?
+    let bhp = std.ffi.MutPtr<u64>.from_raw(b_handles)
+    let bap = std.ffi.MutPtr<i32>.from_raw(b_anchors)
+    let bpp = std.ffi.MutPtr<u64>.from_raw(b_pos)
+    s_idx = 0
+    while s_idx < b {
+        bhp.write_at(s_idx, d2hs[s_idx])
+        s_idx += 1
+    }
     let otp = std.ffi.Ptr<i32>.from_raw(out_toks)
 
     let sts: Vec<LState> = Vec.new()
@@ -1562,17 +1573,23 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
             total_accepted += keep - 1
             total_drafted += depth
             let anchor = id_at(seqs[s_idx][..], new_pos).to_i32()
-            hip_ok(D2.propose(d2h, anchor, new_pos, depth.to_u32(), out_toks, out_confs), 153)?
-            let ds: Vec<u32> = Vec.new()
-            let di: u64 = 0
-            while di < depth {
-                ds.push(otp.read_at(di).to_u32())
-                di += 1
-            }
-            drafts[s_idx] = ds
+            bap.write_at(s_idx, anchor)
+            bpp.write_at(s_idx, new_pos)
             if new_pos - lens[s_idx] < k {
                 all_done = false
             }
+            s_idx += 1
+        }
+        hip_ok(D2.propose_batch(b_handles, b.to_u32(), b_anchors, b_pos, depth.to_u32(), out_toks, out_confs), 153)?
+        s_idx = 0
+        while s_idx < b {
+            let ds: Vec<u32> = Vec.new()
+            let di: u64 = 0
+            while di < depth {
+                ds.push(otp.read_at(s_idx * depth + di).to_u32())
+                di += 1
+            }
+            drafts[s_idx] = ds
             s_idx += 1
         }
         let d1 = std.sys.Clock.now()
@@ -1592,6 +1609,9 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     CMem.free(std.ffi.Ptr<u8>.from_raw(slot))
     CMem.free(std.ffi.Ptr<u8>.from_raw(out_toks))
     CMem.free(std.ffi.Ptr<u8>.from_raw(out_confs))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(b_handles))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(b_anchors))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(b_pos))
     Dk.set_stream(0u64)
 
     // Close cloned DFlash2 sessions before closing parent handle d2h0.

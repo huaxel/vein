@@ -591,5 +591,15 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       - `users8 depth=2/3` (heavy host CPU load 26-42): **235.4 / 233.5 tok/s**
         (`2.60 / 3.25 tok/sess/pass`, draft+inject 15.2 / 15.8 ms; sequential
         per-session `D2.propose` is the main remaining gap vs Gufo 251 / 313).
+      - Batched HIP-graphed `gk_d2_propose_batch` (all `b` sessions through
+        the 5 DFlash2 layers, `AttnBatch`, Q2_K/Q6_K head, and `SelectBatch`
+        in one graph): paired A/B (`batchd2` vs `batchd2p`, `rc=0`, exact
+        `508/512` and `1016/1024` teacher-forced agreement):
+        - `users4 depth=3` (`r=16`): `draft+inject` 8.41 -> **3.65 ms** (2.3x),
+          aggregate 196.2 -> **207.5 tok/s** (load 7.2)
+        - `users8 depth=2` (`r=24`): `draft+inject` 16.90 -> **4.91 ms** (3.4x),
+          aggregate 208.2 -> **270.7 tok/s** (+30.0%)
+        - `users8 depth=3` (`r=32`): `draft+inject` 19.52 -> **5.60 ms** (3.5x),
+          aggregate 246.8 -> **270.1 tok/s** (+9.4%)
       - Wired `batch-dflash-gen` (`depth=3`) into `tools/scoreboard.py` for
         `vein dflash` `users4` and `users8` (all scoreboard cells now populated).
