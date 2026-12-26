@@ -694,3 +694,13 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       fallback (no 540 MB token table) and 16,384-token context cap.
       Verified greedy token-for-token against `dflash-gen` at short (385) and
       >2048 (3,053) token prompts and basic chat/completions/SSE endpoints.
+
+- [x] Re-pin Gufo kernels to `b2825c1c` (2026-12-26, from `7490bb1e`):
+      includes decode prefetch placement (`91065e32`) and prompt/MTP/sparse
+      prefill tuning (`6a61fb5b`), plus `engine_draft_vocabulary.cpp` (engine
+      only, not built here). `gufo_host/build.sh` now rebuilds cleanly against
+      the current Gufo checkout. Verified same logits hash
+      (`15180568559663681135` at 1024 tokens), same server greedy texts
+      (` Paris. The capital of France is not`, `qling-2-mini.md) |`), no kernel
+      events; prefill 1024 tokens neutral within noise (old 330.9/328.7 ms vs
+      new 326.6/329.1 ms over 5 reps, interleaved).

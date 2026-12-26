@@ -4,7 +4,7 @@
 # Usage: gufo_host/build.sh OUT      env: GUFO (checkout), BLOOD_CC
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$(mkdir -p "$1" && cd "$1" && pwd)
-gufo=${GUFO:-$here/../../gufo}; pin=7490bb1e
+gufo=${GUFO:-$here/../../gufo}; pin=b2825c1c
 # The checkout may move on; the code built here may not differ from the pin.
 git -C "$gufo" diff --quiet "$pin" -- src/families/qwen src/runtime/quant src/formats/gguf/include include ||
   { echo "gufo's Qwen kernels differ from $pin" >&2; exit 1; }
