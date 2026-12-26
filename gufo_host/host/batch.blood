@@ -1215,10 +1215,9 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
             let bh = m
             bh.n = b
             bh.res = draft_res
-            decode_head_rows(bh, x.head, DRAFT_VOCAB)?
-            Mt.argmax(m.logits, x.scratch, x.ids, b.to_u32(), DRAFT_VOCAB.to_u32())
-            hip_ok(Hip.copy_async(draft_ids_host, x.ids, b * 4, 2i32), 126)?
-            hip_ok(Graph.hipStreamSynchronize(st), 98)?
+            let dh = x.head
+            dh.screened = h.screened
+            decode_heads(bh, dh, draft_ids_host)?
             s_idx = 0
             while s_idx < b {
                 let id = dip.read_at(s_idx)
