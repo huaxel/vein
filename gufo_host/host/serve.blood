@@ -356,6 +356,24 @@ priv fn sr_stream_push(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u
     from
 }
 
+priv fn sr_push_tenths(mut out: str, tenths: u64) {
+    out.push_u64(tenths / 10)
+    out.push(".")
+    out.push_u64(tenths % 10)
+}
+
+priv fn sr_push_ms(mut out: str, ns: u64) {
+    sr_push_tenths(mut out, ns / 100000u64)
+}
+
+priv fn sr_push_rate(mut out: str, n: u64, ns: u64) {
+    if ns == 0u64 {
+        out.push("0.0")
+    } else {
+        sr_push_tenths(mut out, n * 10_000_000_000u64 / ns)
+    }
+}
+
 /// Generate up to `max_tokens` tokens for `prompt_ids`; returns
 /// (generated ids, detokenized bytes excluding specials, finish reason).
 priv fn sr_generate(
@@ -366,12 +384,12 @@ priv fn sr_generate(
     mut pbuf: Bufs, mut pbuf_rows: u64,
     gslot: u64, gst: u64, mut execs: Vec<u64>, mut warmed: Vec<u8>,
     stream_raw: i32, stream_chat: bool, model_id: str
-) -> (Vec<u32>, Vec<u8>, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+) -> (Vec<u32>, Vec<u8>, str, u64, u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
     let n = prompt_ids.len
     if max_tokens == 0 {
         let empty: Vec<u32> = Vec.new()
         let no: Vec<u8> = Vec.new()
-        return (empty, no, "length")
+        return (empty, no, "length", 0u64, 0u64)
     }
     let seq: Vec<u8> = Vec.new()
     let si: u64 = 0
@@ -393,6 +411,7 @@ priv fn sr_generate(
         out_confs = host_mem(SEG * 4)?
     }
     // ---- prompt pass ----
+    let t_prompt0 = std.sys.Clock.now()
     let row_logits = logits_dev
     let first_id: u32 = 0
     if n < 96 {
@@ -452,6 +471,7 @@ priv fn sr_generate(
     let out_bytes: Vec<u8> = Vec.new()
     let produced: u64 = 0
     let finish = "length"
+    let t_prompt1 = std.sys.Clock.now()
     let hold = sr_stream_hold(stops)
     let sent_bytes: u64 = 0
     // first token from the prompt's last row
@@ -724,7 +744,8 @@ priv fn sr_generate(
         }
         sr_sse_final(stream_raw, stream_chat, model_id, finish)
     }
-    (out_ids, out_bytes, finish)
+    let t_end = std.sys.Clock.now()
+    (out_ids, out_bytes, finish, t_prompt1 - t_prompt0, t_end - t_prompt1)
 }
 
 priv fn sr_err(fd: std.os.Fd, code: u64, msg: str) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -924,7 +945,7 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                         } else {
                             -1i32
                         }
-                        let (gids, gbytes, finish) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..], d2h, mut pbuf, mut pbuf_rows, gslot, gst, mut execs, mut warmed, stream_raw, is_chat, model_id.clone())?
+                        let (gids, gbytes, finish, t_prompt_ns, t_decode_ns) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..], d2h, mut pbuf, mut pbuf_rows, gslot, gst, mut execs, mut warmed, stream_raw, is_chat, model_id.clone())?
                         let text = try {
                             std.bytes.to_str(gbytes[..])?.clone()
                         } catch {
@@ -982,6 +1003,16 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                             body.push_u64(n_comp)
                             body.push(",\"total_tokens\":")
                             body.push_u64(n_prompt + n_comp)
+                            body.push("},\"timings\":{\"prompt_n\":")
+                            body.push_u64(n_prompt)
+                            body.push(",\"prompt_ms\":")
+                            sr_push_ms(mut body, t_prompt_ns)
+                            body.push(",\"predicted_n\":")
+                            body.push_u64(n_comp)
+                            body.push(",\"predicted_ms\":")
+                            sr_push_ms(mut body, t_decode_ns)
+                            body.push(",\"predicted_per_second\":")
+                            sr_push_rate(mut body, n_comp, t_decode_ns)
                             body.push("}}")
                             sr_send(conn, 200u64, "application/json", body)?
                         }

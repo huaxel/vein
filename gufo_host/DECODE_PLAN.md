@@ -778,3 +778,10 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       First-request wall timing could not be compared cleanly because another
       session's GPU job was active; the pre-warm strictly moves module loads
       and capture ahead of the first request.
+
+- [x] HTTP server non-streaming `timings` (2026-12-26): added `timings` to
+      `/v1/completions` and `/v1/chat/completions` responses (`prompt_n`,
+      `prompt_ms`, `predicted_n`, `predicted_ms`, `predicted_per_second`),
+      compatible with Gufo/llama.cpp timing fields. Verified on the short
+      prompt: output unchanged (`8085988e76`), chat response includes the same
+      timing keys, no kernel events; `blood check` passes.
