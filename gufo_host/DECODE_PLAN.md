@@ -207,8 +207,9 @@ Out of scope for the first loop: sparse attention past 2,048 context
       the following sync). Surfaced by the graph experiment above, but present
       in every build before it.
 
-- [ ] grouped expert kernels for 4-8 rows
-      (qwen4exp_mmq_moe_gated_vec_routed, measured neutral: see above);
+- [x] grouped expert kernels for 4-8 rows
+      (`gk_moe_rows_grouped`, enabled after dedicated scratch fix: +2.5%
+      `dflash-gen` `code`, +2.7% `batch-gen` `users4`);
       adaptive depth from measured costs.
 - [x] context 1 to 32,768 tokens, prompt and answer (2026-12-24). Past 2,048
       a decode row reads its best 512 blocks of 4 keys, on Gufo's decode
@@ -559,3 +560,23 @@ that touch a kernel pointer must stay inside the buffer it replaces.
         22.1/21.5 -> 21.0/20.9 ms/pass)
       - `s300`: 100.1/103.4 -> **106.4/102.6 tok/s** (r1 +6.3%, r2 noise;
         prompt catch-up drops 8.7-32.6 -> 2.7-2.8 ms)
+- [x] Multi-user batch decode & batched MTP (`gufo_host/host/batch.blood`):
+      - Grouped 4..8-row MoE + pass-0 graph instantiation in `batch-gen`
+        (`users4` & `users8`, `N=1024 K=128`, identical hash `40b93ff0`):
+        `users4` 148.3 -> **152.3 tok/s** (+2.7%, vs Gufo off 149.4);
+        `users8` 214.8 -> **216.6 tok/s** (vs Gufo off 215.7).
+      - Batched MTP catch-up and drafting (`mtp_pass_batch`) in
+        `batch-spec-gen`: replaces `b` per-session MTP passes for catch-up
+        (padding to `w` rows on static `AttentionBatch` tables and compacting
+        each session's last kept row before the FFN) and `b` per-session MTP
+        passes per draft step with 1 batched pass each (with grouped MoE for
+        `b` in 4..8). Clean paired A/B (`specpre` vs `batchmtp`, identical
+        acceptance & teacher-forced agreement):
+        - `users4 depth=2`: `draft+catchup` 8.38 -> **4.27 ms** (2.0x),
+          aggregate 180.9 -> **190.6 tok/s** (+5.4%, 94.8% of Gufo mtp 201.1)
+        - `users8 depth=2`: `draft+catchup` 12.40 -> **6.10 ms** (2.0x),
+          aggregate 240.9 -> **260.8 tok/s** (+8.2%, 96.5% of Gufo mtp 270.1)
+        - `users8 depth=3`: `draft+catchup` 20.37 -> **10.45 ms** (2.0x),
+          aggregate 178.5 -> **217.6 tok/s** (+21.9%)
+      - Wired `batch-spec-gen` (`depth=2`) into `tools/scoreboard.py` for
+        `vein spec` `users4` and `users8`.
