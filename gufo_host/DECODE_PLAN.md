@@ -603,3 +603,25 @@ that touch a kernel pointer must stay inside the buffer it replaces.
           aggregate 246.8 -> **270.1 tok/s** (+9.4%)
       - Wired `batch-dflash-gen` (`depth=3`) into `tools/scoreboard.py` for
         `vein dflash` `users4` and `users8` (all scoreboard cells now populated).
+- [x] Adaptive per-session DFlash2 widths in `batch-dflash-gen` (2026-12-26):
+      ported Gufo's `ChooseDflash2BatchWidths` / `Dflash2Costs` / per-session
+      `Dflash2Calibration` (`choose_dflash_widths`, `d2_batch_verify_ms`,
+      `d2_batch_draft_ms`) to `batch.blood`, proposing all `depth=7` drafts via
+      one `D2.propose_batch` and verifying variable per-session widths `w_s =
+      1 + k_s` packed into `r = sum w_s` rows (eager launches, per-pass host
+      tables `gk_gdn_batch_set_host`/`gk_attn_batch_set_*_host` copied to
+      device tables, `decode_layer_batch_spec_var` with per-session `offs`/
+      `ws_s`). Calibration observes accepted drafts plus the first rejected
+      one (matching Gufo's `stats.drafted`/`seen` rule); kept `fixed=1` CLI
+      flag for fixed-width A/B. Verified `508/512` (`users4`) and `1016/1024`
+      (`users8`) teacher-forced agreement (`rc=0`, 0 kernel events; clean GPU,
+      load 2.6-3.0):
+      - `users4 depth=7`: **249.7-259.9 tok/s** (board median Gufo 250.5,
+        clean run 225.7), `3.90 tok/sess/pass`, `drafts accepted 476/543
+        (87.7%)`, verify 56.0-58.3 ms, draft 3.1-3.3 ms.
+      - `users8 depth=7`: **313.3 tok/s** (board median Gufo 313.6, clean run
+        300.2), `3.66 tok/sess/pass`, `drafts accepted 937/1020 (91.9%)`,
+        verify 85.6 ms, draft 5.35 ms.
+      - `batch-spec-gen` fixed-width wrapper regression-checked (`32/32`
+        agrees, rc=0).
+      - Scoreboard now passes `depth=7 prefix=98304 fixed=0` for `users4`/`users8`.

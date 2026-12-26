@@ -20,11 +20,14 @@ pub extern service Dk {
     fn gdn_item(qkv: u64, z: u64, ab: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, n: u32) -> u64 = "gk_gdn_item";
     fn gdn_item_bytes() -> u64 = "gk_gdn_item_bytes";
     fn gdn_batch_set(dst: u64, idx: u32, qkv: u64, z: u64, ab: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, snap_state: u64, snap_conv: u64, n: u32) -> i32 = "gk_gdn_batch_set";
+    fn gdn_batch_set_host(dst: u64, idx: u32, qkv: u64, z: u64, ab: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, snap_state: u64, snap_conv: u64, n: u32) = "gk_gdn_batch_set_host";
     fn gdn_batch_fused(items: u64, count: u32, max_tokens: u32, conv_w: u64, a: u64, dt: u64, norm_w: u64, eps: f32, out_base: u64, out_q8_1: u64, fused_state: u64) -> i32 = "gk_gdn_batch_fused";
     fn attn_batch_row_bytes() -> u64 = "gk_attn_batch_row_bytes";
     fn attn_batch_sess_bytes() -> u64 = "gk_attn_batch_sess_bytes";
     fn attn_batch_set_row(dst: u64, idx: u32, start_pos: u64, local: u32, session: u32) -> i32 = "gk_attn_batch_set_row";
+    fn attn_batch_set_row_host(dst: u64, idx: u32, start_pos: u64, local: u32, session: u32) = "gk_attn_batch_set_row_host";
     fn attn_batch_set_sess(dst: u64, idx: u32, keys: u64, values: u64, ring: u64, blocks: u64, start_pos: u64, first_block: u64, n_tokens: u32) -> i32 = "gk_attn_batch_set_sess";
+    fn attn_batch_set_sess_host(dst: u64, idx: u32, keys: u64, values: u64, ring: u64, blocks: u64, start_pos: u64, first_block: u64, n_tokens: u32) = "gk_attn_batch_set_sess_host";
     fn attn_batch_dense(packed: u64, q_norm: u64, k_norm: u64, query: u64, qgate: u64, ctx: u64, out_q8: u64, partials: u64, n_rows: u32, rows_table: u64, sess_table: u64, eps: f32) -> i32 = "gk_attn_batch_dense";
     fn gdn_step(item: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, n: u32, eps: f32, qkv_stride: u32, z_stride: u32) -> i32 = "gk_gdn_step";
     fn gdn_fused_state_bytes() -> u64 = "gk_gdn_fused_state_bytes";
@@ -226,7 +229,7 @@ priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk
         start: 0,
         res: dev(ROWS * HC * 4)?, xn: dev(ROWS * HC * 4)?, xq: dev(Gufo.q8_1_bytes(ROWS, HC))?, lo: dev(ROWS * 256 * 4)?,
         gate: dev(ROWS * HC * 4)?, mixed: dev(ROWS * HID * 4)?, inject: dev(ROWS * 4 * 8 * 4)?,
-        block_out: dev(ROWS * HID * 4)?, qkvz: dev(ROWS * 12288 * 4)?, ab: dev(ROWS * 64 * 4)?, scratch: dev((ROWS + 4) * HC * 4)?,
+        block_out: dev(ROWS * HID * 4)?, qkvz: dev(ROWS * 12288 * 4)?, ab: dev(ROWS * 64 * 4)?, scratch: dev((ROWS + 4 * SEG) * HC * 4)?,
         qn: dev(ROWS * 16 * 128 * 4)?, kn: dev(ROWS * 16 * 128 * 4)?, raw: dev(ROWS * 4096 * 4)?, gout: dev(ROWS * 4096 * 4)?,
         packed: dev(ROWS * 9216 * 4)?, query: dev(ROWS * 4096 * 4)?, qgate: dev(ROWS * 4096 * 4)?, ctx: dev(ROWS * 4096 * 4)?,
         partials: dev(ROWS * 16 * 8 * 258 * 4)?, pos: dev((MAX_SEGS + 1) * 16)?, router: dev(ROWS * 257 * 4)?, ids: dev(ROWS * USED * 4)?,

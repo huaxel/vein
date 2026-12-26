@@ -432,6 +432,26 @@ std::int32_t gk_gdn_batch_set(void* dst, std::uint32_t idx, const F* qkv, const 
              ? 0
              : -1;
 }
+void gk_gdn_batch_set_host(void* dst, std::uint32_t idx, const F* qkv, const F* z,
+                           const F* alpha_beta, F* conv_state, F* conv_scratch, F* qn, F* kn,
+                           F* raw, F* state, F* out, F* snap_state, F* snap_conv,
+                           std::uint32_t n) {
+  q::GdnBatchItem item{};
+  item.qkv = qkv;
+  item.z = z;
+  item.alpha_beta = alpha_beta;
+  item.conv_state = conv_state;
+  item.conv_scratch = conv_scratch;
+  item.qn = qn;
+  item.kn = kn;
+  item.raw = raw;
+  item.state = state;
+  item.out = out;
+  item.state_snapshots = state_rows(snap_state);
+  item.conv_snapshots = stride_rows(snap_conv, 3 * kHc);
+  item.n_tokens = n;
+  static_cast<q::GdnBatchItem*>(dst)[idx] = item;
+}
 std::int32_t gk_gdn_batch_fused(const void* items, std::uint32_t count, std::uint32_t max_tokens,
                                 const F* conv_w, const F* a, const F* dt, const F* norm_w, F eps,
                                 const F* out_base, void* out_q8_1, void* fused_state) {
@@ -452,6 +472,11 @@ std::int32_t gk_attn_batch_set_row(void* dst, std::uint32_t idx, const std::uint
              ? 0
              : -1;
 }
+void gk_attn_batch_set_row_host(void* dst, std::uint32_t idx, const std::uint32_t* start_pos,
+                                std::uint32_t local, std::uint32_t session) {
+  q::AttentionBatchRow r{start_pos, local, session};
+  static_cast<q::AttentionBatchRow*>(dst)[idx] = r;
+}
 std::int32_t gk_attn_batch_set_sess(void* dst, std::uint32_t idx, H* keys, H* values, F* ring,
                                     H* blocks, const std::uint32_t* start_pos,
                                     const std::uint32_t* first_block, std::uint32_t n_tokens) {
@@ -460,6 +485,12 @@ std::int32_t gk_attn_batch_set_sess(void* dst, std::uint32_t idx, H* keys, H* va
                    hipMemcpyHostToDevice) == hipSuccess
              ? 0
              : -1;
+}
+void gk_attn_batch_set_sess_host(void* dst, std::uint32_t idx, H* keys, H* values, F* ring,
+                                 H* blocks, const std::uint32_t* start_pos,
+                                 const std::uint32_t* first_block, std::uint32_t n_tokens) {
+  q::AttentionBatchSession s{keys, values, ring, blocks, start_pos, first_block, n_tokens, 0};
+  static_cast<q::AttentionBatchSession*>(dst)[idx] = s;
 }
 std::int32_t gk_attn_batch_dense(const F* packed, const F* q_norm, const F* k_norm, F* query,
                                  F* qgate, F* ctx, void* out_q8, F* partials, std::uint32_t n_rows,
