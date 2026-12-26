@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "phase0.main"
     ffi: Ffi {
-        symbols: ["gk_*", "hip*", "malloc", "free", "posix_fadvise", "exp", "log", "qwen4exp_mmq_*"]
+        symbols: ["gk_*", "hip*", "malloc", "free", "posix_fadvise", "exp", "expf", "log", "logf", "qwen4exp_mmq_*"]
         linux: Link {
             libs: ["gufokernels", "amdhip64"]
         }

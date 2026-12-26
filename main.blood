@@ -355,6 +355,27 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         std.sys.Stdio.write_out(out)?
         return ()
     }
+    if args.len() >= 3 && args[0] == "detokenize" {
+        // detokenize MODEL IDS.i32: raw bytes of a u32 LE token list
+        let raw = std.sys.Fs.read(args[2].clone())?
+        let v = provide { std.Unsafe, lbt.CAlloc } {
+            let st = tokenizer_open_file(args[1].clone())?
+            let out: Vec<u8> = Vec.new()
+            if st == 0u64 {
+                out
+            } else {
+                let i: u64 = 0
+                while i + 4 <= raw.len() {
+                    let id = std.bytes.load_u32_le(raw[..], i)
+                    lbt.token_piece(st, id, mut out, false)
+                    i += 4
+                }
+                out
+            }
+        }
+        std.sys.Stdio.write_out(std.bytes.to_str(v[..])?)?
+        return ()
+    }
     if args.len() >= 2 && args[0] == "chat-format" {
         // chat-format REQUEST.json: render an OpenAI-style request with the Qwen4 template
         let body = std.sys.Fs.read(args[1].clone())?

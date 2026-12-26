@@ -16,7 +16,11 @@ priv fn spec_input(d: Dec, src: SpecSrc, seq: [u8], t0: u64) needs { std.Unsafe,
         fail std.Malformed { at: 131u64 }
     }
     hip_ok(Hip.upload_async(src.ids, seq[t0 * 4..(t0 + d.n) * 4], 1i32), 83)?
-    hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, d.n.to_u32(), 4u32), 134)?
+    if src.toktab != 0u64 {
+        hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, d.n.to_u32(), 4u32), 134)?
+    } else {
+        embed_rows_host(src, seq, t0, d.n, d.res)?
+    }
     let i: u64 = 0
     while i < d.n {
         let t = t0 + i
@@ -69,6 +73,14 @@ priv fn spec_src(cat: Catalog) -> SpecSrc needs { std.Unsafe, CMem, Hip, Dk, std
         fail std.Malformed { at: 133u64 }
     }
     SpecSrc { path0, ebase, ng: ngram_ctx(cat)?, hres: host_mem(ROWS * HC * 4)?, hple: host_mem(ROWS * HID * 4)?, toktab, ids: dev(MAX_TOKENS * 4)? }
+}
+
+/// Like `spec_src`, but without uploading the 540 MB Q8_0 token table; the
+/// host embeds per token instead (for memory-tight single-session servers).
+pub fn spec_src_no_table(cat: Catalog) -> SpecSrc needs { std.Unsafe, CMem, Hip, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let path0 = cat.path0.clone()
+    let ebase = embed_base(path0.clone())?
+    SpecSrc { path0, ebase, ng: ngram_ctx(cat)?, hres: host_mem(ROWS * HC * 4)?, hple: host_mem(ROWS * HID * 4)?, toktab: 0u64, ids: dev(MAX_TOKENS * 4)? }
 }
 
 /// Return the recurrent state to just after row `keep` of the last pass (of

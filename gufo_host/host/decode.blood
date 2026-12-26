@@ -139,6 +139,22 @@ priv fn new_state(b: Blk, snaps: bool) -> LState needs { std.Unsafe, CMem, Hip, 
     }
 }
 
+/// Server state with a smaller dense KV cache (context capped to `cache_rows`).
+priv fn new_state_srv(b: Blk, cache_rows: u64) -> LState needs { std.Unsafe, CMem, Hip, Dk } fails { std.Malformed } {
+    LState {
+        conv: if b.linear { dev(3 * HC * 4)? } else { 0u64 },
+        state: if b.linear { dev(32 * 128 * 128 * 4)? } else { 0u64 },
+        keys: if b.linear { 0u64 } else { dev(cache_rows * 512 * 2)? },
+        values: if b.linear { 0u64 } else { dev(cache_rows * 512 * 2)? },
+        ring: if b.linear { 0u64 } else { dev(RING.to_u64() * 128 * 4)? },
+        blocks: if b.linear { 0u64 } else { dev(CACHE / 4 * 128 * 2)? },
+        ple: if b.ple_key != 0 { dev(9 * HC * 4)? } else { 0u64 },
+        item: 0u64,
+        snap_state: 0u64, snap_conv: 0u64, snap_ple: 0u64,
+        w_state: 0u64, w_conv: 0u64, w_ple: 0u64,
+    }
+}
+
 /// Scratch for a decode pass of `n` rows (1 to ROWS).
 @derive(Copy)
 pub struct Dec {
@@ -567,7 +583,11 @@ priv fn prefill_rows(n: u64) -> u64 {
 /// il goes to keep + il * HC * 4.
 priv fn prefill_pass(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, tokens: [u8], start: u64, len: u64, keep: u64, row: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     hip_ok(Hip.upload(src.ids, tokens[start * 4..(start + len) * 4], 1i32), 3)?
-    hip_ok(Dk.embed_tokens(src.toktab, src.ids, s.res, len.to_u32(), 4u32), 134)?
+    if src.toktab != 0u64 {
+        hip_ok(Dk.embed_tokens(src.toktab, src.ids, s.res, len.to_u32(), 4u32), 134)?
+    } else {
+        embed_rows_host(src, tokens, start, len, s.res)?
+    }
     hip_ok(Hip.upload(s.pos, pos_bytes(start), 1i32), 83)?
     // The n-gram rows are only read by layer 1: layer 0 runs on the GPU while
     // the host reads and decodes them (same overlap as Gufo's PLE prefetch).
@@ -1138,6 +1158,20 @@ priv fn embed_row(path: str, base: u64, id: u64, out: u64) needs { std.Unsafe, s
         iq4nl_row(row, book, p, s * HID)?
         s += 1
     }
+}
+
+/// Embed tokens when the 540 MB Q8_0 token table was not uploaded (server
+/// path): read each token's IQ4_NL row into a host buffer and upload it.
+priv fn embed_rows_host(src: SpecSrc, tokens: [u8], t0: u64, n: u64, res: u64) needs { std.Unsafe, CMem, Hip, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let hbuf = host_mem(n * HC * 4)?
+    let i: u64 = 0
+    while i < n {
+        let id = std.bytes.load_u32_le(tokens, (t0 + i) * 4).to_u64()
+        embed_row(src.path0.clone(), src.ebase, id, hbuf + i * HC * 4)?
+        i += 1
+    }
+    hip_ok(Hip.hipMemcpy(res, hbuf, n * HC * 4, 1i32), 83)?
+    CMem.free(std.ffi.Ptr<u8>.from_raw(hbuf))
 }
 
 /// The n-gram (PLE) table's layout, parsed once. Reading it per token meant

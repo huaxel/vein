@@ -1,0 +1,523 @@
+/// Minimal OpenAI-compatible HTTP server for Qwen4 (Blood):
+/// /health, /v1/models, /v1/completions, /v1/chat/completions.
+/// Single-session: one request at a time, plain decode with full-head logits
+/// and llama.cpp-compatible sampling.
+namespace phase0
+
+pub struct ServeRequest {
+    pub method: str,
+    pub path: str,
+    pub body: Vec<u8>,
+}
+
+/// Reset every recurrent/PLE/indexer state before a new request.
+priv fn sr_reset_states(sts: [LState]) needs { Layer, Hip } fails { std.Malformed } {
+    let i: u64 = 0
+    while i < sts.len {
+        let st = sts[i]
+        if st.conv != 0 {
+            hip_ok(Layer.hipMemset(st.conv, 0i32, 3 * HC * 4), 14)?
+        }
+        if st.state != 0 {
+            hip_ok(Layer.hipMemset(st.state, 0i32, 32 * 128 * 128 * 4), 14)?
+        }
+        if st.ple != 0 {
+            hip_ok(Layer.hipMemset(st.ple, 0i32, 9 * HC * 4), 14)?
+        }
+        if st.ring != 0 {
+            hip_ok(Layer.hipMemset(st.ring, 0i32, RING.to_u64() * 128 * 4), 14)?
+        }
+        if st.blocks != 0 {
+            hip_ok(Layer.hipMemset(st.blocks, 0i32, CACHE / 4 * 128 * 2), 14)?
+        }
+        i += 1
+    }
+    sync()?
+}
+
+/// Index of `needle` in `hay`, or -1.
+priv fn sr_find(hay: [u8], needle: [u8]) -> i64 {
+    let hn = hay.len
+    let nn = needle.len
+    if nn == 0 {
+        return 0
+    }
+    if nn > hn {
+        return -1
+    }
+    let i: u64 = 0
+    while i + nn <= hn {
+        let k: u64 = 0
+        let ok = true
+        while k < nn && ok {
+            if hay[i + k] != needle[k] {
+                ok = false
+            }
+            k += 1
+        }
+        if ok {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn sr_lower(s: str) -> str {
+    let o = ""
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let v = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        o.push(std.bytes.to_str([v]) ?? "")
+        i += 1
+    }
+    o
+}
+
+priv fn sr_read_request(fd: std.os.Fd) -> ServeRequest needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let rx = std.bytes.Bytes.new()
+    let he: i64 = -1
+    let clen: u64 = 0
+    loop {
+        let v = rx.view_of()
+        let total = v.len
+        if he < 0 {
+            let p = sr_find(v, "\r\n\r\n")
+            if p >= 0 {
+                he = p
+                let head = std.bytes.to_str(v[..p.to_u64()])?
+                let lines = std.bytes.of_str(head)
+                let at: u64 = 0
+                // skip the request line: find first CRLF
+                let first = sr_find(lines[..], "\r\n")
+                if first >= 0 {
+                    at = first.to_u64() + 2
+                }
+                let end = lines.len()
+                while at < end {
+                    let rest = lines[at..end]
+                    let nl = sr_find(rest, "\r\n")
+                    let line_end = if nl >= 0 { at + nl.to_u64() } else { end }
+                    let line = std.bytes.to_str(lines[at..line_end])?
+                    let low = sr_lower(line)
+                    if low.starts_with("content-length:") {
+                        let val = low["content-length:".len()..].trim()
+                        clen = std.num.parse_u64(val) ?? 0u64
+                    }
+                    at = if line_end < end { line_end + 2 } else { end }
+                }
+            }
+        }
+        if he >= 0 {
+            let want = he.to_u64() + 4 + clen
+            if total >= want {
+                break
+            }
+        }
+        let n = std.sys.Net.recv(fd, mut rx)?
+        if n == 0u64 {
+            break
+        }
+    }
+    let v = rx.view_of()
+    if he < 0 {
+        fail std.Malformed { at: 501u64 }
+    }
+    let start = 0u64
+    let sp1 = sr_find(v, " ")
+    if sp1 < 0 {
+        fail std.Malformed { at: 502u64 }
+    }
+    let method = std.bytes.to_str(v[0..sp1.to_u64()])?.clone()
+    let after = sp1.to_u64() + 1
+    let sp2 = sr_find(v[after..he.to_u64()], " ")
+    if sp2 < 0 {
+        fail std.Malformed { at: 503u64 }
+    }
+    let path_full = std.bytes.to_str(v[after..after + sp2.to_u64()])?.clone()
+    let qm = sr_find(std.bytes.of_str(path_full)[..], "?")
+    let path = if qm >= 0 { path_full[0..qm.to_u64()].clone() } else { path_full }
+    let body: Vec<u8> = Vec.new()
+    let bstart = he.to_u64() + 4
+    let bend = if bstart + clen <= v.len { bstart + clen } else { v.len }
+    let bi = bstart
+    while bi < bend {
+        body.push(v[bi])
+        bi += 1
+    }
+    ServeRequest { method, path, body }
+}
+
+priv fn sr_status_text(code: u64) -> str {
+    if code == 200u64 { "OK" } else if code == 400u64 { "Bad Request" } else if code == 404u64 { "Not Found" } else if code == 500u64 { "Internal Server Error" } else { "OK" }
+}
+
+priv fn sr_send(fd: std.os.Fd, code: u64, ctype: str, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = "HTTP/1.1 "
+    head.push_u64(code)
+    head.push(" ")
+    head.push(sr_status_text(code))
+    head.push("\r\nContent-Type: ")
+    head.push(ctype)
+    head.push("\r\nContent-Length: ")
+    head.push_u64(body.len())
+    head.push("\r\nConnection: close\r\n\r\n")
+    std.sys.Net.send(fd, head)?
+    std.sys.Net.send(fd, body)?
+}
+
+priv fn sr_json_str(s: str) -> str {
+    let v: std.json.Value = .Str { value: s.clone() }
+    std.json.Value.encode(v)
+}
+
+priv fn sr_get_str(root: std.json.Value, key: str, def: str) -> str {
+    match jget(root, key) {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => def.clone(),
+        },
+        .None => def.clone(),
+    }
+}
+
+priv fn sr_get_f64(root: std.json.Value, key: str, def: f64) -> f64 {
+    match jget(root, key) {
+        .Some(v) => std.json.Value.as_f64(v) ?? def,
+        .None => def,
+    }
+}
+
+priv fn sr_get_i64(root: std.json.Value, key: str, def: i64) -> i64 {
+    match jget(root, key) {
+        .Some(v) => std.json.Value.as_i64(v) ?? def,
+        .None => def,
+    }
+}
+
+priv fn sr_get_bool(root: std.json.Value, key: str, def: bool) -> bool {
+    match jget(root, key) {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => def,
+        },
+        .None => def,
+    }
+}
+
+priv fn sr_stops(root: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match jget(root, "stop") {
+        .Some(v) => match v {
+            .Str { value } => out.push(value.clone()),
+            .List { items } => {
+                let i: u64 = 0
+                while i < std.buf.len(items) {
+                    match items[i].clone() {
+                        .Str { value } => out.push(value),
+                        _ => (),
+                    }
+                    i += 1
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Earliest stop sequence in `text`, or -1.
+priv fn sr_stop_at(text: [u8], stops: [str]) -> i64 {
+    let best: i64 = -1
+    let i: u64 = 0
+    while i < stops.len {
+        let nb = std.bytes.of_str(stops[i])
+        let p = sr_find(text, nb[..])
+        if p >= 0 && (best < 0 || p < best) {
+            best = p
+        }
+        i += 1
+    }
+    best
+}
+
+/// Sample one token from a host f32 logits row.
+priv fn sr_sample(logits_host: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { lbs.CAlloc, std.Unsafe, lbs.LibM } fails { std.Malformed } {
+    let lp = std.ffi.Ptr<f32>.from_raw(logits_host)
+    let logits: Vec<f32> = Vec.with_capacity(VOCAB)
+    let i: u64 = 0
+    while i < VOCAB {
+        logits.push(lp.read_at(i))
+        i += 1
+    }
+    lbs.sample(logits[..], temp, top_k, top_p, min_p, rng)?
+}
+
+/// Generate up to `max_tokens` tokens for `prompt_ids`; returns
+/// (generated ids, detokenized bytes excluding specials, finish reason).
+priv fn sr_generate(
+    cat: Catalog, ws: [Blk], sts: [LState], h: Head, src: SpecSrc, mut d: Dec,
+    hq: u64, logits_dev: u64, logits_host: u64, tok: u64, eos: u64,
+    prompt_ids: [u32], max_tokens: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32,
+    seed: u64, ignore_eos: bool, stops: [str]
+) -> (Vec<u32>, Vec<u8>, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let n = prompt_ids.len
+    if max_tokens == 0 {
+        let empty: Vec<u32> = Vec.new()
+        let no: Vec<u8> = Vec.new()
+        return (empty, no, "length")
+    }
+    let seq: Vec<u8> = Vec.new()
+    let si: u64 = 0
+    while si < n {
+        push_u32(mut seq, prompt_ids[si])
+        si += 1
+    }
+    sr_reset_states(sts)?
+    // ---- prompt pass ----
+    let row_logits = logits_dev
+    if n < 96 {
+        let at: u64 = 0
+        while at < n {
+            let cnt = if n - at < SEG { n - at } else { SEG }
+            d.n = cnt
+            d.start = at
+            spec_input(d, src, seq[..], at)?
+            decode_all(d, ws, sts, h)?
+            at += cnt
+        }
+        sync()?
+        let off = (d.n - 1) * VOCAB * 4
+        hip_ok(Hip.hipMemcpy(logits_host, d.logits + off, VOCAB * 4, 2i32), 85)?
+    } else {
+        let pbuf = alloc_bufs(prefill_rows(n))?
+        let last: u64 = 0
+        for (at, len) in prefill_passes(n) {
+            prefill_pass(pbuf, ws, sts, src, seq[..], at, len, 0, 0)?
+            last = len
+        }
+        sync()?
+        run_head(pbuf, h, pbuf.res + (last - 1) * HC * 4, 1, hq, row_logits)?
+        sync()?
+        hip_ok(Hip.hipMemcpy(logits_host, row_logits, VOCAB * 4, 2i32), 85)?
+    }
+    let rng = lbs.rng_new(seed.to_u32())?
+    let out_ids: Vec<u32> = Vec.new()
+    let out_bytes: Vec<u8> = Vec.new()
+    let produced: u64 = 0
+    let finish = "length"
+    // first token from the prompt's last row
+    let id0 = sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
+    out_ids.push(id0)
+    lbt.token_piece(tok, id0, mut out_bytes, true)
+    push_u32(mut seq, id0)
+    produced = 1
+    let is_eos = id0.to_u64() == eos && !ignore_eos
+    let stop_hit = sr_stop_at(out_bytes[..], stops) >= 0
+    if is_eos || stop_hit {
+        finish = "stop"
+    }
+    if stop_hit {
+        let cut = sr_stop_at(out_bytes[..], stops)
+        out_bytes.truncate(cut.to_u64())
+    }
+    while produced < max_tokens && finish == "length" && seq.len() / 4 < 16383u64 {
+        let pos = seq.len() / 4 - 1
+        d.n = 1
+        d.start = pos
+        spec_input(d, src, seq[..], pos)?
+        decode_layers(d, ws, sts)?
+        decode_head(d, h)?
+        sync()?
+        hip_ok(Hip.hipMemcpy(logits_host, d.logits, VOCAB * 4, 2i32), 85)?
+        let id = sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
+        out_ids.push(id)
+        lbt.token_piece(tok, id, mut out_bytes, true)
+        push_u32(mut seq, id)
+        produced += 1
+        let e = id.to_u64() == eos && !ignore_eos
+        let sp = sr_stop_at(out_bytes[..], stops)
+        if e || sp >= 0 {
+            finish = "stop"
+            if sp >= 0 {
+                out_bytes.truncate(sp.to_u64())
+            }
+        }
+    }
+    lbs.rng_free(rng)
+    (out_ids, out_bytes, finish)
+}
+
+priv fn sr_err(fd: std.os.Fd, code: u64, msg: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let body = "{\"error\":{\"message\":"
+    body.push(sr_json_str(msg))
+    body.push(",\"type\":\"invalid_request_error\"}}")
+    sr_send(fd, code, "application/json", body)?
+}
+
+pub fn run_serve(path0: str, path1: str, port: u16, model_id: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws: Vec<Blk> = Vec.new()
+    let sts: Vec<LState> = Vec.new()
+    let il: u64 = 0
+    while il < LAYERS {
+        let b = load_block(cat, il)?
+        ws.push(b)
+        sts.push(new_state_srv(b, 16384u64)?)
+        il += 1
+    }
+    let h = load_head(cat)?
+    let src = spec_src_no_table(cat)?
+    let d = alloc_dec()?
+    let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
+    let logits_dev = dev(VOCAB * 4)?
+    let logits_host = host_mem(VOCAB * 4)?
+    let tok = tokenizer_open_file(path0.clone())?
+    if tok == 0u64 {
+        fail std.Malformed { at: 520u64 }
+    }
+    let sp = lbt.special_ids(tok)
+    let eos = sp.1
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("vein serve: listening on 127.0.0.1:$port\n")?
+    while true {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let req = try {
+            sr_read_request(conn)?
+        } catch {
+            std.Malformed { .. } => ServeRequest { method: "GET".clone(), path: "/bad".clone(), body: Vec.new() },
+            std.sys.IoError { .. } => ServeRequest { method: "GET".clone(), path: "/bad".clone(), body: Vec.new() },
+        }
+        if req.path == "/health" {
+            sr_send(conn, 200u64, "application/json", "{\"status\":\"ok\"}")?
+        } else if req.path == "/v1/models" {
+            let body = "{\"object\":\"list\",\"data\":[{\"id\":"
+            body.push(sr_json_str(model_id.clone()))
+            body.push(",\"object\":\"model\",\"owned_by\":\"vein\"}]}")
+            sr_send(conn, 200u64, "application/json", body)?
+        } else if req.method == "POST" && (req.path == "/v1/completions" || req.path == "/v1/chat/completions") {
+            let is_chat = req.path == "/v1/chat/completions"
+            let handled = try {
+                let parsed = std.json.Value.parse_bytes(req.body[..]) catch { std.json.Bad { .. } => std.json.Value.Null }
+                let ok_obj = match parsed.clone() {
+                    .Object { .. } => true,
+                    _ => false,
+                }
+                if !ok_obj {
+                    sr_err(conn, 400u64, "request body must be a JSON object")?
+                } else {
+                    let prompt_text = if is_chat {
+                        chat_qwen4_root(parsed.clone())?
+                    } else {
+                        match jget(parsed.clone(), "prompt") {
+                            .Some(v) => match v {
+                                .Str { value } => value.clone(),
+                                _ => fail std.Malformed { at: 530u64 },
+                            },
+                            .None => fail std.Malformed { at: 531u64 },
+                        }
+                    }
+                    let pb = std.bytes.of_str(prompt_text)
+                    let pids = lbt.tokenize_text(tok, pb[..], true, true)?
+                    let n_prompt = pids.len()
+                    if n_prompt >= 16384u64 {
+                        sr_err(conn, 400u64, "prompt too long for the 16384-token context")?
+                    } else {
+                        let m_tok = sr_get_i64(parsed.clone(), "max_tokens", sr_get_i64(parsed.clone(), "n_predict", 128i64))
+                        let max_tokens = if m_tok <= 0i64 { 0u64 } else { m_tok.to_u64() }
+                        let max_fit = 16384u64 - n_prompt - 1
+                        let mt = if max_tokens > max_fit { max_fit } else { max_tokens }
+                        let temp = sr_get_f64(parsed.clone(), "temperature", 1.0).to_f32()
+                        let top_k64 = sr_get_i64(parsed.clone(), "top_k", 0i64)
+                        let top_k = if top_k64 > 2147483647i64 { 2147483647i32 } else if top_k64 < -2147483648i64 { -2147483648i32 } else { top_k64.to_i32() }
+                        let top_p = sr_get_f64(parsed.clone(), "top_p", 1.0).to_f32()
+                        let min_p = sr_get_f64(parsed.clone(), "min_p", 0.0).to_f32()
+                        let seed = sr_get_i64(parsed.clone(), "seed", 0i64).to_u64()
+                        let ignore_eos = sr_get_bool(parsed.clone(), "ignore_eos", false)
+                        let stream = sr_get_bool(parsed.clone(), "stream", false)
+                        let stops = sr_stops(parsed.clone())
+                        let (gids, gbytes, finish) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..])?
+                        let text = try {
+                            std.bytes.to_str(gbytes[..])?.clone()
+                        } catch {
+                            std.Malformed { .. } => "",
+                        }
+                        let n_comp = gids.len()
+                        if stream {
+                            let st = "data: {"
+                            if is_chat {
+                                st.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
+                                st.push(sr_json_str(model_id.clone()))
+                                st.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+                                st.push(sr_json_str(text.clone()))
+                                st.push("},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
+                                st.push(sr_json_str(model_id.clone()))
+                                st.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
+                                st.push(sr_json_str(finish))
+                                st.push("}]}\n\ndata: [DONE]\n\n")
+                            } else {
+                                st.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
+                                st.push(sr_json_str(model_id.clone()))
+                                st.push(",\"choices\":[{\"text\":")
+                                st.push(sr_json_str(text.clone()))
+                                st.push(",\"index\":0,\"finish_reason\":null,\"logprobs\":null}]}\n\ndata: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
+                                st.push(sr_json_str(model_id.clone()))
+                                st.push(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":")
+                                st.push(sr_json_str(finish))
+                                st.push(",\"logprobs\":null}]}\n\ndata: [DONE]\n\n")
+                            }
+                            sr_send(conn, 200u64, "text/event-stream", st)?
+                        } else {
+                            let body = "{"
+                            if is_chat {
+                                body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":")
+                                body.push(sr_json_str(model_id.clone()))
+                                body.push(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+                                body.push(sr_json_str(text.clone()))
+                                body.push("},\"finish_reason\":")
+                                body.push(sr_json_str(finish))
+                                body.push("}],")
+                            } else {
+                                body.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
+                                body.push(sr_json_str(model_id.clone()))
+                                body.push(",\"choices\":[{\"text\":")
+                                body.push(sr_json_str(text.clone()))
+                                body.push(",\"index\":0,\"finish_reason\":")
+                                body.push(sr_json_str(finish))
+                                body.push(",\"logprobs\":null}],")
+                            }
+                            body.push("\"usage\":{\"prompt_tokens\":")
+                            body.push_u64(n_prompt)
+                            body.push(",\"completion_tokens\":")
+                            body.push_u64(n_comp)
+                            body.push(",\"total_tokens\":")
+                            body.push_u64(n_prompt + n_comp)
+                            body.push("}}")
+                            sr_send(conn, 200u64, "application/json", body)?
+                        }
+                    }
+                }
+                true
+            } catch {
+                std.Malformed { .. } => {
+                    sr_err(conn, 400u64, "invalid request")?
+                    true
+                },
+                std.sys.IoError { .. } => {
+                    false
+                },
+            }
+            if !handled {
+                continue
+            }
+        } else {
+            sr_err(conn, 404u64, "not found")?
+        }
+    }
+}

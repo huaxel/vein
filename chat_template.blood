@@ -261,6 +261,12 @@ pub fn chat_qwen4_json(body: [u8]) -> str fails { std.Malformed } {
     let root = std.json.Value.parse_bytes(body) catch {
         std.json.Bad { .. } => fail std.Malformed { at: 405u64 },
     }
+    chat_qwen4_root(root)?
+}
+
+/// Same as `chat_qwen4_json` on an already parsed request object: messages,
+/// tools, and the template's thinking options are read from `root`.
+pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
     if !j_is_object(root.clone()) {
         fail std.Malformed { at: 407u64 }
     }
@@ -361,7 +367,7 @@ fn j_role(m: std.json.Value) -> str {
     j_get_str(m, "role")
 }
 
-priv fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+pub fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
     match v {
         .Object { keys, values } => {
             let n = std.buf.len(keys)
@@ -399,7 +405,7 @@ priv fn jhas(v: std.json.Value, key: str) -> bool {
     }
 }
 
-priv fn j_truthy(v: std.json.Value) -> bool {
+pub fn j_truthy(v: std.json.Value) -> bool {
     match v {
         .Null => false,
         .Bool { value } => value,

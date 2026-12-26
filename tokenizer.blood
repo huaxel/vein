@@ -1374,3 +1374,89 @@ pub fn tokenize_text(st: u64, text: [u8], add_special: bool, parse_special: bool
 pub fn special_ids(st: u64) -> (u64, u64, bool, bool) needs { std.Unsafe } {
     (get_u64(st, S_BOS), get_u64(st, S_EOS), get_u64(st, S_ADD_BOS) != 0u64, get_u64(st, S_ADD_EOS) != 0u64)
 }
+
+// ---- detokenization ----
+
+priv fn is_special_id(st: u64, id: u32) -> bool needs { std.Unsafe } {
+    let ids = get_u64(st, S_SPEC_IDS)
+    let ns = get_u64(st, S_SPEC_N)
+    let k: u64 = 0
+    while k < ns {
+        if u32_at(ids, k) == id {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+/// Inverse of the GPT-2 byte map: encoded codepoint -> raw byte.
+priv fn byte_from_cpt(cpt: u32) -> u8 {
+    let c = cpt.to_u64()
+    let own = (c >= 0x21u64 && c <= 0x7Eu64) || (c >= 0xA1u64 && c <= 0xACu64) || (c >= 0xAEu64 && c <= 0xFFu64)
+    if own {
+        return c.to_u8()
+    }
+    if c >= 256u64 {
+        let want = c - 256u64
+        let n: u64 = 0
+        let i: u64 = 0
+        while i < 256u64 {
+            let b = i.to_u32()
+            let o = (b >= 0x21u32 && b <= 0x7Eu32) || (b >= 0xA1u32 && b <= 0xACu32) || (b >= 0xAEu32 && b <= 0xFFu32)
+            if !o {
+                if n == want {
+                    return i.to_u8()
+                }
+                n += 1
+            }
+            i += 1
+        }
+    }
+    0u8
+}
+
+/// Append the raw bytes a token stands for to `out`. Normal tokens are
+/// byte-decoded from GPT-2's byte map (when byte_encode is on); special tokens
+/// keep their literal text and are skipped when `skip_special`.
+pub fn token_piece(st: u64, id: u32, mut out: Vec<u8>, skip_special: bool) needs { std.Unsafe } {
+    if id.to_u64() >= get_u64(st, S_NTOK) {
+        return ()
+    }
+    let special = is_special_id(st, id)
+    if special && skip_special {
+        return ()
+    }
+    let off = u64_at(get_u64(st, S_TOK_OFF), id.to_u64())
+    let len = u32_at(get_u64(st, S_TOK_LEN), id.to_u64()).to_u64()
+    let kb = get_u64(st, S_KEYBUF)
+    if special || !st_byte_encode(st) {
+        let i: u64 = 0
+        while i < len {
+            out.push(byte_at(kb, off + i))
+            i += 1
+        }
+        return ()
+    }
+    let at = 0u64
+    while at < len {
+        let (cpt, next) = cpt_at(kb, off + at, off + len)
+        out.push(byte_from_cpt(cpt))
+        if next <= at {
+            at += 1
+        } else {
+            at = next - off
+        }
+    }
+}
+
+/// Raw byte text of a token id sequence (llama.cpp-compatible detokenize).
+pub fn detokenize(st: u64, ids: [u32], skip_special: bool) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < ids.len {
+        token_piece(st, ids[i], mut out, skip_special)
+        i += 1
+    }
+    out
+}

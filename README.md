@@ -25,7 +25,7 @@ kill criteria live in the sibling experiment at
 | `tokenizer_gguf.blood` | Reads the GGUF tokenizer metadata (`tokenizer.ggml.*`) and builds the tokenizer handle |
 | `chat_template.blood` | Blood renderer for Qwen4's Jinja chat template (thinking effort, tools, tool calls, message ordering) |
 | `sampler_llama.blood` | Blood port of llama.cpp's CPU samplers (greedy/top-k/top-p/min-p/temp/dist), MT19937 and uniform draws, plus a logits-row `sample` wrapper |
-| `main.blood` | Subcommands: ledger/analysis build, `tokenize`, `chat-format`, `vk-probe`, `prefix-probe` |
+| `main.blood` | Subcommands: ledger/analysis build, `tokenize`, `vk-probe`, `prefix-probe` |
 | `phase0_tests.blood` | Unit tests for parsers, JSON helpers, and prefix arithmetic |
 
 ## Toolchain
@@ -81,6 +81,9 @@ blood run phase0.main -- tokenize MODEL.gguf PROMPT.txt
 
 # Render an OpenAI-style request JSON with the Qwen4 chat template
 blood run phase0.main -- chat-format REQUEST.json
+
+# Raw bytes of a u32 LE token-id list (detokenize; llama.cpp-compatible)
+blood run phase0.main -- detokenize MODEL.gguf IDS.i32
 
 # Routed Q4_K MoE GEMM on one layer's experts: GGUF [tensor] [tokens] [top_k] [reps]
 # Prints useful TFLOPS (padding excluded) and fails unless all 512 sampled
@@ -319,6 +322,11 @@ special-token cache does, and `add_special` follows the model's BOS/EOS flags.
 min-p, temp, dist), MT19937 and its P0952 uniform draw from the same branch;
 `lbs.sample(logits, temp, top_k, top_p, min_p, rng)` runs the default chain
 order (top_k → top_p → min_p → temp → dist).
+
+Detokenization inverts the GPT-2 byte map and keeps special tokens' literal
+text (`lbt.detokenize` / `lbt.token_piece`, exposed as `vein detokenize`);
+tokenize → detokenize round-trips the code/readme/docs/edit/s300 prompt files
+and a rendered chat prompt (control tokens included) byte for byte.
 
 Verified 2026-12-26 against `llama-tokenize` (`--ids --no-bos --no-escape`)
 on the real Qwen4 vocabulary:
