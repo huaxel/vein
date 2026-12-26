@@ -768,3 +768,13 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       warm prompt): Gufo DFlash2 total 1.357/1.403 s, prompt 361/357 ms,
       decode 129/123 tok/s; vein server total 1.337-1.53 s (before/after
       prewarm), prompt 408-422 ms, decode 138 tok/s after prewarm.
+
+- [x] HTTP server startup pre-warm for plain mode + width-1 capture
+      (2026-12-26): plain (no-drafter) servers now also pre-warm layer kernel
+      modules and capture the width-1 decode graph before listening; DFlash
+      pre-warm now includes width 1 in its captured set. Verified plain and
+      DFlash outputs unchanged (short greedy `8085988e76`, code-128
+      `81e3f7d94a`), no kernel events; `blood check` and 31/31 VM tests pass.
+      First-request wall timing could not be compared cleanly because another
+      session's GPU job was active; the pre-warm strictly moves module loads
+      and capture ahead of the first request.
