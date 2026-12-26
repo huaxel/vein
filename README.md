@@ -23,8 +23,9 @@ kill criteria live in the sibling experiment at
 | `jsonout.blood` | Deterministic JSON/float serialization helpers |
 | `tokenizer.blood` + `unicode_flags.blood` | Blood port of llama.cpp's Qwen4/Qwen35 byte-level BPE tokenizer (pre-tokenizer split, merges, special-token partition, byte map) |
 | `tokenizer_gguf.blood` | Reads the GGUF tokenizer metadata (`tokenizer.ggml.*`) and builds the tokenizer handle |
+| `chat_template.blood` | Blood renderer for Qwen4's Jinja chat template (thinking effort, tools, tool calls, message ordering) |
 | `sampler_llama.blood` | Blood port of llama.cpp's CPU samplers (greedy/top-k/top-p/min-p/temp/dist), MT19937 and uniform draws, plus a logits-row `sample` wrapper |
-| `main.blood` | Subcommands: ledger/analysis build, `tokenize`, `vk-probe`, `prefix-probe` |
+| `main.blood` | Subcommands: ledger/analysis build, `tokenize`, `chat-format`, `vk-probe`, `prefix-probe` |
 | `phase0_tests.blood` | Unit tests for parsers, JSON helpers, and prefix arithmetic |
 
 ## Toolchain
@@ -77,6 +78,9 @@ blood run phase0.main -- q4k-check MODEL.gguf blk.0.ffn_gate_exps.weight
 # Tokenize raw text with the model's tokenizer (llama.cpp-compatible; prints IDs)
 blood run phase0.main -- tokenize MODEL.gguf PROMPT.txt
 # flags: --add-special, --no-parse-special
+
+# Render an OpenAI-style request JSON with the Qwen4 chat template
+blood run phase0.main -- chat-format REQUEST.json
 
 # Routed Q4_K MoE GEMM on one layer's experts: GGUF [tensor] [tokens] [top_k] [reps]
 # Prints useful TFLOPS (padding excluded) and fails unless all 512 sampled
@@ -328,6 +332,22 @@ on the real Qwen4 vocabulary:
   distinct synthetic logits: **bit-identical chosen tokens** (ties in logits
   are the documented difference: C++ sorts equal logits arbitrarily, Blood
   keeps original order).
+
+## Chat template
+
+`chat_template.blood` renders Qwen4 prompts in Blood from the same rules as the
+`tokenizer.chat_template` Jinja template stored in the model's GGUF metadata
+(llama.cpp's minja renderer): `enable_thinking` / `reasoning_effort` /
+`preserve_thinking` validation and effort resolution, the system header,
+tool-call formatting, text-only tool-result reordering with explicit
+`tool_call_id`s, multi-part content (text/image/video/audio), and `tojson`
+spacing identical to Python `json.dumps` defaults. It uses Blood's `std.json`
+parser/serializer and `vein chat-format REQUEST.json` exposes it from the CLI.
+
+Verified 2026-12-26 against Python Jinja2 rendering of the model's template:
+28/28 rendering cases and 13/13 error/unicode cases identical (including
+tool schemas, out-of-order tool results, missing/invalid fields, and
+conflicting thinking settings).
 
 ## Tests
 

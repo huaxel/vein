@@ -584,3 +584,28 @@ test "GGUF metadata getters read strings, string arrays, int arrays and bools" {
         assert false
     }
 }
+
+
+test "chat template renders qwen4 prompt and rejects conflicting thinking" {
+    let body = std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"},{\"role\":\"user\",\"content\":\"Hi\"}],\"add_generation_prompt\":true}")
+    let s = chat_qwen4_json(body[..])?
+    assert s == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+
+    let off_body = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"add_generation_prompt\":true,\"enable_thinking\":false}")
+    let off = chat_qwen4_json(off_body[..])?
+    assert off == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+
+    let tool_body = std.bytes.of_str("{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"sunny\"}],\"add_generation_prompt\":true}")
+    let tc = chat_qwen4_json(tool_body[..])?
+    assert tc.len() > 0
+    let spliced = tc.split_once("<tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")?
+
+    let bad = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":true,\"reasoning_effort\":\"off\"}")
+    let outcome = try {
+        let _ = chat_qwen4_json(bad[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert outcome == "malformed"
+}

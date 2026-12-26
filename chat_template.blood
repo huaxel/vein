@@ -1,0 +1,637 @@
+/// Qwen4 chat template in Blood, following the Jinja template shipped in the
+/// model's `tokenizer.chat_template` metadata (same validation rules, ordering,
+/// tool-call format and `tojson` spacing as llama.cpp's minja renderer).
+namespace phase0
+
+pub struct ChatOpts {
+    pub add_generation_prompt: bool,
+    pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<str>,
+    pub preserve_thinking: Option<bool>,
+}
+
+/// Render `messages` (a JSON list of OpenAI-style message objects) with an
+/// optional `tools` JSON value. `tools` Null or empty renders no tools block.
+pub fn chat_qwen4(
+    messages: std.json.Value,
+    tools: std.json.Value,
+    opts: ChatOpts
+) -> str fails { std.Malformed } {
+    // ---- validate thinking settings ----
+    let effort = ""
+    match opts.enable_thinking {
+        .None => {
+            match opts.reasoning_effort {
+                .Some(v) => effort = v.clone(),
+                .None => effort = "high",
+            }
+        },
+        .Some(et) => {
+            if et {
+                match opts.reasoning_effort {
+                    .Some(v) => {
+                        if v == "off" {
+                            fail std.Malformed { at: 401u64 }
+                        }
+                        effort = v.clone()
+                    },
+                    .None => effort = "high",
+                }
+            } else {
+                match opts.reasoning_effort {
+                    .Some(v) => {
+                        if v != "off" {
+                            fail std.Malformed { at: 402u64 }
+                        }
+                    },
+                    .None => (),
+                }
+                effort = "off"
+            }
+        },
+    }
+    let preserve = match opts.preserve_thinking {
+        .Some(v) => v,
+        .None => true,
+    }
+
+    let o = ""
+    o.push("<|im_start|>system\nReasoning effort is set to ")
+    o.push(effort.clone())
+    o.push(".")
+    if j_truthy(tools.clone()) {
+        o.push("\n\n")
+        render_tools(tools.clone(), mut o)?
+    }
+    o.push("<|im_end|>\n")
+
+    // ---- order tool-result messages (text-only runs with explicit ids) ----
+    let msgs = match messages.clone() {
+        .List { items } => items.clone(),
+        _ => fail std.Malformed { at: 403u64 },
+    }
+    let total = std.buf.len(msgs)
+    let order = std.buf.new<std.json.Value>()
+    let call_ids = std.buf.new<str>()
+    let pend_pos = std.buf.new<i64>()
+    let pend_msg = std.buf.new<std.json.Value>()
+    let unresolved = false
+    let mi = 0u64
+    while mi <= total {
+        if mi == total || j_role(msgs[mi].clone()) != "tool" {
+            if !unresolved {
+                // stable insertion sort of pending by position
+                let a = 1u64
+                while a < std.buf.len(pend_pos) {
+                    let pk = pend_pos[a]
+                    let pv = pend_msg[a].clone()
+                    let b = a
+                    while b > 0 && pend_pos[b - 1] > pk {
+                        std.buf.set(mut pend_pos, b, pend_pos[b - 1])
+                        std.buf.set(mut pend_msg, b, pend_msg[b - 1].clone())
+                        b -= 1
+                    }
+                    std.buf.set(mut pend_pos, b, pk)
+                    std.buf.set(mut pend_msg, b, pv)
+                    a += 1
+                }
+            }
+            let pi = 0u64
+            while pi < std.buf.len(pend_msg) {
+                std.buf.push(mut order, pend_msg[pi].clone())
+                pi += 1
+            }
+            std.buf.truncate(mut pend_pos, 0)
+            std.buf.truncate(mut pend_msg, 0)
+            unresolved = false
+            if mi < total {
+                let m = msgs[mi].clone()
+                if j_role(m.clone()) == "assistant" {
+                    std.buf.truncate(mut call_ids, 0)
+                    match jget(m.clone(), "tool_calls") {
+                        .Some(tc) => match tc {
+                            .List { items } => {
+                                let ci = 0u64
+                                while ci < std.buf.len(items) {
+                                    let call = items[ci].clone()
+                                    if j_is_object(call.clone()) {
+                                        match jget(call.clone(), "id") {
+                                            .Some(idv) => {
+                                                if !j_is_null(idv.clone()) {
+                                                    std.buf.push(mut call_ids, j_to_str(idv))
+                                                }
+                                            },
+                                            .None => (),
+                                        }
+                                    }
+                                    ci += 1
+                                }
+                            },
+                            _ => (),
+                        },
+                        .None => (),
+                    }
+                }
+                std.buf.push(mut order, m)
+            }
+        } else {
+            let m = msgs[mi].clone()
+            let content = jget(m.clone(), "content")
+            match content.clone() {
+                .Some(cv) => match cv {
+                    .List { items } => {
+                        let pi = 0u64
+                        while pi < std.buf.len(items) {
+                            let part = items[pi].clone()
+                            let is_str = j_is_str(part.clone())
+                            let is_text = j_is_object(part.clone()) && j_get_str(part.clone(), "type") == "text"
+                            if !is_str && !is_text {
+                                unresolved = true
+                            }
+                            pi += 1
+                        }
+                    },
+                    .Str { .. } => (),
+                    .Null => (),
+                    _ => unresolved = true,
+                },
+                .None => (),
+            }
+            let cid = jget(m.clone(), "tool_call_id")
+            let found: i64 = -1
+            let ci = 0u64
+            while ci < std.buf.len(call_ids) {
+                match cid.clone() {
+                    .Some(c) => {
+                        if !j_is_null(c.clone()) && call_ids[ci] == j_to_str(c.clone()) && found < 0 {
+                            found = ci.to_i64()
+                        }
+                    },
+                    .None => (),
+                }
+                ci += 1
+            }
+            if found < 0 {
+                unresolved = true
+            }
+            std.buf.push(mut pend_pos, found)
+            std.buf.push(mut pend_msg, m)
+        }
+        mi += 1
+    }
+
+    // ---- index of last user message (for preserve_thinking=false) ----
+    let last_user: i64 = -1
+    if !preserve {
+        let i = 0u64
+        while i < std.buf.len(order) {
+            if j_role(order[i].clone()) == "user" {
+                last_user = i.to_i64()
+            }
+            i += 1
+        }
+    }
+
+    let i = 0u64
+    while i < std.buf.len(order) {
+        let m = order[i].clone()
+        let role = j_role(m.clone())
+        let is_sys = role == "system" || role == "developer"
+        if is_sys || role == "user" {
+            o.push("<|im_start|>")
+            if role == "developer" { o.push("system") } else { o.push(role.clone()) }
+            o.push("\n")
+            o.push(render_content(jget(m.clone(), "content"))?)
+            o.push("<|im_end|>\n")
+        } else if role == "assistant" {
+            let reasoning = ""
+            let drop = !preserve && i.to_i64() < last_user
+            if drop {
+                reasoning = ""
+            } else if jhas(m.clone(), "reasoning_content") {
+                match jget(m.clone(), "reasoning_content") {
+                    .Some(rv) => reasoning = render_reasoning(rv)?.trim(),
+                    .None => reasoning = "",
+                }
+            } else if jhas(m.clone(), "reasoning") {
+                match jget(m.clone(), "reasoning") {
+                    .Some(rv) => reasoning = render_reasoning(rv)?.trim(),
+                    .None => reasoning = "",
+                }
+            }
+            let content = render_content(jget(m.clone(), "content"))?.trim()
+            o.push("<|im_start|>assistant\n")
+            o.push("<think>")
+            o.push(reasoning)
+            o.push("</think>")
+            o.push(content)
+            match jget(m.clone(), "tool_calls") {
+                .Some(tc) => {
+                    if j_truthy(tc.clone()) {
+                        render_tool_calls(tc, mut o)?
+                    }
+                },
+                .None => (),
+            }
+            o.push("<|im_end|>")
+            o.push("\n")
+        } else if role == "tool" {
+            o.push("<|im_start|>tool\n")
+            o.push(render_content(jget(m.clone(), "content"))?)
+            o.push("\n<")
+            o.push("|im_end|>\n")
+        } else {
+            fail std.Malformed { at: 404u64 }
+        }
+        i += 1
+    }
+    if opts.add_generation_prompt {
+        o.push("<|im_start|>assistant\n")
+        o.push("<think>")
+        if effort == "off" {
+            o.push("</think>")
+        }
+    }
+    o
+}
+
+/// Parse an OpenAI-style JSON request body (messages, tools, and the template's
+/// thinking options) and render it.
+pub fn chat_qwen4_json(body: [u8]) -> str fails { std.Malformed } {
+    let root = std.json.Value.parse_bytes(body) catch {
+        std.json.Bad { .. } => fail std.Malformed { at: 405u64 },
+    }
+    if !j_is_object(root.clone()) {
+        fail std.Malformed { at: 407u64 }
+    }
+    let messages = match jget(root.clone(), "messages") {
+        .Some(v) => v,
+        .None => fail std.Malformed { at: 408u64 },
+    }
+    let tools = match jget(root.clone(), "tools") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let et: Option<bool> = match jget(root.clone(), "enable_thinking") {
+        .None => .None,
+        .Some(v) => match v {
+            .Null => .None,
+            .Bool { value } => .Some(value),
+            _ => fail std.Malformed { at: 409u64 },
+        },
+    }
+    let re: Option<str> = match jget(root.clone(), "reasoning_effort") {
+        .None => .None,
+        .Some(v) => match v {
+            .Null => .None,
+            .Str { value } => {
+                if value == "xhigh" || value == "high" || value == "low" || value == "off" {
+                    .Some(value)
+                } else {
+                    fail std.Malformed { at: 410u64 }
+                }
+            },
+            _ => fail std.Malformed { at: 411u64 },
+        },
+    }
+    let pt: Option<bool> = match jget(root.clone(), "preserve_thinking") {
+        .None => .None,
+        .Some(v) => match v {
+            .Null => .None,
+            .Bool { value } => .Some(value),
+            _ => fail std.Malformed { at: 412u64 },
+        },
+    }
+    let agp = match jget(root, "add_generation_prompt") {
+        .Some(v) => j_truthy(v),
+        .None => false,
+    }
+    let opts = ChatOpts {
+        add_generation_prompt: agp,
+        enable_thinking: et,
+        reasoning_effort: re,
+        preserve_thinking: pt,
+    }
+    chat_qwen4(messages, tools, opts)?
+}
+
+// ---- JSON helpers ----
+
+/// The string value of a JSON string, or "" otherwise.
+priv fn j_get_str(v: std.json.Value, key: str) -> str {
+    match jget(v, key) {
+        .Some(x) => match x {
+            .Str { value } => value,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn j_is_null(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn j_is_str(v: std.json.Value) -> bool {
+    match v {
+        .Str { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn j_is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+/// Jinja `| string`: strings stay as-is, other scalars use their JSON form.
+priv fn j_to_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => j_tojson(v),
+    }
+}
+
+fn j_role(m: std.json.Value) -> str {
+    j_get_str(m, "role")
+}
+
+priv fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let m = std.buf.len(values)
+            let lim = if m < n { m } else { n }
+            let i = 0u64
+            while i < lim {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn jhas(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let m = std.buf.len(values)
+            let lim = if m < n { m } else { n }
+            let i = 0u64
+            while i < lim {
+                if keys[i] == key {
+                    return true
+                }
+                i += 1
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn j_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => (std.num.parse_f64(value.text) ?? 0.0) != 0.0,
+        .Str { value } => value.len() > 0,
+        .List { items } => std.buf.len(items) > 0,
+        .Object { keys, values } => {
+            let a = std.buf.len(keys)
+            let b = std.buf.len(values)
+            if a < b { a > 0 } else { b > 0 }
+        },
+    }
+}
+
+/// JSON text with minja/Python `json.dumps` default separators (", " and ": ").
+pub fn j_tojson(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => {
+            let sv: std.json.Value = .Str { value: value.clone() }
+            std.json.Value.encode(sv)
+        },
+        .List { items } => {
+            let o = "["
+            let i = 0u64
+            while i < std.buf.len(items) {
+                if i > 0 { o.push(", ") }
+                o.push(j_tojson(items[i].clone()))
+                i += 1
+            }
+            o.push("]")
+            o
+        },
+        .Object { keys, values } => {
+            let o = "{"
+            let n = std.buf.len(keys)
+            let m = std.buf.len(values)
+            let lim = if m < n { m } else { n }
+            let i = 0u64
+            while i < lim {
+                if i > 0 { o.push(", ") }
+                let kv: std.json.Value = .Str { value: keys[i].clone() }
+                o.push(std.json.Value.encode(kv))
+                o.push(": ")
+                o.push(j_tojson(values[i].clone()))
+                i += 1
+            }
+            o.push("}")
+            o
+        },
+    }
+}
+
+// ---- template macros ----
+
+priv fn j_text_default(v: Option<std.json.Value>) -> str {
+    match v {
+        .None => "",
+        .Some(x) => match x {
+            .Null => "",
+            .Str { value } => value.clone(),
+            .Bool { value } => if value { "true" } else { "" },
+            _ => j_tojson(x),
+        },
+    }
+}
+
+priv fn render_content(content: Option<std.json.Value>) -> str fails { std.Malformed } {
+    match content {
+        .None => "",
+        .Some(v) => match v {
+            .Null => "",
+            .Str { value } => value.clone(),
+            .List { items } => {
+                let o = ""
+                let i = 0u64
+                while i < std.buf.len(items) {
+                    let item = items[i].clone()
+                    match item.clone() {
+                        .Str { value } => o.push(value),
+                        .Object { .. } => {
+                            let ty = j_get_str(item.clone(), "type")
+                            if ty == "text" {
+                                o.push(j_text_default(jget(item.clone(), "text")))
+                            } else if ty == "image" || ty == "image_url" {
+                                o.push("<|vision_start|><|image_pad|><|vision_end|>")
+                            } else if ty == "video" || ty == "video_url" {
+                                o.push("<|vision_start|><|video_pad|><|vision_end|>")
+                            } else if ty == "audio" || ty == "audio_url" {
+                                o.push("<|audio_start|><|audio_pad|><|audio_end|>")
+                            } else {
+                                fail std.Malformed { at: 301u64 }
+                            }
+                        },
+                        _ => fail std.Malformed { at: 302u64 },
+                    }
+                    i += 1
+                }
+                o
+            },
+            _ => j_tojson(v),
+        },
+    }
+}
+
+priv fn render_reasoning(reasoning: std.json.Value) -> str fails { std.Malformed } {
+    match reasoning {
+        .Null => "",
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let o = ""
+            let i = 0u64
+            while i < std.buf.len(items) {
+                let item = items[i].clone()
+                match item.clone() {
+                    .Str { value } => o.push(value),
+                    .Object { .. } => {
+                        let has_ty = jhas(item.clone(), "type")
+                        let ty = j_get_str(item.clone(), "type")
+                        if !has_ty || ty == "text" || j_is_null(jget(item.clone(), "type") ?? std.json.Value.Null) {
+                            o.push(j_text_default(jget(item.clone(), "text")))
+                        } else {
+                            o.push(j_tojson(item))
+                        }
+                    },
+                    _ => fail std.Malformed { at: 303u64 },
+                }
+                i += 1
+            }
+            o
+        },
+        _ => j_tojson(reasoning),
+    }
+}
+
+priv fn render_tools(tools: std.json.Value, mut o: str) fails { std.Malformed } {
+    o.push("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+    let items = match tools {
+        .List { items } => items,
+        _ => fail std.Malformed { at: 304u64 },
+    }
+    let i = 0u64
+    while i < std.buf.len(items) {
+        let tool = items[i].clone()
+        if !j_is_object(tool.clone()) {
+            fail std.Malformed { at: 305u64 }
+        }
+        let tn = j_get_str(tool.clone(), "type")
+        let has_fn = jhas(tool.clone(), "function")
+        if tn == "function" && has_fn {
+            o.push(j_tojson(tool))
+        } else if has_fn {
+            let fnv = jget(tool.clone(), "function") ?? std.json.Value.Null
+            o.push("{\"type\": \"function\", \"function\": ")
+            o.push(j_tojson(fnv))
+            o.push("}")
+        } else {
+            o.push("{\"type\": \"function\", \"function\": ")
+            o.push(j_tojson(tool))
+            o.push("}")
+        }
+        o.push("\n")
+        i += 1
+    }
+    o.push("</tools>\n\nIf you choose to call a function, use exactly this format:\n")
+    o.push("<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>")
+}
+
+priv fn render_tool_calls(tool_calls: std.json.Value, mut o: str) fails { std.Malformed } {
+    let items = match tool_calls {
+        .List { items } => items,
+        _ => fail std.Malformed { at: 306u64 },
+    }
+    let i = 0u64
+    while i < std.buf.len(items) {
+        let call = items[i].clone()
+        if !j_is_object(call.clone()) {
+            fail std.Malformed { at: 307u64 }
+        }
+        let name = ""
+        let arguments: Option<std.json.Value> = .None
+        match jget(call.clone(), "function") {
+            .Some(fv) => {
+                if j_is_object(fv.clone()) {
+                    name = j_get_str(fv.clone(), "name")
+                    arguments = jget(fv, "arguments")
+                } else {
+                    name = j_get_str(call.clone(), "name")
+                    arguments = jget(call.clone(), "arguments")
+                }
+            },
+            .None => {
+                name = j_get_str(call.clone(), "name")
+                arguments = jget(call.clone(), "arguments")
+            },
+        }
+        o.push("<tool_call>\n<function=")
+        o.push(name)
+        o.push(">\n")
+        match arguments {
+            .Some(av) => match av.clone() {
+                .Object { keys, values } => {
+                    let n = std.buf.len(keys)
+                    let m = std.buf.len(values)
+                    let lim = if m < n { m } else { n }
+                    let ai = 0u64
+                    while ai < lim {
+                        o.push("<parameter=")
+                        o.push(keys[ai].clone())
+                        o.push(">\n")
+                        let val = values[ai].clone()
+                        match val.clone() {
+                            .Str { value } => o.push(value),
+                            _ => o.push(j_tojson(val)),
+                        }
+                        o.push("\n</parameter>\n")
+                        ai += 1
+                    }
+                },
+                .Null => (),
+                .Str { value } => {
+                    if value.trim() != "" {
+                        fail std.Malformed { at: 308u64 }
+                    }
+                },
+                _ => fail std.Malformed { at: 309u64 },
+            },
+            .None => (),
+        }
+        o.push("</function>\n</tool_call>")
+        i += 1
+    }
+}

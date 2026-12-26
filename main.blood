@@ -355,6 +355,13 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         std.sys.Stdio.write_out(out)?
         return ()
     }
+    if args.len() >= 2 && args[0] == "chat-format" {
+        // chat-format REQUEST.json: render an OpenAI-style request with the Qwen4 template
+        let body = std.sys.Fs.read(args[1].clone())?
+        let text = chat_qwen4_json(body[..])?
+        std.sys.Stdio.write_out(text)?
+        return ()
+    }
     if args.len() >= 3 && args[0] == "tokenize" {
         // tokenize MODEL TEXT_FILE [--add-special] [--no-parse-special]
         let add_special = false
