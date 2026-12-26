@@ -164,7 +164,7 @@ def vein(host, mode, emit):
     elif mode == 'spec':
         for b in (4, 8): run(f'users{b}', 'batch-spec-gen', S1, S2, f'{P}/code.i32', BATCH_N, b, BATCH_K, 2)
     elif mode == 'dflash':
-        for b in (4, 8): run(f'users{b}', 'batch-dflash-gen', S1, S2, D2GGUF, f'{P}/code.i32', BATCH_N, b, BATCH_K, 3, 98304)
+        for b in (4, 8): run(f'users{b}', 'batch-dflash-gen', S1, S2, D2GGUF, f'{P}/code.i32', BATCH_N, b, BATCH_K, 7, 98304, 0)
 
 
 def report(out):
