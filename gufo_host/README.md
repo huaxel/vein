@@ -456,8 +456,9 @@ full-head decode:
   `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `tools`)
 - request fields: `max_tokens`/`n_predict`, `temperature`, `top_k`, `top_p`,
   `min_p`, `seed`, `stop` (string or list), `ignore_eos`, `stream` (SSE:
-  chunks are sent as each token is produced; requests with stop sequences
-  buffer until completion, then send the trimmed text as SSE)
+  chunks are sent as tokens are produced, with a small holdback so stop
+  sequences and split UTF-8 codepoints are never streamed ahead of the
+  final decision)
 - generation: full-head logits + llama.cpp-compatible sampler
   (`sampler_llama.blood`) for non-greedy requests; greedy requests always use
   the screened Q6_K head (and DFlash2 speculative passes when a drafter GGUF is
@@ -476,8 +477,9 @@ tokens; repeated long requests reused the prefill buffer cleanly. A
 `temperature=0.7, seed=42` request exercised the plain sampler path.
 Streaming SSE was checked over a raw socket: ten `data:` events arrived
 incrementally (~17 ms apart), and the joined deltas equalled the non-stream
-text byte for byte (` Paris. The capital of France is not`). No GPU kernel
-errors or resets occurred. Note: the loaded weights use ~22.4 GiB GTT,
+text byte for byte (` Paris. The capital of France is not`). With `stop: "."`
+on the same stream, the holdback delivered the trimmed ` Paris` and stopped
+without emitting the stop byte. No GPU kernel errors or resets occurred. Note: the loaded weights use ~22.4 GiB GTT,
 and with DFlash2 the token table plus snapshots push it higher, so running
 alongside another large GPU model under `gpu-mem-guard.py --min-gib 8` needs
 the other model unloaded first.
