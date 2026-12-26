@@ -715,3 +715,11 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       greedy request on `code` went from 86.5 to ~95 tok/s total including
       prefill (~115 -> ~128 decode-only tok/s). No kernel events; `blood
       check` and 31/31 VM tests pass.
+
+- [x] HTTP server prompt-lookup copy verification (2026-12-26): ported
+      `find_copy` + adaptive copy widths (16 -> 32 -> 64) and copy-trust
+      resume into `serve.blood`'s DFlash2 loop; calibration updates skip copy
+      passes, matching `dflash-gen`. Verified greedy output parity with the
+      plain HTTP server on `docs` and `edit` (128 tokens; identical hashes
+      `adc97cc053` / `f4192b4396`). No kernel events; `blood check` and 31/31
+      VM tests pass.

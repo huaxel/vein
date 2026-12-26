@@ -445,7 +445,8 @@ tokens the same read is 28%, and compute matters.
 (`host/serve.blood`) loads the model once and serves an OpenAI-compatible API
 on `127.0.0.1:PORT`, one request at a time. With `DFLASH_GGUF` and
 `temperature=0`, greedy decode uses DFlash2 speculative passes (up to 7
-drafts, calibrated per-request width policy ported from `dflash-gen`, and
+drafts, calibrated per-request width policy ported from `dflash-gen`,
+prompt-lookup copy verification with adaptive width up to 64 rows, and
 per-width HIP graph replay for dense contexts `n + max_tokens + 64 <= 2048`);
 other sampling settings use plain full-head decode:
 
@@ -485,8 +486,14 @@ ported from `dflash-gen` on 2026-12-26 (previously it used the old naive
 `19 + 1.9*w` cost heuristic): on the 1,230-token `code` prompt, 128 greedy
 tokens improved from 86.5 to ~95 tok/s total including prompt prefill
 (~115 -> ~128 decode-only tok/s), with identical output text across
-sequential short and long requests and across graph capture/replay. No GPU
-kernel errors or resets occurred. Note: the loaded weights use ~22.4 GiB GTT,
+sequential short and long requests and across graph capture/replay. The
+server's DFlash2 loop also ports `dflash-gen`'s prompt-lookup copy
+verification (adaptive width 16 -> 32 -> 64 rows, copy trust resume). Verified
+greedy output parity against the plain HTTP server on `docs` and `edit`
+(128 tokens each: identical SHA-256 prefixes `adc97cc053` / `f4192b4396`) and
+no kernel errors. Under heavy shared-machine load, same-window totals were
+65.2 vs 43.6 tok/s on `docs` and 105.0 vs 48.8 tok/s on `edit` (DFlash2 copy
+vs plain). No GPU kernel errors or resets occurred. Note: the loaded weights use ~22.4 GiB GTT,
 and with DFlash2 the token table plus snapshots push it higher, so running
 alongside another large GPU model under `gpu-mem-guard.py --min-gib 8` needs
 the other model unloaded first.

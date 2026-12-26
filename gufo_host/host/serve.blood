@@ -492,21 +492,36 @@ priv fn sr_generate(
         let d2_rate: f64 = 2.0 / (d2_draft_ms() + d2_verify_ms(2, 0))
         let pos = seq.len() / 4 - 1
         let use_graph = gst != 0 && n + max_tokens + ROWS <= 2048
+        let copy_w: u64 = 16
+        let resume = NO_RESUME
         while produced < max_tokens && finish == "length" && pos < 16383u64 {
-            let anchor = std.bytes.load_u32_le(seq[..], pos * 4).to_i32()
-            hip_ok(D2.propose(d2h, anchor, pos, depth.to_u32(), out_toks, out_confs), 153)?
-            let pv: Vec<f32> = Vec.new()
-            let di: u64 = 0
-            while di < depth {
-                pv.push(dcp.read_at(di))
-                di += 1
-            }
-            let nd = d2_width_at_rate(pv[..], depth, cal_seen[..], cal_hit[..], d2_rate, pos)
             let look = seq.clone()
-            di = 0
-            while di < nd {
-                push_u32(mut look, dtp.read_at(di))
-                di += 1
+            let (cstart, matched) = find_copy(seq[..], n, resume)
+            let copied: u64 = 0
+            let nd: u64 = 0
+            let pv: Vec<f32> = Vec.new()
+            if matched != 0 {
+                let cc: u64 = 0
+                while cc < copy_w - 1 && cstart + cc < pos + 1 {
+                    push_u32(mut look, std.bytes.load_u32_le(seq, (cstart + cc) * 4))
+                    cc += 1
+                }
+                copied = cc
+                nd = cc
+            } else {
+                let anchor = std.bytes.load_u32_le(seq[..], pos * 4).to_i32()
+                hip_ok(D2.propose(d2h, anchor, pos, depth.to_u32(), out_toks, out_confs), 153)?
+                let di: u64 = 0
+                while di < depth {
+                    pv.push(dcp.read_at(di))
+                    di += 1
+                }
+                nd = d2_width_at_rate(pv[..], depth, cal_seen[..], cal_hit[..], d2_rate, pos)
+                di = 0
+                while di < nd {
+                    push_u32(mut look, dtp.read_at(di))
+                    di += 1
+                }
             }
             let old_pos = pos
             d.n = nd + 1
@@ -565,25 +580,34 @@ priv fn sr_generate(
                     ok = keep <= nd && id == std.bytes.load_u32_le(look[..], (old_pos + keep) * 4)
                 }
             }
-            // Gufo's Dflash2Calibration update: count each draft that was
-            // actually checked (up to the first rejection) and the long-run rate.
-            let seen_n = if nd < keep { nd } else { keep }
-            let cj: u64 = 0
-            while cj < seen_n {
-                let b = d2_bin(pv[cj])
-                cal_seen[b] = cal_seen[b] + 1.0
-                if cj + 1 < keep {
-                    cal_hit[b] = cal_hit[b] + 1.0
+            if matched == 0 {
+                // Gufo's Dflash2Calibration update: count each draft that was
+                // actually checked (up to the first rejection) and the long-run rate.
+                let seen_n = if nd < keep { nd } else { keep }
+                let cj: u64 = 0
+                while cj < seen_n {
+                    let b = d2_bin(pv[cj])
+                    cal_seen[b] = cal_seen[b] + 1.0
+                    if cj + 1 < keep {
+                        cal_hit[b] = cal_hit[b] + 1.0
+                    }
+                    if cal_seen[b] > 1024.0 {
+                        cal_seen[b] = cal_seen[b] * 0.5
+                        cal_hit[b] = cal_hit[b] * 0.5
+                    }
+                    cj += 1
                 }
-                if cal_seen[b] > 1024.0 {
-                    cal_seen[b] = cal_seen[b] * 0.5
-                    cal_hit[b] = cal_hit[b] * 0.5
+                let emitted = if keep < 1 + nd { keep } else { 1 + nd }
+                let ms = d2_draft_ms() + d2_verify_ms(1 + nd, old_pos)
+                d2_rate = d2_rate + 0.05 * (emitted.to_f64() / ms - d2_rate)
+            } else {
+                resume = if 2 * (keep - 1) < copied { NO_RESUME } else { cstart + keep - 1 }
+                if keep == d.n && d.n >= copy_w {
+                    copy_w = if copy_w * 2 > ROWS { ROWS } else { copy_w * 2 }
+                } else if keep < d.n {
+                    copy_w = 16
                 }
-                cj += 1
             }
-            let emitted = if keep < 1 + nd { keep } else { 1 + nd }
-            let ms = d2_draft_ms() + d2_verify_ms(1 + nd, old_pos)
-            d2_rate = d2_rate + 0.05 * (emitted.to_f64() / ms - d2_rate)
             if !stopped {
                 rollback(ws, sts, d.n, keep)?
                 hip_ok(D2.inject(d2h, d.feats, old_pos, keep.to_u32()), 152)?
