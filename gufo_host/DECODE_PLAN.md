@@ -732,3 +732,11 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       and seeded-sample (`temperature=0.7, seed=42`) outputs before/after on
       both drafter and no-drafter servers (`8085988e76` / `3a166ea92e` hashes),
       no kernel events; `blood check` and 31/31 VM tests pass.
+
+- [x] HTTP server GPU token embeddings in plain mode (2026-12-26): the
+      no-drafter server now uploads the 540 MB Q8_0 token table via
+      `spec_src` instead of using the CPU embedding fallback. Repeated
+      1,230-token prompt-only requests (median of 3 warm runs): 0.486 s ->
+      0.453 s (~33 ms / 7% faster); greedy outputs unchanged (`36a9e7f1c9` at
+      1 token, `81e3f7d94a` at 128 tokens). Adds ~540 MB GTT to the plain
+      server. `blood check` and 31/31 VM tests pass.

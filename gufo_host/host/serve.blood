@@ -740,11 +740,9 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
     let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
     hip_ok(Model.mmq_init(0i32), 45)?
     let use_d2 = dflash_path.len() > 0u64
-    let src = if use_d2 {
-        spec_src(cat)?
-    } else {
-        spec_src_no_table(cat)?
-    }
+    // Always upload the GPU token table (540 MB Q8_0): prompt embedding is
+    // ~67 ms per 1230 tokens on the CPU fallback, and decode pays it per pass.
+    let src = spec_src(cat)?
     let ws: Vec<Blk> = Vec.new()
     let sts: Vec<LState> = Vec.new()
     let il: u64 = 0
