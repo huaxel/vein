@@ -168,6 +168,66 @@ priv fn sr_send(fd: std.os.Fd, code: u64, ctype: str, body: str) needs { std.sys
     std.sys.Net.send(fd, body)?
 }
 
+priv fn sr_send_sse_headers(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    let hb: [u8] = head
+    std.sys.Net.send(fd, hb)?
+}
+
+priv fn sr_raw_fd(fd: std.os.Fd) -> i32 {
+    std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+}
+
+/// Send one raw byte buffer to a borrowed socket number without taking ownership.
+priv fn sr_send_raw(raw: i32, body: str) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let b: [u8] = body
+    let ok = try {
+        std.sys.Net.send(fd, b)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+priv fn sr_sse_delta(raw: i32, chat: bool, model_id: str, text: str) needs { std.sys.Net } {
+    let body = "data: {"
+    if chat {
+        body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
+        body.push(sr_json_str(model_id))
+        body.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+        body.push(sr_json_str(text))
+        body.push("},\"finish_reason\":null}]}\n\n")
+    } else {
+        body.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
+        body.push(sr_json_str(model_id))
+        body.push(",\"choices\":[{\"text\":")
+        body.push(sr_json_str(text))
+        body.push(",\"index\":0,\"finish_reason\":null,\"logprobs\":null}]}\n\n")
+    }
+    let _ = sr_send_raw(raw, body)
+}
+
+priv fn sr_sse_final(raw: i32, chat: bool, model_id: str, finish: str) needs { std.sys.Net } {
+    let body = "data: {"
+    if chat {
+        body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
+        body.push(sr_json_str(model_id))
+        body.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
+        body.push(sr_json_str(finish))
+        body.push("}]}\n\ndata: [DONE]\n\n")
+    } else {
+        body.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
+        body.push(sr_json_str(model_id))
+        body.push(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":")
+        body.push(sr_json_str(finish))
+        body.push(",\"logprobs\":null}]}\n\ndata: [DONE]\n\n")
+    }
+    let _ = sr_send_raw(raw, body)
+}
+
 priv fn sr_json_str(s: str) -> str {
     let v: std.json.Value = .Str { value: s.clone() }
     std.json.Value.encode(v)
@@ -263,8 +323,9 @@ priv fn sr_generate(
     hq: u64, logits_dev: u64, logits_host: u64, tok: u64, eos: u64,
     prompt_ids: [u32], max_tokens: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32,
     seed: u64, ignore_eos: bool, stops: [str], d2h: u64,
-    mut pbuf: Bufs, mut pbuf_rows: u64
-) -> (Vec<u32>, Vec<u8>, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    mut pbuf: Bufs, mut pbuf_rows: u64,
+    stream_raw: i32, stream_chat: bool, model_id: str
+) -> (Vec<u32>, Vec<u8>, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, lbs.CAlloc, lbs.LibM, std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
     let n = prompt_ids.len
     if max_tokens == 0 {
         let empty: Vec<u32> = Vec.new()
@@ -357,7 +418,11 @@ priv fn sr_generate(
         sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
     }
     out_ids.push(id0)
+    let b0 = out_bytes.len()
     lbt.token_piece(tok, id0, mut out_bytes, true)
+    if stream_raw >= 0 {
+        sr_sse_delta(stream_raw, stream_chat, model_id.clone(), std.bytes.to_str(out_bytes[b0..]) ?? "")
+    }
     push_u32(mut seq, id0)
     produced = 1
     let is_eos = id0.to_u64() == eos && !ignore_eos
@@ -415,7 +480,11 @@ priv fn sr_generate(
             while ok {
                 let id = ids_p.read_at(keep)
                 out_ids.push(id)
+                let b0 = out_bytes.len()
                 lbt.token_piece(tok, id, mut out_bytes, true)
+                if stream_raw >= 0 {
+                    sr_sse_delta(stream_raw, stream_chat, model_id.clone(), std.bytes.to_str(out_bytes[b0..]) ?? "")
+                }
                 push_u32(mut seq, id)
                 produced += 1
                 keep += 1
@@ -452,7 +521,11 @@ priv fn sr_generate(
             decode_heads(d, h, hids)?
             let id = hp.read_at(0)
             out_ids.push(id)
+            let b0 = out_bytes.len()
             lbt.token_piece(tok, id, mut out_bytes, true)
+            if stream_raw >= 0 {
+                sr_sse_delta(stream_raw, stream_chat, model_id.clone(), std.bytes.to_str(out_bytes[b0..]) ?? "")
+            }
             push_u32(mut seq, id)
             produced += 1
             let e = id.to_u64() == eos && !ignore_eos
@@ -476,7 +549,11 @@ priv fn sr_generate(
             hip_ok(Hip.hipMemcpy(logits_host, d.logits, VOCAB * 4, 2i32), 85)?
             let id = sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
             out_ids.push(id)
+            let b0 = out_bytes.len()
             lbt.token_piece(tok, id, mut out_bytes, true)
+            if stream_raw >= 0 {
+                sr_sse_delta(stream_raw, stream_chat, model_id.clone(), std.bytes.to_str(out_bytes[b0..]) ?? "")
+            }
             push_u32(mut seq, id)
             produced += 1
             let e = id.to_u64() == eos && !ignore_eos
@@ -498,6 +575,9 @@ priv fn sr_generate(
     }
     if greedy || use_d2 {
         CMem.free(std.ffi.Ptr<u8>.from_raw(hids))
+    }
+    if stream_raw >= 0 {
+        sr_sse_final(stream_raw, stream_chat, model_id, finish)
     }
     (out_ids, out_bytes, finish)
 }
@@ -630,14 +710,23 @@ pub fn run_serve(path0: str, path1: str, port: u16, model_id: str, dflash_path: 
                         let ignore_eos = sr_get_bool(parsed.clone(), "ignore_eos", false)
                         let stream = sr_get_bool(parsed.clone(), "stream", false)
                         let stops = sr_stops(parsed.clone())
-                        let (gids, gbytes, finish) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..], d2h, mut pbuf, mut pbuf_rows)?
+                        let realtime = stream && stops.len() == 0 && mt > 0 && n_prompt > 0
+                        let stream_raw: i32 = if realtime {
+                            sr_send_sse_headers(conn)?
+                            sr_raw_fd(conn)
+                        } else {
+                            -1i32
+                        }
+                        let (gids, gbytes, finish) = sr_generate(cat, ws[..], sts[..], h, src, mut d, hq, logits_dev, logits_host, tok, eos, pids[..], mt, temp, top_k, top_p, min_p, seed, ignore_eos, stops[..], d2h, mut pbuf, mut pbuf_rows, stream_raw, is_chat, model_id.clone())?
                         let text = try {
                             std.bytes.to_str(gbytes[..])?.clone()
                         } catch {
                             std.Malformed { .. } => "",
                         }
                         let n_comp = gids.len()
-                        if stream {
+                        if realtime {
+                            // SSE chunks and [DONE] were sent while generating.
+                        } else if stream {
                             let st = "data: {"
                             if is_chat {
                                 st.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
