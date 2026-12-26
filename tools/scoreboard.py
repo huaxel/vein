@@ -134,7 +134,9 @@ def gufo(mode, text, emit):
         together(model, [open(f'{P}/s300.txt').read()] * 8, 16)
         for f in SOLO:
             with Watch() as w: txt, t = ask(model, open(f'{P}/{f}.txt').read(), SOLO_K)
-            emit(case=f, tps=t['predicted_per_second'], prompt_ms=t['prompt_ms'], prompt_n=t['prompt_n'], foreign=sorted(w.seen), text=txt)
+            emit(case=f, tps=t['predicted_per_second'], prompt_ms=t['prompt_ms'], prompt_n=t['prompt_n'],
+                 draft_rounds=t.get('draft_rounds'), draft_n=t.get('draft_n'), draft_accepted=t.get('draft_n_accepted'),
+                 lookup_n=t.get('lookup_n'), lookup_accepted=t.get('lookup_n_accepted'), foreign=sorted(w.seen), text=txt)
         src = ids('code')
         for b in (4, 8):
             with Watch() as w: r = together(model, [text(src[:BATCH_N - 16 * s]) for s in range(b)], BATCH_K)
