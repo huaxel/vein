@@ -227,7 +227,7 @@ static int RunF32Gemm(const char* module, size_t m, size_t n, size_t k) {
 
 // Runs the gfx1151 build of the BF16 WMMA GEMM kernel k_bf16gemm_wmma_kernel
 // (bf16gemm_wmma.hsaco): args (uint16_t* a, uint16_t* b, float* y, i32 m, i32 n, i32 k),
-// grid (ceil(m/16), ceil(n/16)), 32 threads. k must be a multiple of 16. Inputs are exact
+// grid (ceil(m/32), ceil(n/32)), 32 threads. k must be a multiple of 16. Inputs are exact
 // nonnegative small-integer BF16 values (0..3) so both CPU and matrix-unit sums are exact;
 // every y[m,n] is checked bit for bit against the CPU ascending-k dot product.
 static int RunBf16WmmaGemm(const char* module, size_t m, size_t n, size_t k) {
@@ -256,7 +256,7 @@ static int RunBf16WmmaGemm(const char* module, size_t m, size_t n, size_t k) {
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
   hipEvent_t e0, e1; Ok(hipEventCreate(&e0), "event"); Ok(hipEventCreate(&e1), "event");
   Ok(hipEventRecord(e0), "record");
-  Ok(hipModuleLaunchKernel(fn, unsigned((m + 15) / 16), unsigned((n + 15) / 16), 1, 32, 1, 1, 0, nullptr, nullptr, cfg), "launch");
+  Ok(hipModuleLaunchKernel(fn, unsigned((m + 31) / 32), unsigned((n + 31) / 32), 1, 32, 1, 1, 0, nullptr, nullptr, cfg), "launch");
   Ok(hipEventRecord(e1), "record");
   Ok(hipDeviceSynchronize(), "sync");
   float ms = 0; Ok(hipEventElapsedTime(&ms, e0, e1), "elapsed");
