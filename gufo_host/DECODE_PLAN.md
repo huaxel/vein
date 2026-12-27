@@ -1087,3 +1087,13 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   stays simple rows-fastest and narrow shapes stay on fallback. Full-model
   prefill A/B pending a memory window (concurrent `llama-server` holding
   21 GB GTT plus active builds left <32 GB available).
+
+- [x] Route all shim launches through the active stream (2026-12-28):
+  prefill wrappers in `shim.cpp` (dense/quantize/compact/Routed* prefill,
+  GDN, Hc combine/mix, attention/indexer, PLE) still passed `nullptr`, i.e.
+  the legacy default stream, while decode wrappers used `g_stream`. Under an
+  explicit server stream those launches relied on blocking-stream implicit
+  ordering (and would miss capture); all now use `g_stream`. This closes a
+  latent ordering/profiling gap and is the likely source of the one transient
+  `route_tiles at:15` under mixed load. Host built and 32/32 tests pass;
+  GPU re-run pending memory window.
