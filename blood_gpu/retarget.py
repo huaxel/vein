@@ -650,6 +650,11 @@ define internal void @__vein_gpu_smem_st_f32(i32 %idx, float %val) #902 {{
 
 {ld_byte}
 
+define internal i32 @__vein_gpu_smem_ld_i32(i32 %idx) #901 {{
+  %v = call i32 @__vein_gpu_smem_ld_u32(i32 %idx)
+  ret i32 %v
+}}
+
 define internal i32 @__vein_gpu_smem_ld_u32(i32 %idx) #901 {{
   %q = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %idx
   %v = load i32, ptr addrspace(3) %q, align 4
@@ -659,6 +664,11 @@ define internal i32 @__vein_gpu_smem_ld_u32(i32 %idx) #901 {{
 define internal void @__vein_gpu_smem_st_u32(i32 %idx, i32 %val) #902 {{
   %q = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %idx
   store i32 %val, ptr addrspace(3) %q, align 4
+  ret void
+}}
+
+define internal void @__vein_gpu_smem_st_i32(i32 %idx, i32 %val) #902 {{
+  call void @__vein_gpu_smem_st_u32(i32 %idx, i32 %val)
   ret void
 }}
 
@@ -836,6 +846,11 @@ define internal i32 @__vein_gpu_ld_byte(i64 %base, i64 %idx) #901 {{
   ret i32 %z
 }}
 
+define internal i32 @__vein_gpu_smem_ld_i32(i32 %idx) #901 {{
+  %v = call i32 @__vein_gpu_smem_ld_u32(i32 %idx)
+  ret i32 %v
+}}
+
 define internal i32 @__vein_gpu_smem_ld_u32(i32 %idx) #901 {{
   %q = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %idx
   %v = load i32, ptr addrspace(3) %q, align 4
@@ -845,6 +860,11 @@ define internal i32 @__vein_gpu_smem_ld_u32(i32 %idx) #901 {{
 define internal void @__vein_gpu_smem_st_u32(i32 %idx, i32 %val) #902 {{
   %q = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %idx
   store i32 %val, ptr addrspace(3) %q, align 4
+  ret void
+}}
+
+define internal void @__vein_gpu_smem_st_i32(i32 %idx, i32 %val) #902 {{
+  call void @__vein_gpu_smem_st_u32(i32 %idx, i32 %val)
   ret void
 }}
 
@@ -917,6 +937,72 @@ b1merge:
   store <8 x float> %d3, ptr addrspace(3) %cp3, align 4
   ret void
 }}
+
+define internal void @__vein_gpu_wmma_step2_i8(i64 %a, i64 %aw0, i64 %aw1, i64 %b, i64 %bw0, i64 %bw1, i32 %oka0, i32 %oka1, i32 %okb0, i32 %okb1, i32 %lane) #902 {{
+  %al = inttoptr i64 %a to ptr addrspace(1)
+  %bl = inttoptr i64 %b to ptr addrspace(1)
+  %ap0 = getelementptr i32, ptr addrspace(1) %al, i64 %aw0
+  %ap1 = getelementptr i32, ptr addrspace(1) %al, i64 %aw1
+  %bp0 = getelementptr i32, ptr addrspace(1) %bl, i64 %bw0
+  %bp1 = getelementptr i32, ptr addrspace(1) %bl, i64 %bw1
+  %voka0 = icmp ne i32 %oka0, 0
+  br i1 %voka0, label %a0load, label %a0zero
+a0load:
+  %a0w = load <4 x i32>, ptr addrspace(1) %ap0, align 16
+  br label %a0merge
+a0zero:
+  br label %a0merge
+a0merge:
+  %av0 = phi <4 x i32> [ %a0w, %a0load ], [ zeroinitializer, %a0zero ]
+  %voka1 = icmp ne i32 %oka1, 0
+  br i1 %voka1, label %a1load, label %a1zero
+a1load:
+  %a1w = load <4 x i32>, ptr addrspace(1) %ap1, align 16
+  br label %a1merge
+a1zero:
+  br label %a1merge
+a1merge:
+  %av1 = phi <4 x i32> [ %a1w, %a1load ], [ zeroinitializer, %a1zero ]
+  %vokb0 = icmp ne i32 %okb0, 0
+  br i1 %vokb0, label %b0load, label %b0zero
+b0load:
+  %b0w = load <4 x i32>, ptr addrspace(1) %bp0, align 16
+  br label %b0merge
+b0zero:
+  br label %b0merge
+b0merge:
+  %bv0 = phi <4 x i32> [ %b0w, %b0load ], [ zeroinitializer, %b0zero ]
+  %vokb1 = icmp ne i32 %okb1, 0
+  br i1 %vokb1, label %b1load, label %b1zero
+b1load:
+  %b1w = load <4 x i32>, ptr addrspace(1) %bp1, align 16
+  br label %b1merge
+b1zero:
+  br label %b1merge
+b1merge:
+  %bv1 = phi <4 x i32> [ %b1w, %b1load ], [ zeroinitializer, %b1zero ]
+  %l32 = mul i32 %lane, 32
+  %cp0 = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %l32
+  %c0w = load <8 x i32>, ptr addrspace(3) %cp0, align 4
+  %d0 = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %av0, i1 true, <4 x i32> %bv0, <8 x i32> %c0w, i1 true)
+  store <8 x i32> %d0, ptr addrspace(3) %cp0, align 4
+  %o1 = add i32 %l32, 8
+  %cp1 = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %o1
+  %c1w = load <8 x i32>, ptr addrspace(3) %cp1, align 4
+  %d1 = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %av0, i1 true, <4 x i32> %bv1, <8 x i32> %c1w, i1 true)
+  store <8 x i32> %d1, ptr addrspace(3) %cp1, align 4
+  %o2 = add i32 %l32, 16
+  %cp2 = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %o2
+  %c2w = load <8 x i32>, ptr addrspace(3) %cp2, align 4
+  %d2 = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %av1, i1 true, <4 x i32> %bv0, <8 x i32> %c2w, i1 true)
+  store <8 x i32> %d2, ptr addrspace(3) %cp2, align 4
+  %o3 = add i32 %l32, 24
+  %cp3 = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %o3
+  %c3w = load <8 x i32>, ptr addrspace(3) %cp3, align 4
+  %d3 = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %av1, i1 true, <4 x i32> %bv1, <8 x i32> %c3w, i1 true)
+  store <8 x i32> %d3, ptr addrspace(3) %cp3, align 4
+  ret void
+}}
 attributes #901 = {{ alwaysinline nounwind }}
 attributes #902 = {{ alwaysinline nounwind }}
 declare i32 @llvm.amdgcn.workitem.id.x()
@@ -927,13 +1013,15 @@ declare i32 @llvm.amdgcn.wave.reduce.add.i32(i32, i32)
 declare i32 @llvm.amdgcn.readlane.i32(i32, i32)
 declare float @llvm.sqrt.f32(float)
 declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16>, <16 x i16>, <8 x float>)
+declare <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1, <4 x i32>, i1, <4 x i32>, <8 x i32>, i1)
 declare void @llvm.trap()'''
 
 
 AMDGPU_SHIM_DECLS = {'llvm.amdgcn.workitem.id.x', 'llvm.amdgcn.workgroup.id.x', 'llvm.amdgcn.workgroup.id.y',
                      'llvm.amdgcn.s.barrier', 'llvm.amdgcn.wave.reduce.add.i32',
                      'llvm.amdgcn.readlane.i32', 'llvm.sqrt.f32', 'llvm.trap',
-                     'llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16'}
+                     'llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16',
+                     'llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32'}
 
 
 def amdgcn_kernel(src, short, datalayout, out_path):

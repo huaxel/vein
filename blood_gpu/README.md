@@ -168,14 +168,15 @@ primitives a real kernel needs, following tusk's design: `tid`, `ntid`,
 `bid_x`, `sync`, `launch_bounds(max_threads, min_blocks)`,
 `bid_y`, `smem_ld_u32`/`smem_st_u32` (workgroup shared memory),
 `ld_u32`/`st_u32`/`ld_i32`/`st_i32`/`ld_byte`,
-`ld_f32`/`st_f32`/`smem_ld_f32`/`smem_st_f32` (storage/shared-buffer access),
-`fdiv_f32`/`sqrt_f32`/`rsqrt_f32` (exact IEEE f32 division/sqrt),
-`wave_sum_u32`/`wave_readlane_u32` (subgroup reduction and shuffle), and
-`wmma_step2(a, aw0, aw1, b, bw0, bw1, oka0, oka1, okb0, okb1, lane)` (one
-gfx1151 BF16 WMMA accumulate step for a 2x2 tile block: vector-loads two A and
-two B fragments from global memory and updates four accumulator slots in
-shared memory).
-Six 256-thread kernels use them, plus one 32-lane WMMA GEMM:
+`ld_f32`/`st_f32`/`smem_ld_f32`/`smem_st_f32`/`smem_ld_i32`/`smem_st_i32`
+(storage/shared-buffer access), `fdiv_f32`/`sqrt_f32`/`rsqrt_f32` (exact IEEE
+f32 division/sqrt), `wave_sum_u32`/`wave_readlane_u32` (subgroup reduction and
+shuffle), `wmma_step2(a, aw0, aw1, b, bw0, bw1, oka0, oka1, okb0, okb1, lane)`
+(one gfx1151 BF16 WMMA accumulate step for a 2x2 tile block: vector-loads two A
+and two B fragments from global memory and updates four accumulator slots in
+shared memory), and `wmma_step2_i8(...)` (the same for signed INT8 fragments
+and i32 accumulators).
+Six 256-thread kernels use them, plus two 32-lane WMMA GEMMs:
 
 - `k_blocksum`: each workgroup sums its slice through shared memory with an
   8-level barrier tree.
@@ -222,6 +223,16 @@ Six 256-thread kernels use them, plus one 32-lane WMMA GEMM:
   and 2x2 tiling cuts per-output global traffic roughly in half (76 VGPR,
   still no spills). Median of 10 native launches at 256x512x2048 was
   0.066 ms for 2x2 vs 0.240 ms for the 1x1 version.
+- `k_i8gemm_wmma`: INT8 GEMM `y[m,n] = sum_k a[m,k]*b[n,k]` with row-major i8
+  operands and i32 accumulation (`k` multiple of 16; 2x2 tile block per
+  32-lane wave, same output mapping as `k_bf16gemm_wmma`). Each K16 block
+  vector-loads four `<4 x i32>` i8 fragments (16 bytes per row) and runs four
+  `llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32` ops (four
+  `v_wmma_i32_16x16x16_iu8`) with signed×signed inputs, accumulating into the
+  four per-lane i32 fragments at `smem[lane*32..lane*32+31]`. Tested with
+  full-range signed int8 bytes: every i32 output is bit-identical to the CPU
+  dot product. Median of 10 native launches at 512x512x512 was 0.1120 ms vs
+  0.5770 ms for the scalar `k_i8gemm` kernel.
 
 `retarget.py` builds both targets from the linked `blood build --emit ir`
 module (`vulkan-kernel` / `amdgcn-kernel`):
@@ -248,7 +259,9 @@ module (`vulkan-kernel` / `amdgcn-kernel`):
      `llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16` (from `wmma_step2`,
      vector-loading four `<8 x i32>` fragments from addrspace(1) global memory
      and bitcasting to `<16 x i16>`, with four accumulators loaded/stored to
-     the addrspace(3) shared array), an addrspace(3) shared array, and
+     the addrspace(3) shared array), `llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32`
+     (from `wmma_step2_i8`, four `<4 x i32>` fragments and four i32
+     accumulators in the same shared slots), an addrspace(3) shared array, and
      `inttoptr`/addrspace(1) accesses. The entry kernel takes real pointers and
      passes them as `i64` to the Blood kernel.
    - Entry ABI is derived directly from each Blood kernel's LLVM IR signature:
@@ -296,6 +309,7 @@ checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
 | RADV gfx1151 | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS |
 | native HIP gfx1151 (hsaco) | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS (100/100 stress) |
 | native gfx1151 WMMA `k_bf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x48, 1x1x16, 33x17x96, 128x64x128, 64x128x256, 256x256x256, 256x256x1024; 50/50 stress) |
+| native gfx1151 INT8 WMMA `k_i8gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x48, 1x1x16, 33x17x96, 128x64x128, 64x128x256, 256x256x256, 256x256x1024, 512x512x512; full-range i8) |
 
 Edge sizes n=1,255,256,257,4096,100000 pass for the tree kernel on both
 Vulkan devices and n=65537 passes for both kernels everywhere above. GEMM
@@ -318,6 +332,7 @@ LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/f32sum.hsaco f32sum 65537
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/f32gemm.hsaco f32gemm 64 64 64
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/rmsnorm.hsaco rmsnorm 64
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/bf16gemm_wmma.hsaco wmma 64 64 64
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/i8gemm_wmma.hsaco i8wmma 64 64 64
 ```
 
 Host-symbol rejection is exercised with a synthetic kernel that calls
@@ -333,16 +348,19 @@ f32gemm: 33 VGPR / 17 SGPR, 2 `s_barrier`, 2 NoContraction float ops;
 rmsnorm: 10 VGPR / 14 SGPR, 9 `s_barrier`, 18 NoContraction float ops;
 bf16gemm_wmma (2x2): 76 VGPR / 19 SGPR, 4 `v_wmma_f32_16x16x16_bf16`, 8
 `global_load_b128` per K block, no spills; the per-lane 128-byte accumulator
-block uses all 1024 words of the 4096 B LDS array.
+block uses all 1024 words of the 4096 B LDS array. i8gemm_wmma (2x2): 60 VGPR
+/ 19 SGPR, 4 `v_wmma_i32_16x16x16_iu8`, 4 `global_load_b128` per K block, no
+spills.
 
 Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
 scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
 exact f32 divide/sqrt on Vulkan require f64 support on the device; Vulkan
 buffer indices truncate to i32 in `getpointer`; i8gemm/f32gemm are scalar 16x16
 tiled and untuned; WMMA is gfx1151-only (LLVM 22's SPIR-V backend exposes no
-cooperative-matrix intrinsics), assumes row-major BF16 inputs with `k` a
+cooperative-matrix intrinsics), assumes row-major BF16/i8 inputs with `k` a
 multiple of 16, keeps four accumulators per lane in shared memory between K
 blocks (because Blood 0.0.19 rejects SIMD service args/returns), and is not
-tuned beyond 2x2 tiling. LLVM's SPIR-V
+tuned beyond 2x2 tiling. INT8 WMMA accumulates in i32 with the intrinsic's
+clamp bit set; test shapes stay well inside i32 range. LLVM's SPIR-V
 subgroup-size builtins are unusable, so any kernel needing them must derive
 them from shared memory or wave operations.
