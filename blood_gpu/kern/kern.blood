@@ -117,8 +117,13 @@ pub fn main() {
         k_q4kgemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q4kf16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q4kf16gemm_wmma_h(0u64, 0u64, 0u64, 0, 0, 0)
+        k_q4kf16_moe_wmma(0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
+        k_q4kf16_moe_wmma_h(0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
         k_q5kf16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q5kf16gemm_wmma_h(0u64, 0u64, 0u64, 0, 0, 0)
+        k_q5kf16_moe_wmma(0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
+        k_q5kf16_moe_wmma_h(0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
+        k_q6kf16_moe_wmma(0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
         k_q6kgemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q6kf16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
     }
@@ -219,6 +224,93 @@ pub fn k_q5kf16gemm_wmma_h(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs
     let row0 = bid_x() * 256
     let col0 = bid_y() * 64
     GpuDev.q5kf16_tile_h(a, b, y, row0, col0, m, n, k, t)
+}
+
+/// Grouped multi-expert variants of the F16-activation workgroup GEMMs.
+/// `a` holds `experts` matrices of `m` rows each; `b` is the compact padded
+/// token matrix (`n` rows x `k` halfs; each expert bucket padded to 64 rows
+/// with zero rows); `y` is row-major `[m, n]`. `tiles[blockIdx.y]` is
+/// `expert | (tile_index << 16)` and `bounds[expert]` is the bucket's start
+/// row in `b`/`y`. Each workgroup covers one 256x64 output tile of one expert.
+@overflow(wrap)
+@export("k_q4kf16_moe_wmma")
+pub fn k_q4kf16_moe_wmma(a: u64, b: u64, y: u64, tiles: u64, bounds: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 256
+    let tile = GpuDev.ld_i32(tiles, bid_y().to_u64())
+    let e_i = tile & 0xFFFF
+    let expert = e_i.to_u64()
+    let bucket_begin = GpuDev.ld_i32(bounds, expert)
+    let col0 = bucket_begin + (tile >> 16) * 64
+    let row_bytes = (k >> 8).to_u64() * 144u64
+    let a_e = a + expert * m.to_u64() * row_bytes
+    GpuDev.q4kf16_tile(a_e, b, y, row0, col0, m, n, k, t)
+}
+
+/// F16-output variant of `k_q4kf16_moe_wmma`.
+@overflow(wrap)
+@export("k_q4kf16_moe_wmma_h")
+pub fn k_q4kf16_moe_wmma_h(a: u64, b: u64, y: u64, tiles: u64, bounds: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 256
+    let tile = GpuDev.ld_i32(tiles, bid_y().to_u64())
+    let e_i = tile & 0xFFFF
+    let expert = e_i.to_u64()
+    let bucket_begin = GpuDev.ld_i32(bounds, expert)
+    let col0 = bucket_begin + (tile >> 16) * 64
+    let row_bytes = (k >> 8).to_u64() * 144u64
+    let a_e = a + expert * m.to_u64() * row_bytes
+    GpuDev.q4kf16_tile_h(a_e, b, y, row0, col0, m, n, k, t)
+}
+
+@overflow(wrap)
+@export("k_q5kf16_moe_wmma")
+pub fn k_q5kf16_moe_wmma(a: u64, b: u64, y: u64, tiles: u64, bounds: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 256
+    let tile = GpuDev.ld_i32(tiles, bid_y().to_u64())
+    let e_i = tile & 0xFFFF
+    let expert = e_i.to_u64()
+    let bucket_begin = GpuDev.ld_i32(bounds, expert)
+    let col0 = bucket_begin + (tile >> 16) * 64
+    let row_bytes = (k >> 8).to_u64() * 176u64
+    let a_e = a + expert * m.to_u64() * row_bytes
+    GpuDev.q5kf16_tile(a_e, b, y, row0, col0, m, n, k, t)
+}
+
+@overflow(wrap)
+@export("k_q5kf16_moe_wmma_h")
+pub fn k_q5kf16_moe_wmma_h(a: u64, b: u64, y: u64, tiles: u64, bounds: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 256
+    let tile = GpuDev.ld_i32(tiles, bid_y().to_u64())
+    let e_i = tile & 0xFFFF
+    let expert = e_i.to_u64()
+    let bucket_begin = GpuDev.ld_i32(bounds, expert)
+    let col0 = bucket_begin + (tile >> 16) * 64
+    let row_bytes = (k >> 8).to_u64() * 176u64
+    let a_e = a + expert * m.to_u64() * row_bytes
+    GpuDev.q5kf16_tile_h(a_e, b, y, row0, col0, m, n, k, t)
+}
+
+@overflow(wrap)
+@export("k_q6kf16_moe_wmma")
+pub fn k_q6kf16_moe_wmma(a: u64, b: u64, y: u64, tiles: u64, bounds: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 256
+    let tile = GpuDev.ld_i32(tiles, bid_y().to_u64())
+    let e_i = tile & 0xFFFF
+    let expert = e_i.to_u64()
+    let bucket_begin = GpuDev.ld_i32(bounds, expert)
+    let col0 = bucket_begin + (tile >> 16) * 64
+    let row_bytes = (k >> 8).to_u64() * 210u64
+    let a_e = a + expert * m.to_u64() * row_bytes
+    GpuDev.q6kf16_tile(a_e, b, y, row0, col0, m, n, k, t)
 }
 
 /// Fused Q6_K x Q8_0 GEMM using gfx1151 INT8 WMMA:

@@ -344,6 +344,20 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   the double-precision reference (half-output tolerance `1.2e-3*mag+1e-4`)
   at 1×1×256, 17×23×512, 128×64×256, 256×64×256, 271×77×512 and
   256×256×1024.
+- `k_q4kf16_moe_wmma`, `k_q4kf16_moe_wmma_h`, `k_q5kf16_moe_wmma`,
+  `k_q5kf16_moe_wmma_h`, `k_q6kf16_moe_wmma`: grouped multi-expert variants
+  reusing the dense 256×64 workgroup tiles. `a` holds `experts` matrices of
+  `m` rows; `b` is a compact padded token matrix (each expert bucket padded to
+  64 rows with zero rows); `tiles[blockIdx.y] = expert | (tile_index << 16)`
+  and `bounds[expert]` gives the bucket start in `b`/`y`; output is `[m, n]`
+  (or F16 for `_h`). Verified bit-for-bit against the per-expert dense
+  kernels on 3 experts with padded buckets 64/128/64 (`m=512, k=256`,
+  variable live rows) for all five kernels. Uniform 4096-token throughput
+  (`E=256, rows=128`): Q4_K half gate/up **3.30 ms / 20.8 TF** per matrix
+  (Gufo routed pair 4.78 ms); Q5_K half down `2048×512` 4.69 ms / 14.7 TF;
+  Q6_K down 5.40 ms / 12.7 TF. Same-shape dense baselines (one shared weight
+  matrix) are 2.44 ms / 28.1 TF for Q4_K half gate and 5.10 / 5.36 ms for
+  Q5_K/Q6_K down, so per-expert weight reads dominate at small buckets.
 - `k_q6kf16gemm_wmma`: workgroup-level fused Q6_K×F16 GEMM: `y[row,col] = sum_k
   dequant_q6k(a[row,k]) * f16(b[col,k])`. `a` is ggml row-major `block_q6_K`
   (210 bytes per 256 values; `k` multiple of 256), `b` is row-major F16
@@ -465,6 +479,7 @@ checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
 | native gfx1151 Q4_K×F16 half-out `k_q4kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (1x1x256, 17x23x512, 128x64x256, 256x64x256, 271x77x512, 256x256x1024; tolerance 1.2e-3*mag+1e-4) |
 | native gfx1151 Q5_K×F16 WMMA `k_q5kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 17x23x512, 256x64x256, 271x77x512, 256x256x1024; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
 | native gfx1151 Q5_K×F16 half-out `k_q5kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (1x1x256, 17x23x512, 128x64x256, 256x64x256, 271x77x512, 256x256x1024; tolerance 1.2e-3*mag+1e-4) |
+| native gfx1151 grouped MoE `k_q4/q5/q6kf16_moe_wmma` (+`_h`) | — | — | — | — | — | 0 bad, PASS: bit-identical vs per-expert dense on E=3 padded buckets 64/128/64, m=512, k=256 (q4/q5/q6 + q4_h/q5_h) |
 | native gfx1151 Q6_K×F16 WMMA `k_q6kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 3x5x256, 16x16x256, 128x128x512, 17x23x512, 64x64x1024, 256x512x2048; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
 
 Edge sizes n=1,255,256,257,4096,100000 pass for the tree kernel on both
@@ -503,6 +518,10 @@ LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kf16gemm_wmma_h.hsaco q4kf16hwmma 25
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kf16gemm_wmma_h.hsaco q4kf16hbench 1024 4096 2048 100
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q5kf16gemm_wmma_h.hsaco q5kf16hwmma 256 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q5kf16gemm_wmma_h.hsaco q5kf16hbench 1024 4096 2048 100
+# grouped multi-expert kernels: verification vs per-expert dense, then bench
+LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT verify
+LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT bench 256 128 512 2048 80
+LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT bench 256 128 2048 512 80
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q6kgemm_wmma.hsaco q6kwmma 64 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q6kf16gemm_wmma.hsaco q6kf16wmma 256 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q6kf16gemm_wmma.hsaco q6kf16bench 1024 4096 2048 100
