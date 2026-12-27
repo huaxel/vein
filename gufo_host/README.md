@@ -593,3 +593,28 @@ multi-turn prompt-cache hits after concurrent requests move conversations
 between slots. Verified with two concurrent chat conversations: follow-up turn
 reused 31 cached tokens (`prompt_n=19`) and matched the fresh uncached output
 hash `81748c389a` (`cache_n=0`, `prompt_n=50`).
+
+Blood GPU MoE FFN prefill (2026-12-27): setting `VEIN_BLOOD_FFN_DIR=<dir>`
+routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written
+gfx1151 WMMA `.hsaco` kernels instead of Gufo's `RoutedGatedF16Gemm` /
+`RoutedF16Gemm` (built by `blood_gpu/build.sh`):
+- `q4kf16_moe_gate_up_swiglu_h.hsaco` — Q4_K gate+up+SwiGLU, inline
+  `rows_token` gather and `rows_slot` scatter;
+- `q5kf16_moe_gate_up_swiglu_h.hsaco` — Q5_K gate+up+SwiGLU (optional; Q5_K
+  gate layers fall back to Gufo when absent);
+- `q5kf16_moe_wmma_h.hsaco` / `q6kf16_moe_wmma_h.hsaco` — Q5_K / Q6_K down
+  with `rows_slot` read/write scatter.
+With all four present, all 40 Qwen4 layers run on Blood (24 Q4_K + 16 Q5_K
+gate layers; 16 Q5_K + 24 Q6_K down). `VEIN_BLOOD_FFN_PROFILE=1` prints
+optional per-stage HIP-event times on stderr.
+
+Verified (UD-Q4_K_XL, `tokens4k.i32`): `decode-gen N=1024 K=16` produced
+identical 16/16 tokens; `decode-check N=1024` top1 6507 with mean KL 0.0236
+(Gufo baseline 0.0146; Gufo's own int8 budget 0.037); `dflash-gen` 32-token
+runs on `code`/`readme`/`docs`/`edit` produced identical tokens to the Gufo
+baseline (only `s300` differs at a near-tie where Gufo's own prefill and decode
+already disagree: baseline `decode-gen` 14/16 vs Blood 15/16 prefill
+agreement). Resident prefill: N=1024 317-323 ms vs Gufo 322-332 ms (~1-2%
+faster); N=4096 1094-1147 ms vs Gufo 1089-1135 ms (parity within noise).
+Per-stage profile at N=4096: gate 4.32 ms/call vs Gufo 4.51 (faster), Q5_K
+down 3.17 vs 2.62 (slower), Q6_K down 3.37 vs 3.40 (parity).

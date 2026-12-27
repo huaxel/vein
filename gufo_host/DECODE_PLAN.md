@@ -915,3 +915,20 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       and produced hash `81748c389a`, identical to a fresh uncached run
       (`cache_n=0`, `prompt_n=50`, same hash). `blood check` and 31/31 tests
       pass; no kernel events.
+
+- [x] Blood GPU MoE FFN prefill path in `gufo_host` (2026-12-27):
+      `gufo_host/blood_ffn.hip.cpp` (env `VEIN_BLOOD_FFN_DIR`) replaces
+      `RoutedGatedF16Gemm` / `RoutedF16Gemm` with Blood WMMA `.hsaco` kernels
+      (Q4_K/Q5_K paired gate+up+SwiGLU with inline `rows_token` gather and
+      `rows_slot` scatter; Q5_K/Q6_K down with `rows_slot` read/write scatter).
+      `shim.cpp` routes `gk_moe_gated` / `gk_moe_down` to the Blood path and
+      falls back to Gufo cleanly (including when Q5_K gate module is absent);
+      `VEIN_BLOOD_FFN_PROFILE=1` adds optional HIP-event stage timing.
+      Verified with the q5pair kernel build on Qwen4-35B-A3B: all 40 layers on
+      Blood; `decode-gen N=1024 K=16` identical 16/16 tokens; `decode-check
+      N=1024` KL 0.0236 (top1 same); `dflash-gen` 32-token prompts
+      `code`/`readme`/`docs`/`edit` identical tokens to baseline; resident
+      prefill N=1024 ~317-323 ms vs Gufo ~322-332 ms (~1-2% faster), N=4096
+      ~1094-1147 ms vs ~1089-1135 ms (parity within noise). Stage profile at
+      N=4096: Blood gate 4.32 ms/call (Gufo 4.51), Q5_K down 3.17 (Gufo 2.62),
+      Q6_K down 3.37 (Gufo 3.40).
