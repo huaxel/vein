@@ -322,6 +322,16 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   stress at 128×128×512. On gfx1151: 181 VGPR, 22 SGPR, 26,752 B LDS, 0
   spills; measures 24.0 TF at 512×4096×2048 and 24.9 TF at 1024×4096×2048
   (idle GPU, 200 reps).
+- `k_q4kf16gemm_wmma_h`, `k_q5kf16gemm_wmma_h`: F16-output variants of the
+  Q4_K/Q5_K×F16 kernels (`y` row-major half, 2 bytes per output), for direct
+  consumption by the routed down projection. Generated from the same shims by
+  an F16-output epilogue transform; same VGPR/LDS budget (0 spills). Paired
+  idle-GPU run: Q4_K half output reached 31.55 TF at 512×4096×2048 (f32
+  29.82, +5.8%) and 34.72 TF at 1024×4096×2048 (f32 33.52, +3.6%); Q5_K
+  was within noise (25.91 vs 26.80 and 28.04 vs 28.49 TF). Verified against
+  the double-precision reference (half-output tolerance `1.2e-3*mag+1e-4`)
+  at 1×1×256, 17×23×512, 128×64×256, 256×64×256, 271×77×512 and
+  256×256×1024.
 - `k_q6kf16gemm_wmma`: workgroup-level fused Q6_K×F16 GEMM: `y[row,col] = sum_k
   dequant_q6k(a[row,k]) * f16(b[col,k])`. `a` is ggml row-major `block_q6_K`
   (210 bytes per 256 values; `k` multiple of 256), `b` is row-major F16
@@ -439,7 +449,9 @@ checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
 | native gfx1151 Q6_K×Q8_0 WMMA `k_q6kgemm_wmma` | — | — | — | — | — | 0 bad, PASS (16x16x256, 32x32x256, 17x23x512, 1x1x256, 1x1x0, 33x17x768, 64x64x1024, 128x64x2048, 256x256x1024, 256x512x2048; signed scales; relative tolerance 1e-4; 50/50 stress) |
 | native gfx1151 Q8_0×F16 WMMA `k_q8f16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x32, 1x1x0, 3x5x32, 16x16x64, 17x23x96, 64x64x1024, 128x128x512, 256x512x2048; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
 | native gfx1151 Q4_K×F16 WMMA `k_q4kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 3x5x256, 16x16x256, 128x128x512, 17x23x512, 33x17x768, 64x64x1024, 256x512x2048; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
+| native gfx1151 Q4_K×F16 half-out `k_q4kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (1x1x256, 17x23x512, 128x64x256, 256x64x256, 271x77x512, 256x256x1024; tolerance 1.2e-3*mag+1e-4) |
 | native gfx1151 Q5_K×F16 WMMA `k_q5kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 17x23x512, 256x64x256, 271x77x512, 256x256x1024; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
+| native gfx1151 Q5_K×F16 half-out `k_q5kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (1x1x256, 17x23x512, 128x64x256, 256x64x256, 271x77x512, 256x256x1024; tolerance 1.2e-3*mag+1e-4) |
 | native gfx1151 Q6_K×F16 WMMA `k_q6kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 3x5x256, 16x16x256, 128x128x512, 17x23x512, 64x64x1024, 256x512x2048; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
 
 Edge sizes n=1,255,256,257,4096,100000 pass for the tree kernel on both
@@ -472,6 +484,10 @@ LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kf16gemm_wmma.hsaco q4kf16wmma 256 6
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kf16gemm_wmma.hsaco q4kf16bench 1024 4096 2048 100
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q5kf16gemm_wmma.hsaco q5kf16wmma 256 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q5kf16gemm_wmma.hsaco q5kf16bench 1024 4096 2048 100
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kf16gemm_wmma_h.hsaco q4kf16hwmma 256 64 256
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kf16gemm_wmma_h.hsaco q4kf16hbench 1024 4096 2048 100
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q5kf16gemm_wmma_h.hsaco q5kf16hwmma 256 64 256
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q5kf16gemm_wmma_h.hsaco q5kf16hbench 1024 4096 2048 100
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q6kgemm_wmma.hsaco q6kwmma 64 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q6kf16gemm_wmma.hsaco q6kf16wmma 256 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q6kf16gemm_wmma.hsaco q6kf16bench 1024 4096 2048 100
@@ -545,7 +561,8 @@ quantized rows `m` × row-major f16 rows `n` with `k` a multiple of 32 for Q8_0
 or 256 for Q4_K/Q5_K/Q6_K, use 12864 B / 18560 B / 26752 B / 26752 B LDS, and
 are not yet tuned per output shape or compared against a pinned engine
 baseline (output is `[m,n]`, i.e. transposed relative to a weights-by-tokens
-linear output, so the caller chooses operand order). Their measured throughput
+linear output, so the caller chooses operand order). `k_q4kf16gemm_wmma_h`
+and `k_q5kf16gemm_wmma_h` write row-major F16 outputs instead. Their measured throughput
 is a microbenchmark, not an end-to-end inference claim. Q6_K WMMA is 2x2 tiled with
 LDS-stage scale/d, supports only Q6_K weights × Q8_0 activations with `k`
 multiple of 256, and its 148 VGPR / wave still loses to the 1x1 kernel on

@@ -1021,6 +1021,306 @@ def q8f16_tile_shim():
     return '\n'.join(L)
 
 
+def q8q8_tile_shim():
+    """LLVM shim for workgroup-level 256x64 Q8_0 x Q8_0 WMMA tile (256 threads / 8 waves, gfx1151)."""
+    L = []
+    a = L.append
+    def ins(t):
+        a('  ' + t)
+
+    # 10880 B LDS:
+    #   A codes:  [0..8191]     (256 rows x 2 chunks of uint4, XOR-swizzled)
+    #   B codes:  [8192..10239] (64 rows x 2 chunks of uint4, XOR-swizzled)
+    #   A scales: [10240..10751] (256 f16 row scales, row-major)
+    #   B scales: [10752..10879] (64 f16 col scales, row-major)
+    A_SCALE = 10240
+    B_CODES_I = 8192 // 16  # <4 x i32> base index
+    B_SCALE = 10752
+    a('@__vein_q8q8_lds = internal addrspace(3) global [10880 x i8] undef, align 16')
+    a('define internal void @__vein_gpu_q8q8_tile(i64 %a, i64 %b, i64 %y, i32 %row0, i32 %col0, i32 %m, i32 %n, i32 %k, i32 %tid) #902 {')
+    a('entry:')
+    ins('%m_ok = icmp sgt i32 %m, 0')
+    ins('%n_ok = icmp sgt i32 %n, 0')
+    ins('%mn_ok = and i1 %m_ok, %n_ok')
+    ins('br i1 %mn_ok, label %active, label %ret_empty')
+    a('ret_empty:')
+    ins('ret void')
+    a('active:')
+    ins('%wave_id = lshr i32 %tid, 5')
+    ins('%lane = and i32 %tid, 31')
+    ins('%sub_lane = and i32 %tid, 15')
+    ins('%odd = lshr i32 %lane, 4')
+    ins('%nq = ashr i32 %k, 5')
+    ins('%al = inttoptr i64 %a to ptr addrspace(1)')
+    ins('%bl = inttoptr i64 %b to ptr addrspace(1)')
+    ins('%yl = inttoptr i64 %y to ptr addrspace(1)')
+    ins('%has_k = icmp sgt i32 %nq, 0')
+    ins('br i1 %has_k, label %setup, label %epilogue')
+
+    a('setup:')
+    ins('%nq64 = zext i32 %nq to i64')
+    ins('%q8row = mul i64 %nq64, 34')
+
+    # A fetch: thread tid owns row row0 + tid (34 bytes per K32 block)
+    ins('%arow = add i32 %row0, %tid')
+    ins('%a_live = icmp slt i32 %arow, %m')
+    ins('%a_safe = select i1 %a_live, i32 %arow, i32 0')
+    ins('%a_safe64 = zext i32 %a_safe to i64')
+    ins('%a_row_off = mul i64 %a_safe64, %q8row')
+    ins('%abb = getelementptr i8, ptr addrspace(1) %al, i64 %a_row_off')
+    # A LDS swizzled write pointers (idx = row*2 + (chunk xor sw), sw=(row>>2)&1)
+    ins('%a_sw = and i32 %tid, 4')
+    ins('%a_sw = lshr i32 %a_sw, 2') if False else None
+    # compute sw from tid
+    ins('%a_t4 = lshr i32 %tid, 2')
+    ins('%a_sbit = and i32 %a_t4, 1')
+    ins('%a_sbit1 = xor i32 %a_sbit, 1')
+    ins('%a_row2 = shl i32 %tid, 1')
+    ins('%a_widx0 = or i32 %a_row2, %a_sbit')
+    ins('%a_widx1 = or i32 %a_row2, %a_sbit1')
+    ins('%a_wptr0 = getelementptr <4 x i32>, ptr addrspace(3) @__vein_q8q8_lds, i32 %a_widx0')
+    ins('%a_wptr1 = getelementptr <4 x i32>, ptr addrspace(3) @__vein_q8q8_lds, i32 %a_widx1')
+    ins(f'%a_sc_off = add i32 {A_SCALE}, %a_row2')
+    ins('%a_sc_ptr = getelementptr i8, ptr addrspace(3) @__vein_q8q8_lds, i32 %a_sc_off')
+
+    # B fetch: thread tid maps to (row=tid&63, chunk=(tid>>6)&1); duplicate load for tid>=128
+    ins('%b_t64 = and i32 %tid, 63')
+    ins('%b_t7 = lshr i32 %tid, 6')
+    ins('%b_chunk = and i32 %b_t7, 1')
+    ins('%b_col = add i32 %col0, %b_t64')
+    ins('%b_live = icmp slt i32 %b_col, %n')
+    ins('%b_safe = select i1 %b_live, i32 %b_col, i32 0')
+    ins('%b_safe64 = zext i32 %b_safe to i64')
+    ins('%b_row_off = mul i64 %b_safe64, %q8row')
+    ins('%bbb = getelementptr i8, ptr addrspace(1) %bl, i64 %b_row_off')
+    # B LDS swizzled write index = B_CODES_I + row*2 + (chunk xor sw)
+    ins('%b_sbit_raw = lshr i32 %b_t64, 2')
+    ins('%b_sbit = and i32 %b_sbit_raw, 1')
+    ins('%b_schunk = xor i32 %b_chunk, %b_sbit')
+    ins('%b_row2 = shl i32 %b_t64, 1')
+    ins('%b_widx0 = add i32 %b_row2, %b_schunk')
+    ins(f'%b_widx = add i32 %b_widx0, {B_CODES_I}')
+    ins('%b_wptr = getelementptr <4 x i32>, ptr addrspace(3) @__vein_q8q8_lds, i32 %b_widx')
+    ins(f'%b_sc_off = add i32 {B_SCALE}, %b_row2')
+    ins('%b_sc_ptr = getelementptr i8, ptr addrspace(3) @__vein_q8q8_lds, i32 %b_sc_off')
+
+    # Compute read pointers
+    ins('%w16 = shl i32 %wave_id, 4')
+    # A fragments: row = wave*16 + u*128 + sub_lane, low/high chunks
+    ins('%a_rd_row_u0 = add i32 %w16, %sub_lane')
+    ins('%a_rd_row_u1 = add i32 %a_rd_row_u0, 128')
+    for u in (0, 1):
+        ins(f'%a_rd_swb_u{u} = lshr i32 %a_rd_row_u{u}, 2')
+        ins(f'%a_rd_sw_u{u} = and i32 %a_rd_swb_u{u}, 1')
+        ins(f'%a_rd_sw1_u{u} = xor i32 %a_rd_sw_u{u}, 1')
+        ins(f'%a_rd_row2_u{u} = shl i32 %a_rd_row_u{u}, 1')
+        ins(f'%a_rd_idx0_u{u} = add i32 %a_rd_row2_u{u}, %a_rd_sw_u{u}')
+        ins(f'%a_rd_idx1_u{u} = add i32 %a_rd_row2_u{u}, %a_rd_sw1_u{u}')
+        ins(f'%a_rd_ptr0_u{u} = getelementptr <4 x i32>, ptr addrspace(3) @__vein_q8q8_lds, i32 %a_rd_idx0_u{u}')
+        ins(f'%a_rd_ptr1_u{u} = getelementptr <4 x i32>, ptr addrspace(3) @__vein_q8q8_lds, i32 %a_rd_idx1_u{u}')
+    # B fragment pointers per token tile j
+    for j in range(4):
+        ins(f'%b_rd_row_j{j} = add i32 %sub_lane, {j * 16}')
+        ins(f'%b_rd_swb_j{j} = lshr i32 %b_rd_row_j{j}, 2')
+        ins(f'%b_rd_sw_j{j} = and i32 %b_rd_swb_j{j}, 1')
+        ins(f'%b_rd_sw1_j{j} = xor i32 %b_rd_sw_j{j}, 1')
+        ins(f'%b_rd_row2_j{j} = shl i32 %b_rd_row_j{j}, 1')
+        ins(f'%b_rd_idx0_j{j} = add i32 %b_rd_row2_j{j}, %b_rd_sw_j{j}')
+        ins(f'%b_rd_idx0b_j{j} = add i32 %b_rd_idx0_j{j}, {B_CODES_I}')
+        ins(f'%b_rd_idx1_j{j} = add i32 %b_rd_row2_j{j}, %b_rd_sw1_j{j}')
+        ins(f'%b_rd_idx1b_j{j} = add i32 %b_rd_idx1_j{j}, {B_CODES_I}')
+        ins(f'%b_rd_ptr0_j{j} = getelementptr <4 x i32>, ptr addrspace(3) @__vein_q8q8_lds, i32 %b_rd_idx0b_j{j}')
+        ins(f'%b_rd_ptr1_j{j} = getelementptr <4 x i32>, ptr addrspace(3) @__vein_q8q8_lds, i32 %b_rd_idx1b_j{j}')
+    # A scale row pointers: for lane, rows wave*16 + u*128 + odd + 2*i
+    ins('%w16_odd = add i32 %w16, %odd')
+    for u in (0, 1):
+        for i in range(8):
+            off = u * 128 + 2 * i
+            ins(f'%asc_row_u{u}_{i} = add i32 %w16_odd, {off}')
+            ins(f'%asc_b_u{u}_{i} = shl i32 %asc_row_u{u}_{i}, 1')
+            ins(f'%asc_off_u{u}_{i} = add i32 {A_SCALE}, %asc_b_u{u}_{i}')
+            ins(f'%asc_ptr_u{u}_{i} = getelementptr i8, ptr addrspace(3) @__vein_q8q8_lds, i32 %asc_off_u{u}_{i}')
+    # B scale row pointers: row = j*16+sub_lane
+    for j in range(4):
+        ins(f'%bsc_row_j{j} = add i32 %sub_lane, {j * 16}')
+        ins(f'%bsc_b_j{j} = shl i32 %bsc_row_j{j}, 1')
+        ins(f'%bsc_off_j{j} = add i32 {B_SCALE}, %bsc_b_j{j}')
+        ins(f'%bsc_ptr_j{j} = getelementptr i8, ptr addrspace(3) @__vein_q8q8_lds, i32 %bsc_off_j{j}')
+
+    # Prologue prefetch of stage 0
+    ins('%a0_dp = getelementptr i8, ptr addrspace(1) %abb, i64 0')
+    ins('%a0_d = load i16, ptr addrspace(1) %a0_dp, align 2')
+    ins('%a0_q0p = getelementptr i8, ptr addrspace(1) %abb, i64 2')
+    ins('%a0_q0 = load <4 x i32>, ptr addrspace(1) %a0_q0p, align 2')
+    ins('%a0_q1p = getelementptr i8, ptr addrspace(1) %abb, i64 18')
+    ins('%a0_q1 = load <4 x i32>, ptr addrspace(1) %a0_q1p, align 2')
+    ins('%b0_ch64 = zext i32 %b_chunk to i64')
+    ins('%b0_cho = shl i64 %b0_ch64, 4')
+    ins('%b0_qoff = add i64 2, %b0_cho')
+    ins('%b0_qp = getelementptr i8, ptr addrspace(1) %bbb, i64 %b0_qoff')
+    ins('%b0_q = load <4 x i32>, ptr addrspace(1) %b0_qp, align 2')
+    ins('%b0_sp = getelementptr i8, ptr addrspace(1) %bbb, i64 0')
+    ins('%b0_s = load i16, ptr addrspace(1) %b0_sp, align 2')
+    ins('br label %stage_loop')
+
+    a('stage_loop:')
+    ins('%stage = phi i32 [ 0, %setup ], [ %next_stage, %stage_latch ]')
+    ins('%cur_a_d = phi i16 [ %a0_d, %setup ], [ %next_a_d, %stage_latch ]')
+    ins('%cur_a_q0 = phi <4 x i32> [ %a0_q0, %setup ], [ %next_a_q0, %stage_latch ]')
+    ins('%cur_a_q1 = phi <4 x i32> [ %a0_q1, %setup ], [ %next_a_q1, %stage_latch ]')
+    ins('%cur_b_q = phi <4 x i32> [ %b0_q, %setup ], [ %next_b_q, %stage_latch ]')
+    ins('%cur_b_s = phi i16 [ %b0_s, %setup ], [ %next_b_s, %stage_latch ]')
+    for u in (0, 1):
+        for j in range(4):
+            ins(f'%acc_u{u}_{j} = phi <8 x float> [ zeroinitializer, %setup ], [ %acc_u{u}_{j}_out, %stage_latch ]')
+
+    # Stage store: codes + f16 scales into LDS
+    ins('%a_c0 = select i1 %a_live, <4 x i32> %cur_a_q0, <4 x i32> zeroinitializer')
+    ins('%a_c1 = select i1 %a_live, <4 x i32> %cur_a_q1, <4 x i32> zeroinitializer')
+    ins('store <4 x i32> %a_c0, ptr addrspace(3) %a_wptr0, align 16')
+    ins('store <4 x i32> %a_c1, ptr addrspace(3) %a_wptr1, align 16')
+    ins('%a_dh = bitcast i16 %cur_a_d to half')
+    ins('%a_dh_lv = select i1 %a_live, half %a_dh, half 0.0')
+    ins('store half %a_dh_lv, ptr addrspace(3) %a_sc_ptr, align 2')
+    ins('%b_c = select i1 %b_live, <4 x i32> %cur_b_q, <4 x i32> zeroinitializer')
+    ins('store <4 x i32> %b_c, ptr addrspace(3) %b_wptr, align 16')
+    ins('%b_sh = bitcast i16 %cur_b_s to half')
+    ins('%b_sh_lv = select i1 %b_live, half %b_sh, half 0.0')
+    ins('store half %b_sh_lv, ptr addrspace(3) %b_sc_ptr, align 2')
+    ins('fence syncscope("workgroup") release')
+    ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
+
+    ins('%next_stage = add i32 %stage, 1')
+    ins('%has_next = icmp slt i32 %next_stage, %nq')
+    ins('br i1 %has_next, label %prefetch_next, label %compute_stage')
+
+    a('prefetch_next:')
+    ins('%nst64 = zext i32 %next_stage to i64')
+    ins('%nblk_off = mul i64 %nst64, 34')
+    ins('%na_dp = getelementptr i8, ptr addrspace(1) %abb, i64 %nblk_off')
+    ins('%pf_a_d = load i16, ptr addrspace(1) %na_dp, align 2')
+    ins('%na_q0o = add i64 %nblk_off, 2')
+    ins('%na_q0p = getelementptr i8, ptr addrspace(1) %abb, i64 %na_q0o')
+    ins('%pf_a_q0 = load <4 x i32>, ptr addrspace(1) %na_q0p, align 2')
+    ins('%na_q1o = add i64 %nblk_off, 18')
+    ins('%na_q1p = getelementptr i8, ptr addrspace(1) %abb, i64 %na_q1o')
+    ins('%pf_a_q1 = load <4 x i32>, ptr addrspace(1) %na_q1p, align 2')
+    ins('%nb_cho = add i64 %nblk_off, %b0_qoff')
+    ins('%nb_qp = getelementptr i8, ptr addrspace(1) %bbb, i64 %nb_cho')
+    ins('%pf_b_q = load <4 x i32>, ptr addrspace(1) %nb_qp, align 2')
+    ins('%nb_sp = getelementptr i8, ptr addrspace(1) %bbb, i64 %nblk_off')
+    ins('%pf_b_s = load i16, ptr addrspace(1) %nb_sp, align 2')
+    ins('br label %compute_stage')
+
+    a('compute_stage:')
+    ins('%next_a_d = phi i16 [ %pf_a_d, %prefetch_next ], [ %cur_a_d, %stage_loop ]')
+    ins('%next_a_q0 = phi <4 x i32> [ %pf_a_q0, %prefetch_next ], [ %cur_a_q0, %stage_loop ]')
+    ins('%next_a_q1 = phi <4 x i32> [ %pf_a_q1, %prefetch_next ], [ %cur_a_q1, %stage_loop ]')
+    ins('%next_b_q = phi <4 x i32> [ %pf_b_q, %prefetch_next ], [ %cur_b_q, %stage_loop ]')
+    ins('%next_b_s = phi i16 [ %pf_b_s, %prefetch_next ], [ %cur_b_s, %stage_loop ]')
+    ins('call void @llvm.amdgcn.sched.barrier(i32 0)')
+
+    # Load A scale vectors (as 8 f32 values per row tile) and B scales (4 f32)
+    for u in (0, 1):
+        for i in range(8):
+            ins(f'%adx_h_u{u}_{i} = load half, ptr addrspace(3) %asc_ptr_u{u}_{i}, align 2')
+            ins(f'%adx_u{u}_{i} = fpext half %adx_h_u{u}_{i} to float')
+        prev = 'poison'
+        for i in range(8):
+            ins(f'%adxv_u{u}_{i} = insertelement <8 x float> {prev}, float %adx_u{u}_{i}, i32 {i}')
+            prev = f'%adxv_u{u}_{i}'
+    for j in range(4):
+        ins(f'%bsc_h_j{j} = load half, ptr addrspace(3) %bsc_ptr_j{j}, align 2')
+        ins(f'%bdw_j{j} = fpext half %bsc_h_j{j} to float')
+
+    # Load A fragments for both row tiles
+    for u in (0, 1):
+        ins(f'%af_lo_u{u} = load <4 x i32>, ptr addrspace(3) %a_rd_ptr0_u{u}, align 16')
+        ins(f'%af_hi_u{u} = load <4 x i32>, ptr addrspace(3) %a_rd_ptr1_u{u}, align 16')
+
+    # Compute both row tiles x 4 token tiles
+    for j in range(4):
+        ins('call void @llvm.amdgcn.sched.barrier(i32 0)')
+        ins(f'%bdwv0_j{j} = insertelement <8 x float> poison, float %bdw_j{j}, i32 0')
+        ins(f'%bdwv_j{j} = shufflevector <8 x float> %bdwv0_j{j}, <8 x float> poison, <8 x i32> zeroinitializer')
+        ins(f'%bf_lo_j{j} = load <4 x i32>, ptr addrspace(3) %b_rd_ptr0_j{j}, align 16')
+        ins(f'%bf_hi_j{j} = load <4 x i32>, ptr addrspace(3) %b_rd_ptr1_j{j}, align 16')
+        for u in (0, 1):
+            ins(f'%dotlo_j{j}_u{u} = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %af_lo_u{u}, i1 true, <4 x i32> %bf_lo_j{j}, <8 x i32> zeroinitializer, i1 true)')
+        for u in (0, 1):
+            ins(f'%doti_j{j}_u{u} = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %af_hi_u{u}, i1 true, <4 x i32> %bf_hi_j{j}, <8 x i32> %dotlo_j{j}_u{u}, i1 true)')
+            ins(f'%dotf_j{j}_u{u} = sitofp <8 x i32> %doti_j{j}_u{u} to <8 x float>')
+            ins(f'%scv_j{j}_u{u} = fmul <8 x float> %adxv_u{u}_{7}, %bdwv_j{j}')
+            ins(f'%prod_j{j}_u{u} = fmul <8 x float> %dotf_j{j}_u{u}, %scv_j{j}_u{u}')
+            ins(f'%acc_u{u}_{j}_out = fadd <8 x float> %acc_u{u}_{j}, %prod_j{j}_u{u}')
+
+    ins('call void @llvm.amdgcn.sched.barrier(i32 0)')
+    ins('fence syncscope("workgroup") release')
+    ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
+    ins('br label %stage_latch')
+
+    a('stage_latch:')
+    ins('br i1 %has_next, label %stage_loop, label %epilogue')
+
+    # Epilogue: same lane mapping as q8f16 (lane half_id = row parity, sub_lane = col)
+    a('epilogue:')
+    for u in (0, 1):
+        for j in range(4):
+            ins(f'%eacc_u{u}_{j} = phi <8 x float> [ zeroinitializer, %active ], [ %acc_u{u}_{j}_out, %stage_latch ]')
+    ins('%ew16 = shl i32 %wave_id, 4')
+    ins('%erow_base = add i32 %row0, %ew16')
+    ins('%erow_h = add i32 %erow_base, %odd')
+    ins('%n64 = zext i32 %n to i64')
+    ins('%n2_64 = shl i64 %n64, 1')
+    for u in (0, 1):
+        ins(f'%er_end_u{u} = add i32 %erow_base, {u * 128 + 15}')
+        ins(f'%efull_u{u} = icmp slt i32 %er_end_u{u}, %m')
+        ins(f'%er_u{u}_0 = add i32 %erow_h, {u * 128}')
+        ins(f'%er64_u{u}_0 = zext i32 %er_u{u}_0 to i64')
+        ins(f'%eyrow_u{u}_0 = mul i64 %er64_u{u}_0, %n64')
+    for j in range(4):
+        ins(f'%ecol_b{j} = add i32 %col0, {j * 16}')
+        ins(f'%ecol{j} = add i32 %ecol_b{j}, %sub_lane')
+        ins(f'%ecol_ok{j} = icmp slt i32 %ecol{j}, %n')
+        ins(f'%ecol64_{j} = zext i32 %ecol{j} to i64')
+        ins(f'br i1 %ecol_ok{j}, label %epi_j{j}, label %epi_j{j}_end')
+        a(f'epi_j{j}:')
+        for u in (0, 1):
+            ins(f'br i1 %efull_u{u}, label %epi_fast_{u}_{j}, label %epi_slow_{u}_{j}')
+            a(f'epi_fast_{u}_{j}:')
+            ins(f'%efidx_{u}_{j}_0 = add i64 %eyrow_u{u}_0, %ecol64_{j}')
+            for i in range(8):
+                if i > 0:
+                    ins(f'%efidx_{u}_{j}_{i} = add i64 %efidx_{u}_{j}_{i-1}, %n2_64')
+                ins(f'%efptr_{u}_{j}_{i} = getelementptr float, ptr addrspace(1) %yl, i64 %efidx_{u}_{j}_{i}')
+                ins(f'%efval_{u}_{j}_{i} = extractelement <8 x float> %eacc_u{u}_{j}, i32 {i}')
+                ins(f'store float %efval_{u}_{j}_{i}, ptr addrspace(1) %efptr_{u}_{j}_{i}, align 4')
+            ins(f'br label %epi_u_end_{u}_{j}')
+            a(f'epi_slow_{u}_{j}:')
+            for i in range(8):
+                ins(f'%er_{u}_{j}_{i} = add i32 %erow_h, {u * 128 + 2 * i}')
+                ins(f'%erok_{u}_{j}_{i} = icmp slt i32 %er_{u}_{j}_{i}, %m')
+                ins(f'br i1 %erok_{u}_{j}_{i}, label %epi_s_{u}_{j}_{i}, label %epi_n_{u}_{j}_{i}')
+                a(f'epi_s_{u}_{j}_{i}:')
+                ins(f'%er64_{u}_{j}_{i} = zext i32 %er_{u}_{j}_{i} to i64')
+                ins(f'%eyrow_{u}_{j}_{i} = mul i64 %er64_{u}_{j}_{i}, %n64')
+                ins(f'%eyidx_{u}_{j}_{i} = add i64 %eyrow_{u}_{j}_{i}, %ecol64_{j}')
+                ins(f'%eyptr_{u}_{j}_{i} = getelementptr float, ptr addrspace(1) %yl, i64 %eyidx_{u}_{j}_{i}')
+                ins(f'%eval_{u}_{j}_{i} = extractelement <8 x float> %eacc_u{u}_{j}, i32 {i}')
+                ins(f'store float %eval_{u}_{j}_{i}, ptr addrspace(1) %eyptr_{u}_{j}_{i}, align 4')
+                ins(f'br label %epi_n_{u}_{j}_{i}')
+                a(f'epi_n_{u}_{j}_{i}:')
+            ins(f'br label %epi_u_end_{u}_{j}')
+            a(f'epi_u_end_{u}_{j}:')
+        ins(f'br label %epi_j{j}_end')
+        a(f'epi_j{j}_end:')
+    ins('ret void')
+    a('}')
+    return '\n'.join(L)
+
+
 def q8_tile_shim():
     """LLVM shim for one 32x32 Q8_0 GEMM tile (2x2 WMMA block), f16 block scales."""
     L = []
@@ -1931,6 +2231,29 @@ def q5kf16_tile_shim():
     ins('ret void')
     a('}')
     return '\n'.join(L)
+
+
+def _half_output_variant(src, func, lds):
+    """Derive an F16-output variant of a workgroup F16 GEMM shim (shares its LDS symbol)."""
+    lines = [l for l in src.splitlines() if not l.startswith(f'@{lds} =')]
+    s = '\n'.join(lines)
+    s = s.replace(f'define internal void @{func}(', f'define internal void @{func}_h(')
+    s = s.replace('getelementptr float, ptr addrspace(1) %yl',
+                  'getelementptr half, ptr addrspace(1) %yl')
+    def conv(m):
+        val, ptr = m.group(1), m.group(2)
+        return (f'  {val}_h = fptrunc float {val} to half\n'
+                f'  store half {val}_h, ptr addrspace(1) {ptr}, align 2')
+    s = re.sub(r'  store float (%\w+), ptr addrspace\(1\) (%\w+), align 4', conv, s)
+    return s
+
+
+def q4kf16_tile_half_shim():
+    return _half_output_variant(q4kf16_tile_shim(), '__vein_gpu_q4kf16_tile', '__vein_q4kf16_lds')
+
+
+def q5kf16_tile_half_shim():
+    return _half_output_variant(q5kf16_tile_shim(), '__vein_gpu_q5kf16_tile', '__vein_q5kf16_lds')
 
 
 def q4kf16_tile_shim():
@@ -2991,9 +3314,12 @@ done:
 {q6kf16_tile_shim()}
 {q4k_tile_shim()}
 {q4kf16_tile_shim()}
+{q4kf16_tile_half_shim()}
 {q5kf16_tile_shim()}
+{q5kf16_tile_half_shim()}
 {q8_tile_shim()}
 {q8f16_tile_shim()}
+{q8q8_tile_shim()}
 attributes #901 = {{ alwaysinline nounwind }}
 attributes #902 = {{ alwaysinline nounwind }}
 declare i32 @llvm.amdgcn.workitem.id.x()

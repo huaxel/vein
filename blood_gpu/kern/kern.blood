@@ -113,9 +113,12 @@ pub fn main() {
         k_i8gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q8gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q8f16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
+        k_q8q8gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q4kgemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q4kf16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
+        k_q4kf16gemm_wmma_h(0u64, 0u64, 0u64, 0, 0, 0)
         k_q5kf16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
+        k_q5kf16gemm_wmma_h(0u64, 0u64, 0u64, 0, 0, 0)
         k_q6kgemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q6kf16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
     }
@@ -178,6 +181,18 @@ pub fn k_q4kf16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs {
     GpuDev.q4kf16_tile(a, b, y, row0, col0, m, n, k, t)
 }
 
+/// F16-output variant of `k_q4kf16gemm_wmma`: `y` is row-major half (2 bytes per
+/// output), for direct consumption by the routed down projection.
+@overflow(wrap)
+@export("k_q4kf16gemm_wmma_h")
+pub fn k_q4kf16gemm_wmma_h(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 256
+    let col0 = bid_y() * 64
+    GpuDev.q4kf16_tile_h(a, b, y, row0, col0, m, n, k, t)
+}
+
 /// Workgroup-level fused Q5_K x F16 GEMM using gfx1151 F16 WMMA:
 /// y[m,n] = sum_k dequant_q5k(a[row, k]) * f16(b[col, k]).
 /// `a` is standard ggml row-major block_q5_K (176 bytes per 256 values; `k` multiple of 256);
@@ -193,6 +208,17 @@ pub fn k_q5kf16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs {
     let row0 = bid_x() * 256
     let col0 = bid_y() * 64
     GpuDev.q5kf16_tile(a, b, y, row0, col0, m, n, k, t)
+}
+
+/// F16-output variant of `k_q5kf16gemm_wmma`.
+@overflow(wrap)
+@export("k_q5kf16gemm_wmma_h")
+pub fn k_q5kf16gemm_wmma_h(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 256
+    let col0 = bid_y() * 64
+    GpuDev.q5kf16_tile_h(a, b, y, row0, col0, m, n, k, t)
 }
 
 /// Fused Q6_K x Q8_0 GEMM using gfx1151 INT8 WMMA:
@@ -285,9 +311,12 @@ pub extern service GpuDev {
     fn wmma_step2_i8(a: u64, aw0: u64, aw1: u64, b: u64, bw0: u64, bw1: u64, oka0: i32, oka1: i32, okb0: i32, okb1: i32, lane: i32, nblocks: i32) = "__vein_gpu_wmma_step2_i8";
     fn q8_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q8_tile";
     fn q8f16_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q8f16_tile";
+    fn q8q8_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q8q8_tile";
     fn q4k_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q4k_tile";
     fn q4kf16_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q4kf16_tile";
+    fn q4kf16_tile_h(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q4kf16_tile_h";
     fn q5kf16_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q5kf16_tile";
+    fn q5kf16_tile_h(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q5kf16_tile_h";
     fn q6k_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q6k_tile";
     fn q6kf16_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q6kf16_tile";
 }
@@ -717,4 +746,20 @@ pub fn k_q8f16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { 
     let row0 = bid_x() * 256
     let col0 = bid_y() * 64
     GpuDev.q8f16_tile(a, b, y, row0, col0, m, n, k, t)
+}
+
+/// Workgroup-level fused Q8_0 x Q8_0 GEMM using gfx1151 INT8 WMMA:
+/// y[m,n] = sum_k dequant_q8_0(a[row, k]) * dequant_q8_0(b[col, k]).
+/// `a` and `b` are standard ggml row-major block_q8_0 (34 bytes per 32 values; `k` multiple of 32).
+/// A 256-thread (8-wave) workgroup computes a 256x64 output tile: each wave owns 2 row-tiles (32 rows)
+/// x 4 token-tiles (64 cols), staging Q8_0 codes/scales in 10,880 B LDS with 1-stage software
+/// prefetching and f32 per-block scale application after exact INT8 WMMA accumulation.
+@overflow(wrap)
+@export("k_q8q8gemm_wmma")
+pub fn k_q8q8gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 256
+    let col0 = bid_y() * 64
+    GpuDev.q8q8_tile(a, b, y, row0, col0, m, n, k, t)
 }
