@@ -113,6 +113,7 @@ pub fn main() {
         k_i8gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q8gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q8f16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
+        k_q8f16reg_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q8q8gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q4kgemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q4kf16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
@@ -701,6 +702,7 @@ pub extern service GpuDev {
     fn wmma_step2_i8(a: u64, aw0: u64, aw1: u64, b: u64, bw0: u64, bw1: u64, oka0: i32, oka1: i32, okb0: i32, okb1: i32, lane: i32, nblocks: i32) = "__vein_gpu_wmma_step2_i8";
     fn q8_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q8_tile";
     fn q8f16_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q8f16_tile";
+    fn q8f16_reg_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q8f16_reg_tile";
     fn q8q8_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q8q8_tile";
     fn q4k_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q4k_tile";
     fn q4kf16_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q4kf16_tile";
@@ -1147,6 +1149,21 @@ pub fn k_q8f16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { 
     let row0 = bid_x() * 256
     let col0 = bid_y() * 64
     GpuDev.q8f16_tile(a, b, y, row0, col0, m, n, k, t)
+}
+
+/// Register-weight Q8_0 x F16 dense GEMM for prefill (gfx1151 F16 WMMA):
+/// y[token, row] = sum_k dequant_q8_0(a[row, k]) * f16(b[token, k]).
+/// `a` is row-major block_q8_0 (34 bytes per 32 values, k multiple of 64),
+/// `b` is row-major F16 [n tokens, k], `y` is token-major F32 [n, m].
+/// 256 threads each own one weight row; 8 waves cover 256 rows x 128 tokens
+/// with Gufo's grouped token-tile raster order, weights in registers, and
+/// double-buffered activations in 32 KiB LDS.
+@overflow(wrap)
+@export("k_q8f16reg_wmma")
+pub fn k_q8f16reg_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    GpuDev.q8f16_reg_tile(a, b, y, bid_x(), bid_y(), m, n, k, t)
 }
 
 /// Workgroup-level fused Q8_0 x Q8_0 GEMM using gfx1151 INT8 WMMA:

@@ -1013,3 +1013,21 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   where weights fit L2, and Gufo's dense GEMM still reaches ~32 TF on the large
   shape. This is recorded as a shape-dependent launch-order/occupancy clue,
   not an integrated win.
+
+- Blood register-weight dense GEMM integrated (2026-12-27): added
+  `k_q8f16reg_wmma` (Gufo RegW-style 256x128 Q8_0xF16 tile, grouped token
+  raster, weights in registers, double-buffered 32 KiB activation LDS,
+  token-major output `[n,m]`; 220 VGPR, 98 SGPR, 0 spills) in `blood_gpu/`,
+  plus `gufo_host/blood_dense.hip.cpp` behind `VEIN_BLOOD_DENSE_DIR` for
+  `gk_dense_f16` when `stride == 0` and `k % 64 == 0` (kernarg ABI guard 36 B;
+  otherwise Gufo fallback). Paired `native/dense_regw_bench.cpp` vs Gufo
+  `DenseF16Gemm`: `2048x4096x512` 27.4 vs 25.4 TF (+7.8%),
+  `8192x4096x256` 21.2 vs 21.1, `12288x4096x2048` 34.1 vs 34.3,
+  `4096x4096x4096` 30.1 vs 23.2 (+30%), `2048x1024x4096` 34.2 vs 30.6
+  (+12%), `12288x1024x2048` 36.8 vs 36.4 (+1.2%), `2048x4096x4096` 28.8 vs
+  31.4 (-8%). Accuracy `bad=0` vs Gufo on all bench shapes including odd
+  shapes. Full model: `decode-check` identical top1/KL 0.001842,
+  `decode-gen` identical tokens, `model resident N=1024` identical logits hash
+  `15180568559663681135` and ~1-2% faster; `packed-prefill N=1024 B=4`
+  1205/1213 -> 1187/1183 ms (~1.6-2.5% faster); served 8x385 prompt phase
+  ~3.5% faster with identical output hash `852dd0f382b9`. No kernel events.

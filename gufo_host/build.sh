@@ -27,6 +27,7 @@ for f in qwen4exp_ggml_stubs qwen4exp_mmq mmid head_screen q6k_head_screen mmvq 
 done
 cc shim "$here/shim.cpp"
 cc blood_ffn "$here/blood_ffn.hip.cpp"
+cc blood_dense "$here/blood_dense.hip.cpp"
 cc dflash2_shim "$here/dflash2_shim.cpp"
 for x in "${pids[@]}"; do wait "$x"; done
 "$clr/bin/hipcc" -shared -Wl,-z,defs "${objs[@]}" -o "$out/libgufokernels.so"

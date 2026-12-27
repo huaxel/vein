@@ -682,3 +682,19 @@ same raw `/v1/completions` requests (1.5-1.9x wall-time speedup). Hash diffs
 between engines are the existing near-tie splits; see DECODE_PLAN.md for
 details and the dense/loop-unroll kernel experiments that were measured and
 not kept.
+
+Blood dense prefill path (`VEIN_BLOOD_DENSE_DIR`, 2026-12-27): optional
+`gufo_host/blood_dense.hip.cpp` launcher loads `q8f16reg_wmma.hsaco`
+(`k_q8f16reg_wmma_kernel`, kernarg ABI 36 B) from the directory and routes
+`gk_dense_f16` calls with `stride == 0` and `k % 64 == 0` through it, falling
+back to Gufo's `DenseF16Gemm` otherwise (and validating the kernarg size before
+launch). Full-model checks with Qwen4-35B-A3B UD-Q4_K_XL: `decode-check N=1024`
+identical top1 43771 and mean KL 0.001842; `decode-gen N=1024 K=16` identical
+generated tokens; `model resident N=1024` identical logits hash
+`15180568559663681135` and 322.2/327.5 -> 319.1/321.5 ms (~1-2% faster);
+`packed-prefill N=1024 B=4` 1205.1/1213.2 -> 1186.6/1183.1 ms (~1.6-2.5%
+faster); served 8x385-token burst prompt phase 1010-1024 -> 977-987 ms
+(~3.5% faster, wall within run noise), identical output hash
+`852dd0f382b9`. No GPU kernel errors or resets. The Blood kernel itself
+(220 VGPR, 98 SGPR, 32 KiB LDS, 0 spills) matches/beats Gufo's dense GEMM on
+most Qwen4 shapes; see `blood_gpu/README.md` and `native/dense_regw_bench.cpp`.

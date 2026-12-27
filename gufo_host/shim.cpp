@@ -65,6 +65,7 @@ std::int32_t blood_moe_down(const void* w, std::uint32_t ggml_type, const void* 
                             const void* tiles, std::uint32_t n_tiles, const void* bounds,
                             const void* rows_slot, void* out, hipStream_t stream);
 void blood_prof_gufo_begin(hipStream_t stream);
+int blood_dense_f16(const void* w, const void* x, void* out, std::uint64_t n, std::uint64_t m, std::uint64_t k, std::uint64_t stride, hipStream_t stream);
 void blood_prof_gufo_end(int kind, hipStream_t stream);
 
 std::int32_t gk_moe_gated(const void* gate, const void* up, std::uint32_t ggml_type, const void* x,
@@ -104,6 +105,13 @@ std::uint64_t gk_padded_stride(std::uint64_t n, std::uint64_t m, std::uint64_t k
 }
 std::int32_t gk_dense_f16(const void* w, const H* x, F* out, std::uint64_t n, std::uint64_t m,
                           std::uint64_t k, std::uint64_t stride) {
+  const int bd = blood_dense_f16(w, x, out, n, m, k, stride, g_stream);
+  if (bd == 1) {
+    return 0;
+  }
+  if (bd < 0) {
+    return -1;
+  }
   return q::DenseF16Gemm(w, x, out, n, m, k, nullptr, stride) ? 0 : -1;
 }
 std::int32_t gk_small_f16(const void* w, const H* x, F* out, std::uint64_t n, std::uint64_t m,

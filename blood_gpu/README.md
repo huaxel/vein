@@ -804,14 +804,24 @@ ms vs Gufo 1089-1135 ms (parity within noise). Stage profile at N=4096:
 Blood gate 4.32 ms/call (Gufo 4.51), Q5_K down 3.17 (Gufo 2.62), Q6_K down
 3.37 (Gufo 3.40). Remaining measured gap is Q5_K down.
 
-Dense-kernel baseline check (gfx1151, single-shape timing): Gufo's
-`DenseF16Gemm` Q8_0×F16 path reaches ~30 TF at 2048×4096×4096 and ~28 TF at
-2048×4096×512 (18 TF at 8192×4096×256), while Blood's existing
-`k_q8f16gemm_wmma` reaches ~17 TF / ~16 TF / ~2.8 TF on the same shapes.
-Gufo's W8A8 route is ~26 TF at the shared-expert 512×4096×2048 shape and
-~33 TF at 2048×4096×4096 (Blood `k_q8q8gemm_wmma` ~25.5 TF best). Replacing
-Gufo's dense projections is therefore not a Blood win; the measured headroom
-remains the routed MoE pair/down kernels, where Blood is at parity or better.
+Dense-kernel update (gfx1151, 2026-12-27): the register-weight
+`k_q8f16reg_wmma` kernel (Gufo RegW-style 256x128 tile, grouped token raster,
+weights in registers, double-buffered 32 KiB activation LDS, output token-major
+`[n, m]`) now matches or beats Gufo's `DenseF16Gemm` on the Qwen4 prefill
+shapes (same-window paired `native/dense_regw_bench.cpp` runs, 220 VGPR, 98
+SGPR, 0 spills):
+- `2048x4096x512` 27.4 TF vs 25.4 (+7.8%);
+- `8192x4096x256` 21.2 vs 21.1 (parity);
+- `12288x4096x2048` 34.1 vs 34.3 (parity);
+- `4096x4096x4096` 30.1 vs 23.2 (+30%);
+- `2048x1024x4096` 34.2 vs 30.6 (+12%);
+- `12288x1024x2048` 36.8 vs 36.4 (+1.2%);
+- `2048x4096x4096` 28.8 vs 31.4 (-8%, still below Gufo).
+Accuracy against Gufo is `bad=0` on all bench shapes (max relative ~7.6e-5),
+including odd shapes `128x128x64`, `271x77x512`, `512x300x2048`.
+The earlier 256x64 `k_q8f16gemm_wmma` remains as the transposed `[m,n]`
+variant; `gufo_host/blood_dense.hip.cpp` routes stride-0 Q8_0xF16 prefill
+calls to `k_q8f16reg_wmma` when `VEIN_BLOOD_DENSE_DIR` points at its `.hsaco`.
 
 Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
 scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
