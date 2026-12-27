@@ -182,9 +182,8 @@ tile: 2x2 block of 16x16 tiles, per-32-block f16 scales, two INT8 WMMA ops
 per tile per K32 block, f32 scale accumulation in registers), and
 `q4k_tile(a, b, row0, col0, m, n, k, lane)` (one fused Q4_K×Q8_0 32x32 WMMA
 tile: 2x2 block of 16x16 tiles, unrolled 8 sub-blocks per Q4_K super-block,
-6-bit scale/min extraction, eight INT8 WMMA dot ops plus four ones-WMMA
-`sum(qa)` ops per K32 sub-block; the 32 output-row scale blocks are staged
-cooperatively in shared memory once per Q4_K block), and
+8 INT8 WMMA dot ops per K32 sub-block, `sum(qa)` via `v_dot4` byte sums, and
+scale vectors predecoded once per row into shared memory), and
 `q6k_tile(a, b, row0, col0, m, n, k, lane)` (one fused Q6_K×Q8_0 16x16 WMMA
 tile: runtime K32 loop, 6-bit codes unpacked to signed i8, one WMMA dot per
 16-value group with its signed int8 scale and f32 accumulation).
@@ -270,16 +269,15 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   tile (2x2 block of 16x16 WMMA tiles) per 32-lane wave. Each 32-value Q4_K
   sub-block is split as `d*sc * sum(q*qa) - dmin*mn * sum(qa)`: eight signed
   INT8 WMMA K16 dot ops give the exact 4-bit-code dots for the 2x2 tiles
-  (codes unpacked from the nibble pair), four WMMA ops against an all-ones A
-  fragment give the column `sum(qa)` reused across both row tiles, and the
-  scalar sum is folded into the `dmin*mn` scale vector before subtracting.
-  Per-output-row f16 scales plus 6-bit scale/min values (unpacked from 3
-  scale words) are applied in f32 and accumulated in ascending block order;
-  one 16-byte scale block per output row (32 rows) is staged cooperatively
-  in the first 128 i32 of shared memory once per Q4_K block (two workgroup
-  barriers per block). Verified against a double-precision dequant reference
-  with varied f16 scales and full-range i8 activation codes (max relative
-  error ~1e-7, tolerance 1e-4*mag + 1e-5).
+  (codes unpacked from the nibble pair). `sum(qa)` is computed from the two
+  B-fragment halves with `v_dot4` (`llvm.amdgcn.sdot4`, one signed byte sum
+  per 4 bytes). Each lane decodes its own row's eight `d*sc`/`dmin*mn` pairs
+  once per super-block into a shared-memory layout of `<8 x float>` scale
+  vectors, and each sub-block applies them with vector multiplies and
+  accumulates in ascending block order. Verified against a double-precision
+  dequant reference on varied shapes (max relative error ~1e-4, tolerance
+  `1e-4*mag + 1e-5`); `k_q4kgemm_wmma` measures 21.0 TF at 512×1024×2048 and
+  22.5 TF at 512×4096×2048 on gfx1151 (163 VGPR, 0 spills).
 - `k_q6kgemm_wmma`: fused Q6_K×Q8_0 GEMM: `y[row,col] = sum_k
   dequant_q6k(a[row,k]) * dequant_q8_0(b[col,k])`. `a` is ggml row-major
   `block_q6_K` (210 bytes per 256 values: ql[128], qh[64], int8 scales[16],
