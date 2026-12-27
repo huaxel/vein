@@ -113,6 +113,7 @@ pub fn main() {
         k_i8gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q8gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q4kgemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
+        k_q6kgemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
     }
 }
 
@@ -156,6 +157,36 @@ pub fn k_q4kgemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { Gp
     }
 }
 
+/// Fused Q6_K x Q8_0 GEMM using gfx1151 INT8 WMMA:
+/// y[m,n] = sum_k dequant_q6k(a[row, k]) * dequant_q8_0(b[col, k]).
+/// `a` is standard ggml row-major block_q6_K (210 bytes per 256 values; `k`
+/// multiple of 256), `b` is standard block_q8_0 (34 bytes per 32 values). A
+/// 32-lane wave computes a 16x16 output tile. Each 16-value Q6_K group has its
+/// own int8 scale: the 6-bit codes are unpacked into signed i8 (-32..31) and
+/// multiplied by one signed INT8 WMMA K16 op; f32 scaling accumulates the group
+/// with da*d*scale in ascending order.
+@overflow(wrap)
+@export("k_q6kgemm_wmma")
+pub fn k_q6kgemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(32, 1)
+    let lane = tid()
+    let slot = lane & 15
+    let odd = lane >> 4
+    let row0 = bid_x() * 16
+    let col0 = bid_y() * 16
+    GpuDev.q6k_tile(a, b, row0, col0, m, n, k, lane)
+    let cbase = lane * 8
+    let col = col0 + slot
+    let i: i32 = 0
+    while i < 8 {
+        let yr = row0 + i * 2 + odd
+        if yr < m && col < n {
+            GpuDev.st_f32(y, yr.to_u64() * n.to_u64() + col.to_u64(), GpuDev.smem_ld_f32(cbase + i))
+        }
+        i += 1
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // GPU device primitives (see blood_gpu/README.md). `GpuDev` is never linked on the host: the
 // Blood-to-GPU rewriter gives each `__vein_gpu_*` symbol a device definition per target.
@@ -190,6 +221,7 @@ pub extern service GpuDev {
     fn wmma_step2_i8(a: u64, aw0: u64, aw1: u64, b: u64, bw0: u64, bw1: u64, oka0: i32, oka1: i32, okb0: i32, okb1: i32, lane: i32, nblocks: i32) = "__vein_gpu_wmma_step2_i8";
     fn q8_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q8_tile";
     fn q4k_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q4k_tile";
+    fn q6k_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q6k_tile";
 }
 
 /// This thread's index in its workgroup.

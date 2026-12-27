@@ -1040,6 +1040,159 @@ def q4k_tile_shim():
     return '\n'.join(L)
 
 
+def q6k_tile_shim():
+    """LLVM shim for one 16x16 Q6_K x Q8_0 WMMA tile (gfx1151)."""
+    L = []
+    a = L.append
+    def ins(t):
+        a('  ' + t)
+    def v4(v):
+        return '<%s>' % ', '.join('i32 %d' % v for _ in range(4))
+    a('define internal void @__vein_gpu_q6k_tile(i64 %a, i64 %b, i32 %row0, i32 %col0, i32 %m, i32 %n, i32 %k, i32 %lane) #902 {')
+    a('entry:')
+    ins('%slot = and i32 %lane, 15')
+    ins('%odd = lshr i32 %lane, 4')
+    ins('%arow = add i32 %row0, %slot')
+    ins('%bcol = add i32 %col0, %slot')
+    ins('%aok = icmp slt i32 %arow, %m')
+    ins('%bok = icmp slt i32 %bcol, %n')
+    ins('%as = select i1 %aok, i32 %arow, i32 0')
+    ins('%bs = select i1 %bok, i32 %bcol, i32 0')
+    ins('%nq = ashr i32 %k, 8')
+    ins('%nb32 = ashr i32 %k, 5')
+    ins('%nq64 = zext i32 %nq to i64')
+    ins('%nb3264 = zext i32 %nb32 to i64')
+    ins('%q6row = mul i64 %nq64, 210')
+    ins('%q8row = mul i64 %nb3264, 34')
+    ins('%asz = zext i32 %as to i64')
+    ins('%abase = mul i64 %asz, %q6row')
+    ins('%bsz = zext i32 %bs to i64')
+    ins('%bbase = mul i64 %bsz, %q8row')
+    ins('%rbase = add i32 %row0, %odd')
+    for i in range(8):
+        ins('%%r%d = add i32 %%rbase, %d' % (i, 2*i))
+        ins('%%rv%d = icmp slt i32 %%r%d, %%m' % (i, i))
+        ins('%%rs%d = select i1 %%rv%d, i32 %%r%d, i32 0' % (i, i, i))
+        ins('%%rz%d = zext i32 %%rs%d to i64' % (i, i))
+        ins('%%rb%d = mul i64 %%rz%d, %%q6row' % (i, i))
+    ins('%al = inttoptr i64 %a to ptr addrspace(1)')
+    ins('%bl = inttoptr i64 %b to ptr addrspace(1)')
+    ins('%cbase = mul i32 %lane, 8')
+    ins('%cp = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %cbase')
+    ins('%has = icmp sgt i32 %nb32, 0')
+    ins('br i1 %has, label %loop, label %zero')
+    a('loop:')
+    ins('%blk = phi i32 [ 0, %entry ], [ %blknext, %latch ]')
+    ins('%acc = phi <8 x float> [ zeroinitializer, %entry ], [ %acc_h1, %latch ]')
+    ins('%blk64 = zext i32 %blk to i64')
+    ins('%boff = mul i64 %blk64, 34')
+    ins('%qb = lshr i32 %blk, 3')
+    ins('%qb64 = zext i32 %qb to i64')
+    ins('%qboff = mul i64 %qb64, 210')
+    ins('%aqbase = add i64 %abase, %qboff')
+    ins('%bbaseb = add i64 %bbase, %boff')
+    ins('%j = and i32 %blk, 7')
+    ins('%hb = lshr i32 %j, 2')
+    ins('%jl = and i32 %j, 3')
+    ins('%jjbase = shl i32 %jl, 1')
+    # Load d and the output-row base offsets for this lane's 8 rows.
+    for i in range(8):
+        ins('%%wr%d = add i64 %%rb%d, %%qboff' % (i, i))
+        ins('%%dp%d = add i64 %%wr%d, 208' % (i, i))
+        ins('%%dpp%d = getelementptr i8, ptr addrspace(1) %%al, i64 %%dp%d' % (i, i))
+        ins('%%dh%d = load i16, ptr addrspace(1) %%dpp%d, align 2' % (i, i))
+        ins('%%dhb%d = bitcast i16 %%dh%d to half' % (i, i))
+        ins('%%df%d = fpext half %%dhb%d to float' % (i, i))
+    # Activation scale and codes share the K32 block base.
+    ins('%bsp = getelementptr i8, ptr addrspace(1) %bl, i64 %bbaseb')
+    ins('%dah = load i16, ptr addrspace(1) %bsp, align 2')
+    ins('%dahb = bitcast i16 %dah to half')
+    ins('%daf = fpext half %dahb to float')
+    ins('%da = select i1 %bok, float %daf, float 0.0')
+    for h in range(2):
+        ins('%%jj%d = add i32 %%jjbase, %d' % (h, h))
+        ins('%%qlohb%d = shl i32 %%hb, 6' % h)
+        ins('%%qljj%d = and i32 %%jj%d, 3' % (h, h))
+        ins('%%qljjs%d = shl i32 %%qljj%d, 4' % (h, h))
+        ins('%%qlo%d = add i32 %%qlohb%d, %%qljjs%d' % (h, h, h))
+        ins('%%qlo64_%d = zext i32 %%qlo%d to i64' % (h, h))
+        ins('%%qhop%d = shl i32 %%hb, 5' % h)
+        ins('%%qhip%d = add i32 %%qhop%d, 128' % (h, h))
+        ins('%%qhj%d = and i32 %%jj%d, 1' % (h, h))
+        ins('%%qhjs%d = shl i32 %%qhj%d, 4' % (h, h))
+        ins('%%qho%d = add i32 %%qhip%d, %%qhjs%d' % (h, h, h))
+        ins('%%qho64_%d = zext i32 %%qho%d to i64' % (h, h))
+        ins('%%nibf%d = and i32 %%jj%d, 4' % (h, h))
+        ins('%%nibhi%d = icmp ne i32 %%nibf%d, 0' % (h, h))
+        ins('%%qs1_%d = and i32 %%jj%d, 2' % (h, h))
+        ins('%%qs2_%d = and i32 %%jj%d, 4' % (h, h))
+        ins('%%qshift%d = add i32 %%qs1_%d, %%qs2_%d' % (h, h, h))
+        # Activation B fragment for K16 half h.
+        ins('%%bco%d = add i64 %%bbaseb, %d' % (h, 2 + 16*h))
+        ins('%%bcp%d = getelementptr i8, ptr addrspace(1) %%bl, i64 %%bco%d' % (h, h))
+        ins('%%bcw%d = load <4 x i32>, ptr addrspace(1) %%bcp%d, align 2' % (h, h))
+        ins('%%bcv%d = select i1 %%bok, <4 x i32> %%bcw%d, <4 x i32> zeroinitializer' % (h, h))
+        # Weight A fragment: ql/qh bytes for this 16-value group.
+        ins('%%qlp%d = add i64 %%aqbase, %%qlo64_%d' % (h, h))
+        ins('%%qlpp%d = getelementptr i8, ptr addrspace(1) %%al, i64 %%qlp%d' % (h, h))
+        ins('%%qlw%d = load <4 x i32>, ptr addrspace(1) %%qlpp%d, align 2' % (h, h))
+        ins('%%qls%d = select i1 %%aok, <4 x i32> %%qlw%d, <4 x i32> zeroinitializer' % (h, h))
+        ins('%%qhp%d = add i64 %%aqbase, %%qho64_%d' % (h, h))
+        ins('%%qhpp%d = getelementptr i8, ptr addrspace(1) %%al, i64 %%qhp%d' % (h, h))
+        ins('%%qhw%d = load <4 x i32>, ptr addrspace(1) %%qhpp%d, align 2' % (h, h))
+        ins('%%qhs%d = select i1 %%aok, <4 x i32> %%qhw%d, <4 x i32> zeroinitializer' % (h, h))
+        # Nibble select (dynamic) and qh 2-bit field extraction.
+        ins('%%qll%d = and <4 x i32> %%qls%d, %s' % (h, h, v4(0x0F0F0F0F)))
+        ins('%%qlh%d = lshr <4 x i32> %%qls%d, %s' % (h, h, v4(4)))
+        ins('%%qlhm%d = and <4 x i32> %%qlh%d, %s' % (h, h, v4(0x0F0F0F0F)))
+        ins('%%qlnib%d = select i1 %%nibhi%d, <4 x i32> %%qlhm%d, <4 x i32> %%qll%d' % (h, h, h, h))
+        ins('%%qshvi%d = insertelement <4 x i32> undef, i32 %%qshift%d, i32 0' % (h, h))
+        ins('%%qshv%d = shufflevector <4 x i32> %%qshvi%d, <4 x i32> undef, <4 x i32> zeroinitializer' % (h, h))
+        ins('%%qhsh%d = lshr <4 x i32> %%qhs%d, %%qshv%d' % (h, h, h))
+        ins('%%qh2%d = and <4 x i32> %%qhsh%d, %s' % (h, h, v4(0x03030303)))
+        ins('%%qh4%d = shl <4 x i32> %%qh2%d, %s' % (h, h, v4(4)))
+        ins('%%qcode%d = or <4 x i32> %%qlnib%d, %%qh4%d' % (h, h, h))
+        ins('%%qxor%d = xor <4 x i32> %%qcode%d, %s' % (h, h, v4(0x20202020)))
+        ins('%%qb5a%d = and <4 x i32> %%qxor%d, %s' % (h, h, v4(0x20202020)))
+        ins('%%qb5%d = lshr <4 x i32> %%qb5a%d, %s' % (h, h, v4(5)))
+        ins('%%qsm%d = mul <4 x i32> %%qb5%d, %s' % (h, h, v4(192)))
+        ins('%%af%d = or <4 x i32> %%qxor%d, %%qsm%d' % (h, h, h))
+        # Scale vector: da * d * scale[2*j + h] per output row.
+        ins('%%gshb%d = shl i32 %%hb, 3' % h)
+        ins('%%gs%d = add i32 %%jjbase, %d' % (h, h))
+        ins('%%gidx%d = add i32 %%gs%d, %%gshb%d' % (h, h, h))
+        ins('%%gidx64_%d = zext i32 %%gidx%d to i64' % (h, h))
+        for i in range(8):
+            ins('%%sco%d_%d = add i64 %%wr%d, 192' % (h, i, i))
+            ins('%%sca%d_%d = add i64 %%sco%d_%d, %%gidx64_%d' % (h, i, h, i, h))
+            ins('%%scp%d_%d = getelementptr i8, ptr addrspace(1) %%al, i64 %%sca%d_%d' % (h, i, h, i))
+            ins('%%sb%d_%d = load i8, ptr addrspace(1) %%scp%d_%d, align 1' % (h, i, h, i))
+            ins('%%sbe%d_%d = sext i8 %%sb%d_%d to i32' % (h, i, h, i))
+            ins('%%scf%d_%d = sitofp i32 %%sbe%d_%d to float' % (h, i, h, i))
+            ins('%%ws%d_%d = fmul float %%df%d, %%scf%d_%d' % (h, i, i, h, i))
+            ins('%%cf%d_%d = fmul float %%da, %%ws%d_%d' % (h, i, h, i))
+            prev = 'undef' if i == 0 else '%%sv%d_%d' % (h, i-1)
+            ins('%%sv%d_%d = insertelement <8 x float> %s, float %%cf%d_%d, i32 %d' % (h, i, prev, h, i, i))
+        ins('%%doti%d = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %%af%d, i1 true, <4 x i32> %%bcv%d, <8 x i32> zeroinitializer, i1 true)' % (h, h, h))
+        ins('%%dotf%d = sitofp <8 x i32> %%doti%d to <8 x float>' % (h, h))
+        ins('%%prod%d = fmul <8 x float> %%dotf%d, %%sv%d_7' % (h, h, h))
+        prev = '%acc' if h == 0 else '%acc_h0'
+        ins('%%acc_h%d = fadd <8 x float> %s, %%prod%d' % (h, prev, h))
+    ins('br label %latch')
+    a('latch:')
+    ins('%blknext = add i32 %blk, 1')
+    ins('%more = icmp slt i32 %blknext, %nb32')
+    ins('br i1 %more, label %loop, label %done')
+    a('done:')
+    ins('store <8 x float> %acc_h1, ptr addrspace(3) %cp, align 4')
+    ins('ret void')
+    a('zero:')
+    ins('store <8 x float> zeroinitializer, ptr addrspace(3) %cp, align 4')
+    ins('ret void')
+    a('}')
+    return '\n'.join(L)
+
+
 def amdgcn_defs(threads):
     return f'''@__vein_smem = internal addrspace(3) global [1024 x i32] undef, align 4
 
@@ -1306,6 +1459,7 @@ store:
 done:
   ret void
 }}
+{q6k_tile_shim()}
 {q4k_tile_shim()}
 {q8_tile_shim()}
 attributes #901 = {{ alwaysinline nounwind }}
