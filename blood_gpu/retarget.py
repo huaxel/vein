@@ -991,10 +991,17 @@ def q4k_tile_shim():
             ins('%%bhip%d_%d = getelementptr i8, ptr addrspace(1) %%bl, i64 %%bhi%d_%d' % (ch, j, ch, j))
             ins('%%bhw%d_%d = load <4 x i32>, ptr addrspace(1) %%bhip%d_%d, align 2' % (ch, j, ch, j))
             ins('%%bvh%d_%d = select i1 %%bok%d, <4 x i32> %%bhw%d_%d, <4 x i32> zeroinitializer' % (ch, j, ch, ch, j))
-            ins('%%slo%d_%d = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %s, i1 true, <4 x i32> %%bvl%d_%d, <8 x i32> zeroinitializer, i1 true)' % (ch, j, ones, ch, j))
-            ins('%%sumi%d_%d = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %s, i1 true, <4 x i32> %%bvh%d_%d, <8 x i32> %%slo%d_%d, i1 true)' % (ch, j, ones, ch, j, ch, j))
-            ins('%%sumf%d_%d = sitofp <8 x i32> %%sumi%d_%d to <8 x float>' % (ch, j, ch, j))
-            ins('%%sums%d_%d = extractelement <8 x float> %%sumf%d_%d, i32 0' % (ch, j, ch, j))
+            for w in range(4):
+                ins('%%sbe%d_%d_%d = extractelement <4 x i32> %%bvl%d_%d, i32 %d' % (ch, j, w, ch, j, w))
+                ins('%%sfe%d_%d_%d = extractelement <4 x i32> %%bvh%d_%d, i32 %d' % (ch, j, w, ch, j, w))
+            acc = '0'
+            for w in range(4):
+                ins('%%sumi%d_%d_%d = call i32 @llvm.amdgcn.sdot4(i32 %%sbe%d_%d_%d, i32 16843009, i32 %s, i1 false)' % (ch, j, w, ch, j, w, acc))
+                acc = '%%sumi%d_%d_%d' % (ch, j, w)
+            for w in range(4):
+                ins('%%sumi%d_%d_h%d = call i32 @llvm.amdgcn.sdot4(i32 %%sfe%d_%d_%d, i32 16843009, i32 %s, i1 false)' % (ch, j, w, ch, j, w, acc))
+                acc = '%%sumi%d_%d_h%d' % (ch, j, w)
+            ins('%%sums%d_%d = sitofp i32 %s to float' % (ch, j, acc))
         for rh in (0, 1):
             ins('%%vgrpsh%d_%d = shl i32 %d, 1' % (rh, j, rh))
             ins('%%vgrp%d_%d = or i32 %%vgrpsh%d_%d, %%odd' % (rh, j, rh, j))
