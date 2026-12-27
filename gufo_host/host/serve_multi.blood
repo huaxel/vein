@@ -38,6 +38,8 @@ struct MSlot {
     d2_avail: bool,
     d2_seen: Vec<f64>,
     d2_hit: Vec<f64>,
+    d2_resume: u64,
+    d2_copy_trust: f64,
     repeat_penalty: f32,
     presence_penalty: f32,
     frequency_penalty: f32,
@@ -54,7 +56,7 @@ priv fn m_slot_new() -> MSlot {
         produced: 0u64, finish: "length".clone(), alive: true,
         prompt_ns: 0u64, decode_start_ns: 0u64, rng: 0u64,
         cache: Vec.new(), cache_valid: false, d2_ready: false, d2_avail: false,
-        d2_seen: Vec.new(), d2_hit: Vec.new(),
+        d2_seen: Vec.new(), d2_hit: Vec.new(), d2_resume: NO_RESUME, d2_copy_trust: 1.0f64,
         repeat_penalty: 1.0f32, presence_penalty: 0.0f32, frequency_penalty: 0.0f32,
         penalty_last_n: 64i64,
     }
@@ -577,6 +579,8 @@ priv fn m_handle_conn(
     if use_d2_prompt {
         slots[si].d2_seen.clear()
         slots[si].d2_hit.clear()
+        slots[si].d2_resume = NO_RESUME
+        slots[si].d2_copy_trust = 1.0f64
         let cb0: u64 = 0
         while cb0 < 14u64 {
             slots[si].d2_seen.push(16.0f64)
@@ -1041,22 +1045,66 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                 bpp.write_at(jp0, t)
                 jp0 += 1u64
             }
-            hip_ok(D2.propose_batch(b_handles_df, b.to_u32(), b_anchors_df, b_pos_df, depth_v.to_u32(), out_toks_df, out_confs_df), 153)?
-            let otp = std.ffi.Ptr<i32>.from_raw(out_toks_df)
-            let ocp = std.ffi.Ptr<f32>.from_raw(out_confs_df)
             let drafts: Vec<Vec<u32>> = Vec.new()
             let confs_flat: Vec<f32> = Vec.new()
+            let is_copy_flat: Vec<bool> = Vec.new()
+            let copy_lens_flat: Vec<u64> = Vec.new()
+            let copy_starts: Vec<u64> = Vec.new()
+            let need_d2: u64 = 0u64
+            let ctx_max: u64 = 0u64
             let jp1: u64 = 0
             while jp1 < b {
+                let si = act[jp1]
+                let pos_s = positions[jp1]
+                if pos_s > ctx_max {
+                    ctx_max = pos_s
+                }
+                let res_s = if slots[si].d2_copy_trust >= 0.5f64 { slots[si].d2_resume } else { NO_RESUME }
+                let (cstart, matched) = find_copy_min(slots[si].seq[..], slots[si].n_prompt, res_s, COPY_LONG_MIN)
                 let ds: Vec<u32> = Vec.new()
-                let di: u64 = 0
-                while di < depth_v {
-                    ds.push(otp.read_at(jp1 * depth_v + di).to_u32())
-                    confs_flat.push(ocp.read_at(jp1 * depth_v + di))
-                    di += 1u64
+                let nd: u64 = 0u64
+                if matched != 0u64 {
+                    while nd < depth_v && cstart + nd < pos_s + 1u64 {
+                        ds.push(std.bytes.load_u32_le(slots[si].seq[..], (cstart + nd) * 4))
+                        nd += 1u64
+                    }
+                }
+                if nd > 0u64 {
+                    is_copy_flat.push(true)
+                    copy_lens_flat.push(nd)
+                    copy_starts.push(cstart)
+                } else {
+                    is_copy_flat.push(false)
+                    copy_lens_flat.push(0u64)
+                    copy_starts.push(0u64)
+                    need_d2 += 1u64
                 }
                 drafts.push(ds)
+                let di: u64 = 0
+                while di < depth_v {
+                    confs_flat.push(0.0f32)
+                    di += 1u64
+                }
                 jp1 += 1u64
+            }
+            let otp = std.ffi.Ptr<i32>.from_raw(out_toks_df)
+            let ocp = std.ffi.Ptr<f32>.from_raw(out_confs_df)
+            if need_d2 > 0u64 {
+                hip_ok(D2.propose_batch(b_handles_df, b.to_u32(), b_anchors_df, b_pos_df, depth_v.to_u32(), out_toks_df, out_confs_df), 153)?
+                let jp1a: u64 = 0
+                while jp1a < b {
+                    if !is_copy_flat[jp1a] {
+                        let ds: Vec<u32> = Vec.new()
+                        let di: u64 = 0
+                        while di < depth_v {
+                            ds.push(otp.read_at(jp1a * depth_v + di).to_u32())
+                            confs_flat[jp1a * depth_v + di] = ocp.read_at(jp1a * depth_v + di)
+                            di += 1u64
+                        }
+                        drafts[jp1a] = ds
+                    }
+                    jp1a += 1u64
+                }
             }
             let cal_seen_flat: Vec<f64> = Vec.new()
             let cal_hit_flat: Vec<f64> = Vec.new()
@@ -1070,18 +1118,6 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                     cb1 += 1u64
                 }
                 jp1b += 1u64
-            }
-            let is_copy_flat: Vec<bool> = Vec.new()
-            let copy_lens_flat: Vec<u64> = Vec.new()
-            let ctx_max: u64 = 0u64
-            let jp1c: u64 = 0
-            while jp1c < b {
-                is_copy_flat.push(false)
-                copy_lens_flat.push(0u64)
-                if positions[jp1c] > ctx_max {
-                    ctx_max = positions[jp1c]
-                }
-                jp1c += 1u64
             }
             let ks_df = choose_dflash_widths(b, depth_v, confs_flat[..], cal_seen_flat[..], cal_hit_flat[..], is_copy_flat[..], copy_lens_flat[..], ctx_max)
             let r_df: u64 = 0u64
@@ -1222,22 +1258,29 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                         ok = keep <= k_s && id == drafts[jp4][keep - 1u64]
                     }
                 }
-                let stop_here = slots[si].finish == "stop" || slots[si].produced >= slots[si].max_tokens
-                let seen_raw = keep - 1u64 + (if stop_here { 0u64 } else { 1u64 })
-                let seen = if seen_raw < k_s { seen_raw } else { k_s }
-                let dj: u64 = 0
-                while dj < seen {
-                    let p = confs_flat[jp4 * depth_v + dj]
-                    let bin = d2_bin(p)
-                    slots[si].d2_seen[bin] = slots[si].d2_seen[bin] + 1.0f64
-                    if dj + 1u64 < keep {
-                        slots[si].d2_hit[bin] = slots[si].d2_hit[bin] + 1.0f64
+                if !is_copy_flat[jp4] {
+                    let stop_here = slots[si].finish == "stop" || slots[si].produced >= slots[si].max_tokens
+                    let seen_raw = keep - 1u64 + (if stop_here { 0u64 } else { 1u64 })
+                    let seen = if seen_raw < k_s { seen_raw } else { k_s }
+                    let dj: u64 = 0
+                    while dj < seen {
+                        let p = confs_flat[jp4 * depth_v + dj]
+                        let bin = d2_bin(p)
+                        slots[si].d2_seen[bin] = slots[si].d2_seen[bin] + 1.0f64
+                        if dj + 1u64 < keep {
+                            slots[si].d2_hit[bin] = slots[si].d2_hit[bin] + 1.0f64
+                        }
+                        if slots[si].d2_seen[bin] > 1024.0f64 {
+                            slots[si].d2_seen[bin] = slots[si].d2_seen[bin] * 0.5f64
+                            slots[si].d2_hit[bin] = slots[si].d2_hit[bin] * 0.5f64
+                        }
+                        dj += 1u64
                     }
-                    if slots[si].d2_seen[bin] > 1024.0f64 {
-                        slots[si].d2_seen[bin] = slots[si].d2_seen[bin] * 0.5f64
-                        slots[si].d2_hit[bin] = slots[si].d2_hit[bin] * 0.5f64
+                } else {
+                    if k_s > 0u64 {
+                        slots[si].d2_copy_trust = 0.7f64 * slots[si].d2_copy_trust + 0.3f64 * (keep - 1u64).to_f64() / k_s.to_f64()
                     }
-                    dj += 1u64
+                    slots[si].d2_resume = if 2u64 * (keep - 1u64) < k_s { NO_RESUME } else { copy_starts[jp4] + keep - 1u64 }
                 }
                 if keep < w_s {
                     let sts_lo = si * LAYERS

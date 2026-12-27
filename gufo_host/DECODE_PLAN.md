@@ -892,3 +892,15 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       adaptive 2.22 s / 231.0 tok/s (+16.4%), identical hash `6cf661e8ff`;
       concurrent `code`/`s300` matched `ad225d0c61` / `26b61058eb`; no kernel
       events. `blood check` and 31/31 tests pass.
+
+- [x] Per-slot prompt lookup copies in batched server DFlash2 (2026-12-27):
+      each active slot calls `find_copy_min` (`COPY_LONG_MIN=24`, resume gated by
+      a `0.5` trust EMA) before batching; copy slots take their drafts from the
+      copied sequence and their widths from `choose_dflash_widths`, bypass DFlash
+      confidence calibration, and update trust/resume; `D2.propose_batch` is
+      skipped when no slot needs DFlash (every slot still gets `D2.inject` so the
+      drafter ring stays aligned). Verified with 2 concurrent 128-token requests
+      (`docs` / `edit`) on a 2-slot build: output hashes `adc97cc053` /
+      `f4192b4396` matched the verified single-slot copy path; short greedy
+      output unchanged (` Paris. The capital of France is not`); no kernel
+      events; `blood check` and 31/31 tests pass.

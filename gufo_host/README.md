@@ -577,3 +577,11 @@ depth 7 proposals with per-slot calibration and Gufo's
 vs adaptive 2.22 s / 231.0 tok/s (+16.4%), identical output hash
 `6cf661e8ff`; 16-token concurrent `code`/`s300` matched `ad225d0c61` /
 `26b61058eb`, and no kernel events occurred.
+
+Batched prompt lookup in the multi-slot server (2026-12-27): concurrent greedy
+DFlash2 slots also use llama.cpp-style prompt lookup (`COPY_LONG_MIN = 24`,
+per-slot trust EMA `0.7/0.3` gating resume). Copy slots reuse copied drafts
+and widths, skip DFlash confidence calibration, and skip `D2.propose_batch`
+when all slots copy. Verified with concurrent `docs`/`edit` 128-token requests
+(hashes `adc97cc053`/`f4192b4396`, matching the single-slot copy server) and a
+short greedy check; no kernel events.
