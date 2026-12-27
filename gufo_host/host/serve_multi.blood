@@ -458,10 +458,15 @@ priv fn m_handle_conn(
         return false
     }
     let si = MSLOTS
+    let best_cached: u64 = 0u64
     let k: u64 = 0
     while k < MSLOTS {
-        if !slots[k].active && si == MSLOTS {
-            si = k
+        if !slots[k].active {
+            let cp = if slots[k].cache_valid { sr_cache_prefix(slots[k].cache[..], pids[..]) } else { 0u64 }
+            if si == MSLOTS || cp > best_cached {
+                si = k
+                best_cached = cp
+            }
         }
         k += 1
     }
@@ -482,7 +487,7 @@ priv fn m_handle_conn(
     } else {
         -1i32
     }
-    let cached_n = if slots[si].cache_valid { sr_cache_prefix(slots[si].cache[..], pids[..]) } else { 0u64 }
+    let cached_n = best_cached
     let pbase = if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
     let base = if n_prompt >= 96u64 && n_prompt - pbase < 96u64 { 0u64 } else { pbase }
     let st_lo = si * LAYERS

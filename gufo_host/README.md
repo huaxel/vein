@@ -585,3 +585,11 @@ and widths, skip DFlash confidence calibration, and skip `D2.propose_batch`
 when all slots copy. Verified with concurrent `docs`/`edit` 128-token requests
 (hashes `adc97cc053`/`f4192b4396`, matching the single-slot copy server) and a
 short greedy check; no kernel events.
+
+Cache-aware slot selection (2026-12-27): when multiple slots are free, the
+multi-slot server picks the free slot whose cached sequence has the longest
+matching prefix (`sr_cache_prefix`), rather than the first free slot. This keeps
+multi-turn prompt-cache hits after concurrent requests move conversations
+between slots. Verified with two concurrent chat conversations: follow-up turn
+reused 31 cached tokens (`prompt_n=19`) and matched the fresh uncached output
+hash `81748c389a` (`cache_n=0`, `prompt_n=50`).

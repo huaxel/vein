@@ -904,3 +904,14 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       `f4192b4396` matched the verified single-slot copy path; short greedy
       output unchanged (` Paris. The capital of France is not`); no kernel
       events; `blood check` and 31/31 tests pass.
+
+- [x] Cache-aware free-slot selection in multi-slot HTTP server (2026-12-27):
+      when several slots are free, the server now chooses the free slot with
+      the longest matching cached sequence (`sr_cache_prefix`) instead of the
+      first free slot. This preserves multi-turn prompt-cache reuse after
+      concurrent requests rotate which slot holds a conversation. Verified with
+      two concurrent chat conversations on a 2-slot build: follow-up turn of
+      conversation A selected A's cached slot (`cache_n=31`, `prompt_n=19`)
+      and produced hash `81748c389a`, identical to a fresh uncached run
+      (`cache_n=0`, `prompt_n=50`, same hash). `blood check` and 31/31 tests
+      pass; no kernel events.
