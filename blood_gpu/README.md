@@ -184,9 +184,11 @@ per tile per K32 block, f32 scale accumulation in registers), and
 tile: 2x2 block of 16x16 tiles, unrolled 8 sub-blocks per Q4_K super-block,
 8 INT8 WMMA dot ops per K32 sub-block, `sum(qa)` via `v_dot4` byte sums, and
 scale vectors predecoded once per row into shared memory), and
-`q6k_tile(a, b, row0, col0, m, n, k, lane)` (one fused Q6_K×Q8_0 16x16 WMMA
-tile: runtime K32 loop, 6-bit codes unpacked to signed i8, one WMMA dot per
-16-value group with its signed int8 scale and f32 accumulation).
+`q6k_tile(a, b, row0, col0, m, n, k, lane)` (one fused Q6_K×Q8_0 32x32 WMMA
+tile: 2x2 block of 16x16 tiles, nested runtime super-block/K32 loop, 32
+output-row scale blocks and f16 d staged in LDS once per Q6_K block, 6-bit
+codes unpacked to signed i8, and eight WMMA dots per K32 block with signed
+int8 scales and f32 accumulation).
 Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
 
 - `k_blocksum`: each workgroup sums its slice through shared memory with an
@@ -282,16 +284,22 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   dequant_q6k(a[row,k]) * dequant_q8_0(b[col,k])`. `a` is ggml row-major
   `block_q6_K` (210 bytes per 256 values: ql[128], qh[64], int8 scales[16],
   f16 d; `k` multiple of 256), `b` is standard `block_q8_0` (34 bytes per 32
-  values), output f32; 16x16 output tile per 32-lane wave. A single runtime
-  loop walks K32 sub-blocks; each has two 16-value Q6_K groups with their own
-  scale. For each group the ql nibble and qh 2-bit field are selected
-  dynamically, combined into 6-bit offset codes, converted to signed i8
-  (-32..31) with packed byte-safe bit ops, and multiplied against the Q8_0
-  K16 fragment by one signed INT8 WMMA op. Per-output-row f16 d and signed
-  int8 group scale are multiplied with the activation f16 scale in f32 and
-  accumulated in ascending group order. Verified against a double-precision
-  dequant reference with full-range ql/qh bits and signed scales (max
-  relative error ~5e-8, tolerance 1e-4*mag + 1e-5).
+  values), output f32; 32x32 output tile (2x2 block of 16x16 WMMA tiles) per
+  32-lane wave. An outer runtime loop walks Q6_K super-blocks and, once per
+  super-block, all 32 lanes cooperatively copy the 32 output-row scale blocks
+  (16 bytes each) and f16 d into LDS (first 160 i32 words); f16 d is read from
+  LDS into registers for the 16 output rows once per super-block. An inner
+  runtime loop walks the eight K32 sub-blocks, each with two 16-value Q6_K
+  groups with their own scale. For each group the ql nibble and qh 2-bit
+  field are selected dynamically, combined into 6-bit offset codes, rendered
+  as signed i8 (-32..31) with packed byte-safe bit ops, and multiplied
+  against the Q8_0 K16 fragments of both column tiles by signed INT8 WMMA
+  ops (8 WMMA ops per K32 block for the 2x2 tiles). Scale bytes come from LDS
+  (one i32 load plus variable byte shift per output row), and per-output-row
+  f16 d, signed int8 group scale, and activation f16 scale are multiplied in
+  f32 and accumulated in ascending group order. Verified against a
+  double-precision dequant reference with full-range ql/qh bits and signed
+  scales (max relative error ~5e-8, tolerance 1e-4*mag + 1e-5).
 
 `retarget.py` builds both targets from the linked `blood build --emit ir`
 module (`vulkan-kernel` / `amdgcn-kernel`):
@@ -371,7 +379,7 @@ checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
 | native gfx1151 INT8 WMMA `k_i8gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x48, 1x1x16, 33x17x96, 128x64x128, 64x128x256, 256x256x256, 256x256x1024, 512x512x512, 256x512x2048; full-range i8; 50/50 stress) |
 | native gfx1151 Q8_0 WMMA `k_q8gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x96, 1x1x32, 33x17x128, 128x64x256, 64x128x512, 256x256x256, 256x256x1024, 512x512x512, 256x512x2048; varied signed f16 scales; 50/50 stress) |
 | native gfx1151 Q4_K×Q8_0 WMMA `k_q4kgemm_wmma` | — | — | — | — | — | 0 bad, PASS (32x32x256, 16x16x256, 17x23x512, 1x1x256, 1x1x0, 33x17x768, 64x64x1024, 128x64x2048, 256x256x1024, 256x512x2048; relative tolerance 1e-4; 50/50 stress) |
-| native gfx1151 Q6_K×Q8_0 WMMA `k_q6kgemm_wmma` | — | — | — | — | — | 0 bad, PASS (32x32x256, 17x23x512, 1x1x256, 1x1x0, 33x17x768, 64x64x1024, 128x64x2048, 256x256x1024, 256x512x2048; signed scales; relative tolerance 1e-4; 50/50 stress) |
+| native gfx1151 Q6_K×Q8_0 WMMA `k_q6kgemm_wmma` | — | — | — | — | — | 0 bad, PASS (16x16x256, 32x32x256, 17x23x512, 1x1x256, 1x1x0, 33x17x768, 64x64x1024, 128x64x2048, 256x256x1024, 256x512x2048; signed scales; relative tolerance 1e-4; 50/50 stress) |
 
 Edge sizes n=1,255,256,257,4096,100000 pass for the tree kernel on both
 Vulkan devices and n=65537 passes for both kernels everywhere above. GEMM
@@ -423,11 +431,15 @@ per K32 block (two per 16x16 tile), no spills. q4kgemm_wmma (2x2): 243 VGPR /
 super-block, 96 static `v_wmma_i32_16x16x16_iu8` (12 per K32 sub-block: eight
 for the 2x2 nibble dots and four for the column `sum(qa)`), 16 `ds_load_b128`
 scale-row loads per Q4_K block (hoisted out of the sub-block unroll after the
-cooperative scale staging), one `ds_store_b128`. q6kgemm_wmma (1x1): 87 VGPR /
-20 SGPR, 0 static LDS, 2 static `v_wmma_i32_16x16x16_iu8` (one per 16-value
-group in the runtime loop), 6 `global_load_b128` per loop iteration, no
-spills; the runtime loop keeps it at 87 VGPR instead of 256+56 for a fully
-unrolled 16-group version.
+cooperative scale staging), one `ds_store_b128`. q6kgemm_wmma (2x2, LDS
+scale/d staging): 148 VGPR / 28 SGPR, 4096 B LDS, 8 static
+`v_wmma_i32_16x16x16_iu8`, 13 static `global_load_b128`, no spills; two nested
+runtime loops and LDS staging keep it below the 256 VGPR limit (the first 2x2
+without LDS staging was 189 VGPR and slower). Interleaved native medians
+(15x4 launches): `256x512x2048` 0.157 ms vs 0.221 ms for the 1x1 kernel;
+`512x512x512` 0.064 vs 0.141 ms; `1024x1024x1024` 0.381 vs 0.735 ms. Small
+grids still favor 1x1: `64x64x1024` 0.069 vs 0.033 ms, `256x256x1024` 0.068
+vs 0.051 ms.
 
 Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
 scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
@@ -442,9 +454,10 @@ Q4_K WMMA is 2x2 tiled, supports only Q4_K weights × Q8_0 activations with
 `k` multiple of 256, stages scale fields in the first 128 words of the shared
 array (so it uses 4096 B LDS and two barriers per Q4_K block), and spends four
 extra sum WMMA ops per K32 sub-block; its 243 VGPR / wave limits occupancy on
-tiny grids. Q6_K WMMA is 1x1 tiled (not yet 2x2), supports only Q6_K weights ×
-Q8_0 activations with `k` multiple of 256, and reloads each group's per-row
-scale byte from global memory inside the K32 loop. INT8 WMMA accumulates in i32 with the intrinsic's
+tiny grids. Q6_K WMMA is 2x2 tiled with LDS-stage scale/d, supports only Q6_K
+weights × Q8_0 activations with `k` multiple of 256, and its 148 VGPR / wave
+still loses to the 1x1 kernel on small output grids; activation f16 scales and
+B fragments are still loaded per K32 block from global memory. INT8 WMMA accumulates in i32 with the intrinsic's
 clamp bit set; test shapes stay well inside i32 range. LLVM's SPIR-V
 subgroup-size builtins are unusable, so any kernel needing them must derive
 them from shared memory or wave operations.

@@ -404,7 +404,7 @@ static int RunQ8WmmaGemm(const char* module, size_t m, size_t n, size_t k) {
 }
 
 // Runs k_q6kgemm_wmma_kernel (q6kgemm_wmma.hsaco): args (uint8_t* a, uint8_t* b,
-// float* y, i32 m, i32 n, i32 k), grid (ceil(m/16), ceil(n/16)), 32 threads.
+// float* y, i32 m, i32 n, i32 k), grid (ceil(m/32), ceil(n/32)), 32 threads (2x2 tile block).
 // a is ggml block_q6_K rows (210 bytes per 256 values, k multiple of 256),
 // b is ggml block_q8_0 rows (34 bytes per 32 values). Each f32 output is
 // checked against a double-precision dequant reference.
@@ -453,7 +453,7 @@ static int RunQ6KWmmaGemm(const char* module, size_t m, size_t n, size_t k) {
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
   hipEvent_t e0, e1; Ok(hipEventCreate(&e0), "event"); Ok(hipEventCreate(&e1), "event");
   Ok(hipEventRecord(e0), "record");
-  Ok(hipModuleLaunchKernel(fn, unsigned((m + 15) / 16), unsigned((n + 15) / 16), 1, 32, 1, 1, 0, nullptr, nullptr, cfg), "launch");
+  Ok(hipModuleLaunchKernel(fn, unsigned((m + 31) / 32), unsigned((n + 31) / 32), 1, 32, 1, 1, 0, nullptr, nullptr, cfg), "launch");
   Ok(hipEventRecord(e1), "record");
   Ok(hipDeviceSynchronize(), "sync");
   float ms = 0; Ok(hipEventElapsedTime(&ms, e0, e1), "elapsed");

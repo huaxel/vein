@@ -172,18 +172,27 @@ pub fn k_q6kgemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { Gp
     let lane = tid()
     let slot = lane & 15
     let odd = lane >> 4
-    let row0 = bid_x() * 16
-    let col0 = bid_y() * 16
+    let row0 = bid_x() * 32
+    let col0 = bid_y() * 32
     GpuDev.q6k_tile(a, b, row0, col0, m, n, k, lane)
-    let cbase = lane * 8
-    let col = col0 + slot
-    let i: i32 = 0
-    while i < 8 {
-        let yr = row0 + i * 2 + odd
-        if yr < m && col < n {
-            GpuDev.st_f32(y, yr.to_u64() * n.to_u64() + col.to_u64(), GpuDev.smem_ld_f32(cbase + i))
+    let cbase = lane * 32
+    let t: i32 = 0
+    while t < 4 {
+        let rh = t >> 1
+        let ch = t & 1
+        let row_base = row0 + rh * 16
+        let col_base = col0 + ch * 16
+        let col = col_base + slot
+        let acc_base = cbase + t * 8
+        let i: i32 = 0
+        while i < 8 {
+            let yr = row_base + i * 2 + odd
+            if yr < m && col < n {
+                GpuDev.st_f32(y, yr.to_u64() * n.to_u64() + col.to_u64(), GpuDev.smem_ld_f32(acc_base + i))
+            }
+            i += 1
         }
-        i += 1
+        t += 1
     }
 }
 
