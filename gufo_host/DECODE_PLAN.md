@@ -1062,5 +1062,10 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   / `gk_dense_q8`) routes only `m > 512, batch >= 96, k >= 64, k%32==0` and
   falls back to Gufo otherwise. Clean host build (`gufo_host/build.sh`)
   passes with the new launcher; synthetic launcher test verifies handled and
-  fallback paths bit-exact. Full-model prefill A/B pending a memory window
-  (the 21 GB model plus concurrent builds left <20 GB available).
+  fallback paths bit-exact. Tested Gufo's grouped-raster token-tile order in
+  the Blood W8A8 kernel (same output bit-for-bit): timing matched the retained
+  rows-fastest order within noise on `2048x4096x4096`/`2048x4096x512` and gave
+  the same ~5% narrow-shape deficit (Gufo's 64x128 BK=4 path), so the wrapper
+  stays simple rows-fastest and narrow shapes stay on fallback. Full-model
+  prefill A/B pending a memory window (concurrent `llama-server` holding
+  21 GB GTT plus active builds left <32 GB available).
