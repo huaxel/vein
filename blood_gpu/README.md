@@ -293,6 +293,24 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   unaligned, and `k=0` shapes (`bad=0`, tolerance `5e-4*mag + 1e-4`); 50/50
   stress at 128×128×512. Measured 27.9 TF at 512×1024×2048 and 25.7 TF at
   1024×4096×2048 on gfx1151 (140 VGPR, 18 SGPR, 12,864 B LDS, 0 spills).
+- `k_w8a8gemm_wmma`: Gufo-compatible W8A8 prefill GEMM over row-major Q8_0
+  weights and Gufo's 16-token tiled Q8 activation layout (576 bytes per tile
+  per K32 block: 256 low-code bytes, 256 high-code bytes, 16 f32 scales).
+  Output is token-major F32 `[n tokens][m rows]`. Uses a 256-thread (8-wave)
+  128x128 tile, BK=2 K32 blocks per barrier with double-buffered LDS (18,432 B)
+  and software prefetching, f32 scales staged once in LDS, the float-bias
+  integer-sum trick (`0x4B400000` accumulator minus `12582912.0f`), FMA scale
+  accumulation in ascending block order, and a token-major coalesced
+  16x32-tile epilogue through per-wave LDS scratch. Bit-exact with Gufo's
+  `W8A8BlockedWmmaGEMMKernel` (rounded order `(dx * dot) * da + acc`) on
+  aligned, unaligned, and odd-K shapes (`bad=0` vs the in-repo reference,
+  max_err 0). Resources: 234 VGPR, 20 SGPR, 18,432 B LDS, 0 spills. Paired
+  same-window throughput vs Gufo: `2048x4096x4096` ~parity (28-30 TF),
+  `2048x4096x512` ~3-6% faster; narrow `m <= 512` shapes are ~5-7% slower
+  (Gufo's 64x128 BK=4 narrow route), so the host launcher falls back to Gufo
+  there. Native check/bench:
+  `run_native OUT/w8a8gemm_wmma.hsaco w8a8wmma 2048 4096 4096` and
+  `run_native OUT/w8a8gemm_wmma.hsaco w8a8bench 2048 4096 4096 50`.
 - `k_q8q8gemm_wmma`: workgroup-level fused Q8_0×Q8_0 GEMM:
   `y[row,col] = sum_k dequant_q8_0(a[row,k]) * dequant_q8_0(b[col,k])`.
   Both operands are standard ggml row-major `block_q8_0` (34 bytes per 32

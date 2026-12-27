@@ -698,3 +698,24 @@ faster); served 8x385-token burst prompt phase 1010-1024 -> 977-987 ms
 `852dd0f382b9`. No GPU kernel errors or resets. The Blood kernel itself
 (220 VGPR, 98 SGPR, 32 KiB LDS, 0 spills) matches/beats Gufo's dense GEMM on
 most Qwen4 shapes; see `blood_gpu/README.md` and `native/dense_regw_bench.cpp`.
+
+
+### W8A8 prefill kernel (`w8a8gemm_wmma`)
+
+`VEIN_BLOOD_DENSE_DIR` can also contain `w8a8gemm_wmma.hsaco` (built by
+`blood_gpu/build.sh`). The launcher validates the 36-byte kernarg ABI and
+routes `gk_dense_q8` to the Blood W8A8 kernel when:
+`m > 512`, `batch >= 96`, `k >= 64`, and `k % 32 == 0` — the wider
+projections (notably `ssm_out` shapes) where it matches or slightly beats
+Gufo's `W8A8BlockedWmmaGEMMKernel`. Narrow mixer-down shapes (`m <= 512`)
+and short batches keep Gufo's 64x128 BK=4 / tail kernels.
+
+The kernel consumes Gufo's tiled Q8 activation layout directly, needs no
+extra quantization pass, and is bit-exact with Gufo's W8A8 GEMM
+(`bad=0, max_abs=0` over 8.4M outputs on `2048x4096x4096`, 1M on
+`256x4096x8192`, and 8.4M on `2048x4096x512`). Microbench with the pinned
+Gufo library shows ~parity at `2048x4096x4096` and ~3-6% faster at
+`2048x4096x512`; full-model prefill A/B is pending a quiet-memory window
+because the 21 GB model plus 8-slot/other-session allocations currently
+exceed available system memory. In-repo reference/bench:
+`blood_gpu/native/run_native OUT/w8a8gemm_wmma.hsaco w8a8wmma 271 77 512`.

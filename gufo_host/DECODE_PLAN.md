@@ -1047,3 +1047,20 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   `14117746463059429240` and top1 `35427`, identical to Blood FFN-only (Blood
   FFN rounding differs from Gufo baseline hash `15180568559663681135`, as
   documented above); no GPU kernel events.
+
+
+- W8A8 prefill kernel (2026-12-27): ported Gufo's `W8A8BlockedWmmaGEMMKernel`
+  schedule into Blood (`k_w8a8gemm_wmma`): 128x128 tile, BK=2 K32 blocks per
+  barrier with double-buffered LDS, f32 scale staging, float-bias integer-sum
+  trick, FMA accumulation, coalesced token-major epilogue; consumes Gufo's
+  tiled Q8 activation layout directly. Verified bit-exact against Gufo
+  (`bad=0, max_abs=0` on `2048x4096x4096`, `256x4096x8192`,
+  `2048x4096x512`), and against the in-repo reference on odd/edge shapes.
+  Paired microbench: ~parity at `2048x4096x4096` (28-30 TF vs 29-30 TF),
+  ~3-6% faster at `2048x4096x512`; narrow `m <= 512` remains ~5-7% slower
+  (Gufo's 64x128 BK=4 route), so the host integration (`blood_dense.hip.cpp`
+  / `gk_dense_q8`) routes only `m > 512, batch >= 96, k >= 64, k%32==0` and
+  falls back to Gufo otherwise. Clean host build (`gufo_host/build.sh`)
+  passes with the new launcher; synthetic launcher test verifies handled and
+  fallback paths bit-exact. Full-model prefill A/B pending a memory window
+  (the 21 GB model plus concurrent builds left <20 GB available).

@@ -21,6 +21,8 @@ namespace q = gufo::models::qwen4exp::rocm;
 // whole token can be captured into a HIP graph and replayed.
 static hipStream_t g_stream = nullptr;
 
+extern "C" int blood_w8a8_gemm(const void* w, const void* x_tiled, void* out, std::uint64_t batch, std::uint64_t m, std::uint64_t k, hipStream_t stream);
+
 extern "C" {
 std::uint64_t gk_q8_bytes(std::uint64_t n, std::uint64_t k) { return q::Q8TiledBytes(n, k); }
 void gk_quantize_q8(const void* x, void* out, std::uint64_t n, std::uint64_t k) {
@@ -28,6 +30,9 @@ void gk_quantize_q8(const void* x, void* out, std::uint64_t n, std::uint64_t k) 
 }
 std::int32_t gk_dense_q8(const void* w, const void* xq, void* y, std::uint64_t n, std::uint64_t m,
                          std::uint64_t k) {
+  const int bw = blood_w8a8_gemm(w, xq, y, n, m, k, nullptr);
+  if (bw == 1) return 0;
+  if (bw < 0) return -1;
   return q::W8A8Gemm(w, xq, static_cast<float*>(y), n, m, k, nullptr) ? 0 : -1;
 }
 // ---- decode (one to eight tokens): the vec kernels, not the prefill tiles ----
