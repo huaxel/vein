@@ -968,3 +968,23 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       (Q5_K 160 VGPR/42 SGPR vs Blood 161/34; Q6_K 167/42 vs 166/31) but Gufo
       unrolls two stages per loop iteration while Blood keeps a runtime
       `stage & 3` loop.
+||||||| 41d38ae
+
+- [x] Packed concurrent prompt prefill in the multi-slot HTTP server
+      (2026-12-27): completion connections now parse into pending slots; when
+      idle, `run_serve_multi` collects a burst for up to 10 ms and `m_admit_pending`
+      runs `prefill_packed` over fresh prompts (96..4096 tokens, grouped up to
+      4096 total per pass) instead of one prefill call per request. Cached,
+      short (<96), and >4096 prompts keep the individual path. Packed prefill
+      gained DFlash2 feature capture (`d2_feats` argument on `prefill_packed` /
+      `run_block_packed`, injected per slot), and SSE headers are emitted at
+      admission. Verified bit-identical outputs to the previous server and
+      Gufo where deterministic (`code` `ad225d0c61d4`, `edit` `6683e3cdb10c`,
+      8x`s300` `26b61058ebea`, mixed burst, concurrent SSE, plain + DFlash,
+      cached multi-turn `cache_n=44/prompt_n=17`, long cached resume matching
+      baseline `f87d2166c14f`, 15,977-token prompt, packed group with >2048
+      sparse prompt `0c5bec73694f`). Same-window wall for 8 concurrent 16-token
+      requests: 8x385 tokens 1.64 s packed vs 1.97 s previous vs 2.66 s Gufo;
+      mixed `readme/code/edit`+5x`s300` 2.57 s vs 3.29 s previous vs 3.24 s
+      Gufo. Costs ~10 ms idle single-request latency for the collection window;
+      no GPU kernel errors.

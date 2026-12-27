@@ -654,3 +654,22 @@ agreement). Resident prefill: N=1024 317-323 ms vs Gufo 322-332 ms (~1-2%
 faster); N=4096 1094-1147 ms vs Gufo 1089-1135 ms (parity within noise).
 Per-stage profile at N=4096: gate 4.32 ms/call vs Gufo 4.51 (faster), Q5_K
 down 3.17 vs 2.62 (slower), Q6_K down 3.37 vs 3.40 (parity).
+
+Packed concurrent prompt prefill (2026-12-27): `/v1/completions` and
+`/v1/chat/completions` requests are parsed into pending slots instead of
+prefilling inside `m_handle_conn`. When completion requests arrive together
+on an idle server, `run_serve_multi` waits up to 10 ms to collect the burst,
+then packs fresh prompts of 96..4096 tokens into shared `prefill_packed`
+passes (up to 4096 total tokens per pass) so weight-heavy projections run
+once across requests; cached-prefix, short (<96), and >4096 prompts keep the
+per-request prefill/decode path. Packed prefill captures DFlash2 features per
+prompt through a new `d2_feats` argument on `prefill_packed` / `run_block_packed`,
+and injects them into each slot's drafter session; streaming headers are sent
+at admission time. Verified same outputs as the previous 8-slot server on
+8x385-token (`s300`) and mixed `readme/code/edit` bursts (all output hashes
+identical), plain and DFlash modes, concurrent SSE, cached multi-turn reuse
+(`cache_n=44`), long cached resume, 15,977-token prompt, and a packed group
+containing a >2048-token sparse-attention prompt (hash `0c5bec73694f` matches
+solo prefill). Same-window wall times for 8 concurrent 16-token greedy
+requests: 8x385 tokens **1.64 s** packed vs 1.97 s previous server vs 2.66 s
+Gufo server; mixed burst **2.57 s** vs 3.29 s previous vs 3.24 s Gufo.

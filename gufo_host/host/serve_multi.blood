@@ -7,6 +7,7 @@ const MSLOTS: u64 = 8
 
 struct MSlot {
     active: bool,
+    pending: bool,
     raw: i32,
     is_chat: bool,
     thinking_open: bool,
@@ -48,7 +49,7 @@ struct MSlot {
 
 priv fn m_slot_new() -> MSlot {
     MSlot {
-        active: false, raw: -1i32, is_chat: false, thinking_open: false,
+        active: false, pending: false, raw: -1i32, is_chat: false, thinking_open: false,
         n_prompt: 0u64, base: 0u64, seq: Vec.new(), max_tokens: 0u64,
         temp: 0.0f32, top_k: 0i32, top_p: 1.0f32, min_p: 0.0f32,
         ignore_eos: false, stops: Vec.new(), realtime: false, stream: false,
@@ -492,7 +493,7 @@ priv fn m_handle_conn(
     let best_cached: u64 = 0u64
     let k: u64 = 0
     while k < MSLOTS {
-        if !slots[k].active {
+        if !slots[k].active && !slots[k].pending {
             let cp = if slots[k].cache_valid { sr_cache_prefix(slots[k].cache[..], pids[..]) } else { 0u64 }
             if si == MSLOTS || cp > best_cached {
                 si = k
@@ -509,73 +510,11 @@ priv fn m_handle_conn(
     let d2_here = if si < d2_slots.len() { d2_slots[si] } else { 0u64 }
     let use_d2_prompt = d2_here != 0u64 && temp == 0.0f32 && !penalties_on
     let realtime = stream && mt > 0u64 && n_prompt > 0u64
-    let stream_raw: i32 = if realtime {
-        if !m_sse_headers_raw(raw) {
-            m_close_raw(raw)
-            return false
-        }
-        raw
-    } else {
-        -1i32
-    }
     let cached_n = best_cached
     let pbase = if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
     let base = if n_prompt >= 96u64 && n_prompt - pbase < 96u64 { 0u64 } else { pbase }
-    let st_lo = si * LAYERS
-    let st_slice = sts_all[st_lo..st_lo + LAYERS]
-    if base == 0u64 {
-        sr_reset_states(st_slice)?
-    }
-    let ub = m_ids_bytes(pids[..])
-    let t0 = std.sys.Clock.now()
-    if n_prompt < 96u64 || n_prompt - base < 96u64 {
-        let at0: u64 = base
-        while at0 < n_prompt {
-            let cnt = if n_prompt - at0 < SEG { n_prompt - at0 } else { SEG }
-            d.n = cnt
-            d.start = at0
-            spec_input(d, src, ub[..], at0)?
-            decode_all(d, ws[..], st_slice, h)?
-            if use_d2_prompt {
-                hip_ok(D2.inject(d2_here, d.feats, at0, cnt.to_u32()), 152)?
-            }
-            at0 += cnt
-        }
-        hip_ok(Hip.hipMemcpy(logits_host, d.logits + (d.n - 1) * VOCAB * 4, VOCAB * 4, 2i32), 85)?
-    } else {
-        let rem = n_prompt - base
-        let need_rows = prefill_rows(rem)
-        if need_rows > pbuf_rows {
-            free_bufs(pbuf)
-            pbuf = alloc_bufs(need_rows)?
-            pbuf_rows = need_rows
-        }
-        if use_d2_prompt {
-            pbuf.d2_feats = dev(need_rows * 5 * HID * 2)?
-        }
-        let last: u64 = 0
-        for (at0, len) in prefill_passes(rem) {
-            let at = base + at0
-            prefill_pass(pbuf, ws[..], st_slice, src, ub[..], at, len, 0, 0)?
-            if use_d2_prompt {
-                hip_ok(D2.inject(d2_here, pbuf.d2_feats, at, len.to_u32()), 152)?
-            }
-            last = len
-        }
-        sync()?
-        run_head(pbuf, h, pbuf.res + (last - 1) * HC * 4, 1, hq, plogits_dev)?
-        sync()?
-        if use_d2_prompt {
-            hip_ok(Hip.hipFree(pbuf.d2_feats), 88)?
-            pbuf.d2_feats = 0u64
-        }
-        hip_ok(Hip.hipMemcpy(logits_host, plogits_dev, VOCAB * 4, 2i32), 85)?
-    }
-    m_apply_penalties(logits_host, ub[..], repeat_penalty, presence_penalty, frequency_penalty, penalty_last_n)
-    let rng = lbs.rng_new(seed.to_u32())?
-    let id0 = sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
-    // mk_slot_populate is inline below to keep direct field updates simple.
-    slots[si].active = true
+    slots[si].pending = true
+    slots[si].active = false
     slots[si].raw = raw
     slots[si].is_chat = is_chat
     slots[si].thinking_open = thinking_open
@@ -585,9 +524,8 @@ priv fn m_handle_conn(
     let pi: u64 = 0
     while pi < n_prompt {
         push_u32(mut slots[si].seq, pids[pi])
-        pi += 1
+        pi += 1u64
     }
-    push_u32(mut slots[si].seq, id0)
     slots[si].max_tokens = mt
     slots[si].temp = temp
     slots[si].top_k = top_k
@@ -601,6 +539,55 @@ priv fn m_handle_conn(
     slots[si].stops = stops
     slots[si].realtime = realtime
     slots[si].stream = stream
+    slots[si].out_bytes = Vec.new()
+    slots[si].sent_bytes = 0u64
+    slots[si].in_think = is_chat && thinking_open
+    slots[si].hold = sr_stream_hold(slots[si].stops[..])
+    slots[si].produced = 0u64
+    slots[si].finish = "length".clone()
+    slots[si].alive = true
+    slots[si].rng = seed
+    slots[si].cache_valid = false
+    slots[si].d2_ready = use_d2_prompt
+    slots[si].d2_avail = use_d2_prompt
+    false
+}
+
+priv fn m_reject_pending(mut slots: Vec<MSlot>, si: u64, msg: str) needs { std.sys.Net } {
+    let raw = slots[si].raw
+    if raw >= 0i32 {
+        let _ = m_http_raw(raw, 503u64, "application/json", sr_err_body(msg))
+        m_close_raw(raw)
+    }
+    slots[si].pending = false
+    slots[si].active = false
+    slots[si].raw = -1i32
+    slots[si].alive = false
+    slots[si].seq.clear()
+}
+
+/// Sample the first token from `logits`, initialise the slot and either start
+/// decoding or finish immediately if max_tokens/stop/EOS was already reached.
+priv fn m_finish_admit(
+    mut slots: Vec<MSlot>, si: u64, logits: u64, prompt_t0: u64,
+    tok: u64, eos: u64, think_end_id: u64, model_id: str
+) needs { std.Unsafe, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed } {
+    let raw = slots[si].raw
+    let is_chat = slots[si].is_chat
+    let thinking_open = slots[si].thinking_open
+    let n_prompt = slots[si].n_prompt
+    let base = slots[si].base
+    let stream = slots[si].stream
+    let realtime = slots[si].realtime
+    let use_d2_prompt = slots[si].d2_ready
+    let mt = slots[si].max_tokens
+    let ub = slots[si].seq.clone()
+    m_apply_penalties(logits, ub[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n)
+    let rng = lbs.rng_new(slots[si].rng.to_u32())?
+    let id0 = sr_sample(logits, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, rng)?
+    slots[si].active = true
+    slots[si].pending = false
+    push_u32(mut slots[si].seq, id0)
     slots[si].out_bytes = Vec.new()
     slots[si].sent_bytes = 0u64
     slots[si].in_think = is_chat && thinking_open
@@ -626,14 +613,18 @@ priv fn m_handle_conn(
     }
     sr_append_piece(tok, id0, think_end_id, thinking_open, mut slots[si].out_bytes)
     if realtime {
-        let (ns, nt, ok) = sr_stream_push(stream_raw, is_chat, model_id.clone(), slots[si].out_bytes[..], slots[si].sent_bytes, slots[si].hold, slots[si].in_think)
-        slots[si].sent_bytes = ns
-        slots[si].in_think = nt
-        if !ok {
+        if !m_sse_headers_raw(raw) {
             slots[si].alive = false
+        } else {
+            let (ns, nt, ok) = sr_stream_push(raw, is_chat, model_id.clone(), slots[si].out_bytes[..], slots[si].sent_bytes, slots[si].hold, slots[si].in_think)
+            slots[si].sent_bytes = ns
+            slots[si].in_think = nt
+            if !ok {
+                slots[si].alive = false
+            }
         }
     }
-    let e = id0.to_u64() == eos && !ignore_eos
+    let e = id0.to_u64() == eos && !slots[si].ignore_eos
     let sp = sr_stop_at(slots[si].out_bytes[..], slots[si].stops[..])
     if e || sp >= 0 || !slots[si].alive {
         slots[si].finish = "stop".clone()
@@ -642,7 +633,7 @@ priv fn m_handle_conn(
         }
     }
     let t1 = std.sys.Clock.now()
-    slots[si].prompt_ns = t1 - t0
+    slots[si].prompt_ns = t1 - prompt_t0
     slots[si].decode_start_ns = t1
     if slots[si].finish == "stop" || slots[si].produced >= mt {
         let decode_ns = std.sys.Clock.now() - slots[si].decode_start_ns
@@ -657,7 +648,240 @@ priv fn m_handle_conn(
         slots[si].active = false
         slots[si].raw = -1i32
     }
-    true
+}
+
+/// Accept every connection currently ready on the nonblocking listener.
+/// Completion requests are only parsed and queued as pending slots here.
+priv fn m_accept_ready(
+    listener: std.os.Fd, tok: u64, eos: u64, think_end_id: u64, model_id: str,
+    chat_tmpl: str, webui_path: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
+    src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
+    mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64]
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+    let any = false
+    let accepting = true
+    while accepting {
+        let conn = try {
+            std.sys.Net.accept_nonblocking(listener)?
+        } catch {
+            std.sys.IoError { .. } => {
+                accepting = false
+                continue
+            },
+        }
+        let _ = try {
+            std.sys.Net.set_nonblocking(conn, false)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = m_handle_conn(conn, tok, eos, think_end_id, model_id.clone(), chat_tmpl.clone(), webui_path.clone(), ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots)?
+        any = true
+    }
+    any
+}
+
+/// Prefill pending completions. Fresh prompts of >=96..<=4096 tokens are
+/// packed into shared prefill passes (weights read once across requests) until
+/// the 4096-token pass budget; cached/short/long prompts run one at a time.
+priv fn m_admit_pending(
+    tok: u64, eos: u64, think_end_id: u64, model_id: str,
+    ws: [Blk], sts_all: Vec<LState>, h: Head, src: SpecSrc,
+    mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
+    mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
+    pack_logits_dev: u64, pack_res_dev: u64, pack_pos_dev: u64
+) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+    let si0: u64 = 0
+    while si0 < MSLOTS {
+        if !slots[si0].pending {
+            si0 += 1u64
+            continue
+        }
+        let eligible = slots[si0].base == 0u64 && slots[si0].n_prompt >= 96u64 && slots[si0].n_prompt <= MAX_TOKENS
+        if eligible {
+            let group: Vec<u64> = Vec.new()
+            let lens: Vec<u64> = Vec.new()
+            let total: u64 = 0
+            let j = si0
+            while j < MSLOTS {
+                if slots[j].pending && slots[j].base == 0u64 && slots[j].n_prompt >= 96u64 && slots[j].n_prompt <= MAX_TOKENS && total + slots[j].n_prompt <= MAX_TOKENS {
+                    group.push(j)
+                    lens.push(slots[j].n_prompt)
+                    total += slots[j].n_prompt
+                }
+                j += 1u64
+            }
+            if group.len() >= 2u64 {
+                if total > pbuf_rows {
+                    let nb = try {
+                        alloc_bufs(total)?
+                    } catch {
+                        std.Malformed { .. } => {
+                            let gj: u64 = 0
+                            while gj < group.len() {
+                                m_reject_pending(mut slots, group[gj], "out of memory growing prefill buffers")
+                                gj += 1u64
+                            }
+                            si0 += 1u64
+                            continue
+                        },
+                    }
+                    free_bufs(pbuf)
+                    pbuf = nb
+                    pbuf_rows = total
+                }
+                let flat: Vec<u8> = Vec.new()
+                let seq_offs: Vec<u64> = Vec.new()
+                let psts: Vec<LState> = Vec.new()
+                let feat_offs: Vec<u64> = Vec.new()
+                let any_d2 = false
+                let cum: u64 = 0
+                let gi: u64 = 0
+                while gi < group.len() {
+                    let s0 = group[gi]
+                    let slo = s0 * LAYERS
+                    sr_reset_states(sts_all[slo..slo + LAYERS])?
+                    seq_offs.push(cum)
+                    feat_offs.push(cum)
+                    let bytes = slots[s0].seq[..]
+                    let bi: u64 = 0
+                    while bi < bytes.len() {
+                        flat.push(bytes[bi])
+                        bi += 1u64
+                    }
+                    let lh: u64 = 0
+                    while lh < LAYERS {
+                        psts.push(sts_all[slo + lh])
+                        lh += 1u64
+                    }
+                    if slots[s0].d2_ready && s0 < d2_slots.len() && d2_slots[s0] != 0u64 {
+                        any_d2 = true
+                    }
+                    cum += slots[s0].n_prompt
+                    gi += 1u64
+                }
+                let feats_ok = true
+                let feats: u64 = if any_d2 {
+                    try {
+                        dev(total * 5 * HID * 2)?
+                    } catch {
+                        std.Malformed { .. } => {
+                            feats_ok = false
+                            0u64
+                        },
+                    }
+                } else { 0u64 }
+                if !feats_ok {
+                    let gj: u64 = 0
+                    while gj < group.len() {
+                        m_reject_pending(mut slots, group[gj], "out of memory allocating DFlash features")
+                        gj += 1u64
+                    }
+                    si0 += 1u64
+                    continue
+                }
+                let t0 = std.sys.Clock.now()
+                prefill_packed(pbuf, ws[..], psts[..], src, flat[..], seq_offs[..], lens[..], group.len(), pack_pos_dev, pack_res_dev, feats)?
+                sync()?
+                gi = 0
+                while gi < group.len() {
+                    let s0 = group[gi]
+                    if any_d2 && slots[s0].d2_ready && s0 < d2_slots.len() && d2_slots[s0] != 0u64 {
+                        let d2h_s = d2_slots[s0]
+                        hip_ok(D2.inject(d2h_s, feats + feat_offs[gi] * 5 * HID * 2, 0u64, slots[s0].n_prompt.to_u32()), 152)?
+                    }
+                    gi += 1u64
+                }
+                run_head(pbuf, h, pack_res_dev, group.len(), hq, pack_logits_dev)?
+                sync()?
+                gi = 0
+                while gi < group.len() {
+                    let s0 = group[gi]
+                    hip_ok(Hip.hipMemcpy(logits_host + s0 * VOCAB * 4, pack_logits_dev + gi * VOCAB * 4, VOCAB * 4, 2i32), 85)?
+                    gi += 1u64
+                }
+                if feats != 0u64 {
+                    hip_ok(Hip.hipFree(feats), 88)?
+                }
+                gi = 0
+                while gi < group.len() {
+                    let s0 = group[gi]
+                    m_finish_admit(mut slots, s0, logits_host + s0 * VOCAB * 4, t0, tok, eos, think_end_id, model_id.clone())?
+                    gi += 1u64
+                }
+                si0 += 1u64
+                continue
+            }
+        }
+        // One pending request: cached prefix, short suffix, or very long prompt.
+        let si = si0
+        let raw = slots[si].raw
+        let n_prompt = slots[si].n_prompt
+        let base = slots[si].base
+        let st_lo = si * LAYERS
+        let st_slice = sts_all[st_lo..st_lo + LAYERS]
+        if base == 0u64 {
+            sr_reset_states(st_slice)?
+        }
+        let ub = slots[si].seq.clone()
+        let d2_here = if si < d2_slots.len() { d2_slots[si] } else { 0u64 }
+        let use_d2_prompt = d2_here != 0u64 && slots[si].d2_ready
+        let t0 = std.sys.Clock.now()
+        if n_prompt < 96u64 || n_prompt - base < 96u64 {
+            let at0: u64 = base
+            while at0 < n_prompt {
+                let cnt = if n_prompt - at0 < SEG { n_prompt - at0 } else { SEG }
+                d.n = cnt
+                d.start = at0
+                spec_input(d, src, ub[..], at0)?
+                decode_all(d, ws[..], st_slice, h)?
+                if use_d2_prompt {
+                    hip_ok(D2.inject(d2_here, d.feats, at0, cnt.to_u32()), 152)?
+                }
+                at0 += cnt
+            }
+            hip_ok(Hip.hipMemcpy(logits_host + si * VOCAB * 4, d.logits + (d.n - 1) * VOCAB * 4, VOCAB * 4, 2i32), 85)?
+        } else {
+            let rem = n_prompt - base
+            let need_rows = prefill_rows(rem)
+            if need_rows > pbuf_rows {
+                let nb = try {
+                    alloc_bufs(need_rows)?
+                } catch {
+                    std.Malformed { .. } => {
+                        m_reject_pending(mut slots, si, "out of memory growing prefill buffers")
+                        si0 += 1u64
+                        continue
+                    },
+                }
+                free_bufs(pbuf)
+                pbuf = nb
+                pbuf_rows = need_rows
+            }
+            if use_d2_prompt {
+                pbuf.d2_feats = dev(need_rows * 5 * HID * 2)?
+            }
+            let last: u64 = 0
+            for (at0, len) in prefill_passes(rem) {
+                let at = base + at0
+                prefill_pass(pbuf, ws[..], st_slice, src, ub[..], at, len, 0, 0)?
+                if use_d2_prompt {
+                    hip_ok(D2.inject(d2_here, pbuf.d2_feats, at, len.to_u32()), 152)?
+                }
+                last = len
+            }
+            sync()?
+            run_head(pbuf, h, pbuf.res + (last - 1) * HC * 4, 1, hq, plogits_dev)?
+            sync()?
+            if use_d2_prompt {
+                hip_ok(Hip.hipFree(pbuf.d2_feats), 88)?
+                pbuf.d2_feats = 0u64
+            }
+            hip_ok(Hip.hipMemcpy(logits_host + si * VOCAB * 4, plogits_dev, VOCAB * 4, 2i32), 85)?
+        }
+        m_finish_admit(mut slots, si, logits_host + si * VOCAB * 4, t0, tok, eos, think_end_id, model_id.clone())?
+        si0 += 1u64
+    }
 }
 
 pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
@@ -763,6 +987,9 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     let plogits_dev = dev(VOCAB * 4)?
     let logits_host = host_mem(MSLOTS * VOCAB * 4)?
     let pos_dev = dev(MSLOTS * 8)?
+    let pack_logits_dev = dev(MSLOTS * VOCAB * 4)?
+    let pack_res_dev = dev(MSLOTS * HC * 4)?
+    let pack_pos_dev = dev(MSLOTS * 8)?
     let pbuf_rows: u64 = 128
     let pbuf = alloc_bufs(128)?
     let chat_tmpl = tokenizer_chat_template_file(path0.clone()) ?? ""
@@ -871,18 +1098,42 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         let timeout: Option<u64> = if b_act == 0u64 { .None } else { .Some(0u64) }
         let ne = std.sys.Poll.wait(mut poller, mut evs, timeout)?
         if ne > 0u64 {
-            let conn = try {
-                std.sys.Net.accept_nonblocking(listener)?
-            } catch {
-                std.sys.IoError { .. } => continue,
+            let _ = m_accept_ready(listener, tok, eos, think_end_id, model_id.clone(), chat_tmpl.clone(), webui_path.clone(), ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..])?
+            let has_pending = false
+            let pc: u64 = 0
+            while pc < MSLOTS {
+                if slots[pc].pending {
+                    has_pending = true
+                }
+                pc += 1u64
             }
-            let _ = try {
-                std.sys.Net.set_nonblocking(conn, false)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
+            if has_pending && b_act == 0u64 {
+                let deadline = std.sys.Clock.now() + 10_000_000u64
+                let collecting = true
+                while collecting {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline {
+                        collecting = false
+                    } else {
+                        let rem = deadline - now
+                        let ne2 = std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?
+                        if ne2 > 0u64 {
+                            let _ = m_accept_ready(listener, tok, eos, think_end_id, model_id.clone(), chat_tmpl.clone(), webui_path.clone(), ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..])?
+                        }
+                    }
+                }
             }
-            m_handle_conn(conn, tok, eos, think_end_id, model_id.clone(), chat_tmpl.clone(), webui_path.clone(), ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..])?
+            let has_pending2 = false
+            pc = 0
+            while pc < MSLOTS {
+                if slots[pc].pending {
+                    has_pending2 = true
+                }
+                pc += 1u64
+            }
+            if has_pending2 {
+                m_admit_pending(tok, eos, think_end_id, model_id.clone(), ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], pack_logits_dev, pack_res_dev, pack_pos_dev)?
+            }
             continue
         }
         if b_act == 0u64 {

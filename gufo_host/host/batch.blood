@@ -373,7 +373,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
 /// shared expert, routed MoE) runs once over all `total` rows; only the
 /// per-sequence stateful kernels (PLE conv, GDN conv+recurrence, QK-norm/RoPE/KV
 /// write, indexer, causal attention) loop over the `b` segments.
-priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], lens: [u64], starts: [u64], pos_dev: u64, b: u64, total: u64, normed: bool, next_norm: u64, next_inject: u64, res16_in: bool, res16_out: bool) needs { std.Unsafe, Hip, Gufo, Layer, Model } fails { std.Malformed } {
+priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], lens: [u64], starts: [u64], pos_dev: u64, b: u64, total: u64, normed: bool, next_norm: u64, next_inject: u64, res16_in: bool, res16_out: bool, d2_feats: u64) needs { std.Unsafe, Hip, Gufo, Layer, Model } fails { std.Malformed } {
     let n32 = total.to_u32()
     if w.ple_key != 0 {
         Model.narrow_bf16(s.ple_emb, s.x_half, total * HID)
@@ -404,6 +404,19 @@ priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], l
         hip_ok(Layer.dense_f16(w.attn_up, s.x_half, s.gate, total, HC, 256, 0), 21)?
         Layer.hc_epilogue(s.xn, s.gate, w.attn_inject, s.mixed, s.inject, n32)
         Layer.narrow(s.mixed, s.x_half, total * HID)
+    }
+    if d2_feats != 0u64 {
+        let dsl = d2_slot(il)
+        if dsl >= 0i32 {
+            let dsi: u64 = 0
+            while dsi < b {
+                if lens[dsi] > 0u64 {
+                    let doff = offs[dsi]
+                    Model.d2_capture_feat16(s.x_half + doff * HID * 2, d2_feats + doff * 5 * HID * 2, lens[dsi].to_u32(), dsl.to_u32())
+                }
+                dsi += 1u64
+            }
+        }
     }
 
     if w.linear {
@@ -487,7 +500,7 @@ priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], l
 /// Packed prefill of `b` independent prompts laid out in `flat_tokens` at
 /// `seq_offs[s]` with lengths `lens[s]`, all fitting in one pass (`total <= MAX_TOKENS`).
 /// Writes each prompt's final residual row to `last_res + s * HC * 4`.
-priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64, d2_feats: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let offs: Vec<u64> = Vec.new()
     let starts: Vec<u64> = Vec.new()
     let pb: Vec<u8> = Vec.new()
@@ -551,7 +564,7 @@ priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat
         let more = il + 1 < LAYERS && il != 0
         let res16_in = il >= 2
         let res16_out = more
-        run_block_packed(buf, ws[il], sts, il, offs[..], lens, starts[..], pos_dev, b, total, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 }, res16_in, res16_out)?
+        run_block_packed(buf, ws[il], sts, il, offs[..], lens, starts[..], pos_dev, b, total, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 }, res16_in, res16_out, d2_feats)?
         il += 1
     }
     si = 0
@@ -564,7 +577,7 @@ priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat
 
 /// Packs `b` prompts (each `<= MAX_TOKENS`) into as few passes of `<= MAX_TOKENS`
 /// total tokens as possible, writing each prompt's final residual row to `last_res + s * HC * 4`.
-priv fn prefill_packed(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+priv fn prefill_packed(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64, d2_feats: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let g0: u64 = 0
     while g0 < b {
         let g1 = g0
@@ -577,7 +590,7 @@ priv fn prefill_packed(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tok
             fail std.Malformed { at: 148u64 }
         }
         let count = g1 - g0
-        prefill_packed_one(s, ws, sts[g0 * LAYERS..g1 * LAYERS], src, flat_tokens, seq_offs[g0..g1], lens[g0..g1], count, pos_dev, last_res + g0 * HC * 4)?
+        prefill_packed_one(s, ws, sts[g0 * LAYERS..g1 * LAYERS], src, flat_tokens, seq_offs[g0..g1], lens[g0..g1], count, pos_dev, last_res + g0 * HC * 4, d2_feats)?
         g0 = g1
     }
 }
@@ -643,7 +656,7 @@ pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u
     let logits_s = dev(b * VOCAB * 4)?
 
     // Warmup + correctness check: compare packed vs B separate prefills.
-    prefill_packed(buf, ws[..], sts[..], src, flat[..], seq_offs[..], lens[..], b, pos_dev, res_packed)?
+    prefill_packed(buf, ws[..], sts[..], src, flat[..], seq_offs[..], lens[..], b, pos_dev, res_packed, 0u64)?
     sync()?
     si = 0
     while si < b {
@@ -691,7 +704,7 @@ pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u
         sep_ns.push(std.sys.Clock.now() - t0)
 
         let t1 = std.sys.Clock.now()
-        prefill_packed(buf, ws[..], sts[..], src, flat[..], seq_offs[..], lens[..], b, pos_dev, res_packed)?
+        prefill_packed(buf, ws[..], sts[..], src, flat[..], seq_offs[..], lens[..], b, pos_dev, res_packed, 0u64)?
         sync()?
         pack_ns.push(std.sys.Clock.now() - t1)
         r += 1
