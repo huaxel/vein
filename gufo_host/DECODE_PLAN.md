@@ -1031,6 +1031,13 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   `15180568559663681135` and ~1-2% faster; `packed-prefill N=1024 B=4`
   1205/1213 -> 1187/1183 ms (~1.6-2.5% faster); served 8x385 prompt phase
   ~3.5% faster with identical output hash `852dd0f382b9`. No kernel events.
+- Dense RegW `row_group` pairing added (2026-12-28): `k_q8f16reg_wmma` now
+  applies Gufo's neighbouring-row-tile pairing when `m % 512 == 0`. Paired
+  same-process old-vs-new: `2048x4096x4096` +3.6-5.2% (28.8->29.4-29.7 TF,
+  ~0.90-0.93x Gufo 32.1-32.2), `12288x4096x2048` +8.0-10.0% (to 35.9-36.0 TF),
+  `4096x4096x4096` +1.6-2.5%, `12288x1024x2048` +1.0%, neutral (±2%) on the
+  rest; all outputs bit-identical (`diff_old_new=0`). 220 VGPR, 98 SGPR,
+  32768 B LDS, 0 spills.
 
 - Single-prefill `ssm_in` split tested and rejected (2026-12-27): replacing
   `Layer.ssm_in` (Gufo fused RegWGemm `kSsm` + boundary conv) with

@@ -837,6 +837,13 @@ SGPR, 0 spills):
 - `2048x4096x4096` 28.8 vs 31.4 (-8%, still below Gufo).
 Accuracy against Gufo is `bad=0` on all bench shapes (max relative ~7.6e-5),
 including odd shapes `128x128x64`, `271x77x512`, `512x300x2048`.
+Added Gufo's `row_group` pairing (when `m % 512 == 0`, neighbouring row tiles
+run back to back and reuse the token tile's activation reads): paired
+same-process old-vs-new runs on gfx1151 gave **+3.6-5.2%** on
+`2048x4096x4096` (bringing it to ~0.90-0.93x Gufo), **+8-10%** on
+`12288x4096x2048`, **+1.6-2.5%** on `4096x4096x4096`, **+1%** on
+`12288x1024x2048`, and neutral (±2%) elsewhere, with bit-identical outputs
+(`bad=0`, `diff_old_new=0`).
 The earlier 256x64 `k_q8f16gemm_wmma` remains as the transposed `[m,n]`
 variant; `gufo_host/blood_dense.hip.cpp` routes stride-0 Q8_0xF16 prefill
 calls to `k_q8f16reg_wmma` when `VEIN_BLOOD_DENSE_DIR` points at its `.hsaco`.
