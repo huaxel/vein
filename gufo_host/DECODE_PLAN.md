@@ -913,9 +913,10 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       `wide_states` LState view in prewarm, solo `decode_layers` and
       `rollback`; batched variable-width decode keeps each slot's own
       single-segment snapshots. Server GTT footprint ~33.5 GiB at 8 slots.
-      Verified on Qwen4-35B-A3B + DFlash2 (CPU load 17.6): `users4` 251.8
-      tok/s aggregate; `users8` 295.3 tok/s; 8x`docs` 481.8 tok/s; 8x`edit`
-      485.7 tok/s. Single-slot `docs`/`edit` hashes `adc97cc053` /
+      Verified on Qwen4-35B-A3B + DFlash2: `users4` 230.3-251.8 tok/s
+      aggregate; `users8` 325.8 tok/s in a clean window (295.3 tok/s under
+      CPU load 17.6), vs Gufo baseline median 313.6; 8x`docs` 476.6 tok/s;
+      8x`edit` 485.5 tok/s. Single-slot `docs`/`edit` hashes `adc97cc053` /
       `f4192b4396` matched the verified copy path; all 8 concurrent
       non-stream outputs matched their single-stream baselines exactly; no
       kernel errors or resets. `blood check` and 31/31 tests pass.

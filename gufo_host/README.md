@@ -596,10 +596,11 @@ DFlash 64-row copy passes live in one shared per-layer pool (~1.2 GiB total)
 that a solo `df_mode` slot borrows via a temporary `LState` view, while batched
 slots use their own single-segment snapshots. The server starts in ~33.5 GiB
 GTT with 8 slots. Verified on Qwen4-35B-A3B + DFlash2: `users4` streaming
-128-token prompts reached 251.8 tok/s aggregate; `users8` (prompt lengths
-1024-16s) reached 295.3 tok/s aggregate under CPU load 17.6; 8 concurrent
-`docs` and `edit` streams reached 481.8 and 485.7 tok/s. Single-slot copy
-hashes `adc97cc053` / `f4192b4396` and all 8 concurrent outputs matched their
+128-token prompts reached 230.3-251.8 tok/s aggregate; `users8` (prompt
+lengths 1024-16s) reached **325.8 tok/s** in a clean window (295.3 tok/s under
+CPU load 17.6), against Gufo's baseline median 313.6; 8 concurrent `docs` and
+`edit` streams reached 476.6 and 485.5 tok/s. Single-slot copy hashes
+`adc97cc053` / `f4192b4396` and all 8 concurrent outputs matched their
 single-stream baselines byte-for-byte; no kernel errors or resets.
 
 Cache-aware slot selection (2026-12-27): when multiple slots are free, the
