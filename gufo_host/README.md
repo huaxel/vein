@@ -536,20 +536,24 @@ decode tick runs `decode_layers_batch` over all active slots, so the
 weight-heavy projections, routed/shared MoE and head run once for up to four
 streams; a fifth concurrent completion gets HTTP 503. A request that starts
 alone with `temperature=0` and a drafter uses DFlash2 solo (with the calibrated
-width policy, prompt-lookup copies and pre-warmed per-slot HIP graphs); once
-a second slot is active, all active slots continue through the batched plain
-decode path (the DFlash slot's rolled-back state continues exactly). Prompt
-prefills are still synchronous at accept time (they pause active slots during
-the new prompt's pass), and each slot keeps its own prefix cache. Verified on
+width policy, prompt-lookup copies and pre-warmed per-slot HIP graphs). When
+2-4 active slots are all greedy with DFlash2 available, one shared batched
+DFlash2 pass runs per tick: `D2.propose_batch` drafts 3 tokens per slot, and
+`decode_layers_batch_spec_var` verifies all slots together with per-slot
+rollback and feature injection. Mixed greedy/sampled traffic (or penalized
+greedy) falls back to batched plain decode. Prompt prefills are still
+synchronous at accept time (they pause active slots during the new prompt's
+pass), and each slot keeps its own prefix cache and DFlash2 ring. Verified on
 Qwen4-35B-A3B: baseline and 4-concurrent runs (`code`, `s300`, `readme`,
 `docs`, greedy 4 tokens) produced byte-identical text per prompt (hashes
-`602fdb9b91`, `19ce7abb69`, `a57175adb8`, `f8781bf5ea`), concurrent streaming
-matched non-streaming, cache reuse on an extended prompt matched fresh output
-(`cache_n=10, prompt_n=3` vs fresh `prompt_n=13`), and a second request joining
-an active DFlash slot matched both sequential baselines (`ad225d0c61`,
-`26b61058eb`). On a short 128-token prompt, 4 concurrent streams gave 3.2x the
-aggregate tok/s of one stream while another GPU client held the device busy;
-idle-GPU single-stream speed is unchanged from the plain batch path.
+`602fdb9b91`, `19ce7abb69`, `a57175adb8`, `f8781bf5ea`); concurrent streaming,
+a short request finishing while a longer batch-DFlash slot survives, mixed
+greedy/sampled fallback, and repeated cached DFlash prompts all matched their
+sequential baselines; 2 concurrent greedy prompts (`code`/`s300`, 16 tokens)
+matched hashes `ad225d0c61` / `26b61058eb`; and 4 concurrent short 128-token
+streams matched single-stream hash `6cf661e8ff` with 163 tok/s aggregate vs
+84.5 tok/s single-stream (1.93x). Prompt cache reuse on an extended prompt
+still matched fresh output (`cache_n=10, prompt_n=3` vs fresh `prompt_n=13`).
 
 Sampling penalties (2026-12-27): `/v1/completions` and
 `/v1/chat/completions` now apply llama.cpp-style penalties to the host logits

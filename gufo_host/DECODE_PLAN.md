@@ -866,3 +866,17 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       changed output (`ebc9dfb69d` -> `8a10189f89`), presence/frequency=1.5/1.0
       changed (`98e9ad8ca2`), defaults and repeat_last_n=0 matched baseline;
       no kernel errors. `blood check` and 31/31 VM tests pass.
+
+- [x] Batched DFlash2 for concurrent server slots (2026-12-27): per-slot D2
+      session clones and `d2_avail` tracking; when 2-4 active slots are greedy
+      with DFlash features, a shared fixed-depth-3 batch pass uses
+      `D2.propose_batch` + `decode_layers_batch_spec_var` with per-pass GDN/
+      attention tables, per-slot rollback and `D2.inject`. Mixed/penalized
+      traffic falls back to plain batched decode. Verified: 2 concurrent
+      `code`/`s300` (16 tok) identical to sequential (`ad225d0c61` /
+      `26b61058eb`); 4 concurrent short 128-token streams identical
+      (`6cf661e8ff`), 163 tok/s aggregate vs 84.5 single (1.93x); survivor
+      transition, concurrent SSE, mixed greedy/sampled fallback, and repeated
+      cached DFlash prompts all matched baselines; no kernel events. Fixed
+      depth 3 is deliberately simpler than `batch-dflash-gen`'s adaptive width
+      policy; adaptive depth remains a possible follow-up.
