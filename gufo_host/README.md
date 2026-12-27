@@ -465,7 +465,8 @@ an explicit HIP stream with prefetch disabled during capture:
   `chat_template.blood`, then tokenized with `tokenizer.blood`; supports
   `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `tools`)
 - request fields: `max_tokens`/`n_predict`, `temperature`, `top_k`, `top_p`,
-  `min_p`, `seed`, `stop` (string or list), `ignore_eos`, `stream` (SSE:
+  `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`,
+  `repeat_last_n`/`penalty_last_n`, `seed`, `stop` (string or list), `ignore_eos`, `stream` (SSE:
   chunks are sent as tokens are produced, with a small holdback so stop
   sequences and split UTF-8 codepoints are never streamed ahead of the
   final decision)
@@ -549,3 +550,16 @@ an active DFlash slot matched both sequential baselines (`ad225d0c61`,
 `26b61058eb`). On a short 128-token prompt, 4 concurrent streams gave 3.2x the
 aggregate tok/s of one stream while another GPU client held the device busy;
 idle-GPU single-stream speed is unchanged from the plain batch path.
+
+Sampling penalties (2026-12-27): `/v1/completions` and
+`/v1/chat/completions` now apply llama.cpp-style penalties to the host logits
+over the last `repeat_last_n` (`penalty_last_n` fallback, default 64) tokens:
+repeat penalty divides positive logits / multiplies non-positive ones, then
+subtracts `count * frequency_penalty + presence_penalty` per unique token.
+`repeat_last_n=0` disables them; defaults (`1.0, 0, 0`) are unchanged. Greedy
+requests with active penalties use the full-head batched path (DFlash2
+verification is bypassed) so the penalized argmax is exact. Verified live on
+`The capital of France is` (16 greedy tokens): default hash `ebc9dfb69d`;
+`repeat_penalty=5` changed to `8a10189f89`, `presence_penalty=1.5` and
+`frequency_penalty=1.0` to `98e9ad8ca2`; `repeat_penalty=5, repeat_last_n=0`
+and explicit defaults matched the baseline. No kernel events.

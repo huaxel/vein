@@ -35,6 +35,10 @@ struct MSlot {
     cache: Vec<u8>,
     cache_valid: bool,
     d2_ready: bool,
+    repeat_penalty: f32,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    penalty_last_n: i64,
 }
 
 priv fn m_slot_new() -> MSlot {
@@ -47,6 +51,8 @@ priv fn m_slot_new() -> MSlot {
         produced: 0u64, finish: "length".clone(), alive: true,
         prompt_ns: 0u64, decode_start_ns: 0u64, rng: 0u64,
         cache: Vec.new(), cache_valid: false, d2_ready: false,
+        repeat_penalty: 1.0f32, presence_penalty: 0.0f32, frequency_penalty: 0.0f32,
+        penalty_last_n: 64i64,
     }
 }
 
@@ -218,6 +224,65 @@ priv fn m_restage_gdn(
 }
 
 
+
+/// Apply llama.cpp penalties (repeat, presence, frequency) to host logits over
+/// the last `last_n` tokens of `seq` (bytes of u32 token IDs).
+priv fn m_apply_penalties(logits_host: u64, seq: [u8], rep: f32, pres: f32, freq: f32, last_n: i64) needs { std.Unsafe } {
+    if rep == 1.0f32 && pres == 0.0f32 && freq == 0.0f32 {
+        return ()
+    }
+    let ntok = seq.len() / 4
+    let start = if last_n < 0i64 {
+        0u64
+    } else if last_n == 0i64 {
+        return ()
+    } else if last_n.to_u64() > ntok {
+        0u64
+    } else {
+        ntok - last_n.to_u64()
+    }
+    let ids: Vec<u64> = Vec.new()
+    let counts: Vec<u32> = Vec.new()
+    let i = start
+    while i < ntok {
+        let tok = std.bytes.load_u32_le(seq, i * 4).to_u64()
+        let found = false
+        let j: u64 = 0
+        while j < ids.len() {
+            if ids[j] == tok {
+                counts[j] = counts[j] + 1u32
+                j = ids.len()
+                found = true
+            } else {
+                j += 1u64
+            }
+        }
+        if !found {
+            ids.push(tok)
+            counts.push(1u32)
+        }
+        i += 1u64
+    }
+    let lp = std.ffi.MutPtr<f32>.from_raw(logits_host)
+    let u: u64 = 0
+    while u < ids.len() {
+        let tok = ids[u]
+        if tok < VOCAB {
+            let mutx = lp.read_at(tok)
+            if rep != 1.0f32 {
+                if mutx <= 0.0f32 {
+                    mutx = mutx * rep
+                } else {
+                    mutx = mutx / rep
+                }
+            }
+            mutx = mutx - counts[u].to_f32() * freq - pres
+            lp.write_at(tok, mutx)
+        }
+        u += 1u64
+    }
+}
+
 priv fn m_prompt_text(parsed: std.json.Value, is_chat: bool) -> (str, bool) fails { std.Malformed } {
     if is_chat {
         sr_chat_prompt(parsed)?
@@ -372,6 +437,11 @@ priv fn m_handle_conn(
     let top_k = if top_k64 > 2147483647i64 { 2147483647i32 } else if top_k64 < -2147483648i64 { -2147483648i32 } else { top_k64.to_i32() }
     let top_p = sr_get_f64(parsed.clone(), "top_p", 1.0).to_f32()
     let min_p = sr_get_f64(parsed.clone(), "min_p", 0.0).to_f32()
+    let repeat_penalty = sr_get_f64(parsed.clone(), "repeat_penalty", 1.0).to_f32()
+    let presence_penalty = sr_get_f64(parsed.clone(), "presence_penalty", 0.0).to_f32()
+    let frequency_penalty = sr_get_f64(parsed.clone(), "frequency_penalty", 0.0).to_f32()
+    let penalty_last_n = sr_get_i64(parsed.clone(), "repeat_last_n", sr_get_i64(parsed.clone(), "penalty_last_n", 64i64))
+    let penalties_on = repeat_penalty != 1.0f32 || presence_penalty != 0.0f32 || frequency_penalty != 0.0f32
     let seed = sr_get_i64(parsed.clone(), "seed", 0i64).to_u64()
     let ignore_eos = sr_get_bool(parsed.clone(), "ignore_eos", false)
     let stream = sr_get_bool(parsed.clone(), "stream", false)
@@ -384,7 +454,7 @@ priv fn m_handle_conn(
         }
         ak += 1u64
     }
-    let use_d2_prompt = d2h != 0u64 && temp == 0.0f32 && active_before == 0u64
+    let use_d2_prompt = d2h != 0u64 && temp == 0.0f32 && active_before == 0u64 && !penalties_on
     if mt == 0u64 {
         let empty: Vec<u8> = Vec.new()
         m_send_final(raw, is_chat, thinking_open, empty[..], "length", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false)
@@ -466,6 +536,7 @@ priv fn m_handle_conn(
         }
         hip_ok(Hip.hipMemcpy(logits_host, plogits_dev, VOCAB * 4, 2i32), 85)?
     }
+    m_apply_penalties(logits_host, ub[..], repeat_penalty, presence_penalty, frequency_penalty, penalty_last_n)
     let rng = lbs.rng_new(seed.to_u32())?
     let id0 = sr_sample(logits_host, temp, top_k, top_p, min_p, rng)?
     // mk_slot_populate is inline below to keep direct field updates simple.
@@ -487,6 +558,10 @@ priv fn m_handle_conn(
     slots[si].top_k = top_k
     slots[si].top_p = top_p
     slots[si].min_p = min_p
+    slots[si].repeat_penalty = repeat_penalty
+    slots[si].presence_penalty = presence_penalty
+    slots[si].frequency_penalty = frequency_penalty
+    slots[si].penalty_last_n = penalty_last_n
     slots[si].ignore_eos = ignore_eos
     slots[si].stops = stops
     slots[si].realtime = realtime
@@ -959,6 +1034,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         let jj2: u64 = 0
         while jj2 < b {
             let si = act[jj2]
+            m_apply_penalties(logits_host + jj2 * VOCAB * 4, slots[si].seq[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n)
             let id = sr_sample(logits_host + jj2 * VOCAB * 4, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, slots[si].rng)?
             push_u32(mut slots[si].seq, id)
             sr_append_piece(tok, id, think_end_id, slots[si].thinking_open, mut slots[si].out_bytes)

@@ -854,3 +854,15 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       DFlash-solo -> batch switch identical to sequential baselines
       (`ad225d0c61`, `26b61058eb`); 4 concurrent short-prompt streams gave
       3.2x aggregate throughput under a busy GPU. No kernel events.
+
+- [x] Sampling penalties in the HTTP server (2026-12-27): `/v1/completions`
+      and `/v1/chat/completions` now honor `repeat_penalty`,
+      `presence_penalty`, `frequency_penalty`, and
+      `repeat_last_n`/`penalty_last_n` (default 64; 0 disables) using
+      llama.cpp's exact order (positive logits /= repeat, non-positive *=
+      repeat, then - count*freq - presence over unique tokens in the window).
+      Penalized greedy requests bypass DFlash2 verification and use full-head
+      logits so the argmax includes penalties. Verified: repeat_penalty=5
+      changed output (`ebc9dfb69d` -> `8a10189f89`), presence/frequency=1.5/1.0
+      changed (`98e9ad8ca2`), defaults and repeat_last_n=0 matched baseline;
+      no kernel errors. `blood check` and 31/31 VM tests pass.
