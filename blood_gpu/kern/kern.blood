@@ -520,14 +520,15 @@ pub fn k_i8gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { Gpu
     }
 }
 
-/// Fused Q8_0 x Q8_0 GEMM using gfx1151 INT8 WMMA and per-32-block f32 scales:
+/// Fused Q8_0 x Q8_0 GEMM using gfx1151 INT8 WMMA and per-32-block f16 scales:
 /// y[m,n] = sum_blk (d_a[row,blk] * d_b[col,blk]) * sum_j q_a[row,blk,j] * q_b[col,blk,j].
 /// Both matrices use ggml block_q8_0 layout (34 bytes per 32 values: f16 scale, 32 i8 codes),
-/// row-major; `k` is a multiple of 32. One 32-lane wave computes a 16x16 output tile. The
-/// scalar `q8_tile` device op runs all K blocks with the eight f32 accumulator lanes held in
-/// registers: two INT8 WMMA steps produce the exact i32 32-element dot product, converts to
-/// f32, multiplies by the per-row/per-column f16 block scales, and accumulates in ascending
-/// block order. The Blood kernel then writes the tile to `y` with the usual WMMA layout.
+/// row-major; `k` is a multiple of 32. One 32-lane wave computes a 32x32 output tile (2x2
+/// block of 16x16 WMMA tiles). The scalar `q8_tile` device op runs all K blocks with the four
+/// 8-float accumulator fragments in registers: for each block and tile, two INT8 WMMA steps
+/// produce the exact i32 32-element dot product, convert to f32, multiply by the per-row and
+/// per-column f16 block scales, and accumulate in ascending block order. The Blood kernel then
+/// writes the tile to `y` with the usual WMMA layout.
 @overflow(wrap)
 @export("k_q8gemm_wmma")
 pub fn k_q8gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
@@ -535,17 +536,26 @@ pub fn k_q8gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { Gpu
     let lane = tid()
     let slot = lane & 15
     let odd = lane >> 4
-    let row0 = bid_x() * 16
-    let col0 = bid_y() * 16
+    let row0 = bid_x() * 32
+    let col0 = bid_y() * 32
     GpuDev.q8_tile(a, b, row0, col0, m, n, k, lane)
-    let cbase = lane * 8
-    let col = col0 + slot
-    let i: i32 = 0
-    while i < 8 {
-        let yr = row0 + i * 2 + odd
-        if yr < m && col < n {
-            GpuDev.st_f32(y, yr.to_u64() * n.to_u64() + col.to_u64(), GpuDev.smem_ld_f32(cbase + i))
+    let cbase = lane * 32
+    let t: i32 = 0
+    while t < 4 {
+        let rh = t >> 1
+        let ch = t & 1
+        let row_base = row0 + rh * 16
+        let col_base = col0 + ch * 16
+        let col = col_base + slot
+        let acc_base = cbase + t * 8
+        let i: i32 = 0
+        while i < 8 {
+            let yr = row_base + i * 2 + odd
+            if yr < m && col < n {
+                GpuDev.st_f32(y, yr.to_u64() * n.to_u64() + col.to_u64(), GpuDev.smem_ld_f32(acc_base + i))
+            }
+            i += 1
         }
-        i += 1
+        t += 1
     }
 }

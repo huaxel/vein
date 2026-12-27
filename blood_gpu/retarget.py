@@ -736,98 +736,119 @@ attributes #999 = {{ "hlsl.shader"="compute" "hlsl.numthreads"="{threads},1,1" }
 
 
 def q8_tile_shim():
-    """LLVM shim for one 16x16 Q8_0 GEMM tile: f16 block scales, 2x INT8 WMMA per K32 block."""
-    lines = []
-    a = lines.append
+    """LLVM shim for one 32x32 Q8_0 GEMM tile (2x2 WMMA block), f16 block scales."""
+    L = []
+    a = L.append
     a('define internal void @__vein_gpu_q8_tile(i64 %a, i64 %b, i32 %row0, i32 %col0, i32 %m, i32 %n, i32 %k, i32 %lane) #902 {')
     a('entry:')
     a('  %slot = and i32 %lane, 15')
     a('  %odd = lshr i32 %lane, 4')
-    a('  %arow = add i32 %row0, %slot')
-    a('  %bcol = add i32 %col0, %slot')
-    a('  %aok = icmp slt i32 %arow, %m')
-    a('  %bok = icmp slt i32 %bcol, %n')
-    a('  %arows = select i1 %aok, i32 %arow, i32 0')
-    a('  %bcols = select i1 %bok, i32 %bcol, i32 0')
+    a('  %arow0 = add i32 %row0, %slot')
+    a('  %arow1 = add i32 %arow0, 16')
+    a('  %bcol0 = add i32 %col0, %slot')
+    a('  %bcol1 = add i32 %bcol0, 16')
+    a('  %aok0 = icmp slt i32 %arow0, %m')
+    a('  %aok1 = icmp slt i32 %arow1, %m')
+    a('  %bok0 = icmp slt i32 %bcol0, %n')
+    a('  %bok1 = icmp slt i32 %bcol1, %n')
+    a('  %as0 = select i1 %aok0, i32 %arow0, i32 0')
+    a('  %as1 = select i1 %aok1, i32 %arow1, i32 0')
+    a('  %bs0 = select i1 %bok0, i32 %bcol0, i32 0')
+    a('  %bs1 = select i1 %bok1, i32 %bcol1, i32 0')
     a('  %blocks = ashr i32 %k, 5')
     a('  %blocks64 = zext i32 %blocks to i64')
     a('  %stride = mul i64 %blocks64, 34')
-    a('  %arow64 = zext i32 %arows to i64')
-    a('  %abase = mul i64 %arow64, %stride')
-    a('  %brow64 = zext i32 %bcols to i64')
-    a('  %bbase = mul i64 %brow64, %stride')
-    a('  %rbase = add i32 %row0, %odd')
-    for i in range(8):
-        a(f'  %r{i} = add i32 %rbase, {2*i}')
-        a(f'  %rv{i} = icmp slt i32 %r{i}, %m')
-        a(f'  %rs{i} = select i1 %rv{i}, i32 %r{i}, i32 0')
-        a(f'  %rz{i} = zext i32 %rs{i} to i64')
-        a(f'  %rb{i} = mul i64 %rz{i}, %stride')
+    for nm, val in [('ab0', '%as0'), ('ab1', '%as1'), ('bb0', '%bs0'), ('bb1', '%bs1')]:
+        a(f'  %{nm}z = zext i32 {val} to i64')
+        a(f'  %{nm} = mul i64 %{nm}z, %stride')
+    # output row bases for rh=0,1 and i=0..7
+    a('  %rbase0 = add i32 %row0, %odd')
+    a('  %rbase1 = add i32 %rbase0, 16')
+    for rh in (0, 1):
+        for i in range(8):
+            a(f'  %r{rh}_{i} = add i32 %rbase{rh}, {2*i}')
+            a(f'  %rv{rh}_{i} = icmp slt i32 %r{rh}_{i}, %m')
+            a(f'  %rs{rh}_{i} = select i1 %rv{rh}_{i}, i32 %r{rh}_{i}, i32 0')
+            a(f'  %rz{rh}_{i} = zext i32 %rs{rh}_{i} to i64')
+            a(f'  %rb{rh}_{i} = mul i64 %rz{rh}_{i}, %stride')
     a('  %al = inttoptr i64 %a to ptr addrspace(1)')
     a('  %bl = inttoptr i64 %b to ptr addrspace(1)')
-    a('  %cbase = mul i32 %lane, 8')
-    a('  %cp = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %cbase')
+    a('  %cbase = mul i32 %lane, 32')
+    a('  %cp0 = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %cbase')
+    a('  %c1 = add i32 %cbase, 8')
+    a('  %cp1 = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %c1')
+    a('  %c2 = add i32 %cbase, 16')
+    a('  %cp2 = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %c2')
+    a('  %c3 = add i32 %cbase, 24')
+    a('  %cp3 = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %c3')
     a('  %has = icmp sgt i32 %blocks, 0')
     a('  br i1 %has, label %loop, label %zero')
     a('loop:')
     a('  %blk = phi i32 [ 0, %entry ], [ %blknext, %latch ]')
-    a('  %acc = phi <8 x float> [ zeroinitializer, %entry ], [ %accnext, %latch ]')
+    for t in range(4):
+        a(f'  %acc{t} = phi <8 x float> [ zeroinitializer, %entry ], [ %acc{t}n, %latch ]')
     a('  %blk64 = zext i32 %blk to i64')
     a('  %blkoff = mul i64 %blk64, 34')
-    # A fragments (two K16 halves)
-    a('  %ao0 = add i64 %abase, %blkoff')
-    a('  %aop0 = add i64 %ao0, 2')
-    a('  %ap0 = getelementptr i8, ptr addrspace(1) %al, i64 %aop0')
-    a('  %aw0 = load <4 x i32>, ptr addrspace(1) %ap0, align 2')
-    a('  %av0 = select i1 %aok, <4 x i32> %aw0, <4 x i32> zeroinitializer')
-    a('  %aop1 = add i64 %ao0, 18')
-    a('  %ap1 = getelementptr i8, ptr addrspace(1) %al, i64 %aop1')
-    a('  %aw1 = load <4 x i32>, ptr addrspace(1) %ap1, align 2')
-    a('  %av1 = select i1 %aok, <4 x i32> %aw1, <4 x i32> zeroinitializer')
-    # B fragments
-    a('  %bo0 = add i64 %bbase, %blkoff')
-    a('  %bop0 = add i64 %bo0, 2')
-    a('  %bp0 = getelementptr i8, ptr addrspace(1) %bl, i64 %bop0')
-    a('  %bw0 = load <4 x i32>, ptr addrspace(1) %bp0, align 2')
-    a('  %bv0 = select i1 %bok, <4 x i32> %bw0, <4 x i32> zeroinitializer')
-    a('  %bop1 = add i64 %bo0, 18')
-    a('  %bp1 = getelementptr i8, ptr addrspace(1) %bl, i64 %bop1')
-    a('  %bw1 = load <4 x i32>, ptr addrspace(1) %bp1, align 2')
-    a('  %bv1 = select i1 %bok, <4 x i32> %bw1, <4 x i32> zeroinitializer')
-    # two K16 WMMA steps -> exact i32 dot over 32
-    a('  %d0 = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %av0, i1 true, <4 x i32> %bv0, <8 x i32> zeroinitializer, i1 true)')
-    a('  %dot = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %av1, i1 true, <4 x i32> %bv1, <8 x i32> %d0, i1 true)')
-    a('  %dotf = sitofp <8 x i32> %dot to <8 x float>')
-    # B scale f16 -> f32
-    a('  %bsp = getelementptr i8, ptr addrspace(1) %bl, i64 %bo0')
-    a('  %bsh = load i16, ptr addrspace(1) %bsp, align 2')
-    a('  %bshf = bitcast i16 %bsh to half')
-    a('  %dw = fpext half %bshf to float')
-    # A scales per output row and scale vector
-    for i in range(8):
-        a(f'  %aso{i} = add i64 %rb{i}, %blkoff')
-        a(f'  %asp{i} = getelementptr i8, ptr addrspace(1) %al, i64 %aso{i}')
-        a(f'  %ash{i} = load i16, ptr addrspace(1) %asp{i}, align 2')
-        a(f'  %ashf{i} = bitcast i16 %ash{i} to half')
-        a(f'  %dx{i} = fpext half %ashf{i} to float')
-        a(f'  %sc{i} = fmul float %dx{i}, %dw')
-        prev = 'undef' if i == 0 else f'%sv{i-1}'
-        a(f'  %sv{i} = insertelement <8 x float> {prev}, float %sc{i}, i32 {i}')
-    a('  %prod = fmul <8 x float> %sv7, %dotf')
-    a('  %accnext = fadd <8 x float> %acc, %prod')
+    # B fragments and scales for both column tiles (live across row halves)
+    for ch in (0, 1):
+        a(f'  %bo{ch} = add i64 %bb{ch}, %blkoff')
+        a(f'  %bol{ch} = add i64 %bo{ch}, 2')
+        a(f'  %bop{ch} = getelementptr i8, ptr addrspace(1) %bl, i64 %bol{ch}')
+        a(f'  %bwl{ch} = load <4 x i32>, ptr addrspace(1) %bop{ch}, align 2')
+        a(f'  %bvl{ch} = select i1 %bok{ch}, <4 x i32> %bwl{ch}, <4 x i32> zeroinitializer')
+        a(f'  %boh{ch} = add i64 %bo{ch}, 18')
+        a(f'  %bhp{ch} = getelementptr i8, ptr addrspace(1) %bl, i64 %boh{ch}')
+        a(f'  %bwh{ch} = load <4 x i32>, ptr addrspace(1) %bhp{ch}, align 2')
+        a(f'  %bvh{ch} = select i1 %bok{ch}, <4 x i32> %bwh{ch}, <4 x i32> zeroinitializer')
+        a(f'  %bsp{ch} = getelementptr i8, ptr addrspace(1) %bl, i64 %bo{ch}')
+        a(f'  %bsh{ch} = load i16, ptr addrspace(1) %bsp{ch}, align 2')
+        a(f'  %bshf{ch} = bitcast i16 %bsh{ch} to half')
+        a(f'  %dw{ch} = fpext half %bshf{ch} to float')
+    # row halves: load A fragments + scales, compute 2 tiles each
+    for rh in (0, 1):
+        a(f'  %ao{rh} = add i64 %ab{rh}, %blkoff')
+        a(f'  %aol{rh} = add i64 %ao{rh}, 2')
+        a(f'  %apl{rh} = getelementptr i8, ptr addrspace(1) %al, i64 %aol{rh}')
+        a(f'  %awl{rh} = load <4 x i32>, ptr addrspace(1) %apl{rh}, align 2')
+        a(f'  %avr{rh}l = select i1 %aok{rh}, <4 x i32> %awl{rh}, <4 x i32> zeroinitializer')
+        a(f'  %aoh{rh} = add i64 %ao{rh}, 18')
+        a(f'  %aph{rh} = getelementptr i8, ptr addrspace(1) %al, i64 %aoh{rh}')
+        a(f'  %awh{rh} = load <4 x i32>, ptr addrspace(1) %aph{rh}, align 2')
+        a(f'  %avr{rh}h = select i1 %aok{rh}, <4 x i32> %awh{rh}, <4 x i32> zeroinitializer')
+        # A scales per output row
+        for i in range(8):
+            a(f'  %aso{rh}_{i} = add i64 %rb{rh}_{i}, %blkoff')
+            a(f'  %asp{rh}_{i} = getelementptr i8, ptr addrspace(1) %al, i64 %aso{rh}_{i}')
+            a(f'  %ash{rh}_{i} = load i16, ptr addrspace(1) %asp{rh}_{i}, align 2')
+            a(f'  %ashf{rh}_{i} = bitcast i16 %ash{rh}_{i} to half')
+            a(f'  %dx{rh}_{i} = fpext half %ashf{rh}_{i} to float')
+        # two tiles ch=0,1
+        for ch in (0, 1):
+            t = rh * 2 + ch
+            a(f'  %d{t}a = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %avr{rh}l, i1 true, <4 x i32> %bvl{ch}, <8 x i32> zeroinitializer, i1 true)')
+            a(f'  %dot{t} = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %avr{rh}h, i1 true, <4 x i32> %bvh{ch}, <8 x i32> %d{t}a, i1 true)')
+            a(f'  %dotf{t} = sitofp <8 x i32> %dot{t} to <8 x float>')
+            for i in range(8):
+                a(f'  %sw{t}_{i} = fmul float %dx{rh}_{i}, %dw{ch}')
+                prev = 'undef' if i == 0 else f'%sv{t}_{i-1}'
+                a(f'  %sv{t}_{i} = insertelement <8 x float> {prev}, float %sw{t}_{i}, i32 {i}')
+            a(f'  %prod{t} = fmul <8 x float> %sv{t}_7, %dotf{t}')
+            a(f'  %acc{t}n = fadd <8 x float> %acc{t}, %prod{t}')
     a('  br label %latch')
     a('latch:')
     a('  %blknext = add i32 %blk, 1')
     a('  %more = icmp slt i32 %blknext, %blocks')
     a('  br i1 %more, label %loop, label %done')
     a('done:')
-    a('  store <8 x float> %accnext, ptr addrspace(3) %cp, align 4')
+    for t in range(4):
+        a(f'  store <8 x float> %acc{t}n, ptr addrspace(3) %cp{t}, align 4')
     a('  ret void')
     a('zero:')
-    a('  store <8 x float> zeroinitializer, ptr addrspace(3) %cp, align 4')
+    for t in range(4):
+        a(f'  store <8 x float> zeroinitializer, ptr addrspace(3) %cp{t}, align 4')
     a('  ret void')
     a('}')
-    return '\n'.join(lines)
+    return '\n'.join(L)
 
 
 def amdgcn_defs(threads):

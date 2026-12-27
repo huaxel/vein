@@ -177,9 +177,9 @@ from shared memory, vector-loads two A and two B fragments per K block and
 runs four WMMA ops with accumulators kept in registers, then writes the
 accumulators back once), `wmma_step2_i8(...)` (the same for signed INT8
 fragments and i32 accumulators), and
-`q8_tile(a, b, row0, col0, m, n, k, lane)` (one fused Q8_0×Q8_0 16x16 WMMA
-tile: per-32-block f16 scales, two INT8 WMMA ops per K32 block, f32 scale
-accumulation in registers).
+`q8_tile(a, b, row0, col0, m, n, k, lane)` (one fused Q8_0×Q8_0 32x32 WMMA
+tile: 2x2 block of 16x16 tiles, per-32-block f16 scales, two INT8 WMMA ops
+per tile per K32 block, f32 scale accumulation in registers).
 Six 256-thread kernels use them, plus three 32-lane WMMA GEMMs:
 
 - `k_blocksum`: each workgroup sums its slice through shared memory with an
@@ -245,13 +245,16 @@ Six 256-thread kernels use them, plus three 32-lane WMMA GEMMs:
   the scalar `k_i8gemm` kernel.
 - `k_q8gemm_wmma`: fused Q8_0×Q8_0 GEMM in standard ggml row-major 34-byte
   `block_q8_0` layout (f16 scale + 32 i8 codes per 32 values; `k` multiple of
-  32), 16x16 output tile per 32-lane wave:
+  32), 32x32 output tile (2x2 block of 16x16 WMMA tiles) per 32-lane wave:
   `y[row,col] = sum_blk (d_a[row,blk] * d_b[col,blk]) * sum_j qa*qb`. Each
-  K32 block runs two INT8 WMMA K16 ops (exact i32 32-element dot), converts
-  the eight accumulator lanes to f32, multiplies by the per-row and per-col
-  f16 scales, and accumulates in ascending block order in registers. f16→f32
-  uses `fpext half`; output is one f32 tile. Verified bit-exact against the
-  CPU reference with varied signed f16 scales and full-range i8 codes.
+  K32 block runs two INT8 WMMA K16 ops per tile (exact i32 32-element dot),
+  converts the eight accumulator lanes to f32, multiplies by the per-row and
+  per-col f16 scales, and accumulates in ascending block order in registers.
+  f16→f32 uses `fpext half`; output is one f32 tile. Verified bit-exact
+  against the CPU reference with varied signed f16 scales and full-range i8
+  codes. Interleaved median of 10 native launches: `256x512x2048` improved
+  from 0.476 ms (1x1) to 0.246 ms (2x2); `512x512x512` was 0.093 ms (1x1) vs
+  0.104 ms (2x2) because the 2x2 kernel uses 168 VGPR.
 
 `retarget.py` builds both targets from the linked `blood build --emit ir`
 module (`vulkan-kernel` / `amdgcn-kernel`):
@@ -329,7 +332,7 @@ checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
 | native HIP gfx1151 (hsaco) | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS (100/100 stress) |
 | native gfx1151 WMMA `k_bf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x48, 1x1x16, 33x17x96, 128x64x128, 64x128x256, 256x256x256, 256x256x1024; 50/50 stress) |
 | native gfx1151 INT8 WMMA `k_i8gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x48, 1x1x16, 33x17x96, 128x64x128, 64x128x256, 256x256x256, 256x256x1024, 512x512x512, 256x512x2048; full-range i8; 50/50 stress) |
-| native gfx1151 Q8_0 WMMA `k_q8gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x96, 1x1x32, 33x17x128, 128x64x256, 64x128x512, 256x256x256, 256x256x1024, 256x512x2048; varied signed f16 scales; 50/50 stress) |
+| native gfx1151 Q8_0 WMMA `k_q8gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x96, 1x1x32, 33x17x128, 128x64x256, 64x128x512, 256x256x256, 256x256x1024, 512x512x512, 256x512x2048; varied signed f16 scales; 50/50 stress) |
 
 Edge sizes n=1,255,256,257,4096,100000 pass for the tree kernel on both
 Vulkan devices and n=65537 passes for both kernels everywhere above. GEMM
@@ -372,9 +375,9 @@ bf16gemm_wmma (2x2 K-loop): 83 VGPR / 18 SGPR, 4
 per-lane 128-byte accumulator block uses all 1024 words of the 4096 B LDS array
 but is read/written only once per call. i8gemm_wmma (2x2 K-loop): 59 VGPR / 18
 SGPR, 4 `v_wmma_i32_16x16x16_iu8`, 4 `global_load_b128` per K block, no
-spills. q8gemm_wmma (1x1): 78 VGPR / 16 SGPR, 0 static LDS (the final
-accumulator store/read is optimized into registers), 2 `v_wmma_i32_16x16x16_iu8`
-per K32 block, no spills.
+spills. q8gemm_wmma (2x2): 168 VGPR / 21 SGPR, 0 static LDS (the final
+accumulator store/read is optimized into registers), 8 `v_wmma_i32_16x16x16_iu8`
+per K32 block (two per 16x16 tile), no spills.
 
 Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
 scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
