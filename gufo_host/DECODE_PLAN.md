@@ -1082,7 +1082,12 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   host integration (`blood_dense.hip.cpp` / `gk_dense_q8`) routes
   `m >= 512, batch >= 96, k >= 64, k%32==0`; `m=256` (`attn_down`) remains
   ~4-6% slower on that route (0.712-0.714 vs 0.668-0.689 ms) and falls back
-  to Gufo. Clean host build (`gufo_host/build.sh`)
+  to Gufo. Verified through the real host dispatch (`gk_dense_q8` with
+  `VEIN_BLOOD_DENSE_DIR`): `m=512` routed to Blood, output bit-identical and
+  faster than Gufo at both `n=1038` (0.092 vs 0.123 ms) and `n=4096`
+  (0.288 vs 0.293 ms); `m=256` fell back to Gufo. Native reference check
+  also passes (`bad=0`) on `512x1038x2048`, `512x1025x2048`, `512x4096x2048`
+  and `256x4096x8192`. Clean host build (`gufo_host/build.sh`)
   passes with the new launcher; synthetic launcher test verifies handled and
   fallback paths bit-exact. Tested Gufo's grouped-raster token-tile order in
   the Blood W8A8 kernel (same output bit-for-bit): timing matched the retained
