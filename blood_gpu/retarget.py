@@ -851,6 +851,174 @@ def q8_tile_shim():
     return '\n'.join(L)
 
 
+def q4k_tile_shim():
+    """LLVM shim for one 16x16 Q4_K x Q8_0 WMMA tile (gfx1151)."""
+    L = []
+    a = L.append
+    def ins(t):
+        a('  ' + t)
+    def vSplat(n, v):
+        return '<%s>' % ', '.join('i32 %d' % v for _ in range(n))
+    a('define internal void @__vein_gpu_q4k_tile(i64 %a, i64 %b, i32 %row0, i32 %col0, i32 %m, i32 %n, i32 %k, i32 %lane) #902 {')
+    a('entry:')
+    ins('%slot = and i32 %lane, 15')
+    ins('%odd = lshr i32 %lane, 4')
+    ins('%arow = add i32 %row0, %slot')
+    ins('%bcol = add i32 %col0, %slot')
+    ins('%aok = icmp slt i32 %arow, %m')
+    ins('%bok = icmp slt i32 %bcol, %n')
+    ins('%as = select i1 %aok, i32 %arow, i32 0')
+    ins('%bs = select i1 %bok, i32 %bcol, i32 0')
+    ins('%nq = ashr i32 %k, 8')
+    ins('%nb32 = ashr i32 %k, 5')
+    ins('%nq64 = zext i32 %nq to i64')
+    ins('%nb3264 = zext i32 %nb32 to i64')
+    ins('%q4row = mul i64 %nq64, 144')
+    ins('%q8row = mul i64 %nb3264, 34')
+    ins('%asz = zext i32 %as to i64')
+    ins('%abase = mul i64 %asz, %q4row')
+    ins('%bsz = zext i32 %bs to i64')
+    ins('%bbase = mul i64 %bsz, %q8row')
+    # output row base/scale row base per lane's 8 rows: row0 + odd + 2*i
+    ins('%rbase = add i32 %row0, %odd')
+    for i in range(8):
+        ins('%%r%d = add i32 %%rbase, %d' % (i, 2*i))
+        ins('%%rok%d = icmp slt i32 %%r%d, %%m' % (i, i))
+        ins('%%rs%d = select i1 %%rok%d, i32 %%r%d, i32 0' % (i, i, i))
+        ins('%%rz%d = zext i32 %%rs%d to i64' % (i, i))
+        ins('%%rb%d = mul i64 %%rz%d, %%q4row' % (i, i))
+    ins('%al = inttoptr i64 %a to ptr addrspace(1)')
+    ins('%bl = inttoptr i64 %b to ptr addrspace(1)')
+    ins('%cbase = mul i32 %lane, 8')
+    ins('%cp = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %cbase')
+    ins('%has = icmp sgt i32 %nq, 0')
+    ins('br i1 %has, label %loop, label %zero')
+    a('loop:')
+    ins('%qb = phi i32 [ 0, %entry ], [ %qbnext, %latch ]')
+    ins('%acc0 = phi <8 x float> [ zeroinitializer, %entry ], [ %acc8, %latch ]')
+    ins('%qb64 = zext i32 %qb to i64')
+    ins('%qboff = mul i64 %qb64, 144')
+    ins('%boff = mul i64 %qb64, 272')
+    # A fragment row q4 block base (for codes)
+    ins('%ablk = add i64 %abase, %qboff')
+    # Preload per-output-row scale words and d/dmin for this q4 block
+    for i in range(8):
+        ins('%%wr%d = add i64 %%rb%d, %%qboff' % (i, i))
+        ins('%%dp%d = getelementptr i8, ptr addrspace(1) %%al, i64 %%wr%d' % (i, i))
+        ins('%%dh%d = load i16, ptr addrspace(1) %%dp%d, align 2' % (i, i))
+        ins('%%dhb%d = bitcast i16 %%dh%d to half' % (i, i))
+        ins('%%df%d = fpext half %%dhb%d to float' % (i, i))
+        ins('%%dmp%d = add i64 %%wr%d, 2' % (i, i))
+        ins('%%dmpp%d = getelementptr i8, ptr addrspace(1) %%al, i64 %%dmp%d' % (i, i))
+        ins('%%dmh%d = load i16, ptr addrspace(1) %%dmpp%d, align 2' % (i, i))
+        ins('%%dmhb%d = bitcast i16 %%dmh%d to half' % (i, i))
+        ins('%%dmf%d = fpext half %%dmhb%d to float' % (i, i))
+        for w, off in enumerate((4, 8, 12)):
+            ins('%%ws%d_%d = add i64 %%wr%d, %d' % (w, i, i, off))
+            ins('%%wsp%d_%d = getelementptr i8, ptr addrspace(1) %%al, i64 %%ws%d_%d' % (w, i, w, i))
+            ins('%%w%d_%d = load i32, ptr addrspace(1) %%wsp%d_%d, align 4' % (w, i, w, i))
+    # B block byte base per subblock j: bbase + boff + j*34
+    ins('%bblkbase = add i64 %bbase, %boff')
+    for j in range(8):
+        if j == 0:
+            ins('%blk0 = add i64 %bblkbase, 0')
+        else:
+            ins('%%blk%d = add i64 %%bblkbase, %d' % (j, j*34))
+        ins('%%bsp%d = getelementptr i8, ptr addrspace(1) %%bl, i64 %%blk%d' % (j, j))
+        ins('%%dah%d = load i16, ptr addrspace(1) %%bsp%d, align 2' % (j, j))
+        ins('%%dahb%d = bitcast i16 %%dah%d to half' % (j, j))
+        ins('%%daf%d = fpext half %%dahb%d to float' % (j, j))
+        ins('%%da%d = select i1 %%bok, float %%daf%d, float 0.0' % (j, j))
+        # activation codes lo/hi
+        ins('%%blo%d = add i64 %%blk%d, 2' % (j, j))
+        ins('%%blop%d = getelementptr i8, ptr addrspace(1) %%bl, i64 %%blo%d' % (j, j))
+        ins('%%blw%d = load <4 x i32>, ptr addrspace(1) %%blop%d, align 2' % (j, j))
+        ins('%%bvlo%d = select i1 %%bok, <4 x i32> %%blw%d, <4 x i32> zeroinitializer' % (j, j))
+        ins('%%bhi%d = add i64 %%blk%d, 18' % (j, j))
+        ins('%%bhip%d = getelementptr i8, ptr addrspace(1) %%bl, i64 %%bhi%d' % (j, j))
+        ins('%%bhw%d = load <4 x i32>, ptr addrspace(1) %%bhip%d, align 2' % (j, j))
+        ins('%%bvhi%d = select i1 %%bok, <4 x i32> %%bhw%d, <4 x i32> zeroinitializer' % (j, j))
+        # sum_qa via WMMA with ones
+        ones = vSplat(4, 16843009)
+        ins('%%slo%d = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %s, i1 true, <4 x i32> %%bvlo%d, <8 x i32> zeroinitializer, i1 true)'
+            % (j, ones, j))
+        ins('%%sumi%d = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %s, i1 true, <4 x i32> %%bvhi%d, <8 x i32> %%slo%d, i1 true)'
+            % (j, ones, j, j))
+        ins('%%sumf%d = sitofp <8 x i32> %%sumi%d to <8 x float>' % (j, j))
+        # Weight qs fragment for subblock j (pair offset in q4 block)
+        qoff = 16 + 32 * (j >> 1)
+        ins('%%aq%d = add i64 %%ablk, %d' % (j, qoff))
+        ins('%%aqp%d = getelementptr i8, ptr addrspace(1) %%al, i64 %%aq%d' % (j, j))
+        ins('%%aqw%d = load <8 x i32>, ptr addrspace(1) %%aqp%d, align 16' % (j, j))
+        ins('%%aqs%d = select i1 %%aok, <8 x i32> %%aqw%d, <8 x i32> zeroinitializer' % (j, j))
+        mask = vSplat(8, 0x0F0F0F0F)
+        if j % 2 == 0:
+            ins('%%aqn1_%d = and <8 x i32> %%aqs%d, %s' % (j, j, mask))
+        else:
+            ins('%%aqs1%d = lshr <8 x i32> %%aqs%d, %s' % (j, j, vSplat(8, 4)))
+            ins('%%aqn1_%d = and <8 x i32> %%aqs1%d, %s' % (j, j, mask))
+        ins('%%avlo%d = shufflevector <8 x i32> %%aqn1_%d, <8 x i32> undef, <4 x i32> <i32 0, i32 1, i32 2, i32 3>' % (j, j))
+        ins('%%avhi%d = shufflevector <8 x i32> %%aqn1_%d, <8 x i32> undef, <4 x i32> <i32 4, i32 5, i32 6, i32 7>' % (j, j))
+        # dot1 via int8 WMMA
+        ins('%%dotlo%d = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %%avlo%d, i1 true, <4 x i32> %%bvlo%d, <8 x i32> zeroinitializer, i1 true)'
+            % (j, j, j))
+        ins('%%doti%d = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %%avhi%d, i1 true, <4 x i32> %%bvhi%d, <8 x i32> %%dotlo%d, i1 true)'
+            % (j, j, j, j))
+        ins('%%dotf%d = sitofp <8 x i32> %%doti%d to <8 x float>' % (j, j))
+        # Per-output-row scales: build sv1/sv2 vectors for this subblock
+        for i in range(8):
+            if j < 4:
+                # sc = byte[j] from w0 (bytes 0..3); mn = byte[j+4] from w1 (bytes 4..7)
+                ins('%%scsh%d_%d = lshr i32 %%w0_%d, %d' % (j, i, i, 8*j))
+                ins('%%sc%d_%d = and i32 %%scsh%d_%d, 63' % (j, i, j, i))
+                ins('%%mnsh%d_%d = lshr i32 %%w1_%d, %d' % (j, i, i, 8*j))
+                ins('%%mn%d_%d = and i32 %%mnsh%d_%d, 63' % (j, i, j, i))
+            else:
+                jj = j - 4
+                # sc = (b2 low4) | ((b0 high6) << 4), b2 in w2 byte jj, b0 in w0 byte jj
+                ins('%%scloh%d_%d = lshr i32 %%w2_%d, %d' % (j, i, i, 8*jj))
+                ins('%%sclo%d_%d = and i32 %%scloh%d_%d, 15' % (j, i, j, i))
+                ins('%%schih%d_%d = lshr i32 %%w0_%d, %d' % (j, i, i, 8*jj + 6))
+                ins('%%schi%d_%d = and i32 %%schih%d_%d, 3' % (j, i, j, i))
+                ins('%%schish%d_%d = shl i32 %%schi%d_%d, 4' % (j, i, j, i))
+                ins('%%sc%d_%d = or i32 %%sclo%d_%d, %%schish%d_%d' % (j, i, j, i, j, i))
+                # mn = (b2 high4) | ((b1 high6) << 4), b1 in w1 byte jj
+                ins('%%mnloh%d_%d = lshr i32 %%w2_%d, %d' % (j, i, i, 8*jj + 4))
+                ins('%%mnlo%d_%d = and i32 %%mnloh%d_%d, 15' % (j, i, j, i))
+                ins('%%mnhih%d_%d = lshr i32 %%w1_%d, %d' % (j, i, i, 8*jj + 6))
+                ins('%%mnhi%d_%d = and i32 %%mnhih%d_%d, 3' % (j, i, j, i))
+                ins('%%mnhish%d_%d = shl i32 %%mnhi%d_%d, 4' % (j, i, j, i))
+                ins('%%mn%d_%d = or i32 %%mnlo%d_%d, %%mnhish%d_%d' % (j, i, j, i, j, i))
+            ins('%%scf%d_%d = uitofp i32 %%sc%d_%d to float' % (j, i, j, i))
+            ins('%%mnf%d_%d = uitofp i32 %%mn%d_%d to float' % (j, i, j, i))
+            ins('%%c1a%d_%d = fmul float %%da%d, %%df%d' % (j, i, j, i))
+            ins('%%c1%d_%d = fmul float %%c1a%d_%d, %%scf%d_%d' % (j, i, j, i, j, i))
+            ins('%%c2a%d_%d = fmul float %%da%d, %%dmf%d' % (j, i, j, i))
+            ins('%%c2%d_%d = fmul float %%c2a%d_%d, %%mnf%d_%d' % (j, i, j, i, j, i))
+            prev = 'undef' if i == 0 else '%%sv1_%d_%d' % (j, i-1)
+            ins('%%sv1_%d_%d = insertelement <8 x float> %s, float %%c1%d_%d, i32 %d' % (j, i, prev, j, i, i))
+            prev = 'undef' if i == 0 else '%%sv2_%d_%d' % (j, i-1)
+            ins('%%sv2_%d_%d = insertelement <8 x float> %s, float %%c2%d_%d, i32 %d' % (j, i, prev, j, i, i))
+        ins('%%p1_%d = fmul <8 x float> %%sv1_%d_7, %%dotf%d' % (j, j, j))
+        ins('%%p2_%d = fmul <8 x float> %%sv2_%d_7, %%sumf%d' % (j, j, j))
+        ins('%%df_%d = fsub <8 x float> %%p1_%d, %%p2_%d' % (j, j, j))
+        prev_acc = '%acc0' if j == 0 else '%%acc%d' % j
+        ins('%%acc%d = fadd <8 x float> %s, %%df_%d' % (j + 1, prev_acc, j))
+    ins('br label %latch')
+    a('latch:')
+    ins('%qbnext = add i32 %qb, 1')
+    ins('%more = icmp slt i32 %qbnext, %nq')
+    ins('br i1 %more, label %loop, label %done')
+    a('done:')
+    ins('store <8 x float> %acc8, ptr addrspace(3) %cp, align 4')
+    ins('ret void')
+    a('zero:')
+    ins('store <8 x float> zeroinitializer, ptr addrspace(3) %cp, align 4')
+    ins('ret void')
+    a('}')
+    return '\n'.join(L)
+
+
 def amdgcn_defs(threads):
     return f'''@__vein_smem = internal addrspace(3) global [1024 x i32] undef, align 4
 
@@ -1117,6 +1285,7 @@ store:
 done:
   ret void
 }}
+{q4k_tile_shim()}
 {q8_tile_shim()}
 attributes #901 = {{ alwaysinline nounwind }}
 attributes #902 = {{ alwaysinline nounwind }}

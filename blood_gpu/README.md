@@ -179,8 +179,11 @@ accumulators back once), `wmma_step2_i8(...)` (the same for signed INT8
 fragments and i32 accumulators), and
 `q8_tile(a, b, row0, col0, m, n, k, lane)` (one fused Q8_0×Q8_0 32x32 WMMA
 tile: 2x2 block of 16x16 tiles, per-32-block f16 scales, two INT8 WMMA ops
-per tile per K32 block, f32 scale accumulation in registers).
-Six 256-thread kernels use them, plus three 32-lane WMMA GEMMs:
+per tile per K32 block, f32 scale accumulation in registers), and
+`q4k_tile(a, b, row0, col0, m, n, k, lane)` (one fused Q4_K×Q8_0 16x16 WMMA
+tile: unrolled 8 sub-blocks per Q4_K super-block, 6-bit scale/min extraction,
+two INT8 WMMA dot ops plus two ones-WMMA `sum(qa)` ops per K32 sub-block).
+Six 256-thread kernels use them, plus four 32-lane WMMA GEMMs:
 
 - `k_blocksum`: each workgroup sums its slice through shared memory with an
   8-level barrier tree.
@@ -255,6 +258,18 @@ Six 256-thread kernels use them, plus three 32-lane WMMA GEMMs:
   codes. Interleaved median of 10 native launches: `256x512x2048` improved
   from 0.476 ms (1x1) to 0.246 ms (2x2); `512x512x512` was 0.093 ms (1x1) vs
   0.104 ms (2x2) because the 2x2 kernel uses 168 VGPR.
+- `k_q4kgemm_wmma`: fused Q4_K×Q8_0 GEMM: `y[row,col] = sum_k
+  dequant_q4k(a[row,k]) * dequant_q8_0(b[col,k])`. `a` is ggml row-major
+  `block_q4_K` (144 bytes per 256 values; `k` multiple of 256), `b` is
+  standard `block_q8_0` (34 bytes per 32 values), output f32; 16x16 output
+  tile per 32-lane wave. Each 32-value Q4_K sub-block is split as
+  `d*sc * sum(q*qa) - dmin*mn * sum(qa)`: two signed INT8 WMMA K16 ops give
+  the exact 4-bit-code dot (codes unpacked from the nibble pair), two WMMA
+  ops against an all-ones A fragment give `sum(qa)`, and per-output-row f16
+  scales plus 6-bit scale/min values (unpacked from 3 scale words) are
+  applied in f32 and accumulated in ascending block order. Verified against
+  a double-precision dequant reference with varied f16 scales and full-range
+  i8 activation codes (max relative error ~1e-7, tolerance 1e-4*mag + 1e-5).
 
 `retarget.py` builds both targets from the linked `blood build --emit ir`
 module (`vulkan-kernel` / `amdgcn-kernel`):
@@ -313,7 +328,7 @@ for a static addrspace(3) global and allocas moved to addrspace(5) before
 
 ```sh
 bash blood_gpu/build.sh OUT   # emits the SPIR-V kernels and gfx1151 hsaco kernels,
-                              # including bf16gemm_wmma.hsaco (+ existing outputs)
+                              # including bf16/i8/q8/q4k WMMA (+ existing outputs)
 ./vein blood-blocksum OUT/blocksum.spv [n]        # or blocksum_wave.spv
 ./vein blood-i8gemm OUT/i8gemm.spv [M] [N] [K]    # defaults 64 64 64
 ./vein blood-f32sum OUT/f32sum.spv [n]             # defaults 65537
@@ -333,6 +348,7 @@ checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
 | native gfx1151 WMMA `k_bf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x48, 1x1x16, 33x17x96, 128x64x128, 64x128x256, 256x256x256, 256x256x1024; 50/50 stress) |
 | native gfx1151 INT8 WMMA `k_i8gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x48, 1x1x16, 33x17x96, 128x64x128, 64x128x256, 256x256x256, 256x256x1024, 512x512x512, 256x512x2048; full-range i8; 50/50 stress) |
 | native gfx1151 Q8_0 WMMA `k_q8gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x96, 1x1x32, 33x17x128, 128x64x256, 64x128x512, 256x256x256, 256x256x1024, 512x512x512, 256x512x2048; varied signed f16 scales; 50/50 stress) |
+| native gfx1151 Q4_K×Q8_0 WMMA `k_q4kgemm_wmma` | — | — | — | — | — | 0 bad, PASS (16x16x256, 32x32x256, 17x23x512, 1x1x256, 1x1x0, 33x17x768, 64x64x1024, 128x64x2048, 256x256x1024, 256x512x2048; relative tolerance 1e-4; 50/50 stress) |
 
 Edge sizes n=1,255,256,257,4096,100000 pass for the tree kernel on both
 Vulkan devices and n=65537 passes for both kernels everywhere above. GEMM
@@ -357,6 +373,7 @@ LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/rmsnorm.hsaco rmsnorm 64
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/bf16gemm_wmma.hsaco wmma 64 64 64
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/i8gemm_wmma.hsaco i8wmma 64 64 64
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q8gemm_wmma.hsaco q8wmma 64 64 64
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kgemm_wmma.hsaco q4kwmma 64 64 256
 ```
 
 Host-symbol rejection is exercised with a synthetic kernel that calls
@@ -377,7 +394,10 @@ but is read/written only once per call. i8gemm_wmma (2x2 K-loop): 59 VGPR / 18
 SGPR, 4 `v_wmma_i32_16x16x16_iu8`, 4 `global_load_b128` per K block, no
 spills. q8gemm_wmma (2x2): 168 VGPR / 21 SGPR, 0 static LDS (the final
 accumulator store/read is optimized into registers), 8 `v_wmma_i32_16x16x16_iu8`
-per K32 block (two per 16x16 tile), no spills.
+per K32 block (two per 16x16 tile), no spills. q4kgemm_wmma (1x1): 142 VGPR /
+28 SGPR, 0 static LDS, unrolled 8 sub-blocks per Q4_K super-block with four
+`v_wmma_i32_16x16x16_iu8` per K32 sub-block (two for the nibble dot, two for
+`sum(qa)`), no spills.
 
 Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
 scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
@@ -387,7 +407,10 @@ tiled and untuned; WMMA is gfx1151-only (LLVM 22's SPIR-V backend exposes no
 cooperative-matrix intrinsics), assumes row-major BF16/i8 inputs with `k` a
 multiple of 16, keeps four accumulators per lane in registers across the K
 loop (marshalled through shared memory once at entry/exit because Blood 0.0.19
-rejects SIMD service args/returns), and is not tuned beyond 2x2 tiling. INT8 WMMA accumulates in i32 with the intrinsic's
+rejects SIMD service args/returns), and is not tuned beyond 2x2 tiling.
+Q4_K WMMA is 1x1 tiled (not yet 2x2), supports only Q4_K weights × Q8_0
+activations with `k` multiple of 256, and spends two extra WMMA ops per K32
+sub-block computing `sum(qa)`. INT8 WMMA accumulates in i32 with the intrinsic's
 clamp bit set; test shapes stay well inside i32 range. LLVM's SPIR-V
 subgroup-size builtins are unusable, so any kernel needing them must derive
 them from shared memory or wave operations.
