@@ -37,6 +37,7 @@ nix shell nixpkgs#gcc -c g++ -std=c++20 -O2 -mavx2 -mfma -mf16c "${gi[@]}" -c "$
 nix shell nixpkgs#gcc -c g++ -std=c++20 -O2 "${gi[@]}" -c "$here/control/moe_ref.cpp" -o "$out/ref_moe.o"
 "$clr/bin/hipcc" -std=c++20 -O3 "$here/control/control.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/cpp-host" -L"$out" -lgufokernels
 "$clr/bin/hipcc" "${flags[@]}" "$here/control/moe_bench.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/moe-bench" -L"$out" -lgufokernels
+"$clr/bin/hipcc" "${flags[@]}" "$here/control/capture_check.cpp" -x none -o "$out/capture-check" -L"$out" -lgufokernels
 rm -rf "$out/pkg"; mkdir "$out/pkg"
 cp "$here"/host/*.blood "$here/../gguf.blood" "$here/../q4k.blood" "$here/../lookup.blood" "$here/../passes.blood" "$here/../tokenizer.blood" "$here/../unicode_flags.blood" "$here/../tokenizer_gguf.blood" "$here/../chat_template.blood" "$here/../sampler_llama.blood" "$out/pkg/"
 (cd "$out/pkg" && LIBRARY_PATH="$out:$clr/lib" blood build --release -o "$out/blood-host")
