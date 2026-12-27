@@ -322,18 +322,15 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   dequant_q5k(a[row,k]) * f16(b[col,k])`. `a` is ggml row-major `block_q5_K`
   (176 bytes per 256 values; `k` multiple of 256), `b` is row-major F16
   activations (`n` rows × `k` halfs), output f32. Uses the same 256-thread
-  (8-wave) 256×64 tile architecture (2 row-tiles × 4 token-tiles per wave),
-  unpacking 5-bit codes (`low_nibble | (qh_bit << 4)`) and f16 
-  `<scale, bias>` pairs into 26,752 B LDS (16,384 B codes: 4 chunks/row for the
-  two sub-blocks × two thread halves; 2,048 B scales; 8,320 B activations) with
-  1-stage software global prefetching (reusing `qh`/`scales`/`d` across all 4
-  stages per super-block) and half-wave A dequantization (`v_perm_b32` +
-  `v_pk_add_f16(-1024)` + `v_pk_fma_f16` exchanged via `v_permlanex16_b32`).
-  Verified against a double-precision dequant reference across aligned,
-  unaligned, and `k=0` shapes (`bad=0`, tolerance `5e-4*mag + 1e-4`); 50/50
-  stress at 128×128×512. On gfx1151: 181 VGPR, 22 SGPR, 26,752 B LDS, 0
-  spills; measures 24.0 TF at 512×4096×2048 and 24.9 TF at 1024×4096×2048
-  (idle GPU, 200 reps).
+  (8-wave) **128×128** tile architecture (1 row-tile × 8 token-tiles per wave),
+  unpacking 5-bit codes (`low_nibble | (qh_bit << 4)`) and f16
+  `<scale, bias>` pairs into 25,728 B LDS with 1-stage software global
+  prefetching (reusing `qh`/`scales`/`d` across all 4 stages per super-block)
+  and half-wave A dequantization (`v_perm_b32` + `v_pk_add_f16(-1024)` +
+  `v_pk_fma_f16` exchanged via `v_permlanex16_b32`). Verified against a
+  double-precision dequant reference across aligned, unaligned, and `k=0`
+  shapes (`bad=0`, tolerance `5e-4*mag + 1e-4`); 50/50 stress at 128×128×512.
+  On gfx1151: 154 VGPR, 31 SGPR, 25,728 B LDS, 0 spills.
 - `k_q4kf16gemm_wmma_h`, `k_q5kf16gemm_wmma_h`: F16-output variants of the
   Q4_K/Q5_K×F16 kernels (`y` row-major half, 2 bytes per output), for direct
   consumption by the routed down projection. Generated from the same shims by
@@ -345,33 +342,119 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   at 1×1×256, 17×23×512, 128×64×256, 256×64×256, 271×77×512 and
   256×256×1024.
 - `k_q4kf16_moe_wmma`, `k_q4kf16_moe_wmma_h`, `k_q5kf16_moe_wmma`,
-  `k_q5kf16_moe_wmma_h`, `k_q6kf16_moe_wmma`: grouped multi-expert variants
-  reusing the dense 256×64 workgroup tiles. `a` holds `experts` matrices of
-  `m` rows; `b` is a compact padded token matrix (each expert bucket padded to
-  64 rows with zero rows); `tiles[blockIdx.y] = expert | (tile_index << 16)`
-  and `bounds[expert]` gives the bucket start in `b`/`y`; output is `[m, n]`
-  (or F16 for `_h`). Verified bit-for-bit against the per-expert dense
-  kernels on 3 experts with padded buckets 64/128/64 (`m=512, k=256`,
-  variable live rows) for all five kernels. Uniform 4096-token throughput
-  (`E=256, rows=128`): Q4_K half gate/up **3.30 ms / 20.8 TF** per matrix
-  (Gufo routed pair 4.78 ms); Q5_K half down `2048×512` 4.69 ms / 14.7 TF;
-  Q6_K down 5.40 ms / 12.7 TF. Same-shape dense baselines (one shared weight
-  matrix) are 2.44 ms / 28.1 TF for Q4_K half gate and 5.10 / 5.36 ms for
-  Q5_K/Q6_K down, so per-expert weight reads dominate at small buckets.
-- `k_q6kf16gemm_wmma`: workgroup-level fused Q6_K×F16 GEMM: `y[row,col] = sum_k
-  dequant_q6k(a[row,k]) * f16(b[col,k])`. `a` is ggml row-major `block_q6_K`
-  (210 bytes per 256 values; `k` multiple of 256), `b` is row-major F16
-  activations (`n` rows × `k` halfs), output f32. Uses the same 256-thread
-  (8-wave) 256×64 tile architecture (2 row-tiles × 4 token-tiles per wave),
-  unpacking 6-bit codes (`ql | (qh << 4)`) and f16 scales into 26,752 B LDS
-  with 1-stage software global prefetching (reusing `ql`/`qh` across both
-  nibble halves and `scales`/`d` across all 4 stages of each super-block) and
-  half-wave A dequantization (`v_perm_b32` + `v_pk_add_f16(-1056)` +
-  `v_pk_mul_f16` exchanged via `v_permlanex16_b32`). Verified against a
-  double-precision dequant reference across aligned, unaligned, and `k=0`
-  shapes (`bad=0`, tolerance `5e-4*mag + 1e-4`); measures 21.8 TF at
-  512×1024×2048, 22.2 TF at 512×4096×2048, and 24.3 TF at 1024×4096×2048 on
-  gfx1151 (190 VGPR, 23 SGPR, 26,752 B LDS, 0 spills).
+  `k_q5kf16_moe_wmma_h`, `k_q6kf16_moe_wmma`, `k_q6kf16_moe_wmma_h`: grouped multi-expert variants
+  reusing the dense workgroup tiles (Q4_K 256×64 with 64-token tile maps;
+  Q5_K/Q6_K 128×128 with 128-token tile maps; separate tile tables over the
+  same 16-row-padded expert buckets). `a` holds `experts` matrices of `m`
+  rows; `b` is a compact padded token matrix; `tiles[blockIdx.y] = expert |
+  (tile_index << 16)` and `bounds[expert..expert+1]` gives the bucket start
+  and end in `b`. The f32 MoE variants and `k_q4kf16_moe_wmma_h` write a
+  bucket-layout `[m, n]` matrix. `k_q5kf16_moe_wmma_h` and
+  `k_q6kf16_moe_wmma_h` take `rows_in` (padded-token row -> source activation
+  row, negative skips padding) and `rows_out` (padded-token row -> output slot
+  row, negative skips), writing token-major F16 slots
+  `y[rows_out[col] * m + row]`, matching Gufo's `slots (vein today)` contract
+  used between the down projection and the top-k weighted combine.
+  `k_q4kf16_moe_gate_up_swiglu_h` takes both maps: its activation reads index
+  a compact token buffer `[tokens, HID]` via `rows_in` (padding rows are not
+  fetched; skipped chunks stage as zero) and its epilogue writes compact F16
+  slots `y[rows_out[col] * m + row]` via `rows_out` (negative skips padding),
+  matching Gufo's slots contract directly into the down projection without a
+  padded `[n, FF]` intermediate. Each 16-token sub-tile is skipped when the
+  expert bucket ends earlier, so routing at 1024 tokens only computes the live
+  16-row blocks (no 64-row zero padding).
+  The slot-scatter `_h` Q5_K/Q6_K MoE kernels use **register-resident
+  weights** (adapted from Gufo's `RoutedDownF16Kernel`): each wave owns 16
+  rows and all 128 tokens; every lane fetches its row chunks into registers,
+  decodes one K16 half, swaps the partner half via `v_permlanex16_b32`, and
+  reuses the decoded A fragment across the 8 token tiles. Only activations
+  occupy LDS (17,408 B, reused as the slot-scatter epilogue scratch), so
+  weights are never written to or read back from LDS. Header, `d`/scale word,
+  `qh`, and the code chunks are cached across the four stages of a Q6_K
+  superblock (and header/qh across Q5_K stages), cutting global weight loads
+  per stage. The activation B quarter selection and lane weight chunk use the
+  same `half_id` mapping as the dense kernels (`f_c = half_id`), preserving
+  bit-exact K16 accumulation order on odd rows (an early parity-swapped
+  mapping differed by up to 2 F16 ULP on 20 of 131k synthetic outputs).
+  Static (with `rows_in` map setup): 162 VGPR / 36 SGPR / 17,408 B LDS / 0
+  spills (Q5_K MoE) and 167 VGPR / 33 SGPR / 17,408 B LDS / 0 spills (Q6_K
+  MoE); dense and f32 MoE variants remain on the LDS-staged 25,728 B path.
+  Q5_K/Q6_K 128-token tile counts match Gufo's exactly (380 uniform / 392
+  skew at 4096; 256 / 267 at 1024). Verified bit-for-bit against the
+  per-expert dense kernels on 3 experts with buckets 64/128/64 (`m=512,
+  k=256`, variable live rows) for all five kernels. Real Qwen4 4096-token
+  weight runs (UD-Q4_K_XL shard 1, layers 0/16/24/40 covering all
+  gate Q4_K/Q5_K x down Q5_K/Q6_K combinations) pass against ggml-exact double
+  dequant: max gate/up error ~5e-4 (Q4_K) / ~8e-4 (Q5_K), down ~1e-4, zero
+  padding exact, with 16-row bucket
+  padding only 1.06× live rows at 4096 tokens and 1.22× at 1024 tokens.
+  Throughput comparisons against Gufo must be made in the same clock window:
+  see the contemporaneous real-weight table and retraction note below.
+- `k_moe_combine_slots_f32`: top-k MoE combine after slot-scatter down:
+  one thread per `(token, hidden)` sums `weights[token,k] * half(down[token*topk+k,
+  hidden])` over `k<topk` into f32 `out[tokens, hidden]`. Uses the AMDGPU
+  `ld_half_f32` device shim (`load half` + `fpext`); grid
+  `(ceil(hidden/256), tokens)`. Verified against a double-precision weighted
+  slot reference over every output element at 1024 and 4096 tokens
+  (`max_err <= 3.2e-8`, `bad=0`). On gfx1151: 6 VGPR / 16 SGPR / 0 LDS / 0
+  spills; bandwidth-bound scalar gather (0.24 ms at 1024 uniform, ~0.93 ms at
+  4096 uniform; ~190 GB/s effective slot-read plus f32-write traffic at 4096).
+  This completes the routed FFN kernel chain: paired Q4_K gate/up+SwiGLU →
+  slot-scatter Q5_K/Q6_K down → top-k weighted combine. Residual add and
+  shared-expert fusion remain in the surrounding model graph, not this kernel.
+- `k_q4kf16_gate_up_swiglu_h`, `k_q4kf16_moe_gate_up_swiglu_h`,
+  `k_q5kf16_gate_up_swiglu_h`, `k_q5kf16_moe_gate_up_swiglu_h`: paired
+  Q4_K/Q5_K×F16 gate + up + SwiGLU workgroup kernels (256 threads / 8 waves,
+  **64 rows × 128 tokens** tile, 178 VGPR / 32 SGPR dense, 179 VGPR / 38 SGPR
+  MoE / 18,432 B LDS, 0 spills; Q5_K adds per-lane qh high-bit gather from
+  the 32-byte qh block, giving 184 VGPR / 32 SGPR dense and 185 VGPR / 38 SGPR
+  MoE with 0 spills).
+  Each wave owns 8 gate/up row pairs interleaved in one 16-row WMMA A tile
+  (rows 0..7 gate, 8..15 matching up); a block computes `grid x = ceil(m/64)`
+  row blocks and `grid y = 128-token tiles`. Weights stay in registers: each
+  lane holds one 16-byte chunk per nibble group (header + four code chunks of
+  the next super-block prefetched one stage ahead), while activations are the
+  only LDS stage (`[8][129] uint4`, 16,512 B; epilogue reuses the 18,432 B
+  array). The MoE wrapper reads `bounds[expert+1]`, skips dead 16-token
+  subtiles both in compute and in activation loads, and maps bucket rows to
+  compact token rows through `rows_in` (negative entries skip the fetch). The
+  epilogue computes `half(silu(gate) * up)` in registers (`v_exp_f32` + `fdiv`), transposes
+  through LDS (144 B/token stride), and writes coalesced 128-bit **`[n, m]`
+  F16** rows (dense wrapper) or compact slots via `rows_out` (MoE wrapper),
+  ready to feed `k_q5kf16`/`k_q6kf16` down. Verified against
+  separate GPU `k_q4kf16gemm_wmma` + CPU SwiGLU and the L1-aware
+  double-precision reference across `1×1×256`, `1×1×0`, `17×23×512`,
+  `128×64×256`, `135×77×512`, `256×256×1024`: `bad=0` (max F16 difference
+  vs the separate tiled oracle 4 ULP, because the paired interleaved WMMA
+  accumulates the two K16 halves of a K32 sub-block in the opposite order for
+  odd row parities; double-precision error bound unchanged). Grouped MoE is
+  bit-identical to per-expert dense (`E=3`, buckets `64/128/64`, `pad_nz=0`),
+  chained into the Q5_K slot-scatter down kernel bit-identically (synthetic
+  identity maps; real route shares `row_slot` for pair `rows_out` and down
+  `rows_in`/`rows_out`), and passes real-weight verification at 4096 and 1024
+  tokens (uniform and skew, layers 0/16/24/40 covering Q4_K/Q5_K gate/up x
+  Q5_K/Q6_K down) with padded bucket rows mapped to -1 and the mid/down
+  sentinel tails verified untouched. Q5_K pairs match the separate dense Q5_K
+  route within 1 F16 ULP on synthetic shapes (`bad_ulp=0`) and pass the
+  double-precision real-weight check.
+  Historical shape benchmarks (`4.09 ms / 33.6 TF` uniform 4096) were taken
+  under a different GPU clock state; the current same-clock comparison to
+  Gufo is in the real-weight section below.
+- `k_q6kf16gemm_wmma`, `k_q6kf16gemm_wmma_h`: workgroup-level fused Q6_K×F16
+  GEMM: `y[row,col] = sum_k dequant_q6k(a[row,k]) * f16(b[col,k])`. `a` is ggml
+  row-major `block_q6_K` (210 bytes per 256 values; `k` multiple of 256), `b`
+  is row-major F16 activations (`n` rows × `k` halfs). The base variant writes
+  f32; `_h` is generated by the same `_half_output_variant` transform as Q4/Q5
+  and writes F16 outputs (the form the MoE down projection consumes, matching
+  Gufo's `__half*` down output and halving output traffic). 256-thread /
+  8-wave **128×128** workgroup tile (1 row-tile × 8 token-tiles per wave),
+  unpacking 6-bit codes (`ql | (qh << 4)`) and f16 scales into 25,728 B LDS
+  with 1-stage software global prefetching and half-wave A dequantization
+  (`v_perm_b32` + `v_pk_add_f16(-1056)` + `v_pk_mul_f16` exchanged via
+  `v_permlanex16_b32`). Verified against a double-precision dequant reference
+  across aligned, unaligned, and `k=0` shapes (`bad=0`; tolerance
+  `5e-4*mag + 1e-4` for f32, `1.2e-3*mag + 1e-4` for `_h`). On gfx1151:
+  156 VGPR, 32 SGPR, 25,728 B LDS, 0 spills.
 - `k_q6kgemm_wmma`: fused Q6_K×Q8_0 GEMM: `y[row,col] = sum_k
   dequant_q6k(a[row,k]) * dequant_q8_0(b[col,k])`. `a` is ggml row-major
   `block_q6_K` (210 bytes per 256 values: ql[128], qh[64], int8 scales[16],
@@ -479,8 +562,12 @@ checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
 | native gfx1151 Q4_K×F16 half-out `k_q4kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (1x1x256, 17x23x512, 128x64x256, 256x64x256, 271x77x512, 256x256x1024; tolerance 1.2e-3*mag+1e-4) |
 | native gfx1151 Q5_K×F16 WMMA `k_q5kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 17x23x512, 256x64x256, 271x77x512, 256x256x1024; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
 | native gfx1151 Q5_K×F16 half-out `k_q5kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (1x1x256, 17x23x512, 128x64x256, 256x64x256, 271x77x512, 256x256x1024; tolerance 1.2e-3*mag+1e-4) |
-| native gfx1151 grouped MoE `k_q4/q5/q6kf16_moe_wmma` (+`_h`) | — | — | — | — | — | 0 bad, PASS: bit-identical vs per-expert dense on E=3 padded buckets 64/128/64, m=512, k=256 (q4/q5/q6 + q4_h/q5_h) |
+| native gfx1151 grouped MoE `k_q4/q5/q6kf16_moe_wmma` (+`_h`) | — | — | — | — | — | 0 bad, PASS: bit-identical vs per-expert dense on E=3 padded buckets 64/128/64, m=512, k=256 (q4/q5/q6 + q4_h/q5_h/q6_h) |
+| native gfx1151 MoE slot combine `k_moe_combine_slots_f32` | — | — | — | — | — | 0 bad, PASS: every `(token, hidden)` matches double-weighted slot sum for real Qwen4 weights at 1024/4096 tokens, uniform+skew, layers 0/16 (max_err ≤ 3.2e-8) |
+| native gfx1151 paired Q4_K gate+up+SwiGLU `k_q4kf16[_moe]_gate_up_swiglu_h` | — | — | — | — | — | 0 bad, PASS: <=4 ULP vs separate GPU gate/up + CPU SwiGLU (1x1x256, 1x1x0, 17x23x512, 128x64x256, 135x77x512, 256x256x1024; same double-ref error); bit-identical MoE + zero-pad + q5_h FFN chain |
+| native gfx1151 real Qwen4-35B-A3B weights (UD-Q4_K_XL shard 1, layers 0/16/24/40) | — | — | — | — | — | 0 bad, PASS: real Q4_K/Q5_K gate/up + Q5_K/Q6_K down (both F16 output), 1024/4096 tokens uniform+skew, ggml-exact double dequant reference (max ~5e-4 Q4_K / ~8e-4 Q5_K gate, ~1e-4 down); pad_nz=0; 16-row buckets 1.06x/1.22x live |
 | native gfx1151 Q6_K×F16 WMMA `k_q6kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 3x5x256, 16x16x256, 128x128x512, 17x23x512, 64x64x1024, 256x512x2048; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
+| native gfx1151 Q6_K×F16 half-out `k_q6kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (128x128x256, 256x64x1024; tolerance 1.2e-3*mag+1e-4; bit-identical MoE parity) |
 
 Edge sizes n=1,255,256,257,4096,100000 pass for the tree kernel on both
 Vulkan devices and n=65537 passes for both kernels everywhere above. GEMM
@@ -518,10 +605,19 @@ LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kf16gemm_wmma_h.hsaco q4kf16hwmma 25
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kf16gemm_wmma_h.hsaco q4kf16hbench 1024 4096 2048 100
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q5kf16gemm_wmma_h.hsaco q5kf16hwmma 256 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q5kf16gemm_wmma_h.hsaco q5kf16hbench 1024 4096 2048 100
-# grouped multi-expert kernels: verification vs per-expert dense, then bench
+# grouped multi-expert kernels: verification vs per-expert dense, bench, and 2-stage FFN bench
 LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT verify
 LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT bench 256 128 512 2048 80
 LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT bench 256 128 2048 512 80
+LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT ffnbench 256 128 2048 512 80
+# native Q6_K half output: ./run_native OUT/q6kf16gemm_wmma_h.hsaco q6kf16hwmma 128 128 256
+# real Qwen4-35B-A3B weights: verify/bench all gate Q4_K/Q5_K x down Q5_K/Q6_K combos (layers 0/16/24/40, F16 output)
+LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT realverify SHARD1 4096
+LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT realverify SHARD1 1024
+LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT realbench SHARD1 1024 80
+LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT realbench SHARD1 4096 80
+# interleaved A/B against another module directory (cancels clock drift)
+VEIN_AB_DIR=OTHER_OUT LD_LIBRARY_PATH=$CLR/lib ./moe_group_bench OUT realbench SHARD1 4096 80
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q6kgemm_wmma.hsaco q6kwmma 64 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q6kf16gemm_wmma.hsaco q6kf16wmma 256 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q6kf16gemm_wmma.hsaco q6kf16bench 1024 4096 2048 100
@@ -533,9 +629,11 @@ not allowed in device code`. A missing/non-constant `launch_bounds` fails too.
 
 Static gfx1151 build facts: most kernels use the shared 4096 B static LDS
 array (`group_segment_fixed_size`, 1024 i32; tree kernels only touch the first
-256 slots); the 256×64 workgroup F16 WMMA kernels have dedicated static LDS
-allocations (`k_q8q8gemm_wmma`: 10880 B, `k_q8f16gemm_wmma`: 12864 B, `k_q4kf16gemm_wmma`: 18560 B,
-`k_q5kf16gemm_wmma`: 26752 B, `k_q6kf16gemm_wmma`: 26752 B).
+256 slots); the F16 WMMA kernels have dedicated static LDS allocations
+(`k_q8q8gemm_wmma`: 10880 B, `k_q8f16gemm_wmma`: 12864 B,
+`k_q4kf16gemm_wmma`: 18560 B, `k_q4kf16[_moe]_gate_up_swiglu_h`: 18432 B,
+`k_q5kf16gemm_wmma`: 25728 B, `k_q6kf16gemm_wmma`: 25728 B
+(plus their `_h` variants).
 All kernels use wavefront 32 with no spills; blocksum: 4 VGPR / 10 SGPR and 9 `s_barrier`;
 blocksum_wave: 10 VGPR / 10 SGPR and 2 `s_barrier`; i8gemm: 32 VGPR / 22 SGPR
 and 2 `s_barrier`; f32sum: 2 `s_barrier` and one NoContraction `OpFAdd`;
@@ -561,16 +659,29 @@ no spills; latest post-fence run `512×1024×2048` 27.87 TF, `1024×4096×2048` 
 `q8q8gemm_wmma` (256×64 workgroup, 8 waves): 174 VGPR / 22 SGPR, 10880 B LDS,
 16 static `v_wmma_i32_16x16x16_iu8`, 12 `ds_load_b128`, 0 spills; 25.5 TF at
 1024×4096×2048.
-`q4kf16gemm_wmma` (256×64 workgroup, 8 waves): 173 VGPR / 22 SGPR, 18560 B LDS,
-32 static `v_wmma_f32_16x16x16_f16`, no spills; latest post-fence run
-`512×1024×2048` 28.19 TF, `1024×4096×2048` 28.53 TF (earlier pre-fence runs up
-to 33.3 TF; measure-to-measure clocks vary).
-`q5kf16gemm_wmma` (256×64 workgroup, 8 waves): 181 VGPR / 22 SGPR, 26752 B LDS,
-32 static `v_wmma_f32_16x16x16_f16`, 16 `ds_load_b128` + 8 `ds_store_b128`,
-no spills. `q6kf16gemm_wmma` (256×64 workgroup, 8 waves): 190 VGPR / 23 SGPR, 26752 B LDS,
-32 static `v_wmma_f32_16x16x16_f16`, 20 `global_load_b128` + 4 `global_load_d16_b16`,
-no spills; latest post-fence run `512×1024×2048` 27.57 TF,
-`1024×4096×2048` 30.30 TF. q6kgemm_wmma (2x2, LDS
+`q4kf16gemm_wmma` / `_moe_wmma` (256×64 workgroup, 8 waves, live_j guards):
+169 VGPR / 26–27 SGPR, 18560 B LDS, 32 static `v_wmma_f32_16x16x16_f16`, no
+spills; latest post-fence run `512×1024×2048` 28.19 TF, `1024×4096×2048`
+28.53 TF (earlier pre-fence runs up to 33.3 TF; measure-to-measure clocks vary).
+`q4kf16_moe_gate_up_swiglu_h` / `q4kf16_gate_up_swiglu_h` (64×128 paired
+gate+up+SwiGLU, 8 waves): 178 VGPR / 32 SGPR dense, 179 VGPR / 38 SGPR MoE,
+18432 B LDS, 128 static
+`v_wmma_f32_16x16x16_f16`, 32 `v_exp_f32`, 9 `s_barrier`, 0 spills; weights
+decoded from register-resident code chunks, only activations staged in LDS.
+`q5kf16gemm_wmma` / dense `_h` / f32 `_moe_wmma` (128×128 workgroup, 8 waves,
+live_j guards): 154 VGPR / 31 SGPR, 25728 B LDS, 16 static
+`v_wmma_f32_16x16x16_f16`, no spills; `q5kf16_moe_wmma_h` (register-weight
+slot-scatter with `rows_in`): 162 VGPR / 36 SGPR, 17408 B LDS, 0 spills.
+`q6kf16gemm_wmma` /
+dense `_h` / f32 `_moe_wmma` (128×128, 8 waves, live_j guards): 156 VGPR /
+32 SGPR, 25728 B LDS, 16 static `v_wmma_f32_16x16x16_f16`, no spills;
+`q6kf16_moe_wmma_h` (register-weight slot-scatter with `rows_in`): 167 VGPR /
+33 SGPR, 17408 B LDS, 0 spills. The slot-scatter epilogue reuses the LDS array in two 64-token
+halves (`[token][136-row padded]` half scratch) and issues four 16-byte global
+stores per thread per half instead of 64 scalar b16 stores, guarded by
+`rows_out` and live-token bounds. Reducing from 2 row-tiles x 4 token-tiles to 1 row-tile x 8
+token-tiles kept accumulators at 8x8 floats per lane, cut VGPRs, and halved
+weight decode per output at wide buckets. q6kgemm_wmma (2x2, LDS
 scale/d staging): 148 VGPR / 28 SGPR, 4096 B LDS, 8 static
 `v_wmma_i32_16x16x16_iu8`, 13 static `global_load_b128`, no spills; two nested
 runtime loops and LDS staging keep it below the 256 VGPR limit (the first 2x2
@@ -579,6 +690,116 @@ without LDS staging was 189 VGPR and slower). Interleaved native medians
 `512x512x512` 0.064 vs 0.141 ms; `1024x1024x1024` 0.381 vs 0.735 ms. Small
 grids still favor 1x1: `64x64x1024` 0.069 vs 0.033 ms, `256x256x1024` 0.068
 vs 0.051 ms.
+
+Real Qwen4-35B-A3B MoE layer benchmark (UD-Q4_K_XL shard 1, real weights, 256
+experts/top-8, same uniform/skew routing stream as `gufo_host` `moe-bench`).
+Clocks on this shared GPU swing short medians by 1.3–1.6×, so the earlier 4096
+“Blood faster than Gufo” table is superseded; keep the GPU meter quiet and
+re-measure before making absolute claims. `pair+down` excludes the separate
+combine kernel (~0.21–0.25 ms at 1024, ~0.90–1.16 ms at 4096).
+
+**Row-map input change (2026-12-27):** MoE pair and down kernels now take
+`rows_in` and skip padded rows instead of reading the padded bucket buffer on
+every row block. In a controlled same-module comparison at 1024 tokens (only
+harness input mapping changed; pair output verified identical):
+
+| pair kernel (1024) | padded read (2 runs) | compact `rows_in` (2 runs) |
+|---|---:|---:|
+| uniform | 1.80–1.90 ms | 1.68–1.72 ms |
+| skew | 1.99–2.06 ms | 1.84–1.86 ms |
+
+The Q5_K slot-scatter down kernel also dropped from 1.235→1.112 ms
+(uniform) in the quiet window after skipping padded activation loads; under
+load both old/new varied ~1.2–1.4 ms. At 4096 padding is only 1.06× live rows,
+so row maps are performance-neutral within noise (~4.0–4.2 ms pair, ~2.9–3.0
+ms down). The MoE pair wrapper now also scatters its F16 output directly into
+compact slots via `rows_out`, removing the padded `[n, FF]` intermediate and
+feeding the down kernel from the same slot buffer; verification covers
+sentinel tails around both intermediate and output slot buffers.
+
+In an alternating Blood/Gufo window on the shared GPU (load ~8, short
+medians; ratios only indicative), Blood `realbench chain` vs Gufo `moe-bench`
+`both slots`: 1024 uniform L0 3.21–3.27 vs 3.43–3.46 ms; 1024 skew L0
+3.57–3.59 vs 3.56–3.82 ms; 4096 uniform L16 Q6_K 6.97 vs 7.11 ms; 4096 skew
+L16 Q6_K 7.26 vs 7.57 ms. These are within roughly ±5–10%, consistent with
+parity; tile geometry and tile counts match Gufo (128-token tiles; 380/392 at
+4096, 256/267 at 1024; 16-row buckets pad 1.06×/1.22× live rows).
+
+Within-Blood interleaved A/B (`VEIN_AB_DIR`, same process, 40 reps) of the new
+register-weight scatter kernels against the previous LDS-staged kernels:
+1024 q5 down 1.18 vs 1.21 ms, q6 1.27 vs 1.28 ms; 4096 q5 down 2.88 vs
+3.08 ms (~6–8% faster), q6 3.23 vs 3.45 ms (~6% faster). An earlier rejected
+register-weight attempt was slower because it lacked the vectorized
+slot-scatter epilogue and reloaded header/qh/scales every stage; it also
+swapped K16 halves on odd rows (20/131k outputs differed by ≤2 F16 ULP). The
+new kernels map B quarters and weight chunks by `half_id` exactly as the dense
+kernels do, verify bit-for-bit against them (`verify` bad=0), and pass
+real-weight `realverify` at 1024/4096 tokens (uniform+skew, layers 0/16,
+bad=0, sentinel padding untouched). `VEIN_AB_DIR=<module-dir-B>` on
+`moe_group_bench realbench` runs interleaved A/B timings of two hsaco
+directories in the same process; both directories must have the same kernel
+ABI and output layout.
+
+Q5_K high-bit gather in the paired gate/up and MoE down shims now uses a direct
+masked shift — `((qh >> sb32) & 0x01010101) << 4` — instead of the earlier
+multiply/shift/spread chain. It produces identical 5-bit codes (verified
+bit-for-bit against the previous kernels and all reference checks), removing
+160 static SASS instructions from the MoE pair kernel and 48 from the MoE down
+kernel; interleaved real-weight down A/B is ~1-2% faster for Q5_K (4096
+3.27-3.32 ms new vs 3.31-3.35 ms old) and the pair change is neutral.
+Splitting the 16-byte weight header load across the two partner lanes was also
+tried and rejected: both lanes' duplicate loads hit the same cache lines (no
+bandwidth to recover), and the extra `v_permlanex16` exchange cost ~1-3% in a
+controlled same-process A/B.
+
+
+Two further memory-path experiments on the paired gate/up kernel were rejected
+by same-process A/B on the gfx1151 card:
+- `!nontemporal` (`slc dlc`) on weight loads: ~1.4–1.5× slower because it
+  bypassed the cache-line reuse across adjacent rows/chunks.
+- Issuing the next-superblock weight prefetch at `g0` instead of `g3`: neutral
+  for memory-bound 1024-token-like loads (+1%) and only ~+2.8% on Q5_K at
+  full 128-token buckets, while adding 12–14 VGPR (179→191, 185→199), so the
+  simpler single prefetch point was kept.
+
+The routed FFN chain is now verified end to end at the kernel level:
+Q4_K/Q5_K×F16 paired gate/up+SwiGLU reads compact token activations via `rows_in`
+and writes compact F16 slots `[tokens*topk, FF]` via `rows_out`, Q5_K/Q6_K
+slot-scatter down reads those slots via `rows_in` and writes compact F16
+slots `[tokens*topk, HID]` via `rows_out`, and `k_moe_combine_slots_f32`
+produces weighted `[tokens, HID]`; both the
+sampled double-dequant down outputs (`bad=0`) and all combine outputs
+(`bad=0`, max_err ≤ 3.2e-8) pass at 1024 and 4096 tokens for uniform/skewed
+routing on layers 0/16/24/40.
+
+The same chain is wired into the full 40-layer Qwen4 prefill in
+`gufo_host/blood_ffn.hip.cpp` and exercised end to end with `model stream`
+(1088 tokens, `tokens.i32`, scalar f32 reference at stride 64): all layers
+and layers 0..39 complete with Blood FFN enabled, no kernel-load/launch
+fallback errors, and logits vs the f32 reference report mean KL 0.1074
+(worst 0.1074, top1 agreement 1/1) versus the Gufo-FFN baseline 0.0783
+(top1 0/1) on the single reference sample; per-layer residual deviation
+from the f32 reference averages 0.1095 (max 0.2383) with Blood versus 0.1146
+(max 0.2390) baseline. Stream compute was 380.5 ms vs 378.5 ms baseline in
+that shared-GPU window (timing indicative only).
+
+The host integration is committed as `b1d4781` (`gufo_host/blood_ffn.hip.cpp`,
+`shim.cpp`, `build.sh`) and its full-model checks report: `decode-gen N=1024
+K=16` identical 16/16 tokens; `decode-check N=1024` top1 6507 with mean KL
+0.0236 (Gufo baseline 0.0146; Gufo's own int8 budget 0.037); resident prefill
+N=1024 at 317-323 ms vs Gufo 322-332 ms (~1-2% faster), N=4096 at 1094-1147
+ms vs Gufo 1089-1135 ms (parity within noise). Stage profile at N=4096:
+Blood gate 4.32 ms/call (Gufo 4.51), Q5_K down 3.17 (Gufo 2.62), Q6_K down
+3.37 (Gufo 3.40). Remaining measured gap is Q5_K down.
+
+Dense-kernel baseline check (gfx1151, single-shape timing): Gufo's
+`DenseF16Gemm` Q8_0×F16 path reaches ~30 TF at 2048×4096×4096 and ~28 TF at
+2048×4096×512 (18 TF at 8192×4096×256), while Blood's existing
+`k_q8f16gemm_wmma` reaches ~17 TF / ~16 TF / ~2.8 TF on the same shapes.
+Gufo's W8A8 route is ~26 TF at the shared-expert 512×4096×2048 shape and
+~33 TF at 2048×4096×4096 (Blood `k_q8q8gemm_wmma` ~25.5 TF best). Replacing
+Gufo's dense projections is therefore not a Blood win; the measured headroom
+remains the routed MoE pair/down kernels, where Blood is at parity or better.
 
 Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
 scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
@@ -596,14 +817,21 @@ Q8_0×Q8_0 WMMA has a 256×64 workgroup tile with `k` multiple of 32, applies
 per-K32 f32 block scales after exact INT8 WMMA dots, and is bit-exact to the
 ascending-block CPU reference (174 VGPR / wave; not tuned beyond the 8-wave
 tile).
-Q8_0×F16, Q4_K×F16, Q5_K×F16 and Q6_K×F16 WMMA are prefill-oriented 256×64
-workgroup tiles (8 waves, each wave 2 row-tiles × 4 token-tiles), support only
+Q8_0×F16 and single-matrix Q4_K×F16 are prefill-oriented 256×64 workgroup
+tiles (8 waves, each wave 2 row-tiles × 4 token-tiles); Q5_K×F16 and Q6_K×F16
+are 128×128 workgroup tiles (8 waves, 1 row-tile × 8 token-tiles); the paired
+Q4_K gate+up kernel is a 64×128 workgroup tile (8 waves, 8 gate/up row pairs
+interleaved in one 16-row WMMA tile, weights in registers). They support only
 quantized rows `m` × row-major f16 rows `n` with `k` a multiple of 32 for Q8_0
-or 256 for Q4_K/Q5_K/Q6_K, use 12864 B / 18560 B / 26752 B / 26752 B LDS, and
-are not yet tuned per output shape or compared against a pinned engine
-baseline (output is `[m,n]`, i.e. transposed relative to a weights-by-tokens
-linear output, so the caller chooses operand order). `k_q4kf16gemm_wmma_h`
-and `k_q5kf16gemm_wmma_h` write row-major F16 outputs instead. Their measured throughput
+or 256 for Q4_K/Q5_K/Q6_K, use 12864 B / 18560 B / 25728 B / 25728 B / 18432 B
+LDS, and are not yet tuned per output shape or compared against a pinned
+engine baseline for single-matrix shapes (output is `[m,n]`, i.e. transposed
+relative to a weights-by-tokens linear output, so the caller chooses operand
+order). `k_q4kf16gemm_wmma_h`, `k_q5kf16gemm_wmma_h`, and the paired gate+up
+kernel write row-major `[n,m]` F16 outputs instead. The paired kernel's
+interleaved tile swaps the two K16 half-accumulations for odd row parities,
+which can move an F16 result by up to 4 ULP relative to the separate tiled
+route while preserving the same double-precision error bound. Their measured throughput
 is a microbenchmark, not an end-to-end inference claim. Q6_K WMMA is 2x2 tiled with
 LDS-stage scale/d, supports only Q6_K weights × Q8_0 activations with `k`
 multiple of 256, and its 148 VGPR / wave still loses to the 1x1 kernel on

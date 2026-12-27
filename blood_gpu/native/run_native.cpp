@@ -906,7 +906,7 @@ static int RunQ8F16WmmaGemm(const char* module, size_t m, size_t n, size_t k, in
 }
 
 // Runs k_q5kf16gemm_wmma_kernel (q5kf16gemm_wmma.hsaco): args (uint8_t* a, uint16_t* b,
-// float* y, i32 m, i32 n, i32 k), grid (ceil(m/256), ceil(n/64)), 256 threads.
+// float* y, i32 m, i32 n, i32 k), grid (ceil(m/128), ceil(n/128)), 256 threads.
 // a is ggml block_q5_K rows (176 bytes per 256 values, k multiple of 256),
 // b is row-major f16 activations (n rows x k halfs).
 static int RunQ5KF16WmmaGemm(const char* module, size_t m, size_t n, size_t k, int reps, bool half = false) {
@@ -953,8 +953,8 @@ static int RunQ5KF16WmmaGemm(const char* module, size_t m, size_t n, size_t k, i
       da, db, dy, int32_t(m), int32_t(n), int32_t(k)};
   size_t size = sizeof args;
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
-  const unsigned gx = unsigned((m + 255) / 256);
-  const unsigned gy = unsigned((n + 63) / 64);
+  const unsigned gx = unsigned((m + 127) / 128);
+  const unsigned gy = unsigned((n + 127) / 128);
   if (reps > 0) {
     for (int w = 0; w < 25; ++w)
       Ok(hipModuleLaunchKernel(fn, gx, gy, 1, 256, 1, 1, 0, nullptr, nullptr, cfg), "warmup");
@@ -1023,15 +1023,16 @@ static int RunQ5KF16WmmaGemm(const char* module, size_t m, size_t n, size_t k, i
 }
 
 // Runs k_q6kf16gemm_wmma_kernel (q6kf16gemm_wmma.hsaco): args (uint8_t* a, uint16_t* b,
-// float* y, i32 m, i32 n, i32 k), grid (ceil(m/256), ceil(n/64)), 256 threads.
+// float* y, i32 m, i32 n, i32 k), grid (ceil(m/128), ceil(n/128)), 256 threads.
 // a is ggml block_q6_K rows (210 bytes per 256 values, k multiple of 256),
 // b is row-major f16 activations (n rows x k halfs).
-static int RunQ6KF16WmmaGemm(const char* module, size_t m, size_t n, size_t k, int reps) {
+static int RunQ6KF16WmmaGemm(const char* module, size_t m, size_t n, size_t k, int reps, bool half = false) {
   if (k % 256 != 0) { std::fprintf(stderr, "q6kf16wmma: k must be a multiple of 256\n"); return 2; }
   const size_t q6b = k / 256, q6row = q6b * 210;
   std::vector<uint8_t> a(m * q6row);
   std::vector<uint16_t> b(n * k);
-  std::vector<float> y(m * n);
+  std::vector<float> y(half ? 0 : m * n);
+  std::vector<uint16_t> yh(half ? m * n : 0);
   auto rnd = [](uint64_t& s) {
     s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
   };
@@ -1055,19 +1056,19 @@ static int RunQ6KF16WmmaGemm(const char* module, size_t m, size_t n, size_t k, i
   Ok(hipInit(0), "init");
   hipModule_t mod; hipFunction_t fn;
   Ok(hipModuleLoad(&mod, module), "module load");
-  Ok(hipModuleGetFunction(&fn, mod, "k_q6kf16gemm_wmma_kernel"), "get function");
-  uint8_t* da; uint16_t* db; float* dy;
+  Ok(hipModuleGetFunction(&fn, mod, half ? "k_q6kf16gemm_wmma_h_kernel" : "k_q6kf16gemm_wmma_kernel"), "get function");
+  uint8_t* da; uint16_t* db; void* dy;
   Ok(hipMalloc(&da, m * q6row ? m * q6row : 16), "malloc");
   Ok(hipMalloc(&db, n * k * 2 ? n * k * 2 : 16), "malloc");
-  Ok(hipMalloc(&dy, m * n * 4 ? m * n * 4 : 16), "malloc");
+  Ok(hipMalloc(&dy, m * n ? m * n * (half ? 2 : 4) : 16), "malloc");
   if (m * q6row) Ok(hipMemcpy(da, a.data(), m * q6row, hipMemcpyHostToDevice), "h2d");
   if (n * k) Ok(hipMemcpy(db, b.data(), n * k * 2, hipMemcpyHostToDevice), "h2d");
-  struct { uint8_t* a; uint16_t* b; float* y; int32_t m; int32_t n; int32_t k; } args{
+  struct { uint8_t* a; uint16_t* b; void* y; int32_t m; int32_t n; int32_t k; } args{
       da, db, dy, int32_t(m), int32_t(n), int32_t(k)};
   size_t size = sizeof args;
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
-  const unsigned gx = unsigned((m + 255) / 256);
-  const unsigned gy = unsigned((n + 63) / 64);
+  const unsigned gx = unsigned((m + 127) / 128);
+  const unsigned gy = unsigned((n + 127) / 128);
   if (reps > 0) {
     for (int w = 0; w < 25; ++w)
       Ok(hipModuleLaunchKernel(fn, gx, gy, 1, 256, 1, 1, 0, nullptr, nullptr, cfg), "warmup");
@@ -1081,8 +1082,8 @@ static int RunQ6KF16WmmaGemm(const char* module, size_t m, size_t n, size_t k, i
     float ms = 0; Ok(hipEventElapsedTime(&ms, e0, e1), "elapsed");
     const double per_ms = double(ms) / double(reps);
     const double tf = (2.0 * double(m) * double(n) * double(k)) / (per_ms * 1e9);
-    std::printf("q6kf16_wmma m=%zu n=%zu k=%zu grid=%ux%u reps=%d per_ms=%.4f TF=%.2f\n",
-                m, n, k, gx, gy, reps, per_ms, tf);
+    std::printf("%s m=%zu n=%zu k=%zu grid=%ux%u reps=%d per_ms=%.4f TF=%.2f\n",
+                half ? "q6kf16h_wmma" : "q6kf16_wmma", m, n, k, gx, gy, reps, per_ms, tf);
     Ok(hipModuleUnload(mod), "unload");
     return 0;
   }
@@ -1092,7 +1093,7 @@ static int RunQ6KF16WmmaGemm(const char* module, size_t m, size_t n, size_t k, i
   Ok(hipEventRecord(e1), "record");
   Ok(hipDeviceSynchronize(), "sync");
   float ms = 0; Ok(hipEventElapsedTime(&ms, e0, e1), "elapsed");
-  if (m * n) Ok(hipMemcpy(y.data(), dy, m * n * 4, hipMemcpyDeviceToHost), "d2h");
+  if (m * n) Ok(hipMemcpy(half ? (void*)yh.data() : (void*)y.data(), dy, m * n * (half ? 2 : 4), hipMemcpyDeviceToHost), "d2h");
   size_t bad = 0;
   double max_err = 0.0, max_mag = 0.0;
   for (size_t row = 0; row < m; ++row)
@@ -1121,13 +1122,14 @@ static int RunQ6KF16WmmaGemm(const char* module, size_t m, size_t n, size_t k, i
           }
         }
       }
-      const double got = double(y[row * n + col]);
+      const double got = half ? double(FromF16(yh[row * n + col])) : double(y[row * n + col]);
       const double err = got > want ? got - want : want - got;
       if (err > max_err) max_err = err;
       if (mag > max_mag) max_mag = mag;
-      if (err > 5.0e-4 * mag + 1.0e-4) ++bad;
+      if (err > (half ? 1.2e-3 : 5.0e-4) * mag + 1.0e-4) ++bad;
     }
-  std::printf("native gfx1151 k_q6kf16gemm_wmma_kernel: m=%zu n=%zu k=%zu bad=%zu max_err=%.3g max_mag=%.3g ms=%.3f %s\n",
+  std::printf("native gfx1151 %s: m=%zu n=%zu k=%zu bad=%zu max_err=%.3g max_mag=%.3g ms=%.3f %s\n",
+              half ? "k_q6kf16gemm_wmma_h_kernel" : "k_q6kf16gemm_wmma_kernel",
               m, n, k, bad, max_err, max_mag, ms, bad == 0 ? "PASS" : "FAIL");
   Ok(hipModuleUnload(mod), "unload");
   return bad != 0;
@@ -1226,6 +1228,19 @@ int main(int argc, char** argv) {
     const size_t k = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 2048u;
     const int reps = argc > 6 ? std::atoi(argv[6]) : 100;
     return RunQ6KF16WmmaGemm(argv[1], m, n, k, reps);
+  }
+  if (argc >= 3 && std::strcmp(argv[2], "q6kf16hwmma") == 0) {
+    const size_t m = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 256u;
+    const size_t n = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 64u;
+    const size_t k = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 256u;
+    return RunQ6KF16WmmaGemm(argv[1], m, n, k, 0, true);
+  }
+  if (argc >= 3 && std::strcmp(argv[2], "q6kf16hbench") == 0) {
+    const size_t m = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 512u;
+    const size_t n = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 1024u;
+    const size_t k = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 2048u;
+    const int reps = argc > 6 ? std::atoi(argv[6]) : 100;
+    return RunQ6KF16WmmaGemm(argv[1], m, n, k, reps, true);
   }
   if (argc >= 3 && std::strcmp(argv[2], "q6kwmma") == 0) {
     const size_t m = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 64u;
