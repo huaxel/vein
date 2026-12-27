@@ -905,6 +905,21 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       output unchanged (` Paris. The capital of France is not`); no kernel
       events; `blood check` and 31/31 tests pass.
 
+- [x] 8-slot HTTP server with shared wide snapshot pool (2026-12-27): `MSLOTS`
+      raised from 4 to 8. Per-slot states use `new_state_srv_dflash` (single
+      8-row segment snapshots, ~0.89 GiB/slot); multi-segment snapshots for
+      solo DFlash copy widths up to 64 rows are allocated once per layer in a
+      shared `WideSnap` pool (~1.2 GiB) and borrowed through a temporary
+      `wide_states` LState view in prewarm, solo `decode_layers` and
+      `rollback`; batched variable-width decode keeps each slot's own
+      single-segment snapshots. Server GTT footprint ~33.5 GiB at 8 slots.
+      Verified on Qwen4-35B-A3B + DFlash2 (CPU load 17.6): `users4` 251.8
+      tok/s aggregate; `users8` 295.3 tok/s; 8x`docs` 481.8 tok/s; 8x`edit`
+      485.7 tok/s. Single-slot `docs`/`edit` hashes `adc97cc053` /
+      `f4192b4396` matched the verified copy path; all 8 concurrent
+      non-stream outputs matched their single-stream baselines exactly; no
+      kernel errors or resets. `blood check` and 31/31 tests pass.
+
 - [x] Cache-aware free-slot selection in multi-slot HTTP server (2026-12-27):
       when several slots are free, the server now chooses the free slot with
       the longest matching cached sequence (`sr_cache_prefix`) instead of the

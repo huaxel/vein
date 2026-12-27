@@ -155,6 +155,28 @@ priv fn new_state_srv(b: Blk, cache_rows: u64) -> LState needs { std.Unsafe, CMe
     }
 }
 
+/// Server state for the multi-slot DFlash path: dense cache for `cache_rows`,
+/// and rollback snapshots for a single 8-row segment (each slot verifies at
+/// most 8 rows, so boundary states w_* are never used).
+priv fn new_state_srv_dflash(b: Blk, cache_rows: u64) -> LState needs { std.Unsafe, CMem, Hip, Dk } fails { std.Malformed } {
+    LState {
+        conv: if b.linear { dev(3 * HC * 4)? } else { 0u64 },
+        state: if b.linear { dev(32 * 128 * 128 * 4)? } else { 0u64 },
+        keys: if b.linear { 0u64 } else { dev(cache_rows * 512 * 2)? },
+        values: if b.linear { 0u64 } else { dev(cache_rows * 512 * 2)? },
+        ring: if b.linear { 0u64 } else { dev(RING.to_u64() * 128 * 4)? },
+        blocks: if b.linear { 0u64 } else { dev(CACHE / 4 * 128 * 2)? },
+        ple: if b.ple_key != 0 { dev(9 * HC * 4)? } else { 0u64 },
+        item: 0u64,
+        snap_state: if b.linear { dev(Dk.snap_state_floats() * 4)? } else { 0u64 },
+        snap_conv: if b.linear { dev(7 * 3 * HC * 4)? } else { 0u64 },
+        snap_ple: if b.ple_key != 0 { dev(7 * 9 * HC * 4)? } else { 0u64 },
+        w_state: 0u64,
+        w_conv: 0u64,
+        w_ple: 0u64,
+    }
+}
+
 /// Scratch for a decode pass of `n` rows (1 to ROWS).
 @derive(Copy)
 pub struct Dec {

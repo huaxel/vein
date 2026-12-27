@@ -443,7 +443,10 @@ tokens the same read is 28%, and compute matters.
 
 `blood-host serve SHARD1 SHARD2 [PORT=8000] [MODEL_ID=qwen4] [DFLASH_GGUF|-] [WEBUI_DIR|-]`
 (`host/serve_multi.blood`; the earlier single-slot `host/serve.blood` is kept as a reference) loads the model once and serves an OpenAI-compatible API
-on `127.0.0.1:PORT`, one request at a time. With `DFLASH_GGUF` and
+on `127.0.0.1:PORT` with up to 8 concurrent completion slots sharing one
+batched decode tick (projections, MoE and head run once per tick across the
+active slots; each slot keeps its own KV/GDN/PLE state, sampler, streaming
+buffer and prompt cache). Prompt prefill is synchronous at accept. With `DFLASH_GGUF` and
 `temperature=0`, greedy decode uses DFlash2 speculative passes (up to 7
 drafts, calibrated per-request width policy ported from `dflash-gen`,
 prompt-lookup copy verification with adaptive width up to 64 rows, and
@@ -585,6 +588,19 @@ and widths, skip DFlash confidence calibration, and skip `D2.propose_batch`
 when all slots copy. Verified with concurrent `docs`/`edit` 128-token requests
 (hashes `adc97cc053`/`f4192b4396`, matching the single-slot copy server) and a
 short greedy check; no kernel events.
+
+8-slot server with shared wide snapshots (2026-12-27): raised `MSLOTS` from 4
+to 8 and cut per-slot state memory. Each slot allocates only single-segment
+rollback snapshots (~0.89 GiB/slot); the multi-segment snapshots used by solo
+DFlash 64-row copy passes live in one shared per-layer pool (~1.2 GiB total)
+that a solo `df_mode` slot borrows via a temporary `LState` view, while batched
+slots use their own single-segment snapshots. The server starts in ~33.5 GiB
+GTT with 8 slots. Verified on Qwen4-35B-A3B + DFlash2: `users4` streaming
+128-token prompts reached 251.8 tok/s aggregate; `users8` (prompt lengths
+1024-16s) reached 295.3 tok/s aggregate under CPU load 17.6; 8 concurrent
+`docs` and `edit` streams reached 481.8 and 485.7 tok/s. Single-slot copy
+hashes `adc97cc053` / `f4192b4396` and all 8 concurrent outputs matched their
+single-stream baselines byte-for-byte; no kernel errors or resets.
 
 Cache-aware slot selection (2026-12-27): when multiple slots are free, the
 multi-slot server picks the free slot whose cached sequence has the longest

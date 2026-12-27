@@ -3,7 +3,7 @@
 /// slots), while static endpoints are served immediately between ticks.
 namespace phase0
 
-const MSLOTS: u64 = 4
+const MSLOTS: u64 = 8
 
 struct MSlot {
     active: bool,
@@ -192,6 +192,37 @@ priv fn m_send_final(
         let _ = m_http_raw(raw, 200u64, "application/json", body)
     }
     m_close_raw(raw)
+}
+
+@derive(Copy)
+struct WideSnap {
+    snap_state: u64,
+    snap_conv: u64,
+    snap_ple: u64,
+    w_state: u64,
+    w_conv: u64,
+    w_ple: u64,
+}
+
+/// Copy the slot's states with snapshot pointers redirected to the shared
+/// wide-pass pool (used only while a slot runs solo DFlash, including its
+/// 64-row copy passes; the batched path keeps each slot's own single-segment
+/// snapshots).
+priv fn wide_states(base: [LState], wide: [WideSnap]) -> Vec<LState> {
+    let out: Vec<LState> = Vec.new()
+    let i: u64 = 0
+    while i < base.len() {
+        let b = base[i]
+        let w = wide[i]
+        out.push(LState {
+            conv: b.conv, state: b.state, keys: b.keys, values: b.values,
+            ring: b.ring, blocks: b.blocks, ple: b.ple, item: b.item,
+            snap_state: w.snap_state, snap_conv: w.snap_conv, snap_ple: w.snap_ple,
+            w_state: w.w_state, w_conv: w.w_conv, w_ple: w.w_ple,
+        })
+        i += 1
+    }
+    out
 }
 
 /// Rebuild the per-slot cached token bytes from its full token sequence.
@@ -643,12 +674,28 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         ws.push(b)
         il += 1
     }
+    let wide: Vec<WideSnap> = Vec.new()
+    let iw: u64 = 0
+    while iw < LAYERS {
+        let b = ws[iw]
+        let wss = if b.linear { dev(MAX_SEGS * Dk.snap_state_floats() * 4)? } else { 0u64 }
+        let wsc = if b.linear { dev(MAX_SEGS * 7 * 3 * HC * 4)? } else { 0u64 }
+        let wws = if b.linear { dev((MAX_SEGS - 1) * 32 * 128 * 128 * 4)? } else { 0u64 }
+        let wwc = if b.linear { dev((MAX_SEGS - 1) * 3 * HC * 4)? } else { 0u64 }
+        let wsp = if b.ple_key != 0 { dev(MAX_SEGS * 7 * 9 * HC * 4)? } else { 0u64 }
+        let wwp = if b.ple_key != 0 { dev((MAX_SEGS - 1) * 9 * HC * 4)? } else { 0u64 }
+        wide.push(WideSnap {
+            snap_state: wss, snap_conv: wsc, snap_ple: wsp,
+            w_state: wws, w_conv: wwc, w_ple: wwp,
+        })
+        iw += 1
+    }
     let ss: u64 = 0
     while ss < MSLOTS {
         let sl: u64 = 0
         while sl < LAYERS {
             if want_d2 {
-                sts_all.push(new_state(ws[sl], true)?)
+                sts_all.push(new_state_srv_dflash(ws[sl], 32768u64)?)
             } else {
                 sts_all.push(new_state_srv(ws[sl], 32768u64)?)
             }
@@ -751,16 +798,16 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         let psi: u64 = 0
         while psi < MSLOTS {
             let sts_lo = psi * LAYERS
-            let sts_sl = sts_all[sts_lo..sts_lo + LAYERS]
+            let wst = wide_states(sts_all[sts_lo..sts_lo + LAYERS], wide[..])
             let wj0: u64 = 0
             while wj0 < wlist.len() {
                 let w = wlist[wj0]
                 d.n = w
                 d.start = 0
-                decode_layers(d, ws[..], sts_sl)?
+                decode_layers(d, ws[..], wst[..])?
                 sync()?
                 hip_ok(Graph.hipStreamBeginCapture(gst, 1i32), 93)?
-                decode_layers(d, ws[..], sts_sl)?
+                decode_layers(d, ws[..], wst[..])?
                 hip_ok(Graph.hipStreamEndCapture(gst, gslot), 94)?
                 let g = std.ffi.Ptr<u64>.from_raw(gslot).read()
                 hip_ok(Graph.hipGraphInstantiate(gslot, g, 0u64, 0u64, 0u64), 95)?
@@ -811,7 +858,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     let poller = std.sys.Poll.open()?
     std.sys.Poll.register(mut poller, sr_raw_fd(listener), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
     let evs: Vec<std.sys.PollEvent> = Vec.new()
-    std.sys.Stdio.write_out("vein serve: listening on 127.0.0.1:$port (4 slots)\n")?
+    std.sys.Stdio.write_out("vein serve: listening on 127.0.0.1:$port (8 slots)\n")?
     while true {
         let b_act: u64 = 0
         let sc0: u64 = 0
@@ -921,12 +968,12 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             spec_input(d, src, look[..], old_pos)?
             let w = d.n
             let sts_lo = si * LAYERS
-            let st_slice = sts_all[sts_lo..sts_lo + LAYERS]
+            let st_slice = wide_states(sts_all[sts_lo..sts_lo + LAYERS], wide[..])
             let ex = execs[si * (ROWS + 1) + w]
             if ex != 0u64 {
                 hip_ok(Graph.hipGraphLaunch(ex, gst), 97)?
             } else {
-                decode_layers(d, ws[..], st_slice)?
+                decode_layers(d, ws[..], st_slice[..])?
             }
             decode_heads(d, h, df_hids)?
             let ids_p = std.ffi.Ptr<u32>.from_raw(df_hids)
@@ -989,7 +1036,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                     df_copy_w = 16u64
                 }
             }
-            rollback(ws[..], st_slice, d.n, keep)?
+            rollback(ws[..], st_slice[..], d.n, keep)?
             hip_ok(D2.inject(d2_slots[si], d.feats, old_pos, keep.to_u32()), 152)?
             if stopped {
                 let decode_ns = std.sys.Clock.now() - slots[si].decode_start_ns
