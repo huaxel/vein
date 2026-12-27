@@ -739,6 +739,288 @@ attributes #999 = {{ "hlsl.shader"="compute" "hlsl.numthreads"="{threads},1,1" }
     open(out_path, 'w').write(module)
 
 
+def q8f16_tile_shim():
+    """LLVM shim for workgroup-level 256x64 Q8_0 x F16 WMMA tile (256 threads / 8 waves, gfx1151)."""
+    L = []
+    a = L.append
+    def ins(t):
+        a('  ' + t)
+
+    # 12864 B LDS:
+    #   s_codes: [0..8191]    (8192 B = 256 rows x 2 chunks of uint4, XOR-swizzled, bytes XOR 0x80)
+    #   s_scale: [8192..8703] (512 B = 256 f16 scales)
+    #   s_act:   [8704..12863] (4160 B = 4 chunks x 65 tokens of uint4)
+    a('@__vein_q8f16_lds = internal addrspace(3) global [12864 x i8] undef, align 16')
+    a('define internal void @__vein_gpu_q8f16_tile(i64 %a, i64 %b, i64 %y, i32 %row0, i32 %col0, i32 %m, i32 %n, i32 %k, i32 %tid) #902 {')
+    a('entry:')
+    ins('%m_ok = icmp sgt i32 %m, 0')
+    ins('%n_ok = icmp sgt i32 %n, 0')
+    ins('%mn_ok = and i1 %m_ok, %n_ok')
+    ins('br i1 %mn_ok, label %active, label %ret_empty')
+    a('ret_empty:')
+    ins('ret void')
+    a('active:')
+    ins('%wave_id = lshr i32 %tid, 5')
+    ins('%lane = and i32 %tid, 31')
+    ins('%sub_lane = and i32 %tid, 15')
+    ins('%half_id = lshr i32 %lane, 4')
+    ins('%nq = ashr i32 %k, 5')
+    ins('%al = inttoptr i64 %a to ptr addrspace(1)')
+    ins('%bl = inttoptr i64 %b to ptr addrspace(1)')
+    ins('%yl = inttoptr i64 %y to ptr addrspace(1)')
+    ins('%has_k = icmp sgt i32 %nq, 0')
+    ins('br i1 %has_k, label %setup, label %epilogue')
+
+    a('setup:')
+    ins('%nq64 = zext i32 %nq to i64')
+    ins('%q8row = mul i64 %nq64, 34')
+    ins('%k64 = zext i32 %k to i64')
+    ins('%brow = shl i64 %k64, 1')
+
+    # Weight fetch setup: thread tid fetches 1 row (row0 + tid) = 34 bytes (d + 2x uint4 qs)
+    ins('%fr = add i32 %row0, %tid')
+    ins('%f_live = icmp slt i32 %fr, %m')
+    ins('%fr_safe = select i1 %f_live, i32 %fr, i32 0')
+    ins('%fr64 = zext i32 %fr_safe to i64')
+    ins('%f_row_off = mul i64 %fr64, %q8row')
+    ins('%f_base = getelementptr i8, ptr addrspace(1) %al, i64 %f_row_off')
+    # Swizzled s_codes write pointers for c=0 and c=1
+    ins('%f_sw_bit = lshr i32 %tid, 2')
+    ins('%f_sw0 = and i32 %f_sw_bit, 1')
+    ins('%f_sw1 = xor i32 %f_sw0, 1')
+    ins('%f_row2 = shl i32 %tid, 1')
+    ins('%f_idx0 = or i32 %f_row2, %f_sw0')
+    ins('%f_idx1 = or i32 %f_row2, %f_sw1')
+    ins('%s_codes_wr0 = getelementptr <4 x i32>, ptr addrspace(3) @__vein_q8f16_lds, i32 %f_idx0')
+    ins('%s_codes_wr1 = getelementptr <4 x i32>, ptr addrspace(3) @__vein_q8f16_lds, i32 %f_idx1')
+    # s_scale write pointer (offset 8192 + tid * 2)
+    ins('%sc_b2 = shl i32 %tid, 1')
+    ins('%sc_boff = add i32 8192, %sc_b2')
+    ins('%s_scale_wr = getelementptr i8, ptr addrspace(3) @__vein_q8f16_lds, i32 %sc_boff')
+
+    # Activation fetch setup: 1 x 16-byte chunk per thread -> 64 tokens x 32 halfs
+    ins('%at = lshr i32 %tid, 2')
+    ins('%ak = and i32 %tid, 3')
+    ins('%ac = add i32 %col0, %at')
+    ins('%alive = icmp slt i32 %ac, %n')
+    ins('%ac_safe = select i1 %alive, i32 %ac, i32 0')
+    ins('%ac64 = zext i32 %ac_safe to i64')
+    ins('%arow_off = mul i64 %ac64, %brow')
+    ins('%ak64 = zext i32 %ak to i64')
+    ins('%ak_b = shl i64 %ak64, 4')
+    ins('%a_off = add i64 %arow_off, %ak_b')
+    ins('%abase = getelementptr i8, ptr addrspace(1) %bl, i64 %a_off')
+    ins('%ak65 = mul i32 %ak, 65')
+    ins('%act_idx = add i32 %ak65, %at')
+    ins('%act_b16 = shl i32 %act_idx, 4')
+    ins('%act_boff = add i32 8704, %act_b16')
+    ins('%s_act_wr = getelementptr i8, ptr addrspace(3) @__vein_q8f16_lds, i32 %act_boff')
+
+    # Compute read pointers (half_id=0 reads c=0 [0..15], half_id=1 reads c=1 [16..31])
+    ins('%w16 = shl i32 %wave_id, 4')
+    ins('%c_row_base = add i32 %w16, %sub_lane')
+    for u in (0, 1):
+        ins(f'%c_row_u{u} = add i32 %c_row_base, {u * 128}')
+        ins(f'%c_sw_bit_u{u} = lshr i32 %c_row_u{u}, 2')
+        ins(f'%c_sw_b_u{u} = and i32 %c_sw_bit_u{u}, 1')
+        ins(f'%c_sw_c_u{u} = xor i32 %half_id, %c_sw_b_u{u}')
+        ins(f'%c_row2_u{u} = shl i32 %c_row_u{u}, 1')
+        ins(f'%c_idx_u{u} = or i32 %c_row2_u{u}, %c_sw_c_u{u}')
+        ins(f'%s_codes_rd_u{u} = getelementptr <4 x i32>, ptr addrspace(3) @__vein_q8f16_lds, i32 %c_idx_u{u}')
+        ins(f'%c_sc_b2_u{u} = shl i32 %c_row_u{u}, 1')
+        ins(f'%c_sc_off_u{u} = add i32 8192, %c_sc_b2_u{u}')
+        ins(f'%s_scale_rd_u{u} = getelementptr i8, ptr addrspace(3) @__vein_q8f16_lds, i32 %c_sc_off_u{u}')
+
+    ins('%other_half = xor i32 %half_id, 1')
+    ins('%h_first_130 = mul i32 %half_id, 130')
+    ins('%b_first_idx = add i32 %h_first_130, %sub_lane')
+    ins('%b_first_base = shl i32 %b_first_idx, 4')
+    ins('%h_second_130 = mul i32 %other_half, 130')
+    ins('%b_second_idx = add i32 %h_second_130, %sub_lane')
+    ins('%b_second_base = shl i32 %b_second_idx, 4')
+    # -1152.0h = -(1024.0h + 128.0h) = 0xe480 -> packed <2 x half> 0xe480e480 = -461314944
+    ins('%magic2 = bitcast i32 -461314944 to <2 x half>')
+
+    # Initial prefetch for stage 0
+    ins('%d0_i16 = load i16, ptr addrspace(1) %f_base, align 2')
+    ins('%qs0_ptr0 = getelementptr i8, ptr addrspace(1) %f_base, i64 2')
+    ins('%qs0_0 = load <4 x i32>, ptr addrspace(1) %qs0_ptr0, align 2')
+    ins('%qs1_ptr0 = getelementptr i8, ptr addrspace(1) %f_base, i64 18')
+    ins('%qs1_0 = load <4 x i32>, ptr addrspace(1) %qs1_ptr0, align 2')
+    ins('%ad0 = load <4 x i32>, ptr addrspace(1) %abase, align 16')
+    ins('br label %stage_loop')
+
+    a('stage_loop:')
+    ins('%stage = phi i32 [ 0, %setup ], [ %next_stage, %stage_latch ]')
+    ins('%cur_d = phi i16 [ %d0_i16, %setup ], [ %next_d, %stage_latch ]')
+    ins('%cur_qs0 = phi <4 x i32> [ %qs0_0, %setup ], [ %next_qs0, %stage_latch ]')
+    ins('%cur_qs1 = phi <4 x i32> [ %qs1_0, %setup ], [ %next_qs1, %stage_latch ]')
+    ins('%cur_ad = phi <4 x i32> [ %ad0, %setup ], [ %next_ad, %stage_latch ]')
+    for u in (0, 1):
+        for j in range(4):
+            ins(f'%acc_u{u}_{j} = phi <8 x float> [ zeroinitializer, %setup ], [ %acc_u{u}_{j}_out, %stage_latch ]')
+
+    # 1. Commit XOR-biased codes (u = q + 128), f16 scales, and activations to LDS
+    x80v = '<i32 -2139062144, i32 -2139062144, i32 -2139062144, i32 -2139062144>'
+    ins(f'%uqs0 = xor <4 x i32> %cur_qs0, {x80v}')
+    ins(f'%uqs1 = xor <4 x i32> %cur_qs1, {x80v}')
+    ins('store <4 x i32> %uqs0, ptr addrspace(3) %s_codes_wr0, align 16')
+    ins('store <4 x i32> %uqs1, ptr addrspace(3) %s_codes_wr1, align 16')
+    ins('%dh = bitcast i16 %cur_d to half')
+    ins('%dh_lv = select i1 %f_live, half %dh, half 0.0')
+    ins('store half %dh_lv, ptr addrspace(3) %s_scale_wr, align 2')
+    ins('%cur_ad_m = select i1 %alive, <4 x i32> %cur_ad, <4 x i32> zeroinitializer')
+    ins('store <4 x i32> %cur_ad_m, ptr addrspace(3) %s_act_wr, align 16')
+    ins('fence syncscope("workgroup") release')
+    ins('fence syncscope("workgroup") release')
+    ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
+    ins('fence syncscope("workgroup") acquire')
+
+    # 2. Prefetch next stage into registers while compute runs
+    ins('%next_stage = add i32 %stage, 1')
+    ins('%has_next = icmp slt i32 %next_stage, %nq')
+    ins('br i1 %has_next, label %prefetch_next, label %compute_stage')
+
+    a('prefetch_next:')
+    ins('%nst64 = zext i32 %next_stage to i64')
+    ins('%nblk_off = mul i64 %nst64, 34')
+    ins('%nd_ptr = getelementptr i8, ptr addrspace(1) %f_base, i64 %nblk_off')
+    ins('%pf_d = load i16, ptr addrspace(1) %nd_ptr, align 2')
+    ins('%nqs0_off = add i64 %nblk_off, 2')
+    ins('%nqs0_ptr = getelementptr i8, ptr addrspace(1) %f_base, i64 %nqs0_off')
+    ins('%pf_qs0 = load <4 x i32>, ptr addrspace(1) %nqs0_ptr, align 2')
+    ins('%nqs1_off = add i64 %nblk_off, 18')
+    ins('%nqs1_ptr = getelementptr i8, ptr addrspace(1) %f_base, i64 %nqs1_off')
+    ins('%pf_qs1 = load <4 x i32>, ptr addrspace(1) %nqs1_ptr, align 2')
+    ins('%nact_off = shl i64 %nst64, 6')
+    ins('%nab_ptr = getelementptr i8, ptr addrspace(1) %abase, i64 %nact_off')
+    ins('%pf_ad = load <4 x i32>, ptr addrspace(1) %nab_ptr, align 16')
+    ins('br label %compute_stage')
+
+    a('compute_stage:')
+    ins('%next_d = phi i16 [ %pf_d, %prefetch_next ], [ %cur_d, %stage_loop ]')
+    ins('%next_qs0 = phi <4 x i32> [ %pf_qs0, %prefetch_next ], [ %cur_qs0, %stage_loop ]')
+    ins('%next_qs1 = phi <4 x i32> [ %pf_qs1, %prefetch_next ], [ %cur_qs1, %stage_loop ]')
+    ins('%next_ad = phi <4 x i32> [ %pf_ad, %prefetch_next ], [ %cur_ad, %stage_loop ]')
+    ins('call void @llvm.amdgcn.sched.barrier(i32 0)')
+
+    # 3. Compute: half-wave A sharing on XOR-biased int8 codes (0..255) with magic -1152.0h
+    for u in (0, 1):
+        ins(f'%raw_u{u} = load <4 x i32>, ptr addrspace(3) %s_codes_rd_u{u}, align 16')
+        ins(f'%sch_u{u} = load half, ptr addrspace(3) %s_scale_rd_u{u}, align 2')
+        ins(f'%scv0_u{u} = insertelement <2 x half> poison, half %sch_u{u}, i32 0')
+        ins(f'%scale2_u{u} = shufflevector <2 x half> %scv0_u{u}, <2 x half> poison, <2 x i32> zeroinitializer')
+        prev_own = 'poison'
+        prev_peer = 'poison'
+        for wi in range(4):
+            ins(f'%rw_u{u}_{wi} = extractelement <4 x i32> %raw_u{u}, i32 {wi}')
+            ins(f'%p0_u{u}_{wi} = call i32 @llvm.amdgcn.perm(i32 %rw_u{u}_{wi}, i32 1684300900, i32 17104900)')
+            ins(f'%p1_u{u}_{wi} = call i32 @llvm.amdgcn.perm(i32 %rw_u{u}_{wi}, i32 1684300900, i32 50790918)')
+            ins(f'%p0h_u{u}_{wi} = bitcast i32 %p0_u{u}_{wi} to <2 x half>')
+            ins(f'%p1h_u{u}_{wi} = bitcast i32 %p1_u{u}_{wi} to <2 x half>')
+            ins(f'%q0_u{u}_{wi} = fadd <2 x half> %p0h_u{u}_{wi}, %magic2')
+            ins(f'%q1_u{u}_{wi} = fadd <2 x half> %p1h_u{u}_{wi}, %magic2')
+            ins(f'%h0_u{u}_{wi} = fmul <2 x half> %q0_u{u}_{wi}, %scale2_u{u}')
+            ins(f'%h1_u{u}_{wi} = fmul <2 x half> %q1_u{u}_{wi}, %scale2_u{u}')
+            ins(f'%u0_u{u}_{wi} = bitcast <2 x half> %h0_u{u}_{wi} to i32')
+            ins(f'%u1_u{u}_{wi} = bitcast <2 x half> %h1_u{u}_{wi} to i32')
+            ins(f'%pu0_u{u}_{wi} = call i32 @llvm.amdgcn.permlanex16(i32 0, i32 %u0_u{u}_{wi}, i32 1985229328, i32 -19088744, i1 true, i1 false)')
+            ins(f'%pu1_u{u}_{wi} = call i32 @llvm.amdgcn.permlanex16(i32 0, i32 %u1_u{u}_{wi}, i32 1985229328, i32 -19088744, i1 true, i1 false)')
+            ins(f'%aown_u{u}_{2*wi} = insertelement <8 x i32> {prev_own}, i32 %u0_u{u}_{wi}, i32 {2*wi}')
+            ins(f'%aown_u{u}_{2*wi+1} = insertelement <8 x i32> %aown_u{u}_{2*wi}, i32 %u1_u{u}_{wi}, i32 {2*wi+1}')
+            ins(f'%apeer_u{u}_{2*wi} = insertelement <8 x i32> {prev_peer}, i32 %pu0_u{u}_{wi}, i32 {2*wi}')
+            ins(f'%apeer_u{u}_{2*wi+1} = insertelement <8 x i32> %apeer_u{u}_{2*wi}, i32 %pu1_u{u}_{wi}, i32 {2*wi+1}')
+            prev_own = f'%aown_u{u}_{2*wi+1}'
+            prev_peer = f'%apeer_u{u}_{2*wi+1}'
+        ins(f'%a_lo_u{u} = bitcast <8 x i32> {prev_own} to <16 x half>')
+        ins(f'%a_hi_u{u} = bitcast <8 x i32> {prev_peer} to <16 x half>')
+
+    for j in range(4):
+        ins('call void @llvm.amdgcn.sched.barrier(i32 0)')
+        base_off = 8704 + j * 16 * 16
+        for qi, (bbase, qoff) in enumerate((('%b_first_base', 0), ('%b_first_base', 1040),
+                                            ('%b_second_base', 0), ('%b_second_base', 1040))):
+            ins(f'%boff_{j}_{qi} = add i32 {bbase}, {base_off + qoff}')
+            ins(f'%bptr_{j}_{qi} = getelementptr i8, ptr addrspace(3) @__vein_q8f16_lds, i32 %boff_{j}_{qi}')
+            ins(f'%bv_{j}_{qi} = load <4 x i32>, ptr addrspace(3) %bptr_{j}_{qi}, align 16')
+        ins(f'%blo_u_{j} = shufflevector <4 x i32> %bv_{j}_0, <4 x i32> %bv_{j}_1, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>')
+        ins(f'%bhi_u_{j} = shufflevector <4 x i32> %bv_{j}_2, <4 x i32> %bv_{j}_3, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>')
+        ins(f'%b_lo_{j} = bitcast <8 x i32> %blo_u_{j} to <16 x half>')
+        ins(f'%b_hi_{j} = bitcast <8 x i32> %bhi_u_{j} to <16 x half>')
+        for u in (0, 1):
+            ins(f'%acc_u{u}_{j}_m = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a_lo_u{u}, <16 x half> %b_lo_{j}, <8 x float> %acc_u{u}_{j})')
+        for u in (0, 1):
+            ins(f'%acc_u{u}_{j}_out = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a_hi_u{u}, <16 x half> %b_hi_{j}, <8 x float> %acc_u{u}_{j}_m)')
+
+    ins('call void @llvm.amdgcn.sched.barrier(i32 0)')
+    ins('fence syncscope("workgroup") release')
+    ins('fence syncscope("workgroup") release')
+    ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
+    ins('fence syncscope("workgroup") acquire')
+    ins('br label %stage_latch')
+
+    a('stage_latch:')
+    ins('br i1 %has_next, label %stage_loop, label %epilogue')
+
+    # Epilogue: coalesced 64-byte row stores with interior fast path
+    a('epilogue:')
+    for u in (0, 1):
+        for j in range(4):
+            ins(f'%eacc_u{u}_{j} = phi <8 x float> [ zeroinitializer, %active ], [ %acc_u{u}_{j}_out, %stage_latch ]')
+    ins('%ew16 = shl i32 %wave_id, 4')
+    ins('%erow_base = add i32 %row0, %ew16')
+    ins('%erow_h = add i32 %erow_base, %half_id')
+    ins('%n64 = zext i32 %n to i64')
+    ins('%n2_64 = shl i64 %n64, 1')
+    for u in (0, 1):
+        ins(f'%er_end_u{u} = add i32 %erow_base, {u * 128 + 15}')
+        ins(f'%efull_u{u} = icmp slt i32 %er_end_u{u}, %m')
+        ins(f'%er_u{u}_0 = add i32 %erow_h, {u * 128}')
+        ins(f'%er64_u{u}_0 = zext i32 %er_u{u}_0 to i64')
+        ins(f'%eyrow_u{u}_0 = mul i64 %er64_u{u}_0, %n64')
+    for j in range(4):
+        ins(f'%ecol_b{j} = add i32 %col0, {j * 16}')
+        ins(f'%ecol{j} = add i32 %ecol_b{j}, %sub_lane')
+        ins(f'%ecol_ok{j} = icmp slt i32 %ecol{j}, %n')
+        ins(f'%ecol64_{j} = zext i32 %ecol{j} to i64')
+        ins(f'br i1 %ecol_ok{j}, label %epi_j{j}, label %epi_j{j}_end')
+        a(f'epi_j{j}:')
+        for u in (0, 1):
+            ins(f'br i1 %efull_u{u}, label %epi_fast_{u}_{j}, label %epi_slow_{u}_{j}')
+            a(f'epi_fast_{u}_{j}:')
+            ins(f'%efidx_{u}_{j}_0 = add i64 %eyrow_u{u}_0, %ecol64_{j}')
+            for i in range(8):
+                if i > 0:
+                    ins(f'%efidx_{u}_{j}_{i} = add i64 %efidx_{u}_{j}_{i-1}, %n2_64')
+                ins(f'%efptr_{u}_{j}_{i} = getelementptr float, ptr addrspace(1) %yl, i64 %efidx_{u}_{j}_{i}')
+                ins(f'%efval_{u}_{j}_{i} = extractelement <8 x float> %eacc_u{u}_{j}, i32 {i}')
+                ins(f'store float %efval_{u}_{j}_{i}, ptr addrspace(1) %efptr_{u}_{j}_{i}, align 4')
+            ins(f'br label %epi_u_end_{u}_{j}')
+            a(f'epi_slow_{u}_{j}:')
+            for i in range(8):
+                ins(f'%er_{u}_{j}_{i} = add i32 %erow_h, {u * 128 + 2 * i}')
+                ins(f'%erok_{u}_{j}_{i} = icmp slt i32 %er_{u}_{j}_{i}, %m')
+                ins(f'br i1 %erok_{u}_{j}_{i}, label %epi_s_{u}_{j}_{i}, label %epi_n_{u}_{j}_{i}')
+                a(f'epi_s_{u}_{j}_{i}:')
+                ins(f'%er64_{u}_{j}_{i} = zext i32 %er_{u}_{j}_{i} to i64')
+                ins(f'%eyrow_{u}_{j}_{i} = mul i64 %er64_{u}_{j}_{i}, %n64')
+                ins(f'%eyidx_{u}_{j}_{i} = add i64 %eyrow_{u}_{j}_{i}, %ecol64_{j}')
+                ins(f'%eyptr_{u}_{j}_{i} = getelementptr float, ptr addrspace(1) %yl, i64 %eyidx_{u}_{j}_{i}')
+                ins(f'%eval_{u}_{j}_{i} = extractelement <8 x float> %eacc_u{u}_{j}, i32 {i}')
+                ins(f'store float %eval_{u}_{j}_{i}, ptr addrspace(1) %eyptr_{u}_{j}_{i}, align 4')
+                ins(f'br label %epi_n_{u}_{j}_{i}')
+                a(f'epi_n_{u}_{j}_{i}:')
+            ins(f'br label %epi_u_end_{u}_{j}')
+            a(f'epi_u_end_{u}_{j}:')
+        ins(f'br label %epi_j{j}_end')
+        a(f'epi_j{j}_end:')
+    ins('ret void')
+    a('}')
+    return '\n'.join(L)
+
+
 def q8_tile_shim():
     """LLVM shim for one 32x32 Q8_0 GEMM tile (2x2 WMMA block), f16 block scales."""
     L = []
@@ -1061,7 +1343,9 @@ def q6kf16_tile_shim():
     for i in (0, 1):
         ins(f'%cur_ad_m{i} = select i1 %alive{i}, <4 x i32> %cur_ad{i}, <4 x i32> zeroinitializer')
         ins(f'store <4 x i32> %cur_ad_m{i}, ptr addrspace(3) %s_act_wr{i}, align 16')
+    ins('fence syncscope("workgroup") release')
     ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
 
     # 2. Prefetch next stage into registers (weights only reload on even stages; scales only on s==0)
     ins('%next_stage = add i32 %stage, 1')
@@ -1188,7 +1472,9 @@ def q6kf16_tile_shim():
                 ins(f'%acc_u{u}_{j}_k{kb} = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a_hi_u{u}_k{kb}, <16 x half> %b_hi_k{kb}_{j}, <8 x float> %acc_u{u}_{j}_k{kb}_m)')
 
     ins('call void @llvm.amdgcn.sched.barrier(i32 0)')
+    ins('fence syncscope("workgroup") release')
     ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
     ins('br label %stage_latch')
 
     a('stage_latch:')
@@ -1434,7 +1720,9 @@ def q4kf16_tile_shim():
     for i in (0, 1):
         ins(f'%cur_ad_m{i} = select i1 %alive{i}, <4 x i32> %cur_ad{i}, <4 x i32> zeroinitializer')
         ins(f'store <4 x i32> %cur_ad_m{i}, ptr addrspace(3) %s_act_wr{i}, align 16')
+    ins('fence syncscope("workgroup") release')
     ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
 
     # 2. Prefetch next stage into registers while current stage is in LDS
     ins('%next_stage = add i32 %stage, 1')
@@ -1543,7 +1831,9 @@ def q4kf16_tile_shim():
                 ins(f'%acc_u{u}_{j}_k{kb} = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16(<16 x half> %a_hi_u{u}_k{kb}, <16 x half> %b_hi_k{kb}_{j}, <8 x float> %acc_u{u}_{j}_k{kb}_m)')
 
     ins('call void @llvm.amdgcn.sched.barrier(i32 0)')
+    ins('fence syncscope("workgroup") release')
     ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
     ins('br label %stage_latch')
 
     a('stage_latch:')
@@ -1724,7 +2014,9 @@ def q4k_tile_shim():
         ins('%%sdptr2_%d = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %%sdidx2_%d' % (j, j))
         ins('store float %%sdw2r%d, ptr addrspace(3) %%sdptr2_%d, align 4' % (j, j))
     ins('fence syncscope("workgroup") release')
+    ins('fence syncscope("workgroup") release')
     ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
     ins('fence syncscope("workgroup") acquire')
     for j in range(8):
         qoff = 16 + 32 * (j >> 1)
@@ -1800,7 +2092,9 @@ def q4k_tile_shim():
                 prev = '%%acc%d' % t if j == 0 else '%%acc%d_%d' % (t, j)
                 ins('%%acc%d_%d = fadd <8 x float> %s, %%df_%d_%d' % (t, j+1, prev, t, j))
     ins('fence syncscope("workgroup") release')
+    ins('fence syncscope("workgroup") release')
     ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
     ins('fence syncscope("workgroup") acquire')
     ins('br label %qlatch')
     a('qlatch:')
@@ -1894,7 +2188,9 @@ def q6k_tile_shim():
     ins('%ldstp = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %ladd')
     ins('store i32 %dgwv, ptr addrspace(3) %ldstp, align 4')
     ins('fence syncscope("workgroup") release')
+    ins('fence syncscope("workgroup") release')
     ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
     ins('fence syncscope("workgroup") acquire')
     # Per-qb f16 d for all 16 output rows owned by this lane.
     for rh in range(2):
@@ -2007,7 +2303,9 @@ def q6k_tile_shim():
     ins('br i1 %jmore, label %jloop, label %qlatch')
     a('qlatch:')
     ins('fence syncscope("workgroup") release')
+    ins('fence syncscope("workgroup") release')
     ins('call void @llvm.amdgcn.s.barrier()')
+    ins('fence syncscope("workgroup") acquire')
     ins('fence syncscope("workgroup") acquire')
     ins('%qbnext = add i32 %qb, 1')
     ins('%qmore = icmp slt i32 %qbnext, %nq')
@@ -2298,6 +2596,7 @@ done:
 {q4k_tile_shim()}
 {q4kf16_tile_shim()}
 {q8_tile_shim()}
+{q8f16_tile_shim()}
 attributes #901 = {{ alwaysinline nounwind }}
 attributes #902 = {{ alwaysinline nounwind }}
 declare i32 @llvm.amdgcn.workitem.id.x()

@@ -112,6 +112,7 @@ pub fn main() {
         k_bf16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_i8gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q8gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
+        k_q8f16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q4kgemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q4kf16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q6kgemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
@@ -265,6 +266,7 @@ pub extern service GpuDev {
     fn wmma_step2(a: u64, aw0: u64, aw1: u64, b: u64, bw0: u64, bw1: u64, oka0: i32, oka1: i32, okb0: i32, okb1: i32, lane: i32, nblocks: i32) = "__vein_gpu_wmma_step2";
     fn wmma_step2_i8(a: u64, aw0: u64, aw1: u64, b: u64, bw0: u64, bw1: u64, oka0: i32, oka1: i32, okb0: i32, okb1: i32, lane: i32, nblocks: i32) = "__vein_gpu_wmma_step2_i8";
     fn q8_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q8_tile";
+    fn q8f16_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q8f16_tile";
     fn q4k_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q4k_tile";
     fn q4kf16_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, tid: i32) = "__vein_gpu_q4kf16_tile";
     fn q6k_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q6k_tile";
@@ -679,4 +681,21 @@ pub fn k_q8gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { Gpu
         }
         t += 1
     }
+}
+
+/// Workgroup-level fused Q8_0 x F16 GEMM using gfx1151 F16 WMMA:
+/// y[m,n] = sum_k dequant_q8_0(a[row, k]) * f16(b[col, k]).
+/// `a` is standard ggml row-major block_q8_0 (34 bytes per 32 values; `k` multiple of 32);
+/// `b` is row-major f16 activations (`n` rows x `k` halfs). A 256-thread (8-wave) workgroup
+/// computes a 256x64 output tile (2 row-tiles x 4 token-tiles per wave), staging XOR-biased
+/// int8 codes, f16 scales, and f16 activations in 12.9 KB LDS with 1-stage software prefetching
+/// and half-wave A dequantization via permlanex16.
+@overflow(wrap)
+@export("k_q8f16gemm_wmma")
+pub fn k_q8f16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 256
+    let col0 = bid_y() * 64
+    GpuDev.q8f16_tile(a, b, y, row0, col0, m, n, k, t)
 }
