@@ -948,3 +948,23 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       ~1094-1147 ms vs ~1089-1135 ms (parity within noise). Stage profile at
       N=4096: Blood gate 4.32 ms/call (Gufo 4.51), Q5_K down 3.17 (Gufo 2.62),
       Q6_K down 3.37 (Gufo 3.40).
+- [x] In-place expert-order panel FFN layout (2026-12-27): added Blood kernel
+      variants `k_q4/q5kf16_moe_gate_up_panel_h` (write 64-column panels into
+      compact bucket rows) and `k_q5/q6kf16_moe_panel_h` (read panels directly
+      without a `rows_in` map, scatter F16 output to slots), selected
+      automatically by `gufo_host/blood_ffn.hip.cpp` when present. Bit-identical
+      to the slot path: full-model N=4096 logits hash `12908493355752779822`;
+      `moe_group_bench OLD panelab SHARD 4096 REPS NEW` reports `bad=0` over
+      67,108,864 outputs for all four gate/down weight combos, uniform and skew,
+      at 1024/4096 tokens. Interleaved kernel A/B (`panelab`) at 4096 uniform:
+      gate ~1-2% faster, down ~0.5-1% faster; VGPR gate 172/178 vs 179/185,
+      down 161/166 vs 162/167, 0 spills. Rejected after measurement:
+      removing the per-j `sched.barrier` (bit-identical, timing neutral),
+      scalar uniform base + opaque 32-bit weight offsets (v_add_co 74->64,
+      outputs identical, timing neutral), and LLVM loop-unroll metadata
+      (metadata not preserved by the shim extractor). Remaining down gap vs
+      Gufo (~4% Q6_K, ~13% Q5_K in alternating full-model profiles) is inside
+      the stage loop, not activation layout: Gufo SASS/resource use is close
+      (Q5_K 160 VGPR/42 SGPR vs Blood 161/34; Q6_K 167/42 vs 166/31) but Gufo
+      unrolls two stages per loop iteration while Blood keeps a runtime
+      `stage & 3` loop.

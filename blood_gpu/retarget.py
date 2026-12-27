@@ -2250,7 +2250,7 @@ def q5kf16_tile_shim():
 
 
 
-def _down_f16_reg_shim_prefix(kind):
+def _down_f16_reg_shim_prefix(kind, panel=False):
     """Register-resident-weight 128x128 Q5_K/Q6_K x F16 WMMA shim (gfx1151).
 
     Port of Gufo's RoutedDownF16Kernel structure: 8 waves own 16 rows each and
@@ -2261,8 +2261,12 @@ def _down_f16_reg_shim_prefix(kind):
     """
     q6 = (kind == 'q6k')
     block_bytes = 210 if q6 else 176
-    lds = '@__vein_q6kf16_reg_lds' if q6 else '@__vein_q5kf16_reg_lds'
-    fn = '__vein_gpu_q6kf16_tile' if q6 else '__vein_gpu_q5kf16_tile'
+    if panel:
+        lds = '@__vein_q6kf16_panel_lds' if q6 else '@__vein_q5kf16_panel_lds'
+        fn = '__vein_gpu_q6kf16_moe_panel_h' if q6 else '__vein_gpu_q5kf16_moe_panel_h'
+    else:
+        lds = '@__vein_q6kf16_reg_lds' if q6 else '@__vein_q5kf16_reg_lds'
+        fn = '__vein_gpu_q6kf16_tile' if q6 else '__vein_gpu_q5kf16_tile'
     magic_i32 = -467606496 if q6 else -469703680
     L = []
     a = L.append
@@ -2301,7 +2305,8 @@ def _down_f16_reg_shim_prefix(kind):
     ins('%al = inttoptr i64 %a to ptr addrspace(1)')
     ins('%bl = inttoptr i64 %b to ptr addrspace(1)')
     ins('%yl = inttoptr i64 %y to ptr addrspace(1)')
-    ins('%ril = inttoptr i64 %rows_in to ptr addrspace(1)')
+    if not panel:
+        ins('%ril = inttoptr i64 %rows_in to ptr addrspace(1)')
     ins('%w16 = shl i32 %wave_id, 4')
     ins('%has_k = icmp sgt i32 %nstage, 0')
     ins('br i1 %has_k, label %setup, label %epilogue')
@@ -2325,31 +2330,56 @@ def _down_f16_reg_shim_prefix(kind):
     ins('%brow = shl i64 %k64, 1')
 
     # Activation fetch chunks: four 16-byte chunks per thread (128 tokens x 128 B).
-    for i in range(4):
-        ins(f'%achk{i} = add i32 %tid, {i * 256}')
-        ins(f'%at{i} = lshr i32 %achk{i}, 3')
-        ins(f'%asub{i} = and i32 %achk{i}, 7')
-        ins(f'%acol{i} = add i32 %col0, %at{i}')
-        ins(f'%acol_in{i} = icmp slt i32 %acol{i}, %n')
-        ins(f'%at_in{i} = icmp slt i32 %at{i}, %live_rows')
-        ins(f'%ainok{i} = and i1 %acol_in{i}, %at_in{i}')
-        ins(f'%aridx{i} = select i1 %ainok{i}, i32 %acol{i}, i32 0')
-        ins(f'%aridx64_{i} = zext i32 %aridx{i} to i64')
-        ins(f'%armap{i} = getelementptr i32, ptr addrspace(1) %ril, i64 %aridx64_{i}')
-        ins(f'%arsrc{i} = load i32, ptr addrspace(1) %armap{i}, align 4')
-        ins(f'%arsrc_ok{i} = icmp sge i32 %arsrc{i}, 0')
-        ins(f'%alive{i} = and i1 %ainok{i}, %arsrc_ok{i}')
-        ins(f'%acols{i} = select i1 %alive{i}, i32 %arsrc{i}, i32 0')
-        ins(f'%acol64_{i} = zext i32 %acols{i} to i64')
-        ins(f'%abrow{i} = mul i64 %acol64_{i}, %brow')
-        ins(f'%asub16_{i} = shl i32 %asub{i}, 4')
-        ins(f'%asub64_{i} = zext i32 %asub16_{i} to i64')
-        ins(f'%aboff{i} = add i64 %abrow{i}, %asub64_{i}')
-        ins(f'%abase{i} = getelementptr i8, ptr addrspace(1) %bl, i64 %aboff{i}')
-        ins(f'%aslot_m{i} = mul i32 %asub{i}, 129')
-        ins(f'%aslot{i} = add i32 %aslot_m{i}, %at{i}')
-        ins(f'%aslot16_{i} = shl i32 %aslot{i}, 4')
-        ins(f'%s_act_wr{i} = getelementptr i8, ptr addrspace(3) {lds}, i32 %aslot16_{i}')
+    if panel:
+        # In-place expert-order panel layout: token t of a 64-column panel lies
+        # at b + col0*k + panel*live_rows*64 + t*64 (halves). Stage p advances
+        # by live_rows*128 bytes.
+        ins('%col0_64 = zext i32 %col0 to i64')
+        ins('%colbase = mul i64 %col0_64, %k64')
+        ins('%colbase_b = shl i64 %colbase, 1')
+        ins('%bl_col = getelementptr i8, ptr addrspace(1) %bl, i64 %colbase_b')
+        for i in range(4):
+            ins(f'%achk{i} = add i32 %tid, {i * 256}')
+            ins(f'%at{i} = lshr i32 %achk{i}, 3')
+            ins(f'%asub{i} = and i32 %achk{i}, 7')
+            ins(f'%at_in{i} = icmp slt i32 %at{i}, %live_rows')
+            ins(f'%alive{i} = and i1 %at_in{i}, true')
+            ins(f'%atsafe{i} = select i1 %at_in{i}, i32 %at{i}, i32 0')
+            ins(f'%atokb{i} = shl i32 %atsafe{i}, 7')
+            ins(f'%asub16_{i} = shl i32 %asub{i}, 4')
+            ins(f'%abits{i} = add i32 %atokb{i}, %asub16_{i}')
+            ins(f'%abits64_{i} = zext i32 %abits{i} to i64')
+            ins(f'%abase{i} = getelementptr i8, ptr addrspace(1) %bl_col, i64 %abits64_{i}')
+            ins(f'%aslot_m{i} = mul i32 %asub{i}, 129')
+            ins(f'%aslot{i} = add i32 %aslot_m{i}, %at{i}')
+            ins(f'%aslot16_{i} = shl i32 %aslot{i}, 4')
+            ins(f'%s_act_wr{i} = getelementptr i8, ptr addrspace(3) {lds}, i32 %aslot16_{i}')
+    else:
+        for i in range(4):
+            ins(f'%achk{i} = add i32 %tid, {i * 256}')
+            ins(f'%at{i} = lshr i32 %achk{i}, 3')
+            ins(f'%asub{i} = and i32 %achk{i}, 7')
+            ins(f'%acol{i} = add i32 %col0, %at{i}')
+            ins(f'%acol_in{i} = icmp slt i32 %acol{i}, %n')
+            ins(f'%at_in{i} = icmp slt i32 %at{i}, %live_rows')
+            ins(f'%ainok{i} = and i1 %acol_in{i}, %at_in{i}')
+            ins(f'%aridx{i} = select i1 %ainok{i}, i32 %acol{i}, i32 0')
+            ins(f'%aridx64_{i} = zext i32 %aridx{i} to i64')
+            ins(f'%armap{i} = getelementptr i32, ptr addrspace(1) %ril, i64 %aridx64_{i}')
+            ins(f'%arsrc{i} = load i32, ptr addrspace(1) %armap{i}, align 4')
+            ins(f'%arsrc_ok{i} = icmp sge i32 %arsrc{i}, 0')
+            ins(f'%alive{i} = and i1 %ainok{i}, %arsrc_ok{i}')
+            ins(f'%acols{i} = select i1 %alive{i}, i32 %arsrc{i}, i32 0')
+            ins(f'%acol64_{i} = zext i32 %acols{i} to i64')
+            ins(f'%abrow{i} = mul i64 %acol64_{i}, %brow')
+            ins(f'%asub16_{i} = shl i32 %asub{i}, 4')
+            ins(f'%asub64_{i} = zext i32 %asub16_{i} to i64')
+            ins(f'%aboff{i} = add i64 %abrow{i}, %asub64_{i}')
+            ins(f'%abase{i} = getelementptr i8, ptr addrspace(1) %bl, i64 %aboff{i}')
+            ins(f'%aslot_m{i} = mul i32 %asub{i}, 129')
+            ins(f'%aslot{i} = add i32 %aslot_m{i}, %at{i}')
+            ins(f'%aslot16_{i} = shl i32 %aslot{i}, 4')
+            ins(f'%s_act_wr{i} = getelementptr i8, ptr addrspace(3) {lds}, i32 %aslot16_{i}')
 
     ins(f'%magic2 = bitcast i32 {magic_i32} to <2 x half>')
     ins('%zero_h = fptrunc float 0.0 to half')
@@ -2410,7 +2440,11 @@ def _down_f16_reg_shim_prefix(kind):
 
     def emit_act_loads(prefix, st):
         p = prefix
-        ins(f'%{p}_stb = shl i32 {st}, 7')
+        if panel:
+            ins(f'%{p}_strows = mul i32 {st}, %live_rows')
+            ins(f'%{p}_stb = shl i32 %{p}_strows, 7')
+        else:
+            ins(f'%{p}_stb = shl i32 {st}, 7')
         ins(f'%{p}_st64 = zext i32 %{p}_stb to i64')
         for i in range(4):
             ins(f'br i1 %alive{i}, label %{p}_ld{i}, label %{p}_sk{i}')
@@ -2905,8 +2939,24 @@ def q6kf16_moe_tile_h_shim():
                                           '__vein_q6kf16_reg_lds', keep_lds=True)
 
 
+def q5kf16_moe_panel_h_shim():
+    return _half_scatter_epilogue_variant(_down_f16_reg_shim_prefix('q5k', panel=True),
+                                          '__vein_gpu_q5kf16_moe_panel_h',
+                                          '__vein_q5kf16_panel_lds', keep_lds=True)
+
+
+def q6kf16_moe_panel_h_shim():
+    return _half_scatter_epilogue_variant(_down_f16_reg_shim_prefix('q6k', panel=True),
+                                          '__vein_gpu_q6kf16_moe_panel_h',
+                                          '__vein_q6kf16_panel_lds', keep_lds=True)
+
+
 def q4kf16_pair_mapped_swiglu_h_shim():
     return q4kf16_pair_swiglu_h_shim(mapped=True)
+
+
+def q4kf16_pair_panel_swiglu_h_shim():
+    return q4kf16_pair_swiglu_h_shim(mapped=True, panel=True)
 
 
 def q5kf16_pair_swiglu_h_shim(mapped=False):
@@ -2915,6 +2965,10 @@ def q5kf16_pair_swiglu_h_shim(mapped=False):
 
 def q5kf16_pair_mapped_swiglu_h_shim():
     return q4kf16_pair_swiglu_h_shim(mapped=True, q5=True)
+
+
+def q5kf16_pair_panel_swiglu_h_shim():
+    return q4kf16_pair_swiglu_h_shim(mapped=True, q5=True, panel=True)
 
 
 def q4kf16_tile_half_shim():
@@ -3373,7 +3427,7 @@ def q4kf16_tile_shim(fused_gate_up=False):
     return '\n'.join(L)
 
 
-def q4kf16_pair_swiglu_h_shim(mapped=False, q5=False):
+def q4kf16_pair_swiglu_h_shim(mapped=False, q5=False, panel=False):
     """LLVM shim for paired Q4_K/Q5_K gate/up + SwiGLU over 128-token tiles (gfx1151).
 
     256 threads / 8 waves; each wave owns 8 gate+up row pairs interleaved in one
@@ -3393,8 +3447,9 @@ def q4kf16_pair_swiglu_h_shim(mapped=False, q5=False):
         ins('call void @llvm.amdgcn.s.barrier()')
         ins('call void asm sideeffect "", "~{memory}"()')
 
+    assert not panel or mapped
     base = 'q5kf16' if q5 else 'q4kf16'
-    mod = '_mapped' if mapped else ''
+    mod = '_panel' if panel else ('_mapped' if mapped else '')
     lds = f'@__vein_{base}_pair{mod}_lds'
     a(f'{lds} = internal addrspace(3) global [18432 x i8] undef, align 16')
     fn = f'__vein_gpu_{base}_pair{mod}_swiglu_h'
@@ -3442,8 +3497,14 @@ def q4kf16_pair_swiglu_h_shim(mapped=False, q5=False):
     ins('%yl = inttoptr i64 %y to ptr addrspace(1)')
     if mapped:
         ins('%ril = inttoptr i64 %rows_in to ptr addrspace(1)')
-        ins('%rol = inttoptr i64 %rows_out to ptr addrspace(1)')
+        if not panel:
+            ins('%rol = inttoptr i64 %rows_out to ptr addrspace(1)')
     ins('%live_rows = shl i32 %live_j, 4')
+    if panel:
+        ins('%col0_64 = zext i32 %col0 to i64')
+        ins('%col0m = mul i64 %col0_64, %m64')
+        ins('%panel_idx = lshr i32 %row0, 6')
+        ins('%panel_row_base = mul i32 %panel_idx, %live_rows')
     for j in range(8):
         ins(f'%jlgt{j} = icmp sgt i32 %live_j, {j}')
     ins('%magic2 = bitcast i32 -469703680 to <2 x half>')
@@ -3806,7 +3867,16 @@ def q4kf16_pair_swiglu_h_shim(mapped=False, q5=False):
         ins(f'%st{c}_lr16 = shl i32 {lr8}, 4')
         ins(f'{ldoff} = add i32 %st{c}_ldsoff0, %st{c}_lr16')
         ins(f'%st{c}_gc64 = zext i32 {gc} to i64')
-        if mapped:
+        if panel:
+            # %st_row is the base added to %gr (or gr+t) below, so it holds
+            # col0*m + (panel_idx*live_rows + lc)*64 - row0.
+            ins(f'%st{c}_pr = add i32 %panel_row_base, {lc}')
+            ins(f'%st{c}_pr64 = zext i32 %st{c}_pr to i64')
+            ins(f'%st{c}_poff = shl i64 %st{c}_pr64, 6')
+            ins(f'%st{c}_sum = add i64 %col0m, %st{c}_poff')
+            ins(f'%st{c}_r0_64 = zext i32 %row0 to i64')
+            ins(f'%st{c}_row = sub i64 %st{c}_sum, %st{c}_r0_64')
+        elif mapped:
             ins(f'%st{c}_rop = getelementptr i32, ptr addrspace(1) %rol, i64 %st{c}_gc64')
             ins(f'%st{c}_dst = load i32, ptr addrspace(1) %st{c}_rop, align 4')
             ins(f'%st{c}_dstok = icmp sge i32 %st{c}_dst, 0')
@@ -4568,12 +4638,16 @@ done:
 {q4kf16_tile_half_shim()}
 {q4kf16_gate_up_swiglu_h_shim()}
 {q4kf16_pair_mapped_swiglu_h_shim()}
+{q4kf16_pair_panel_swiglu_h_shim()}
 {q5kf16_pair_swiglu_h_shim()}
 {q5kf16_pair_mapped_swiglu_h_shim()}
+{q5kf16_pair_panel_swiglu_h_shim()}
 {q5kf16_tile_shim()}
 {q5kf16_tile_half_shim()}
 {q5kf16_moe_tile_h_shim()}
+{q5kf16_moe_panel_h_shim()}
 {q6kf16_moe_tile_h_shim()}
+{q6kf16_moe_panel_h_shim()}
 {q8_tile_shim()}
 {q8f16_tile_shim()}
 {q8q8_tile_shim()}

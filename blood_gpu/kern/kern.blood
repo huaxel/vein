@@ -121,14 +121,18 @@ pub fn main() {
         k_q4kf16_moe_wmma(0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
         k_q4kf16_moe_wmma_h(0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
         k_q4kf16_moe_gate_up_swiglu_h(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
+        k_q4kf16_moe_gate_up_panel_h(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
         k_q5kf16_gate_up_swiglu_h(0u64, 0u64, 0u64, 0u64, 0, 0, 0)
         k_q5kf16_moe_gate_up_swiglu_h(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
+        k_q5kf16_moe_gate_up_panel_h(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
         k_q5kf16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q5kf16gemm_wmma_h(0u64, 0u64, 0u64, 0, 0, 0)
         k_q5kf16_moe_wmma(0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
         k_q5kf16_moe_wmma_h(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
+        k_q5kf16_moe_panel_h(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
         k_q6kf16_moe_wmma(0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
         k_q6kf16_moe_wmma_h(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
+        k_q6kf16_moe_panel_h(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0, 0, 0)
         k_q6kgemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q6kf16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
         k_q6kf16gemm_wmma_h(0u64, 0u64, 0u64, 0, 0, 0)
@@ -470,6 +474,98 @@ pub fn k_q6kf16_moe_wmma_h(a: u64, b: u64, y: u64, tiles: u64, bounds: u64, rows
     GpuDev.q6kf16_moe_tile_h(a_e, b, y, rows_in, rows_out, row0, col0, m, n, k, live_j, t)
 }
 
+/// Grouped multi-expert paired Q4_K gate/up+SwiGLU writing in-place expert-order panels.
+@overflow(wrap)
+@export("k_q4kf16_moe_gate_up_panel_h")
+pub fn k_q4kf16_moe_gate_up_panel_h(a_gate: u64, a_up: u64, b: u64, y: u64, tiles: u64, bounds: u64, rows_in: u64, rows_out: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 64
+    let tile = GpuDev.ld_i32(tiles, bid_y().to_u64())
+    let e_i = tile & 0xFFFF
+    let expert = e_i.to_u64()
+    let bucket_begin = GpuDev.ld_i32(bounds, expert)
+    let col0 = bucket_begin + (tile >> 16) * 128
+    let row_bytes = (k >> 8).to_u64() * 144u64
+    let e_off = expert * m.to_u64() * row_bytes
+    let ag_e = a_gate + e_off
+    let au_e = a_up + e_off
+    let bucket_end = GpuDev.ld_i32(bounds, expert + 1u64)
+    let rem = bucket_end - bucket_begin - (tile >> 16) * 128
+    let jr = (rem + 15) >> 4
+    let pos = if jr > 0 { jr } else { 0 }
+    let live_j = if pos < 8 { pos } else { 8 }
+    GpuDev.q4kf16_pair_panel_swiglu_h(ag_e, au_e, b, y, rows_in, rows_out, row0, col0, m, n, k, live_j, t)
+}
+
+/// Grouped multi-expert paired Q5_K gate/up+SwiGLU writing in-place expert-order panels.
+@overflow(wrap)
+@export("k_q5kf16_moe_gate_up_panel_h")
+pub fn k_q5kf16_moe_gate_up_panel_h(a_gate: u64, a_up: u64, b: u64, y: u64, tiles: u64, bounds: u64, rows_in: u64, rows_out: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 64
+    let tile = GpuDev.ld_i32(tiles, bid_y().to_u64())
+    let e_i = tile & 0xFFFF
+    let expert = e_i.to_u64()
+    let bucket_begin = GpuDev.ld_i32(bounds, expert)
+    let col0 = bucket_begin + (tile >> 16) * 128
+    let row_bytes = (k >> 8).to_u64() * 176u64
+    let e_off = expert * m.to_u64() * row_bytes
+    let ag_e = a_gate + e_off
+    let au_e = a_up + e_off
+    let bucket_end = GpuDev.ld_i32(bounds, expert + 1u64)
+    let rem = bucket_end - bucket_begin - (tile >> 16) * 128
+    let jr = (rem + 15) >> 4
+    let pos = if jr > 0 { jr } else { 0 }
+    let live_j = if pos < 8 { pos } else { 8 }
+    GpuDev.q5kf16_pair_panel_swiglu_h(ag_e, au_e, b, y, rows_in, rows_out, row0, col0, m, n, k, live_j, t)
+}
+
+/// Q5_K MoE down reading in-place expert-order panels and scattering F16 output to slots.
+@overflow(wrap)
+@export("k_q5kf16_moe_panel_h")
+pub fn k_q5kf16_moe_panel_h(a: u64, b: u64, y: u64, tiles: u64, bounds: u64, rows_in: u64, rows_out: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 128
+    let tile = GpuDev.ld_i32(tiles, bid_y().to_u64())
+    let e_i = tile & 0xFFFF
+    let expert = e_i.to_u64()
+    let bucket_begin = GpuDev.ld_i32(bounds, expert)
+    let col0 = bucket_begin + (tile >> 16) * 128
+    let row_bytes = (k >> 8).to_u64() * 176u64
+    let a_e = a + expert * m.to_u64() * row_bytes
+    let bucket_end = GpuDev.ld_i32(bounds, expert + 1u64)
+    let rem = bucket_end - bucket_begin - (tile >> 16) * 128
+    let jr = (rem + 15) >> 4
+    let pos = if jr > 0 { jr } else { 0 }
+    let live_j = if pos < 8 { pos } else { 8 }
+    GpuDev.q5kf16_moe_panel_h(a_e, b, y, rows_in, rows_out, row0, col0, m, n, k, live_j, t)
+}
+
+/// Q6_K MoE down reading in-place expert-order panels and scattering F16 output to slots.
+@overflow(wrap)
+@export("k_q6kf16_moe_panel_h")
+pub fn k_q6kf16_moe_panel_h(a: u64, b: u64, y: u64, tiles: u64, bounds: u64, rows_in: u64, rows_out: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
+    launch_bounds(256, 1)
+    let t = tid()
+    let row0 = bid_x() * 128
+    let tile = GpuDev.ld_i32(tiles, bid_y().to_u64())
+    let e_i = tile & 0xFFFF
+    let expert = e_i.to_u64()
+    let bucket_begin = GpuDev.ld_i32(bounds, expert)
+    let col0 = bucket_begin + (tile >> 16) * 128
+    let row_bytes = (k >> 8).to_u64() * 210u64
+    let a_e = a + expert * m.to_u64() * row_bytes
+    let bucket_end = GpuDev.ld_i32(bounds, expert + 1u64)
+    let rem = bucket_end - bucket_begin - (tile >> 16) * 128
+    let jr = (rem + 15) >> 4
+    let pos = if jr > 0 { jr } else { 0 }
+    let live_j = if pos < 8 { pos } else { 8 }
+    GpuDev.q6kf16_moe_panel_h(a_e, b, y, rows_in, rows_out, row0, col0, m, n, k, live_j, t)
+}
+
 /// Top-k MoE combine after slot-scatter down projection: for each token and
 /// hidden feature, sum_{k<topk} weights[token,k] * half(down[token*topk+k, h]).
 /// `down` is the compact F16 slot matrix written by the slot-scatter Q5/Q6 down
@@ -611,15 +707,19 @@ pub extern service GpuDev {
     fn q4kf16_tile_h(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q4kf16_tile_h";
     fn q4kf16_pair_swiglu_h(a_gate: u64, a_up: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q4kf16_pair_swiglu_h";
     fn q4kf16_pair_mapped_swiglu_h(a_gate: u64, a_up: u64, b: u64, y: u64, rows_in: u64, rows_out: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q4kf16_pair_mapped_swiglu_h";
+    fn q4kf16_pair_panel_swiglu_h(a_gate: u64, a_up: u64, b: u64, y: u64, rows_in: u64, rows_out: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q4kf16_pair_panel_swiglu_h";
     fn q5kf16_pair_swiglu_h(a_gate: u64, a_up: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q5kf16_pair_swiglu_h";
     fn q5kf16_pair_mapped_swiglu_h(a_gate: u64, a_up: u64, b: u64, y: u64, rows_in: u64, rows_out: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q5kf16_pair_mapped_swiglu_h";
+    fn q5kf16_pair_panel_swiglu_h(a_gate: u64, a_up: u64, b: u64, y: u64, rows_in: u64, rows_out: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q5kf16_pair_panel_swiglu_h";
     fn q5kf16_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q5kf16_tile";
     fn q5kf16_tile_h(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q5kf16_tile_h";
     fn q5kf16_moe_tile_h(a: u64, b: u64, y: u64, rows_in: u64, rows_out: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q5kf16_moe_tile_h";
+    fn q5kf16_moe_panel_h(a: u64, b: u64, y: u64, rows_in: u64, rows_out: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q5kf16_moe_panel_h";
     fn q6k_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) = "__vein_gpu_q6k_tile";
     fn q6kf16_tile(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q6kf16_tile";
     fn q6kf16_tile_h(a: u64, b: u64, y: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q6kf16_tile_h";
     fn q6kf16_moe_tile_h(a: u64, b: u64, y: u64, rows_in: u64, rows_out: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q6kf16_moe_tile_h";
+    fn q6kf16_moe_panel_h(a: u64, b: u64, y: u64, rows_in: u64, rows_out: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, live_j: i32, tid: i32) = "__vein_gpu_q6kf16_moe_panel_h";
 }
 
 /// This thread's index in its workgroup.

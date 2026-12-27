@@ -627,6 +627,23 @@ kernarg ABI before loading and falls back to Gufo with a warning if the
 directory holds an incompatible older build. `VEIN_BLOOD_FFN_PROFILE=1` prints
 optional per-stage HIP-event times on stderr.
 
+In-place expert-order panel variant (2026-12-27): when `q4kf16_moe_gate_up_panel_h.hsaco`,
+`q5kf16_moe_gate_up_panel_h.hsaco`, `q5kf16_moe_panel_h.hsaco` and
+`q6kf16_moe_panel_h.hsaco` are also present, the launcher uses the same
+arithmetic in Gufo's in-place panel layout: paired gate + up + SwiGLU writes
+64-column panels into compact bucket rows, and Q5_K/Q6_K down reads those
+panels directly (no `rows_in` map) before scattering F16 output to slots.
+Outputs are bit-identical to the slot-mapped path (`model resident N=4096`
+logits hash `12908493355752779822`; `moe_group_bench OLD panelab SHARD 4096 20
+NEW` reports `bad=0` over 67M outputs for every gate/down weight combination,
+uniform and skewed routing). Interleaved kernel A/B (`panelab`) shows the
+panel gate ~1-2% faster and panel down ~0.5-1% faster at uniform 4096-token
+routing (larger apparent gains under skew were within contention noise), with
+lower VGPR (gate 172/178 vs 179/185; down 161/166 vs 162/167) and no spills.
+Per-j `sched.barrier` removal and scalar-base 32-bit weight offsets were also
+tried; both were bit-identical but timing-neutral, so only the panel path is
+kept.
+
 Verified (UD-Q4_K_XL, `tokens4k.i32`): `decode-gen N=1024 K=16` produced
 identical 16/16 tokens; `decode-check N=1024` top1 6507 with mean KL 0.0236
 (Gufo baseline 0.0146; Gufo's own int8 budget 0.037); `dflash-gen` 32-token

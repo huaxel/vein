@@ -772,6 +772,18 @@ sampled double-dequant down outputs (`bad=0`) and all combine outputs
 (`bad=0`, max_err ≤ 3.2e-8) pass at 1024 and 4096 tokens for uniform/skewed
 routing on layers 0/16/24/40.
 
+Panel-layout FFN variants (2026-12-27): `k_q4kf16_moe_gate_up_panel_h` /
+`k_q5kf16_moe_gate_up_panel_h` write SwiGLU output in Gufo's in-place
+expert-order 64-column panel layout (`RoutedPanelAt`), and
+`k_q5kf16_moe_panel_h` / `k_q6kf16_moe_panel_h` read that layout directly and
+scatter F16 rows to slots with `rows_out`. Arithmetic matches the slot path
+bit for bit (`panelab` `bad=0` over 67M outputs, all gate/down combos,
+uniform+skew, 1024/4096 tokens); spill gate: gate 172/178 VGPR, down
+161/166 VGPR, 0 spills. Same-process interleaved timing:
+`./moe_group_bench OLD panelab SHARD 4096 20 NEW` (OLD has the slot kernels,
+NEW the panel kernels); gate ~1-2% faster, down ~0.5-1% faster at uniform
+routing.
+
 The same chain is wired into the full 40-layer Qwen4 prefill in
 `gufo_host/blood_ffn.hip.cpp` and exercised end to end with `model stream`
 (1088 tokens, `tokens.i32`, scalar f32 reference at stride 64): all layers

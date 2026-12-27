@@ -997,6 +997,155 @@ static int RunRealLayer(const char* moddir, const char* shard, size_t tokens, in
   return fail ? 1 : 0;
 }
 
+
+static int RunPanelAB(const char* olddir, const char* newdir, const char* shard,
+                      size_t tokens, int reps, bool skew,
+                      uint64_t g_off, uint64_t u_off, uint64_t d_off,
+                      uint32_t gu_rb, uint32_t down_rb) {
+  const size_t E = 256, U = 8, FF = 512, HID = 2048;
+  const size_t gu_row_bytes = (HID / 256) * gu_rb;
+  const size_t dn_row_bytes = (FF / 256) * down_rb;
+  const size_t gu_bytes = E * FF * gu_row_bytes;
+  const size_t dn_bytes = E * HID * dn_row_bytes;
+  auto gate = ReadAt(shard, g_off, gu_bytes);
+  auto up = ReadAt(shard, u_off, gu_bytes);
+  auto down = ReadAt(shard, d_off, dn_bytes);
+  if (gate.empty() || up.empty() || down.empty()) return 1;
+
+  RealRouting r;
+  BuildRealRouting(tokens, skew, r);
+  const size_t slots = tokens * U;
+  std::vector<int32_t> rows_slot(r.padded_total, -1);
+  std::vector<uint32_t> seen(tokens, 0);
+  for (size_t p = 0; p < r.padded_total; ++p) {
+    const int32_t t = r.row_token[p];
+    if (t >= 0) rows_slot[p] = t * int32_t(U) + int32_t(seen[size_t(t)]++);
+  }
+  const size_t n_cap = r.tiles128.size() * 128;
+  const bool gu_q5 = gu_rb == 176;
+  const bool dn_q5 = down_rb == 176;
+
+  hipModule_t m_og = nullptr, m_od = nullptr, m_pg = nullptr, m_pd = nullptr;
+  hipFunction_t f_og = nullptr, f_od = nullptr, f_pg = nullptr, f_pd = nullptr;
+  const char* og_file = gu_q5 ? "q5kf16_moe_gate_up_swiglu_h.hsaco" : "q4kf16_moe_gate_up_swiglu_h.hsaco";
+  const char* og_name = gu_q5 ? "k_q5kf16_moe_gate_up_swiglu_h_kernel" : "k_q4kf16_moe_gate_up_swiglu_h_kernel";
+  const char* pg_file = gu_q5 ? "q5kf16_moe_gate_up_panel_h.hsaco" : "q4kf16_moe_gate_up_panel_h.hsaco";
+  const char* pg_name = gu_q5 ? "k_q5kf16_moe_gate_up_panel_h_kernel" : "k_q4kf16_moe_gate_up_panel_h_kernel";
+  const char* od_file = dn_q5 ? "q5kf16_moe_wmma_h.hsaco" : "q6kf16_moe_wmma_h.hsaco";
+  const char* od_name = dn_q5 ? "k_q5kf16_moe_wmma_h_kernel" : "k_q6kf16_moe_wmma_h_kernel";
+  const char* pd_file = dn_q5 ? "q5kf16_moe_panel_h.hsaco" : "q6kf16_moe_panel_h.hsaco";
+  const char* pd_name = dn_q5 ? "k_q5kf16_moe_panel_h_kernel" : "k_q6kf16_moe_panel_h_kernel";
+  if (load_mod((std::string(olddir) + "/" + og_file).c_str(), &m_og, &f_og, og_name)) return 1;
+  if (load_mod((std::string(olddir) + "/" + od_file).c_str(), &m_od, &f_od, od_name)) return 1;
+  if (load_mod((std::string(newdir) + "/" + pg_file).c_str(), &m_pg, &f_pg, pg_name)) return 1;
+  if (load_mod((std::string(newdir) + "/" + pd_file).c_str(), &m_pd, &f_pd, pd_name)) return 1;
+
+  uint8_t *dg = nullptr, *du = nullptr, *dd = nullptr;
+  void *dx = nullptr, *dtiles = nullptr, *dbounds = nullptr;
+  void *drt = nullptr, *drs = nullptr, *dup_old = nullptr, *dup_panel = nullptr;
+  void *dout_old = nullptr, *dout_panel = nullptr;
+  ok_alloc:
+  OK(hipMalloc(&dg, gu_bytes)); OK(hipMalloc(&du, gu_bytes)); OK(hipMalloc(&dd, dn_bytes));
+  OK(hipMalloc(&dx, r.x.size() * 2));
+  OK(hipMalloc(&dtiles, r.tiles128.size() * 4));
+  OK(hipMalloc(&dbounds, r.bounds.size() * 4));
+  OK(hipMalloc(&drt, r.row_token.size() * 4));
+  OK(hipMalloc(&drs, rows_slot.size() * 4));
+  OK(hipMalloc(&dup_old, slots * FF * 2));
+  OK(hipMalloc(&dup_panel, r.padded_total * FF * 2));
+  OK(hipMalloc(&dout_old, slots * HID * 2));
+  OK(hipMalloc(&dout_panel, slots * HID * 2));
+  OK(hipMemcpy(dg, gate.data(), gu_bytes, hipMemcpyHostToDevice));
+  OK(hipMemcpy(du, up.data(), gu_bytes, hipMemcpyHostToDevice));
+  OK(hipMemcpy(dd, down.data(), dn_bytes, hipMemcpyHostToDevice));
+  OK(hipMemcpy(dx, r.x.data(), r.x.size() * 2, hipMemcpyHostToDevice));
+  OK(hipMemcpy(dtiles, r.tiles128.data(), r.tiles128.size() * 4, hipMemcpyHostToDevice));
+  OK(hipMemcpy(dbounds, r.bounds.data(), r.bounds.size() * 4, hipMemcpyHostToDevice));
+  OK(hipMemcpy(drt, r.row_token.data(), r.row_token.size() * 4, hipMemcpyHostToDevice));
+  OK(hipMemcpy(drs, rows_slot.data(), rows_slot.size() * 4, hipMemcpyHostToDevice));
+  OK(hipMemset(dup_old, 0, slots * FF * 2));
+  OK(hipMemset(dup_panel, 0, r.padded_total * FF * 2));
+  OK(hipMemset(dout_old, 0, slots * HID * 2));
+  OK(hipMemset(dout_panel, 0, slots * HID * 2));
+
+  struct GUArgs { void* ag; void* au; void* b; void* y; void* tiles; void* bounds;
+                  void* rows_in; void* rows_out; int32_t m, n, k; };
+  struct DArgs { void* a; void* b; void* y; void* tiles; void* bounds;
+                 void* rows_in; void* rows_out; int32_t m, n, k; };
+  GUArgs og{dg, du, dx, dup_old, dtiles, dbounds, drt, drs, int32_t(FF), int32_t(n_cap), int32_t(HID)};
+  GUArgs pg{dg, du, dx, dup_panel, dtiles, dbounds, drt, 0, int32_t(FF), int32_t(n_cap), int32_t(HID)};
+  DArgs od{dd, dup_old, dout_old, dtiles, dbounds, drs, drs, int32_t(HID), int32_t(n_cap), int32_t(FF)};
+  DArgs pd{dd, dup_panel, dout_panel, dtiles, dbounds, 0, drs, int32_t(HID), int32_t(n_cap), int32_t(FF)};
+  size_t gusz = sizeof(GUArgs), dsz = sizeof(DArgs);
+  void* ogcfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &og, HIP_LAUNCH_PARAM_BUFFER_SIZE, &gusz, HIP_LAUNCH_PARAM_END};
+  void* pgcfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &pg, HIP_LAUNCH_PARAM_BUFFER_SIZE, &gusz, HIP_LAUNCH_PARAM_END};
+  void* odcfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &od, HIP_LAUNCH_PARAM_BUFFER_SIZE, &dsz, HIP_LAUNCH_PARAM_END};
+  void* pdcfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &pd, HIP_LAUNCH_PARAM_BUFFER_SIZE, &dsz, HIP_LAUNCH_PARAM_END};
+  const unsigned gx_g = (FF + 63) / 64, gy = unsigned(r.tiles128.size());
+  const unsigned gx_d = (HID + 127) / 128;
+  auto launch = [&](hipFunction_t f, void** cfg, unsigned gx) {
+    return hipModuleLaunchKernel(f, gx, gy, 1, 256, 1, 1, 0, nullptr, nullptr, cfg);
+  };
+  auto run_chain = [&](hipFunction_t fg, void** gcfg, hipFunction_t fd, void** dcfg) {
+    if (launch(fg, gcfg, gx_g) != hipSuccess) return false;
+    if (launch(fd, dcfg, gx_d) != hipSuccess) return false;
+    return true;
+  };
+  for (int w = 0; w < 4; ++w) {
+    if (!run_chain(f_og, ogcfg, f_od, odcfg)) return 1;
+    if (!run_chain(f_pg, pgcfg, f_pd, pdcfg)) return 1;
+  }
+  OK(hipDeviceSynchronize());
+
+  std::vector<uint16_t> ho(slots * HID), hp(slots * HID);
+  OK(hipMemcpy(ho.data(), dout_old, slots * HID * 2, hipMemcpyDeviceToHost));
+  OK(hipMemcpy(hp.data(), dout_panel, slots * HID * 2, hipMemcpyDeviceToHost));
+  size_t bad = 0;
+  for (size_t i = 0; i < ho.size(); ++i) if (ho[i] != hp[i]) ++bad;
+  std::printf("panelab tokens=%zu gu_rb=%u down_rb=%u outputs=%zu bad=%zu\n",
+              tokens, gu_rb, down_rb, ho.size(), bad);
+  if (bad) return 1;
+
+  if (reps > 0) {
+    std::vector<hipEvent_t> ev(5 * size_t(reps));
+    for (size_t i = 0; i < ev.size(); ++i) { hipEvent_t* ep = &ev[i]; OK(hipEventCreate(ep)); }
+    for (int k = 0; k < reps; ++k) {
+      hipEvent_t* evp = &ev[size_t(k) * 5];
+      OK(hipEventRecord(evp[0]));
+      if (launch(f_og, ogcfg, gx_g) != hipSuccess) return 1;
+      OK(hipEventRecord(evp[1]));
+      if (launch(f_od, odcfg, gx_d) != hipSuccess) return 1;
+      OK(hipEventRecord(evp[2]));
+      if (launch(f_pg, pgcfg, gx_g) != hipSuccess) return 1;
+      OK(hipEventRecord(evp[3]));
+      if (launch(f_pd, pdcfg, gx_d) != hipSuccess) return 1;
+      OK(hipEventRecord(evp[4]));
+    }
+    OK(hipDeviceSynchronize());
+    double og_ms = 0, od_ms = 0, pg_ms = 0, pd_ms = 0;
+    for (int k = 0; k < reps; ++k) {
+      hipEvent_t* evp = &ev[size_t(k) * 5];
+      float t[4];
+      OK(hipEventElapsedTime(&t[0], evp[0], evp[1]));
+      OK(hipEventElapsedTime(&t[1], evp[1], evp[2]));
+      OK(hipEventElapsedTime(&t[2], evp[2], evp[3]));
+      OK(hipEventElapsedTime(&t[3], evp[3], evp[4]));
+      og_ms += t[0]; od_ms += t[1]; pg_ms += t[2]; pd_ms += t[3];
+    }
+    og_ms /= reps; od_ms /= reps; pg_ms /= reps; pd_ms /= reps;
+    std::printf("panelab tokens=%zu gu_rb=%u down_rb=%u old_gate=%.3f old_down=%.3f panel_gate=%.3f panel_down=%.3f ms\n",
+                tokens, gu_rb, down_rb, og_ms, od_ms, pg_ms, pd_ms);
+    for (size_t i = 0; i < ev.size(); ++i) OK(hipEventDestroy(ev[i]));
+  }
+
+  OK(hipFree(dg)); OK(hipFree(du)); OK(hipFree(dd)); OK(hipFree(dx));
+  OK(hipFree(dtiles)); OK(hipFree(dbounds)); OK(hipFree(drt)); OK(hipFree(drs));
+  OK(hipFree(dup_old)); OK(hipFree(dup_panel)); OK(hipFree(dout_old)); OK(hipFree(dout_panel));
+  OK(hipModuleUnload(m_og)); OK(hipModuleUnload(m_od));
+  OK(hipModuleUnload(m_pg)); OK(hipModuleUnload(m_pd));
+  return 0;
+}
+
 int main(int argc, char** argv){
   if(argc<3){ std::fprintf(stderr,"usage: %s MODDIR verify|bench|ffnbench ...\n",argv[0]); return 2; }
   std::string cmd=argv[2];
@@ -1056,6 +1205,24 @@ int main(int argc, char** argv){
     if(RunRealLayer(argv[1], argv[3], tokens, 0, 23625993312ull, 23813368928ull, 23440723040ull, 176, 176, true, false)) return 1;
     std::printf("realverify fails=%d\n", fails);
     return fails?1:0;
+  }
+  if(cmd=="panelab"){
+    if(argc<7){ std::fprintf(stderr,"usage: %s OLDDIR panelab SHARD TOKENS REPS NEWDIR\n",argv[0]); return 2; }
+    const char* olddir=argv[1];
+    const char* newdir=argv[6];
+    const char* shard=argv[3];
+    const size_t tokens=std::strtoull(argv[4],nullptr,10);
+    const int reps=std::atoi(argv[5]);
+    for (int skew=0; skew<2; ++skew)
+      for (int combo=0; combo<4; ++combo) {
+        uint64_t go,uo,d_o; uint32_t grb,drb;
+        if(combo==0){go=359859296ull;uo=510854240ull;d_o=13513196640ull;grb=144;drb=176;}
+        else if(combo==1){go=5191697504ull;uo=5342692448ull;d_o=16465986656ull;grb=144;drb=210;}
+        else if(combo==2){go=7607616608ull;uo=7792165984ull;d_o=18227594336ull;grb=176;drb=210;}
+        else {go=23625993312ull;uo=23813368928ull;d_o=23440723040ull;grb=176;drb=176;}
+        if(RunPanelAB(olddir,newdir,shard,tokens,reps,skew!=0,go,uo,d_o,grb,drb)) return 1;
+      }
+    return 0;
   }
   if(cmd=="realbench"){
     if(argc<6){ std::fprintf(stderr,"usage: %s MODDIR realbench SHARD TOKENS REPS [G_OFF U_OFF DOWN_OFF DOWN_RB]\n",argv[0]); return 2; }

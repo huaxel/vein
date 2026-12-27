@@ -27,11 +27,20 @@ struct BloodFfnState {
   hipModule_t mod_q5_gate = nullptr;
   hipModule_t mod_q5 = nullptr;
   hipModule_t mod_q6 = nullptr;
+  hipModule_t mod_gate_panel = nullptr;
+  hipModule_t mod_q5_gate_panel = nullptr;
+  hipModule_t mod_q5_panel = nullptr;
+  hipModule_t mod_q6_panel = nullptr;
   hipFunction_t fn_gate = nullptr;
   hipFunction_t fn_q5_gate = nullptr;
   hipFunction_t fn_q5 = nullptr;
   hipFunction_t fn_q6 = nullptr;
+  hipFunction_t fn_gate_panel = nullptr;
+  hipFunction_t fn_q5_gate_panel = nullptr;
+  hipFunction_t fn_q5_panel = nullptr;
+  hipFunction_t fn_q6_panel = nullptr;
   bool have_q5_gate = false;
+  bool use_panel = false;
 
   __half* uppad = nullptr;
   std::size_t cap_rows = 0;
@@ -223,6 +232,24 @@ bool EnsureInit() {
                                       "k_q5kf16_moe_gate_up_swiglu_h_kernel",
                                       &g_blood.mod_q5_gate, &g_blood.fn_q5_gate, true);
   }
+  // Optional in-place expert-order panel path: gate writes panels into uppad,
+  // down reads panels without a slot map and scatters F16 output to slots.
+  if (ReadKernargSize(base + "/q4kf16_moe_gate_up_panel_h.hsaco") == 76 &&
+      ReadKernargSize(base + "/q5kf16_moe_gate_up_panel_h.hsaco") == 76 &&
+      ReadKernargSize(base + "/q5kf16_moe_panel_h.hsaco") == 68 &&
+      ReadKernargSize(base + "/q6kf16_moe_panel_h.hsaco") == 68 &&
+      LoadKernel(base + "/q4kf16_moe_gate_up_panel_h.hsaco",
+                 "k_q4kf16_moe_gate_up_panel_h_kernel", &g_blood.mod_gate_panel,
+                 &g_blood.fn_gate_panel, true) &&
+      LoadKernel(base + "/q5kf16_moe_gate_up_panel_h.hsaco",
+                 "k_q5kf16_moe_gate_up_panel_h_kernel", &g_blood.mod_q5_gate_panel,
+                 &g_blood.fn_q5_gate_panel, true) &&
+      LoadKernel(base + "/q5kf16_moe_panel_h.hsaco", "k_q5kf16_moe_panel_h_kernel",
+                 &g_blood.mod_q5_panel, &g_blood.fn_q5_panel, true) &&
+      LoadKernel(base + "/q6kf16_moe_panel_h.hsaco", "k_q6kf16_moe_panel_h_kernel",
+                 &g_blood.mod_q6_panel, &g_blood.fn_q6_panel, true)) {
+    g_blood.use_panel = true;
+  }
   g_blood.init_state = 1;
   return true;
 }
@@ -284,7 +311,15 @@ std::int32_t blood_moe_gated(const void* gate, const void* up, std::uint32_t ggm
     return -1;
   }
   hipFunction_t gate_fn = nullptr;
-  if (ggml_type == 12u) {
+  if (g_blood.use_panel) {
+    if (ggml_type == 12u) {
+      gate_fn = g_blood.fn_gate_panel;
+    } else if (ggml_type == 13u) {
+      gate_fn = g_blood.fn_q5_gate_panel;
+    } else {
+      return -1;
+    }
+  } else if (ggml_type == 12u) {
     gate_fn = g_blood.fn_gate;
   } else if (ggml_type == 13u && g_blood.have_q5_gate) {
     gate_fn = g_blood.fn_q5_gate;
@@ -357,7 +392,16 @@ std::int32_t blood_moe_down(const void* w, std::uint32_t ggml_type, const void* 
     return -2;
   }
   hipFunction_t fn = nullptr;
-  if (ggml_type == 13u) {
+  if (g_blood.use_panel) {
+    if (ggml_type == 13u) {
+      fn = g_blood.fn_q5_panel;
+    } else if (ggml_type == 14u) {
+      fn = g_blood.fn_q6_panel;
+    } else {
+      std::fprintf(stderr, "blood_ffn: unsupported down ggml_type=%u\n", ggml_type);
+      return -2;
+    }
+  } else if (ggml_type == 13u) {
     fn = g_blood.fn_q5;
   } else if (ggml_type == 14u) {
     fn = g_blood.fn_q6;
@@ -371,7 +415,7 @@ std::int32_t blood_moe_down(const void* w, std::uint32_t ggml_type, const void* 
                          out,
                          tiles,
                          bounds,
-                         rows_slot,
+                         g_blood.use_panel ? nullptr : rows_slot,
                          rows_slot,
                          static_cast<std::int32_t>(kHidden),
                          g_blood.n_cap,
