@@ -831,7 +831,7 @@ priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, G
 }
 
 /// blood-host MOE_SHARD DENSE_SHARD [tokens] [reps]
-pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     if args.len() >= 6 && args[0] == "layer" {
         let count = std.num.parse_u64(args[3].clone()) ?? 0u64
@@ -867,7 +867,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
         let dpath = if args.len() >= 6 && args[5] != "-" { args[5].clone() } else { "".clone() }
         let wpath = if args.len() >= 7 && args[6] != "-" { args[6].clone() } else { "".clone() }
         provide { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
-            run_serve(args[1].clone(), args[2].clone(), port, mid, dpath, wpath)?
+            run_serve_multi(args[1].clone(), args[2].clone(), port, mid, dpath, wpath)?
         }
         return ()
     }

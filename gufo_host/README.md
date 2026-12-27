@@ -442,7 +442,7 @@ tokens the same read is 28%, and compute matters.
 ## HTTP server (`serve`)
 
 `blood-host serve SHARD1 SHARD2 [PORT=8000] [MODEL_ID=qwen4] [DFLASH_GGUF|-] [WEBUI_DIR|-]`
-(`host/serve.blood`) loads the model once and serves an OpenAI-compatible API
+(`host/serve_multi.blood`; the earlier single-slot `host/serve.blood` is kept as a reference) loads the model once and serves an OpenAI-compatible API
 on `127.0.0.1:PORT`, one request at a time. With `DFLASH_GGUF` and
 `temperature=0`, greedy decode uses DFlash2 speculative passes (up to 7
 drafts, calibrated per-request width policy ported from `dflash-gen`,
@@ -527,3 +527,25 @@ once a session crosses 2,048, while keeping shared batched projections/MoE.
 Verified 2026-12-26 on `long.i32` prefix `n=2200, b=2, k=16, depth=2`:
 `batch-spec-gen` 31/32 and `batch-dflash-gen` (adaptive widths) 31/32
 teacher-forced agreement, 105.7 / 131.6 aggregate tok/s, 0 kernel events.
+
+Multi-slot HTTP server (2026-12-27): `serve` now runs `host/serve_multi.blood`,
+holding up to 4 independent request slots, each with its own KV/GDN/PLE
+state, token sequence, sampler RNG, streaming buffer and prompt cache. One
+decode tick runs `decode_layers_batch` over all active slots, so the
+weight-heavy projections, routed/shared MoE and head run once for up to four
+streams; a fifth concurrent completion gets HTTP 503. A request that starts
+alone with `temperature=0` and a drafter uses DFlash2 solo (with the calibrated
+width policy, prompt-lookup copies and pre-warmed per-slot HIP graphs); once
+a second slot is active, all active slots continue through the batched plain
+decode path (the DFlash slot's rolled-back state continues exactly). Prompt
+prefills are still synchronous at accept time (they pause active slots during
+the new prompt's pass), and each slot keeps its own prefix cache. Verified on
+Qwen4-35B-A3B: baseline and 4-concurrent runs (`code`, `s300`, `readme`,
+`docs`, greedy 4 tokens) produced byte-identical text per prompt (hashes
+`602fdb9b91`, `19ce7abb69`, `a57175adb8`, `f8781bf5ea`), concurrent streaming
+matched non-streaming, cache reuse on an extended prompt matched fresh output
+(`cache_n=10, prompt_n=3` vs fresh `prompt_n=13`), and a second request joining
+an active DFlash slot matched both sequential baselines (`ad225d0c61`,
+`26b61058eb`). On a short 128-token prompt, 4 concurrent streams gave 3.2x the
+aggregate tok/s of one stream while another GPU client held the device busy;
+idle-GPU single-stream speed is unchanged from the plain batch path.

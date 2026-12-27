@@ -838,3 +838,19 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       prompt_n=4` (`usage.prompt_tokens=12`); closing a 1024-token SSE stream
       aborted and answered `/health` in 31 ms; `GET /../README.md` returned
       404. `blood check` and 31/31 VM tests pass.
+
+- [x] Multi-slot concurrent HTTP server (2026-12-27): added
+      `host/serve_multi.blood` and switched `serve` to it. Up to 4 slots share
+      one `decode_layers_batch` tick (projections, MoE, head once per tick),
+      each with independent KV/GDN/PLE state, sampler, streaming buffer and
+      prefix cache; prefill is synchronous at accept (pauses active slots until
+      the new prompt's pass finishes). Solo greedy requests with a drafter use
+      the DFlash2 path (calibrated width policy, lookup copies, pre-warmed
+      per-slot graphs); a second slot switches all active slots to batched
+      plain decode with exact state handoff. Verified: sequential vs 4-way
+      concurrent outputs identical on code/s300/readme/docs (`602fdb9b91`,
+      `19ce7abb69`, `a57175adb8`, `f8781bf5ea`); concurrent SSE equals
+      non-stream; cache reuse on extended prompt identical to fresh;
+      DFlash-solo -> batch switch identical to sequential baselines
+      (`ad225d0c61`, `26b61058eb`); 4 concurrent short-prompt streams gave
+      3.2x aggregate throughput under a busy GPU. No kernel events.
