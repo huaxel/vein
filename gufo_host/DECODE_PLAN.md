@@ -1115,6 +1115,12 @@ that touch a kernel pointer must stay inside the buffer it replaces.
     Blood dense+unconvolved GDN 9.14-9.21 ms (9-12% slower than Gufo's fused
     route). Keeping `gk_ssm_in` fused is correct; a win there needs conv fused
     into the Blood dense epilogue.
+  - Small F16 projections (`UnquantizedF16Gemm`: router `257x4096x2048` and
+    `ssm_ab` `64x4096x2048`): clean paired benchmark has Gufo at 0.28 ms and
+    0.125 ms per call; a prototype Blood 32x32-tile F16 WMMA kernel was
+    bit-accurate but slower (1.33 ms and 0.265 ms), so it was removed. Beating
+    Gufo there needs a 128x128-tile Blood F16 kernel; the total is ~1.3% of a
+    4096-token pass, so it is lower priority than the MoE/combine kernels.
 
 - [x] Route all shim launches through the active stream (2026-12-28):
   prefill wrappers in `shim.cpp` (dense/quantize/compact/Routed* prefill,
