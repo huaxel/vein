@@ -1075,10 +1075,14 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   (`bad=0, max_abs=0` on `2048x4096x4096`, `256x4096x8192`,
   `2048x4096x512`), and against the in-repo reference on odd/edge shapes.
   Paired microbench: ~parity at `2048x4096x4096` (28-30 TF vs 29-30 TF),
-  ~3-6% faster at `2048x4096x512`; narrow `m <= 512` remains ~5-7% slower
-  (Gufo's 64x128 BK=4 route), so the host integration (`blood_dense.hip.cpp`
-  / `gk_dense_q8`) routes only `m > 512, batch >= 96, k >= 64, k%32==0` and
-  falls back to Gufo otherwise. Clean host build (`gufo_host/build.sh`)
+  ~3-6% faster at `2048x4096x512`. At the shared-expert shape
+  `m=512, n=4096, k=2048` it matches Gufo's narrow 64x128 BK=4 route
+  (0.343-0.346 ms / 25.0 TF vs 0.341-0.349 ms / 24.6-25.2 TF, bit-exact), and
+  beats it on tail token counts (`n=1038`: 0.100 vs 0.126-0.135 ms), so the
+  host integration (`blood_dense.hip.cpp` / `gk_dense_q8`) routes
+  `m >= 512, batch >= 96, k >= 64, k%32==0`; `m=256` (`attn_down`) remains
+  ~4-6% slower on that route (0.712-0.714 vs 0.668-0.689 ms) and falls back
+  to Gufo. Clean host build (`gufo_host/build.sh`)
   passes with the new launcher; synthetic launcher test verifies handled and
   fallback paths bit-exact. Tested Gufo's grouped-raster token-tile order in
   the Blood W8A8 kernel (same output bit-for-bit): timing matched the retained

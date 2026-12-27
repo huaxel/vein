@@ -705,10 +705,11 @@ most Qwen4 shapes; see `blood_gpu/README.md` and `native/dense_regw_bench.cpp`.
 `VEIN_BLOOD_DENSE_DIR` can also contain `w8a8gemm_wmma.hsaco` (built by
 `blood_gpu/build.sh`). The launcher validates the 36-byte kernarg ABI and
 routes `gk_dense_q8` to the Blood W8A8 kernel when:
-`m > 512`, `batch >= 96`, `k >= 64`, and `k % 32 == 0` — the wider
-projections (notably `ssm_out` shapes) where it matches or slightly beats
-Gufo's `W8A8BlockedWmmaGEMMKernel`. Narrow mixer-down shapes (`m <= 512`)
-and short batches keep Gufo's 64x128 BK=4 / tail kernels.
+`m >= 512`, `batch >= 96`, `k >= 64`, and `k % 32 == 0` — the wider
+projections and the shared-expert `m=512` gate/up shape, where it matches
+or beats Gufo's `W8A8BlockedWmmaGEMMKernel` (including tail token counts).
+The narrower `m=256` mixer-down shapes and short batches keep Gufo's
+64x128 BK=4 / tail kernels.
 
 The kernel consumes Gufo's tiled Q8 activation layout directly, needs no
 extra quantization pass, and is bit-exact with Gufo's W8A8 GEMM

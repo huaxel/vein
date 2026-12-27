@@ -189,10 +189,11 @@ extern "C" int blood_dense_f16(const void* w, const void* x, void* out, std::uin
 extern "C" int blood_w8a8_gemm(const void* w, const void* x_tiled, void* out,
                                std::uint64_t batch, std::uint64_t m, std::uint64_t k,
                                hipStream_t stream) {
-  // Narrow projections (mixer down) use Gufo's 64x128 BK=4 kernel, which is
-  // faster than this 128x128 kernel at m <= 512; short token counts use Gufo's
-  // tail/small-token routes.
-  if ((k & 31u) != 0 || k < 64 || m <= 512 || batch < 96 || m > 0x7fffffffu ||
+  // Narrow projections (attn_down, m=256) use Gufo's 64x128 BK=4 kernel; the
+  // shared-expert gate/up shape (m=512) matches it, and this kernel is faster
+  // on tail token counts (1038, 1025) because it does not split off a tail
+  // launch. Short token counts use Gufo's small-token routes.
+  if ((k & 31u) != 0 || k < 64 || m < 512 || batch < 96 || m > 0x7fffffffu ||
       batch > 0x7fffffffu || k > 0x7fffffffu) {
     return 0;
   }
