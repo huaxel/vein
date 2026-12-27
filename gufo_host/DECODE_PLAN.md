@@ -1031,6 +1031,14 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   `15180568559663681135` and ~1-2% faster; `packed-prefill N=1024 B=4`
   1205/1213 -> 1187/1183 ms (~1.6-2.5% faster); served 8x385 prompt phase
   ~3.5% faster with identical output hash `852dd0f382b9`. No kernel events.
+- Single-user DFlash2 copy threshold aligned with Gufo's backend (2026-12-28):
+  `dflash.blood` now uses `find_copy_min(..., COPY_LONG_MIN=24)` instead of
+  the 12-token default (Gufo's `QwenDFlashGpuDraftBackend::TryLookup` uses
+  `kSampledMinMatch=24` unless neural acceptance is weak). Prior `code` logs
+  showed `copied 11/30` (12% acceptance), matching the boilerplate false
+  triggers that cost 22 tok/s in multi-user; unit test added in
+  `phase0_tests.blood`. GPU A/B on code/readme/s300 is queued behind the
+  full-model memory guard (`/tmp/ct/model_watch.py`).
 - Dense RegW `row_group` pairing added (2026-12-28): `k_q8f16reg_wmma` now
   applies Gufo's neighbouring-row-tile pairing when `m % 512 == 0`. Paired
   same-process old-vs-new: `2048x4096x4096` +3.6-5.2% (28.8->29.4-29.7 TF,

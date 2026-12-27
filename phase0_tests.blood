@@ -440,6 +440,28 @@ test "find_copy proposes what followed the longest recent match" {
     assert far == 0
 }
 
+test "find_copy_min honors the longer DFlash2 copy threshold" {
+    // 12-token repeat after the prompt: accepted by the default 12-token
+    // rule, ignored when a strong DFlash2 drafter requires 24.
+    let xs: Vec<u32> = Vec.new()
+    for i in 0u32..40u32 { xs.push(100u32 + i) }
+    for i in 5u32..17u32 { xs.push(100u32 + i) }
+    let b12 = ids_bytes(xs)
+    let (_, m12) = find_copy(b12[..], 40, NO_RESUME)
+    assert m12 == 12
+    let (_, l12) = find_copy_min(b12[..], 40, NO_RESUME, COPY_LONG_MIN)
+    assert l12 == 0
+
+    // 24-token repeat still qualifies under the longer rule.
+    let ys: Vec<u32> = Vec.new()
+    for i in 0u32..40u32 { ys.push(100u32 + i) }
+    for i in 5u32..29u32 { ys.push(100u32 + i) }
+    let b24 = ids_bytes(ys)
+    let (from, m24) = find_copy_min(b24[..], 40, NO_RESUME, COPY_LONG_MIN)
+    assert from == 29
+    assert m24 == 24
+}
+
 test "find_copy ignores matches that lie in the prompt" {
     // the prompt itself ends in a repeat; nothing generated yet, then 3 tokens
     let xs: Vec<u32> = Vec.new()

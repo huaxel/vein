@@ -335,7 +335,10 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
         let a0 = std.sys.Clock.now()
         let look = seq.clone()
         let nd: u64 = 0
-        let (start, matched) = if copy { find_copy(seq[..], n, resume) } else { (0u64, 0u64) }
+        // Gufo's DFlash2 backend uses the longer 24-token minimum for a
+        // strong greedy drafter (12-token boilerplate matches on code were
+        // mostly rejected and cost verification time).
+        let (start, matched) = if copy { find_copy_min(seq[..], n, resume, COPY_LONG_MIN) } else { (0u64, 0u64) }
         if matched != 0 {
             while nd < copy_w - 1 && start + nd < pos + 1 {
                 push_u32(mut look, std.bytes.load_u32_le(seq, (start + nd) * 4))
