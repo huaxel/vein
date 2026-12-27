@@ -538,8 +538,10 @@ streams; a fifth concurrent completion gets HTTP 503. A request that starts
 alone with `temperature=0` and a drafter uses DFlash2 solo (with the calibrated
 width policy, prompt-lookup copies and pre-warmed per-slot HIP graphs). When
 2-4 active slots are all greedy with DFlash2 available, one shared batched
-DFlash2 pass runs per tick: `D2.propose_batch` drafts 3 tokens per slot, and
-`decode_layers_batch_spec_var` verifies all slots together with per-slot
+DFlash2 pass runs per tick: `D2.propose_batch` drafts up to 7 tokens per slot,
+`choose_dflash_widths` selects each slot's verify width from its confidences
+and per-slot acceptance calibration (Gufo's `ChooseDflash2BatchWidths` policy),
+and `decode_layers_batch_spec_var` verifies all slots together with per-slot
 rollback and feature injection. Mixed greedy/sampled traffic (or penalized
 greedy) falls back to batched plain decode. Prompt prefills are still
 synchronous at accept time (they pause active slots during the new prompt's
@@ -567,3 +569,11 @@ verification is bypassed) so the penalized argmax is exact. Verified live on
 `repeat_penalty=5` changed to `8a10189f89`, `presence_penalty=1.5` and
 `frequency_penalty=1.0` to `98e9ad8ca2`; `repeat_penalty=5, repeat_last_n=0`
 and explicit defaults matched the baseline. No kernel events.
+
+Adaptive batched DFlash2 (2026-12-27): the concurrent batch path now uses
+depth 7 proposals with per-slot calibration and Gufo's
+`choose_dflash_widths` policy instead of fixed depth 3. Same-window A/B on
+4 concurrent 128-token streams: fixed depth 3 2.58 s / 198.5 tok/s aggregate
+vs adaptive 2.22 s / 231.0 tok/s (+16.4%), identical output hash
+`6cf661e8ff`; 16-token concurrent `code`/`s300` matched `ad225d0c61` /
+`26b61058eb`, and no kernel events occurred.

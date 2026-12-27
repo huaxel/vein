@@ -880,3 +880,15 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       cached DFlash prompts all matched baselines; no kernel events. Fixed
       depth 3 is deliberately simpler than `batch-dflash-gen`'s adaptive width
       policy; adaptive depth remains a possible follow-up.
+
+- [x] Adaptive batched DFlash2 widths in HTTP server (2026-12-27): batch path
+      now proposes depth 7 via `D2.propose_batch`, reads confidences, and calls
+      `choose_dflash_widths` using per-slot `d2_seen`/`d2_hit` calibration
+      (initialized from priors on prompt, updated with accepted drafts + first
+      rejection, 1024 half-life). Each slot verifies 1+k_s rows; variable
+      widths are handled by `decode_layers_batch_spec_var` with per-pass
+      GDN/attention tables and per-slot rollback/inject. Same-window A/B on 4
+      concurrent 128-token streams: fixed depth 3 2.58 s / 198.5 tok/s vs
+      adaptive 2.22 s / 231.0 tok/s (+16.4%), identical hash `6cf661e8ff`;
+      concurrent `code`/`s300` matched `ad225d0c61` / `26b61058eb`; no kernel
+      events. `blood check` and 31/31 tests pass.
