@@ -171,8 +171,9 @@ primitives a real kernel needs, following tusk's design: `tid`, `ntid`,
 `ld_f32`/`st_f32`/`smem_ld_f32`/`smem_st_f32` (storage/shared-buffer access),
 `fdiv_f32`/`sqrt_f32`/`rsqrt_f32` (exact IEEE f32 division/sqrt),
 `wave_sum_u32`/`wave_readlane_u32` (subgroup reduction and shuffle), and
-`wmma_step(lane)` (one gfx1151 BF16 WMMA accumulate step from the lane's
-shared-memory fragment slots).
+`wmma_step(a, aw, b, bw, oka, okb, lane)` (one gfx1151 BF16 WMMA accumulate
+step: vector-loads the lane's A/B fragments from global memory and updates its
+accumulator slot in shared memory).
 Six 256-thread kernels use them, plus one 32-lane WMMA GEMM:
 
 - `k_blocksum`: each workgroup sums its slice through shared memory with an
@@ -202,15 +203,19 @@ Six 256-thread kernels use them, plus one 32-lane WMMA GEMM:
   `fdiv` on amdgcn): bit-for-bit identical to the host reference.
 - `k_bf16gemm_wmma`: BF16 GEMM `y[m,n] = sum_k a[m,k]*b[n,k]` on gfx1151
   matrix units (`k` multiple of 16). One 32-lane wave owns a 16x16 output
-  tile; lane `l` loads row `tile+l%16` of A and B (8 u32 words each), stages
-  them with its accumulator in shared memory (A at `smem[lane*8]`, B at
-  `smem[256+lane*8]`, C at `smem[512+lane*8]`), and `wmma_step(lane)` runs
-  `llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16` (one
-  `v_wmma_f32_16x16x16_bf16`) and writes the accumulator back. Output
-  mapping: lane `l` holds `y[tile_x*16 + 2*i + l/16, tile_y*16 + l%16]` for
-  `i = 0..7`. Vector-typed service calls are avoided because Blood 0.0.19's
-  effect lowering rejects them; the scalar `wmma_step(lane)` op keeps the
-  vectors inside the LLVM shim.
+  tile; lane `l` handles rows `2*i + l/16` and column `l%16`. Its accumulator
+  lives at `smem[lane*8..lane*8+7]`; each K block calls
+  `wmma_step(a, aw, b, bw, oka, okb, lane)`, which vector-loads row
+  `tile+l%16` of A and B (`<8 x i32>` each, two `global_load_b128` per
+  fragment), runs `llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16` (one
+  `v_wmma_f32_16x16x16_bf16`), and writes the updated accumulator back.
+  Output mapping: lane `l` holds
+  `y[tile_x*16 + 2*i + l/16, tile_y*16 + l%16]` for `i = 0..7`. Vector-typed
+  service calls are avoided because Blood 0.0.19's effect lowering rejects
+  them; the scalar `wmma_step(...)` op keeps the vectors in the LLVM shim.
+  (The first version staged A/B fragments through shared memory too; the
+  global vector-load version cuts VGPRs from 51 to 32 and removes 32 LDS
+  ops per K block.)
 
 `retarget.py` builds both targets from the linked `blood build --emit ir`
 module (`vulkan-kernel` / `amdgcn-kernel`):
@@ -233,11 +238,13 @@ module (`vulkan-kernel` / `amdgcn-kernel`):
    - amdgcn: `llvm.amdgcn.workitem.id.x`, `workgroup.id.x`/`.y`,
      `fence syncscope("workgroup") release` + `s.barrier` + `fence syncscope("workgroup") acquire`
      (ensuring `s_waitcnt lgkmcnt(0)` before every `s_barrier` so LDS stores are visible across waves),
-     `wave.reduce.add.i32`, `readlane.i32`, `llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16`
-     (from `wmma_step`, loading `<8 x i32>` fragments from the addrspace(3)
-     shared array and bitcasting to `<16 x i16>`), an addrspace(3) shared
-     array, and `inttoptr`/addrspace(1) accesses. The entry kernel takes real
-     pointers and passes them as `i64` to the Blood kernel.
+     `wave.reduce.add.i32`, `readlane.i32`,
+     `llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16` (from `wmma_step`,
+     vector-loading `<8 x i32>` fragments from addrspace(1) global memory and
+     bitcasting to `<16 x i16>`, with the accumulator loaded/stored to the
+     addrspace(3) shared array), an addrspace(3) shared array, and
+     `inttoptr`/addrspace(1) accesses. The entry kernel takes real pointers and
+     passes them as `i64` to the Blood kernel.
    - Entry ABI is derived directly from each Blood kernel's LLVM IR signature:
      leading `i64` parameters are bindings 0..N-1; trailing `i32`/`float`
      parameters come from one params binding at index N (u32 array, bitcast for
@@ -318,9 +325,9 @@ blocksum_wave: 10 VGPR / 10 SGPR and 2 `s_barrier`; i8gemm: 32 VGPR / 22 SGPR
 and 2 `s_barrier`; f32sum: 2 `s_barrier` and one NoContraction `OpFAdd`;
 f32gemm: 33 VGPR / 17 SGPR, 2 `s_barrier`, 2 NoContraction float ops;
 rmsnorm: 10 VGPR / 14 SGPR, 9 `s_barrier`, 18 NoContraction float ops;
-bf16gemm_wmma: 51 VGPR / 16 SGPR, 1 `v_wmma_f32_16x16x16_bf16`, no spills
-(the per-lane fragment staging uses three 32-byte LDS slots in the same 4096 B
-array).
+bf16gemm_wmma: 32 VGPR / 17 SGPR, 1 `v_wmma_f32_16x16x16_bf16`, 4
+`global_load_b128` and 8 `ds_{load,store}_2addr_b32` per K block, no spills
+(only the per-lane 32-byte accumulator slot uses the 4096 B LDS array).
 
 Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
 scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
@@ -328,7 +335,7 @@ exact f32 divide/sqrt on Vulkan require f64 support on the device; Vulkan
 buffer indices truncate to i32 in `getpointer`; i8gemm/f32gemm are scalar 16x16
 tiled and untuned; WMMA is gfx1151-only (LLVM 22's SPIR-V backend exposes no
 cooperative-matrix intrinsics), assumes row-major BF16 inputs with `k` a
-multiple of 16, stages fragments through shared memory instead of registers,
-and is a first functional matrix-unit path, not tuned. LLVM's SPIR-V
+multiple of 16, keeps the accumulator in a shared-memory slot between K blocks
+(because Blood 0.0.19 rejects SIMD service args/returns), and is not tuned. LLVM's SPIR-V
 subgroup-size builtins are unusable, so any kernel needing them must derive
 them from shared memory or wave operations.

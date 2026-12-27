@@ -141,7 +141,7 @@ pub extern service GpuDev {
     fn smem_st_u32(idx: i32, val: u32) = "__vein_gpu_smem_st_u32";
     fn wave_sum_u32(v: u32) -> u32 = "__vein_gpu_wave_sum_u32";
     fn wave_readlane_u32(v: u32, lane: i32) -> u32 = "__vein_gpu_wave_readlane_u32";
-    fn wmma_step(lane: i32) = "__vein_gpu_wmma_step";
+    fn wmma_step(a: u64, aw: u64, b: u64, bw: u64, oka: i32, okb: i32, lane: i32) = "__vein_gpu_wmma_step";
 }
 
 /// This thread's index in its workgroup.
@@ -404,10 +404,11 @@ pub fn k_rmsnorm(x: u64, w: u64, y: u64, rows: i32, eps: f32) needs { GpuDev } {
 /// Row-major BF16 GEMM using gfx1151 WMMA matrix units: y[m,n] = sum_k a[m,k] * b[n,k], with
 /// a and b stored as BF16 bit patterns (`k` is a multiple of 16). One 32-lane wave computes a
 /// 16x16 output tile per workgroup; lane `l` loads row tile+l%16 of A and B and holds the
-/// accumulator fragment for rows 2*i + l/16 and column tile+l%16. Each lane stages its 8 u32
-/// A/B fragment words and 8 f32 accumulator words in shared memory, then calls the scalar
-/// `wmma_step(lane)` device op, which runs one `v_wmma_f32_16x16x16_bf16` intrinsic (LLVM 22's
-/// amdgcn backend) and writes the updated accumulator back.
+/// accumulator fragment for rows 2*i + l/16 and column tile+l%16. Each k block calls the
+/// scalar `wmma_step(a, aw, b, bw, oka, okb, lane)` device op, which vector-loads the 16 bf16
+/// fragments (8 u32 words) from global memory, runs one `v_wmma_f32_16x16x16_bf16` intrinsic
+/// against the lane's accumulator in shared memory (`smem[lane*8..lane*8+7]`), and writes the
+/// updated accumulator back.
 @overflow(wrap)
 @export("k_bf16gemm_wmma")
 pub fn k_bf16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { GpuDev } {
@@ -419,9 +420,9 @@ pub fn k_bf16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { G
     let col0 = bid_y() * 16
     let row = row0 + slot
     let col = col0 + slot
-    let abase = lane * 8
-    let bbase = 256 + lane * 8
-    let cbase = 512 + lane * 8
+    let cbase = lane * 8
+    let oka: i32 = if row < m { 1i32 } else { 0i32 }
+    let okb: i32 = if col < n { 1i32 } else { 0i32 }
     let j: i32 = 0
     while j < 8 {
         GpuDev.smem_st_f32(cbase + j, 0.0f32)
@@ -429,17 +430,9 @@ pub fn k_bf16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) needs { G
     }
     let kb: i32 = 0
     while kb < k {
-        j = 0
-        while j < 8 {
-            let ai = (row.to_u64() * k.to_u64() + kb.to_u64()) / 2u64 + j.to_u64()
-            let bi = (col.to_u64() * k.to_u64() + kb.to_u64()) / 2u64 + j.to_u64()
-            let aw: u32 = if row < m { GpuDev.ld_u32(a, ai) } else { 0u32 }
-            let bw: u32 = if col < n { GpuDev.ld_u32(b, bi) } else { 0u32 }
-            GpuDev.smem_st_u32(abase + j, aw)
-            GpuDev.smem_st_u32(bbase + j, bw)
-            j += 1
-        }
-        GpuDev.wmma_step(lane)
+        let ai = (row.to_u64() * k.to_u64() + kb.to_u64()) / 2u64
+        let bi = (col.to_u64() * k.to_u64() + kb.to_u64()) / 2u64
+        GpuDev.wmma_step(a, ai, b, bi, oka, okb, lane)
         kb += 16
     }
     let i: i32 = 0

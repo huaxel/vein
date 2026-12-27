@@ -848,17 +848,33 @@ define internal void @__vein_gpu_smem_st_u32(i32 %idx, i32 %val) #902 {{
   ret void
 }}
 
-define internal void @__vein_gpu_wmma_step(i32 %lane) #902 {{
+define internal void @__vein_gpu_wmma_step(i64 %a, i64 %aw, i64 %b, i64 %bw, i32 %oka, i32 %okb, i32 %lane) #902 {{
+  %al = inttoptr i64 %a to ptr addrspace(1)
+  %ap = getelementptr i32, ptr addrspace(1) %al, i64 %aw
+  %voka = icmp ne i32 %oka, 0
+  br i1 %voka, label %aload, label %azero
+aload:
+  %awv = load <8 x i32>, ptr addrspace(1) %ap, align 16
+  br label %amerge
+azero:
+  br label %amerge
+amerge:
+  %avw = phi <8 x i32> [ %awv, %aload ], [ zeroinitializer, %azero ]
+  %av = bitcast <8 x i32> %avw to <16 x i16>
+  %bl = inttoptr i64 %b to ptr addrspace(1)
+  %bp = getelementptr i32, ptr addrspace(1) %bl, i64 %bw
+  %vokb = icmp ne i32 %okb, 0
+  br i1 %vokb, label %bload, label %bzero
+bload:
+  %bwv = load <8 x i32>, ptr addrspace(1) %bp, align 16
+  br label %bmerge
+bzero:
+  br label %bmerge
+bmerge:
+  %bvw = phi <8 x i32> [ %bwv, %bload ], [ zeroinitializer, %bzero ]
+  %bv = bitcast <8 x i32> %bvw to <16 x i16>
   %l32 = mul i32 %lane, 8
-  %boff = add i32 %l32, 256
-  %coff = add i32 %l32, 512
-  %ap = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %l32
-  %aw = load <8 x i32>, ptr addrspace(3) %ap, align 4
-  %av = bitcast <8 x i32> %aw to <16 x i16>
-  %bp = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %boff
-  %bw = load <8 x i32>, ptr addrspace(3) %bp, align 4
-  %bv = bitcast <8 x i32> %bw to <16 x i16>
-  %cp = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %coff
+  %cp = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %l32
   %cw = load <8 x float>, ptr addrspace(3) %cp, align 4
   %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16> %av, <16 x i16> %bv, <8 x float> %cw)
   store <8 x float> %d, ptr addrspace(3) %cp, align 4
