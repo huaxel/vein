@@ -1031,3 +1031,19 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   `15180568559663681135` and ~1-2% faster; `packed-prefill N=1024 B=4`
   1205/1213 -> 1187/1183 ms (~1.6-2.5% faster); served 8x385 prompt phase
   ~3.5% faster with identical output hash `852dd0f382b9`. No kernel events.
+
+- Single-prefill `ssm_in` split tested and rejected (2026-12-27): replacing
+  `Layer.ssm_in` (Gufo fused RegWGemm `kSsm` + boundary conv) with
+  `Layer.dense_f16(w.ssm_in,...)` + `Layer.gdn_unconv` was benchmarked via a
+  standalone microbench on the exact Qwen4 shape (`m=12288, n=4096, k=2048`):
+  Blood `k_q8f16reg_wmma` 7.723 ms (26.7 TF) vs Gufo fused `DenseF16SsmGemm`
+  7.724 ms (26.7 TF), while Gufo's plain `DenseF16Gemm` is 7.452 ms (27.7 TF).
+  With no dense-kernel advantage on this shape and extra unconv work, the split
+  path is not a win; single-prefill keeps Gufo's fused SSM route. (Packed
+  prefill continues to use the split dense + `gdn_unconv` path because packed
+  batching needs the shared dense projection.)
+- Combined Blood FFN panel + Blood dense kernel smoke on Qwen4-35B-A3B
+  (2026-12-27): `model resident N=1024` ran cleanly with logits hash
+  `14117746463059429240` and top1 `35427`, identical to Blood FFN-only (Blood
+  FFN rounding differs from Gufo baseline hash `15180568559663681135`, as
+  documented above); no GPU kernel events.

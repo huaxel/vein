@@ -862,3 +862,11 @@ K32 block from global memory. INT8 WMMA accumulates in i32 with the intrinsic's
 clamp bit set; test shapes stay well inside i32 range. LLVM's SPIR-V
 subgroup-size builtins are unusable, so any kernel needing them must derive
 them from shared memory or wave operations.
+
+Single-prefill fused-SSM comparison (gfx1151): on Qwen4's `ssm_in` projection
+shape (`m=12288, n=4096, k=2048`), `k_q8f16reg_wmma` measured 7.723 ms (26.7
+TF), matching Gufo's fused `DenseF16SsmGemm` at 7.724 ms (26.7 TF); Gufo's
+plain `DenseF16Gemm` was 7.452 ms (27.7 TF). Splitting fused `ssm_in` into
+Blood dense + `gdn_unconv` therefore gives no single-prefill win; the packed
+prefill server path keeps the split projection because it shares weights
+across requests.
