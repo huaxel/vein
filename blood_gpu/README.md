@@ -293,6 +293,18 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   unaligned, and `k=0` shapes (`bad=0`, tolerance `5e-4*mag + 1e-4`); 50/50
   stress at 128×128×512. Measured 27.9 TF at 512×1024×2048 and 25.7 TF at
   1024×4096×2048 on gfx1151 (140 VGPR, 18 SGPR, 12,864 B LDS, 0 spills).
+- `k_q8q8gemm_wmma`: workgroup-level fused Q8_0×Q8_0 GEMM:
+  `y[row,col] = sum_k dequant_q8_0(a[row,k]) * dequant_q8_0(b[col,k])`.
+  Both operands are standard ggml row-major `block_q8_0` (34 bytes per 32
+  values; `k` multiple of 32), output f32. Uses the same 256-thread (8-wave)
+  256×64 tile architecture (2 row-tiles × 4 token-tiles per wave) with
+  10,880 B LDS (XOR-swizzled Q8_0 codes for 256 A rows and 64 B columns, plus
+  f16 scales), 1-stage software prefetching, and exact INT8 WMMA K16 dots
+  followed by f32 per-block scale application (`dx * db * dot`) in ascending
+  block order. Verified bit-exact against the CPU ascending-block reference on
+  aligned, unaligned, and `k=0` shapes, with 50/50 stress at 128×128×512.
+  Measured 25.5 TF at 1024×4096×2048 vs ~10.0 TF for the 32×32 single-wave
+  `k_q8gemm_wmma` (174 VGPR, 22 SGPR, 10,880 B LDS, 0 spills).
 - `k_q4kf16gemm_wmma`: workgroup-level fused Q4_K×F16 GEMM: `y[row,col] = sum_k
   dequant_q4k(a[row,k]) * f16(b[col,k])`. `a` is ggml row-major `block_q4_K`
   (144 bytes per 256 values; `k` multiple of 256), `b` is row-major F16
@@ -448,6 +460,7 @@ checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
 | native gfx1151 Q4_K×Q8_0 WMMA `k_q4kgemm_wmma` | — | — | — | — | — | 0 bad, PASS (32x32x256, 16x16x256, 17x23x512, 1x1x256, 1x1x0, 33x17x768, 64x64x1024, 128x64x2048, 256x256x1024, 256x512x2048; relative tolerance 1e-4; 50/50 stress) |
 | native gfx1151 Q6_K×Q8_0 WMMA `k_q6kgemm_wmma` | — | — | — | — | — | 0 bad, PASS (16x16x256, 32x32x256, 17x23x512, 1x1x256, 1x1x0, 33x17x768, 64x64x1024, 128x64x2048, 256x256x1024, 256x512x2048; signed scales; relative tolerance 1e-4; 50/50 stress) |
 | native gfx1151 Q8_0×F16 WMMA `k_q8f16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x32, 1x1x0, 3x5x32, 16x16x64, 17x23x96, 64x64x1024, 128x128x512, 256x512x2048; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
+| native gfx1151 Q8_0×Q8_0 WMMA `k_q8q8gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x32, 1x1x0, 3x5x32, 16x16x64, 17x23x96, 64x64x1024, 128x128x512, 256x512x2048, 512x512x512; bit-exact; 50/50 stress 128x128x512) |
 | native gfx1151 Q4_K×F16 WMMA `k_q4kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 3x5x256, 16x16x256, 128x128x512, 17x23x512, 33x17x768, 64x64x1024, 256x512x2048; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
 | native gfx1151 Q4_K×F16 half-out `k_q4kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (1x1x256, 17x23x512, 128x64x256, 256x64x256, 271x77x512, 256x256x1024; tolerance 1.2e-3*mag+1e-4) |
 | native gfx1151 Q5_K×F16 WMMA `k_q5kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 17x23x512, 256x64x256, 271x77x512, 256x256x1024; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
@@ -479,6 +492,8 @@ LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/i8gemm_wmma.hsaco i8wmma 64 64 64
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q8gemm_wmma.hsaco q8wmma 64 64 64
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q8f16gemm_wmma.hsaco q8f16wmma 256 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q8f16gemm_wmma.hsaco q8f16bench 1024 4096 2048 100
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q8q8gemm_wmma.hsaco q8q8wmma 256 64 256
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q8q8gemm_wmma.hsaco q8q8bench 1024 4096 2048 100
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kgemm_wmma.hsaco q4kwmma 64 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kf16gemm_wmma.hsaco q4kf16wmma 256 64 256
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/q4kf16gemm_wmma.hsaco q4kf16bench 1024 4096 2048 100
@@ -500,7 +515,7 @@ not allowed in device code`. A missing/non-constant `launch_bounds` fails too.
 Static gfx1151 build facts: most kernels use the shared 4096 B static LDS
 array (`group_segment_fixed_size`, 1024 i32; tree kernels only touch the first
 256 slots); the 256×64 workgroup F16 WMMA kernels have dedicated static LDS
-allocations (`k_q8f16gemm_wmma`: 12864 B, `k_q4kf16gemm_wmma`: 18560 B,
+allocations (`k_q8q8gemm_wmma`: 10880 B, `k_q8f16gemm_wmma`: 12864 B, `k_q4kf16gemm_wmma`: 18560 B,
 `k_q5kf16gemm_wmma`: 26752 B, `k_q6kf16gemm_wmma`: 26752 B).
 All kernels use wavefront 32 with no spills; blocksum: 4 VGPR / 10 SGPR and 9 `s_barrier`;
 blocksum_wave: 10 VGPR / 10 SGPR and 2 `s_barrier`; i8gemm: 32 VGPR / 22 SGPR
@@ -524,6 +539,9 @@ cooperative scale staging), one `ds_store_b128`. Current `q4kgemm_wmma` emits
 instructions, 0 spills. `q8f16gemm_wmma` (256×64 workgroup, 8 waves): 140 VGPR / 18 SGPR, 12864 B LDS,
 16 static `v_wmma_f32_16x16x16_f16`, 6 `global_load_b128` + 2 `global_load_d16_b16`,
 no spills; latest post-fence run `512×1024×2048` 27.87 TF, `1024×4096×2048` 25.70 TF.
+`q8q8gemm_wmma` (256×64 workgroup, 8 waves): 174 VGPR / 22 SGPR, 10880 B LDS,
+16 static `v_wmma_i32_16x16x16_iu8`, 12 `ds_load_b128`, 0 spills; 25.5 TF at
+1024×4096×2048.
 `q4kf16gemm_wmma` (256×64 workgroup, 8 waves): 173 VGPR / 22 SGPR, 18560 B LDS,
 32 static `v_wmma_f32_16x16x16_f16`, no spills; latest post-fence run
 `512×1024×2048` 28.19 TF, `1024×4096×2048` 28.53 TF (earlier pre-fence runs up
@@ -555,6 +573,10 @@ rejects SIMD service args/returns), and is not tuned beyond 2x2 tiling.
 Q4_K×Q8_0 WMMA is 2x2 tiled, supports only Q4_K weights × Q8_0 activations
 with `k` multiple of 256, stages scale fields in LDS, and uses `v_dot4` for
 activation sums; its 163 VGPR / wave limits occupancy on tiny grids.
+Q8_0×Q8_0 WMMA has a 256×64 workgroup tile with `k` multiple of 32, applies
+per-K32 f32 block scales after exact INT8 WMMA dots, and is bit-exact to the
+ascending-block CPU reference (174 VGPR / wave; not tuned beyond the 8-wave
+tile).
 Q8_0×F16, Q4_K×F16, Q5_K×F16 and Q6_K×F16 WMMA are prefill-oriented 256×64
 workgroup tiles (8 waves, each wave 2 row-tiles × 4 token-tiles), support only
 quantized rows `m` × row-major f16 rows `n` with `k` a multiple of 32 for Q8_0
