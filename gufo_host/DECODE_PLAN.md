@@ -1095,5 +1095,10 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   explicit server stream those launches relied on blocking-stream implicit
   ordering (and would miss capture); all now use `g_stream`. This closes a
   latent ordering/profiling gap and is the likely source of the one transient
-  `route_tiles at:15` under mixed load. Host built and 32/32 tests pass;
-  GPU re-run pending memory window.
+  `route_tiles at:15` under mixed load. Verified by `capture-check`
+  (`gufo_host/control/capture_check.cpp`, built by `gufo_host/build.sh`):
+  captures quantize, q8_1, narrow_bf16, dense_bf16, swiglu_half, expand_res16,
+  router_topk, compact, combine_mixer and combine_moe on an explicit stream,
+  poisons outputs, replays the graph and compares byte-for-byte against eager
+  runs — all 13 checks pass, 0 kernel events. Host builds, 32/32 VM tests pass;
+  full-model GPU re-run pending memory window.
