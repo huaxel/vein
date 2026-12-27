@@ -735,6 +735,101 @@ attributes #999 = {{ "hlsl.shader"="compute" "hlsl.numthreads"="{threads},1,1" }
     open(out_path, 'w').write(module)
 
 
+def q8_tile_shim():
+    """LLVM shim for one 16x16 Q8_0 GEMM tile: f16 block scales, 2x INT8 WMMA per K32 block."""
+    lines = []
+    a = lines.append
+    a('define internal void @__vein_gpu_q8_tile(i64 %a, i64 %b, i32 %row0, i32 %col0, i32 %m, i32 %n, i32 %k, i32 %lane) #902 {')
+    a('entry:')
+    a('  %slot = and i32 %lane, 15')
+    a('  %odd = lshr i32 %lane, 4')
+    a('  %arow = add i32 %row0, %slot')
+    a('  %bcol = add i32 %col0, %slot')
+    a('  %aok = icmp slt i32 %arow, %m')
+    a('  %bok = icmp slt i32 %bcol, %n')
+    a('  %arows = select i1 %aok, i32 %arow, i32 0')
+    a('  %bcols = select i1 %bok, i32 %bcol, i32 0')
+    a('  %blocks = ashr i32 %k, 5')
+    a('  %blocks64 = zext i32 %blocks to i64')
+    a('  %stride = mul i64 %blocks64, 34')
+    a('  %arow64 = zext i32 %arows to i64')
+    a('  %abase = mul i64 %arow64, %stride')
+    a('  %brow64 = zext i32 %bcols to i64')
+    a('  %bbase = mul i64 %brow64, %stride')
+    a('  %rbase = add i32 %row0, %odd')
+    for i in range(8):
+        a(f'  %r{i} = add i32 %rbase, {2*i}')
+        a(f'  %rv{i} = icmp slt i32 %r{i}, %m')
+        a(f'  %rs{i} = select i1 %rv{i}, i32 %r{i}, i32 0')
+        a(f'  %rz{i} = zext i32 %rs{i} to i64')
+        a(f'  %rb{i} = mul i64 %rz{i}, %stride')
+    a('  %al = inttoptr i64 %a to ptr addrspace(1)')
+    a('  %bl = inttoptr i64 %b to ptr addrspace(1)')
+    a('  %cbase = mul i32 %lane, 8')
+    a('  %cp = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %cbase')
+    a('  %has = icmp sgt i32 %blocks, 0')
+    a('  br i1 %has, label %loop, label %zero')
+    a('loop:')
+    a('  %blk = phi i32 [ 0, %entry ], [ %blknext, %latch ]')
+    a('  %acc = phi <8 x float> [ zeroinitializer, %entry ], [ %accnext, %latch ]')
+    a('  %blk64 = zext i32 %blk to i64')
+    a('  %blkoff = mul i64 %blk64, 34')
+    # A fragments (two K16 halves)
+    a('  %ao0 = add i64 %abase, %blkoff')
+    a('  %aop0 = add i64 %ao0, 2')
+    a('  %ap0 = getelementptr i8, ptr addrspace(1) %al, i64 %aop0')
+    a('  %aw0 = load <4 x i32>, ptr addrspace(1) %ap0, align 2')
+    a('  %av0 = select i1 %aok, <4 x i32> %aw0, <4 x i32> zeroinitializer')
+    a('  %aop1 = add i64 %ao0, 18')
+    a('  %ap1 = getelementptr i8, ptr addrspace(1) %al, i64 %aop1')
+    a('  %aw1 = load <4 x i32>, ptr addrspace(1) %ap1, align 2')
+    a('  %av1 = select i1 %aok, <4 x i32> %aw1, <4 x i32> zeroinitializer')
+    # B fragments
+    a('  %bo0 = add i64 %bbase, %blkoff')
+    a('  %bop0 = add i64 %bo0, 2')
+    a('  %bp0 = getelementptr i8, ptr addrspace(1) %bl, i64 %bop0')
+    a('  %bw0 = load <4 x i32>, ptr addrspace(1) %bp0, align 2')
+    a('  %bv0 = select i1 %bok, <4 x i32> %bw0, <4 x i32> zeroinitializer')
+    a('  %bop1 = add i64 %bo0, 18')
+    a('  %bp1 = getelementptr i8, ptr addrspace(1) %bl, i64 %bop1')
+    a('  %bw1 = load <4 x i32>, ptr addrspace(1) %bp1, align 2')
+    a('  %bv1 = select i1 %bok, <4 x i32> %bw1, <4 x i32> zeroinitializer')
+    # two K16 WMMA steps -> exact i32 dot over 32
+    a('  %d0 = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %av0, i1 true, <4 x i32> %bv0, <8 x i32> zeroinitializer, i1 true)')
+    a('  %dot = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v4i32(i1 true, <4 x i32> %av1, i1 true, <4 x i32> %bv1, <8 x i32> %d0, i1 true)')
+    a('  %dotf = sitofp <8 x i32> %dot to <8 x float>')
+    # B scale f16 -> f32
+    a('  %bsp = getelementptr i8, ptr addrspace(1) %bl, i64 %bo0')
+    a('  %bsh = load i16, ptr addrspace(1) %bsp, align 2')
+    a('  %bshf = bitcast i16 %bsh to half')
+    a('  %dw = fpext half %bshf to float')
+    # A scales per output row and scale vector
+    for i in range(8):
+        a(f'  %aso{i} = add i64 %rb{i}, %blkoff')
+        a(f'  %asp{i} = getelementptr i8, ptr addrspace(1) %al, i64 %aso{i}')
+        a(f'  %ash{i} = load i16, ptr addrspace(1) %asp{i}, align 2')
+        a(f'  %ashf{i} = bitcast i16 %ash{i} to half')
+        a(f'  %dx{i} = fpext half %ashf{i} to float')
+        a(f'  %sc{i} = fmul float %dx{i}, %dw')
+        prev = 'undef' if i == 0 else f'%sv{i-1}'
+        a(f'  %sv{i} = insertelement <8 x float> {prev}, float %sc{i}, i32 {i}')
+    a('  %prod = fmul <8 x float> %sv7, %dotf')
+    a('  %accnext = fadd <8 x float> %acc, %prod')
+    a('  br label %latch')
+    a('latch:')
+    a('  %blknext = add i32 %blk, 1')
+    a('  %more = icmp slt i32 %blknext, %blocks')
+    a('  br i1 %more, label %loop, label %done')
+    a('done:')
+    a('  store <8 x float> %accnext, ptr addrspace(3) %cp, align 4')
+    a('  ret void')
+    a('zero:')
+    a('  store <8 x float> zeroinitializer, ptr addrspace(3) %cp, align 4')
+    a('  ret void')
+    a('}')
+    return '\n'.join(lines)
+
+
 def amdgcn_defs(threads):
     return f'''@__vein_smem = internal addrspace(3) global [1024 x i32] undef, align 4
 
@@ -1001,6 +1096,7 @@ store:
 done:
   ret void
 }}
+{q8_tile_shim()}
 attributes #901 = {{ alwaysinline nounwind }}
 attributes #902 = {{ alwaysinline nounwind }}
 declare i32 @llvm.amdgcn.workitem.id.x()
