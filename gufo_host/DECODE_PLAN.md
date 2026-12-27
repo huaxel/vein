@@ -1097,6 +1097,25 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   prefill A/B pending a memory window (concurrent `llama-server` holding
   21 GB GTT plus active builds left <32 GB available).
 
+- Dense-shape audit after row-group pairing (2026-12-28): paired same-process
+  Blood `k_q8f16reg_wmma` vs Gufo `DenseF16Gemm` on the remaining Qwen4 dense
+  shapes:
+  - `m=8192 n=4096 k=256` (`HcMixF16Gemm` dense part): parity (0.818-0.838 ms
+    vs 0.836-0.847 ms); Gufo's fused HC mixer epilogue is still separate, so
+    this stays on Gufo's `HcMixF16Gemm`.
+  - `m=2048 n=4096 k=512` (`sh_down`): Blood 0.310-0.315 ms vs Gufo
+    0.324-0.330 ms (3-6% faster, already routed to Blood).
+  - `m=2048 n=4096 k=4096` (`ssm_out` plain): Blood 2.307-2.308 ms vs Gufo
+    specialized `SsmOutGemm` 2.145-2.174 ms (6-8% slower); prefill keeps the
+    strided Gufo `SsmOutGemm` route.
+  - `m=12288 n=4096 k=2048` (`ssm_in` dense): Blood 6.06-6.13 ms vs Gufo
+    `DenseF16SsmGemm` 6.19-6.26 ms (1-3% faster), but splitting off the
+    convolution is slower overall: full fused GDN projection+conv+recurrence
+    measured 8.20-8.39 ms vs Gufo dense+unconvolved GDN 9.48-9.52 ms and
+    Blood dense+unconvolved GDN 9.14-9.21 ms (9-12% slower than Gufo's fused
+    route). Keeping `gk_ssm_in` fused is correct; a win there needs conv fused
+    into the Blood dense epilogue.
+
 - [x] Route all shim launches through the active stream (2026-12-28):
   prefill wrappers in `shim.cpp` (dense/quantize/compact/Routed* prefill,
   GDN, Hc combine/mix, attention/indexer, PLE) still passed `nullptr`, i.e.
