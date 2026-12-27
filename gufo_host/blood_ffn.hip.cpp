@@ -18,7 +18,6 @@
 
 namespace {
 
-constexpr std::uint32_t kExperts = 256;
 constexpr std::uint32_t kHidden = 2048;
 constexpr std::uint32_t kInter = 512;
 
@@ -107,19 +106,85 @@ bool ProfOn() {
   return g_blood.prof;
 }
 
-bool LoadKernel(const std::string& path, const char* sym, hipModule_t* mod, hipFunction_t* fn) {
+bool LoadKernel(const std::string& path, const char* sym, hipModule_t* mod, hipFunction_t* fn,
+                bool quiet = false) {
   hipError_t e = hipModuleLoad(mod, path.c_str());
   if (e != hipSuccess) {
-    std::fprintf(stderr, "blood_ffn: hipModuleLoad(%s) failed: %s\n", path.c_str(),
-                 hipGetErrorString(e));
+    if (!quiet) {
+      std::fprintf(stderr, "blood_ffn: hipModuleLoad(%s) failed: %s\n", path.c_str(),
+                   hipGetErrorString(e));
+    }
     (void)hipGetLastError();
     return false;
   }
   e = hipModuleGetFunction(fn, *mod, sym);
   if (e != hipSuccess) {
-    std::fprintf(stderr, "blood_ffn: hipModuleGetFunction(%s, %s) failed: %s\n", path.c_str(), sym,
-                 hipGetErrorString(e));
+    if (!quiet) {
+      std::fprintf(stderr, "blood_ffn: hipModuleGetFunction(%s, %s) failed: %s\n", path.c_str(), sym,
+                   hipGetErrorString(e));
+    }
     (void)hipGetLastError();
+    return false;
+  }
+  return true;
+}
+
+// Reads the kernel's kernarg_segment_size from the AMDGPU .note msgpack metadata.
+// Returns -1 if not found or unreadable.
+int ReadKernargSize(const std::string& path) {
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) {
+    return -1;
+  }
+  std::vector<unsigned char> buf(65536);
+  const std::size_t n = std::fread(buf.data(), 1, buf.size(), f);
+  std::fclose(f);
+  if (n == 0) {
+    return -1;
+  }
+  static const char kKey[] = "kernarg_segment_size";
+  const std::size_t klen = sizeof(kKey) - 1;
+  for (std::size_t i = 0; i + klen < n; ++i) {
+    bool match = true;
+    for (std::size_t j = 0; j < klen; ++j) {
+      if (buf[i + j] != static_cast<unsigned char>(kKey[j])) {
+        match = false;
+        break;
+      }
+    }
+    if (!match) {
+      continue;
+    }
+    const std::size_t v = i + klen;
+    if (v >= n) {
+      return -1;
+    }
+    const unsigned char b = buf[v];
+    if (b <= 0x7fu) {
+      return static_cast<int>(b);
+    }
+    if (b == 0xccu && v + 1 < n) {
+      return static_cast<int>(buf[v + 1]);
+    }
+    if (b == 0xcdu && v + 2 < n) {
+      return static_cast<int>(buf[v + 1]) | (static_cast<int>(buf[v + 2]) << 8);
+    }
+    if (b == 0xceu && v + 4 < n) {
+      return static_cast<int>(buf[v + 1]) | (static_cast<int>(buf[v + 2]) << 8) |
+             (static_cast<int>(buf[v + 3]) << 16) | (static_cast<int>(buf[v + 4]) << 24);
+    }
+    return -1;
+  }
+  return -1;
+}
+
+bool CheckAbi(const std::string& path, int want, const char* what) {
+  const int got = ReadKernargSize(path);
+  if (got != want) {
+    std::fprintf(stderr,
+                 "blood_ffn: %s has kernarg size %d, expected %d (incompatible Blood kernel ABI; "
+                 "rebuild with blood_gpu/build.sh); disabling Blood FFN\n",
+                 what, got, want);
     return false;
   }
   return true;
@@ -135,6 +200,15 @@ bool EnsureInit() {
     return false;
   }
   const std::string base(dir);
+  // Validate the slot-mapped kernel ABI (gate: 8 ptrs + 3 i32 = 76 B;
+  // down: 7 ptrs + 3 i32 = 68 B) before loading, so stale .hsaco dirs fall
+  // back to Gufo instead of launching with a mismatched kernarg buffer.
+  if (!CheckAbi(base + "/q4kf16_moe_gate_up_swiglu_h.hsaco", 76, "q4kf16_moe_gate_up_swiglu_h") ||
+      !CheckAbi(base + "/q5kf16_moe_wmma_h.hsaco", 68, "q5kf16_moe_wmma_h") ||
+      !CheckAbi(base + "/q6kf16_moe_wmma_h.hsaco", 68, "q6kf16_moe_wmma_h")) {
+    g_blood.init_state = -1;
+    return false;
+  }
   if (!LoadKernel(base + "/q4kf16_moe_gate_up_swiglu_h.hsaco",
                   "k_q4kf16_moe_gate_up_swiglu_h_kernel", &g_blood.mod_gate, &g_blood.fn_gate) ||
       !LoadKernel(base + "/q5kf16_moe_wmma_h.hsaco", "k_q5kf16_moe_wmma_h_kernel",
@@ -144,9 +218,11 @@ bool EnsureInit() {
     g_blood.init_state = -1;
     return false;
   }
-  g_blood.have_q5_gate = LoadKernel(base + "/q5kf16_moe_gate_up_swiglu_h.hsaco",
-                                    "k_q5kf16_moe_gate_up_swiglu_h_kernel",
-                                    &g_blood.mod_q5_gate, &g_blood.fn_q5_gate);
+  if (ReadKernargSize(base + "/q5kf16_moe_gate_up_swiglu_h.hsaco") == 76) {
+    g_blood.have_q5_gate = LoadKernel(base + "/q5kf16_moe_gate_up_swiglu_h.hsaco",
+                                      "k_q5kf16_moe_gate_up_swiglu_h_kernel",
+                                      &g_blood.mod_q5_gate, &g_blood.fn_q5_gate, true);
+  }
   g_blood.init_state = 1;
   return true;
 }
@@ -234,7 +310,7 @@ std::int32_t blood_moe_gated(const void* gate, const void* up, std::uint32_t ggm
                           static_cast<std::int32_t>(m),
                           static_cast<std::int32_t>(n_cap),
                           static_cast<std::int32_t>(k)};
-  std::size_t arg_sz = sizeof(args);
+  std::size_t arg_sz = 76;  // 8 pointers + 3 int32
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_sz,
                  HIP_LAUNCH_PARAM_END};
   const bool prof = ProfOn();
@@ -300,7 +376,7 @@ std::int32_t blood_moe_down(const void* w, std::uint32_t ggml_type, const void* 
                          static_cast<std::int32_t>(kHidden),
                          g_blood.n_cap,
                          static_cast<std::int32_t>(kInter)};
-  std::size_t arg_sz = sizeof(args);
+  std::size_t arg_sz = 68;  // 7 pointers + 3 int32
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_sz,
                  HIP_LAUNCH_PARAM_END};
   const bool prof = ProfOn();

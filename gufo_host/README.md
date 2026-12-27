@@ -605,7 +605,9 @@ gfx1151 WMMA `.hsaco` kernels instead of Gufo's `RoutedGatedF16Gemm` /
 - `q5kf16_moe_wmma_h.hsaco` / `q6kf16_moe_wmma_h.hsaco` — Q5_K / Q6_K down
   with `rows_slot` read/write scatter.
 With all four present, all 40 Qwen4 layers run on Blood (24 Q4_K + 16 Q5_K
-gate layers; 16 Q5_K + 24 Q6_K down). `VEIN_BLOOD_FFN_PROFILE=1` prints
+gate layers; 16 Q5_K + 24 Q6_K down). The launcher validates each `.hsaco`
+kernarg ABI before loading and falls back to Gufo with a warning if the
+directory holds an incompatible older build. `VEIN_BLOOD_FFN_PROFILE=1` prints
 optional per-stage HIP-event times on stderr.
 
 Verified (UD-Q4_K_XL, `tokens4k.i32`): `decode-gen N=1024 K=16` produced
