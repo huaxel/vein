@@ -673,3 +673,12 @@ containing a >2048-token sparse-attention prompt (hash `0c5bec73694f` matches
 solo prefill). Same-window wall times for 8 concurrent 16-token greedy
 requests: 8x385 tokens **1.64 s** packed vs 1.97 s previous server vs 2.66 s
 Gufo server; mixed burst **2.57 s** vs 3.29 s previous vs 3.24 s Gufo.
+
+Served burst against Gufo 0.45 DFlash2 (2026-12-27): eight concurrent 385-token
+`s300` completions requesting 128 greedy tokens each finished in 3.88-4.70 s
+on Vein's 8-slot server (packed prefill + batched DFlash2; prompt ~1.2 s,
+decode ~2.5 s per request) versus 7.09-8.76 s on Gufo's DFlash2 server for the
+same raw `/v1/completions` requests (1.5-1.9x wall-time speedup). Hash diffs
+between engines are the existing near-tie splits; see DECODE_PLAN.md for
+details and the dense/loop-unroll kernel experiments that were measured and
+not kept.

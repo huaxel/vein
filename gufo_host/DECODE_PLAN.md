@@ -968,8 +968,6 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       (Q5_K 160 VGPR/42 SGPR vs Blood 161/34; Q6_K 167/42 vs 166/31) but Gufo
       unrolls two stages per loop iteration while Blood keeps a runtime
       `stage & 3` loop.
-||||||| 41d38ae
-
 - [x] Packed concurrent prompt prefill in the multi-slot HTTP server
       (2026-12-27): completion connections now parse into pending slots; when
       idle, `run_serve_multi` collects a burst for up to 10 ms and `m_admit_pending`
@@ -988,3 +986,30 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       mixed `readme/code/edit`+5x`s300` 2.57 s vs 3.29 s previous vs 3.24 s
       Gufo. Costs ~10 ms idle single-request latency for the collection window;
       no GPU kernel errors.
+
+- Served concurrent burst comparison against Gufo 0.45 DFlash2 (2026-12-27):
+  eight simultaneous 385-token `s300` prompts, 128 greedy tokens each, raw
+  `/v1/completions`, same GGUF/DFlash2 drafter, no prompt reuse. Vein's 8-slot
+  server (packed prefill + batched DFlash2) finished in 3.88 s and 4.70 s in
+  two runs (prompt ~1.16-1.22 s, decode ~2.48-2.59 s per request; per-slot
+  decode ~50-52 tok/s, aggregate wall 218-264 tok/s). Gufo 0.45 DFlash2
+  server finished the same burst in 7.09 s and 8.76 s (aggregate 117-145
+  tok/s; per-request prompt 0.23-0.62 s sequential, decode ~24-29 tok/s per
+  slot). That is 1.5-1.9x end-to-end faster wall time on identical inputs;
+  output text differs between engines in near-ties as on earlier prompts
+  (Vein hash `852dd0f382b9`, Gufo `2441b6a889ab`). No GPU kernel events.
+
+- Kernel follow-ups after the panel layout (2026-12-27), all measured and not
+  kept: (1) LLVM `llvm.loop.unroll.count` metadata on Q5_K/Q6_K down panel
+  shims compiled and stayed bit-identical (`bad=0`) at 2x/4x, but after
+  normalizing against the interleaved old slot kernel the panel/old ratio
+  was unchanged (e.g. 3.045/3.090 baseline vs 3.018/3.073 unrolled), so it was
+  rejected; (2) double-buffered LDS for `k_q8f16gemm_wmma` was bit-accurate
+  (142 VGPR, 0 spills, 1 barrier) but slower (1024x4096x2048 31.4 -> 25.5-27.6
+  TF), rejected; (3) a 256x128-token Q8_0xF16 dense tile (211 VGPR, 0 spills)
+  was correct and much faster on the large `12288x4096x2048` shape with
+  token-fast grid order (~10 -> ~17-30 TF; swapped launch order alone gives
+  ~25-28 TF on the 256x64 tile) but loses on `2048x4096x4096` and `1024x4096x2048`
+  where weights fit L2, and Gufo's dense GEMM still reaches ~32 TF on the large
+  shape. This is recorded as a shape-dependent launch-order/occupancy clue,
+  not an integrated win.
