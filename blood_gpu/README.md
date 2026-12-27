@@ -40,10 +40,10 @@ GPU kernels without hand-editing the Blood code:
   pointers, so Blood slices (`[T]` = pointer + length) do not lower to
   Vulkan SPIR-V (LLVM 21/22 SPIR-V backend crashes in "legalize bitcast" on
   `k_dot`). On amdgcn, slices work as flat pointers.
-- No thread ids, barriers, shared memory or matrix (WMMA/coopmat)
-  intrinsics are reachable from Blood source, so a real GEMM kernel cannot
-  yet be written in Blood: the shim supplies indices, and anything
-  cooperative would need Blood-side intrinsics.
+- In the original scalar-function shim, thread ids, barriers, shared memory
+  and matrix intrinsics were not reachable from Blood source; the `GpuDev`
+  and WMMA sections below extend the shim so cooperative and matrix-unit
+  kernels can be written in Blood.
 - LLVM 21's `llvm.spv.resource.handlefrombinding` has 6 arguments; LLVM 22
   takes 5. `build.sh` uses LLVM 22 for SPIR-V.
 
@@ -139,7 +139,7 @@ divide/sqrt need f64 on the device,
 Blood's std scalarises some ops (`abs`), so absmax8 computes |x| 8x
 redundantly per lane. This SIMD-lane path has no access to shared memory or
 the matrix units; the `GpuDev` path below adds workgroup shared memory,
-barriers and thread ids (matrix units are still missing).
+barriers and thread ids; the gfx1151 WMMA section below adds matrix units.
 
 ## Native gfx1151 runs (`native/run_native.cpp`)
 
@@ -169,9 +169,11 @@ primitives a real kernel needs, following tusk's design: `tid`, `ntid`,
 `bid_y`, `smem_ld_u32`/`smem_st_u32` (workgroup shared memory),
 `ld_u32`/`st_u32`/`ld_i32`/`st_i32`/`ld_byte`,
 `ld_f32`/`st_f32`/`smem_ld_f32`/`smem_st_f32` (storage/shared-buffer access),
-`fdiv_f32`/`sqrt_f32`/`rsqrt_f32` (exact IEEE f32 division/sqrt), and
-`wave_sum_u32`/`wave_readlane_u32` (subgroup reduction and shuffle).
-Six 256-thread kernels use them:
+`fdiv_f32`/`sqrt_f32`/`rsqrt_f32` (exact IEEE f32 division/sqrt),
+`wave_sum_u32`/`wave_readlane_u32` (subgroup reduction and shuffle), and
+`wmma_step(lane)` (one gfx1151 BF16 WMMA accumulate step from the lane's
+shared-memory fragment slots).
+Six 256-thread kernels use them, plus one 32-lane WMMA GEMM:
 
 - `k_blocksum`: each workgroup sums its slice through shared memory with an
   8-level barrier tree.
@@ -198,6 +200,17 @@ Six 256-thread kernels use them:
   reduction for `sum(x^2)`, then applies exact `fdiv_f32` and `rsqrt_f32`
   (correctly rounded via f64 midpoint refinement on Vulkan; IEEE f32 `sqrt` +
   `fdiv` on amdgcn): bit-for-bit identical to the host reference.
+- `k_bf16gemm_wmma`: BF16 GEMM `y[m,n] = sum_k a[m,k]*b[n,k]` on gfx1151
+  matrix units (`k` multiple of 16). One 32-lane wave owns a 16x16 output
+  tile; lane `l` loads row `tile+l%16` of A and B (8 u32 words each), stages
+  them with its accumulator in shared memory (A at `smem[lane*8]`, B at
+  `smem[256+lane*8]`, C at `smem[512+lane*8]`), and `wmma_step(lane)` runs
+  `llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16` (one
+  `v_wmma_f32_16x16x16_bf16`) and writes the accumulator back. Output
+  mapping: lane `l` holds `y[tile_x*16 + 2*i + l/16, tile_y*16 + l%16]` for
+  `i = 0..7`. Vector-typed service calls are avoided because Blood 0.0.19's
+  effect lowering rejects them; the scalar `wmma_step(lane)` op keeps the
+  vectors inside the LLVM shim.
 
 `retarget.py` builds both targets from the linked `blood build --emit ir`
 module (`vulkan-kernel` / `amdgcn-kernel`):
@@ -220,9 +233,11 @@ module (`vulkan-kernel` / `amdgcn-kernel`):
    - amdgcn: `llvm.amdgcn.workitem.id.x`, `workgroup.id.x`/`.y`,
      `fence syncscope("workgroup") release` + `s.barrier` + `fence syncscope("workgroup") acquire`
      (ensuring `s_waitcnt lgkmcnt(0)` before every `s_barrier` so LDS stores are visible across waves),
-     `wave.reduce.add.i32`, `readlane.i32`, an addrspace(3)
-     shared array, and `inttoptr`/addrspace(1) accesses. The entry kernel
-     takes real pointers and passes them as `i64` to the Blood kernel.
+     `wave.reduce.add.i32`, `readlane.i32`, `llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16`
+     (from `wmma_step`, loading `<8 x i32>` fragments from the addrspace(3)
+     shared array and bitcasting to `<16 x i16>`), an addrspace(3) shared
+     array, and `inttoptr`/addrspace(1) accesses. The entry kernel takes real
+     pointers and passes them as `i64` to the Blood kernel.
    - Entry ABI is derived directly from each Blood kernel's LLVM IR signature:
      leading `i64` parameters are bindings 0..N-1; trailing `i32`/`float`
      parameters come from one params binding at index N (u32 array, bitcast for
@@ -249,8 +264,8 @@ for a static addrspace(3) global and allocas moved to addrspace(5) before
 `opt`.
 
 ```sh
-bash blood_gpu/build.sh OUT   # emits blocksum.spv, blocksum_wave.spv, i8gemm.spv,
-                              # blocksum.hsaco, blocksum_wave.hsaco, i8gemm.hsaco (+ existing outputs)
+bash blood_gpu/build.sh OUT   # emits the SPIR-V kernels and gfx1151 hsaco kernels,
+                              # including bf16gemm_wmma.hsaco (+ existing outputs)
 ./vein blood-blocksum OUT/blocksum.spv [n]        # or blocksum_wave.spv
 ./vein blood-i8gemm OUT/i8gemm.spv [M] [N] [K]    # defaults 64 64 64
 ./vein blood-f32sum OUT/f32sum.spv [n]             # defaults 65537
@@ -267,11 +282,15 @@ checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
 | lavapipe | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS |
 | RADV gfx1151 | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS |
 | native HIP gfx1151 (hsaco) | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS | 0 bad, PASS (100/100 stress) |
+| native gfx1151 WMMA `k_bf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (64x64x64, 17x23x48, 1x1x16, 128x64x128, 64x128x256, 33x17x96; 50/50 stress) |
 
 Edge sizes n=1,255,256,257,4096,100000 pass for the tree kernel on both
 Vulkan devices and n=65537 passes for both kernels everywhere above. GEMM
 outputs are checked exactly against the CPU int32 dot product; byte operands
-cover the full -128..127 range.
+cover the full -128..127 range. The WMMA test uses nonnegative small-integer
+BF16 operands (0..3) so every sum is exact in both the matrix unit and the CPU
+reference; mixed-sign BF16 sums can differ from a serial CPU sum by ~1e-7 from
+gfx1151 WMMA rounding.
 Native runner (extend `native/run_native.cpp`):
 
 ```sh
@@ -285,6 +304,7 @@ LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/i8gemm.hsaco gemm 64 64 64
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/f32sum.hsaco f32sum 65537
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/f32gemm.hsaco f32gemm 64 64 64
 LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/rmsnorm.hsaco rmsnorm 64
+LD_LIBRARY_PATH=$CLR/lib ./run_native OUT/bf16gemm_wmma.hsaco wmma 64 64 64
 ```
 
 Host-symbol rejection is exercised with a synthetic kernel that calls
@@ -297,14 +317,18 @@ slots), wavefront 32, no spills; blocksum: 4 VGPR / 10 SGPR and 9 `s_barrier`;
 blocksum_wave: 10 VGPR / 10 SGPR and 2 `s_barrier`; i8gemm: 32 VGPR / 22 SGPR
 and 2 `s_barrier`; f32sum: 2 `s_barrier` and one NoContraction `OpFAdd`;
 f32gemm: 33 VGPR / 17 SGPR, 2 `s_barrier`, 2 NoContraction float ops;
-rmsnorm: 10 VGPR / 14 SGPR, 9 `s_barrier`, 18 NoContraction float ops.
+rmsnorm: 10 VGPR / 14 SGPR, 9 `s_barrier`, 18 NoContraction float ops;
+bf16gemm_wmma: 51 VGPR / 16 SGPR, 1 `v_wmma_f32_16x16x16_bf16`, no spills
+(the per-lane fragment staging uses three 32-byte LDS slots in the same 4096 B
+array).
 
 Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
 scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
-exact f32 divide/sqrt on Vulkan require f64 support on the device; Vulkan buffer indices truncate to i32 in
-`getpointer`; i8gemm is scalar (no tensor cores) and 16x16 tiled, not tuned;
-no cooperative-matrix intrinsics in LLVM 22's SPIR-V backend
-(`OpCooperativeMatrixMulAddKHR` is unreachable from LLVM IR), so GEMM still
-needs another route for the matrix op; LLVM's SPIR-V subgroup-size builtins are
-unusable, so any kernel needing them must derive them from shared memory or
-wave operations.
+exact f32 divide/sqrt on Vulkan require f64 support on the device; Vulkan
+buffer indices truncate to i32 in `getpointer`; i8gemm/f32gemm are scalar 16x16
+tiled and untuned; WMMA is gfx1151-only (LLVM 22's SPIR-V backend exposes no
+cooperative-matrix intrinsics), assumes row-major BF16 inputs with `k` a
+multiple of 16, stages fragments through shared memory instead of registers,
+and is a first functional matrix-unit path, not tuned. LLVM's SPIR-V
+subgroup-size builtins are unusable, so any kernel needing them must derive
+them from shared memory or wave operations.

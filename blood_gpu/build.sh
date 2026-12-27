@@ -22,6 +22,8 @@ nix shell nixpkgs#spirv-tools -c spirv-val --target-env vulkan1.3 "$out/saxpy_bl
 # -> __vein_gpu_* device ops lowered to LLVM SPIR-V intrinsics.
 "$LLVM22/llvm-link" "$work"/ir/*.ll -S -o "$work/all.ll" 2>/dev/null
 COOP_KERNELS=(k_blocksum:blocksum k_blocksum_wave:blocksum_wave k_i8gemm:i8gemm k_f32sum:f32sum k_f32gemm:f32gemm k_rmsnorm:rmsnorm)
+# WMMA matrix-unit kernel is native gfx1151/decode only (LLVM 22 SPIR-V has no coop-matrix intrinsic)
+WMMA_KERNELS=(k_bf16gemm_wmma:bf16gemm_wmma)
 COOP_NAMES=()
 for k in "${COOP_KERNELS[@]}"; do
   kname=${k%%:*}; outname=${k##*:}
@@ -44,7 +46,7 @@ echo 'void f(void){}' > "$work/e.c"
 "$ROCM/clang" --target=amdgcn-amd-amdhsa -mcpu=gfx1151 -nogpulib -S -emit-llvm "$work/e.c" -o "$work/e.ll"
 dl=$(sed -n 's/^target datalayout = "\(.*\)"/\1/p' "$work/e.ll")
 python3 -I "$here/retarget.py" amdgcn "$shard" "$dl" "$out/blood_amdgcn.ll"
-for k in "${COOP_KERNELS[@]}"; do
+for k in "${COOP_KERNELS[@]}" "${WMMA_KERNELS[@]}"; do
   kname=${k%%:*}; outname=${k##*:}
   BLOOD_GPU_OPT="$LLVM22/opt" python3 -I "$here/retarget.py" amdgcn-kernel "$work/all.ll" "$kname" "$dl" "$out/${outname}_amd.ll"
   "$ROCM/opt" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 "$out/${outname}_amd.ll" -o "$out/${outname}_amd.bc"
@@ -102,7 +104,7 @@ nix shell nixpkgs#spirv-tools -c sh -c "spirv-dis '$out/q8.raw.spv' -o '$out/q8.
 # Automated register-spill gate across all gfx1151 code objects
 python3 -I "$here/check_spills.py" "$ROCM/llvm-readobj" \
   "$out/blocksum.hsaco" "$out/blocksum_wave.hsaco" "$out/i8gemm.hsaco" \
-  "$out/f32sum.hsaco" "$out/f32gemm.hsaco" "$out/rmsnorm.hsaco" \
+  "$out/f32sum.hsaco" "$out/f32gemm.hsaco" "$out/rmsnorm.hsaco" "$out/bf16gemm_wmma.hsaco" \
   "$out/blood.hsaco" "$out/simd8.hsaco" "$out/escape8.hsaco"
 rm -rf "$work"
-echo "built $out/saxpy_blood.spv $out/blocksum.spv $out/blocksum_wave.spv $out/i8gemm.spv $out/f32sum.spv $out/f32gemm.spv $out/rmsnorm.spv $out/blocksum.hsaco $out/blocksum_wave.hsaco $out/i8gemm.hsaco $out/f32sum.hsaco $out/f32gemm.hsaco $out/rmsnorm.hsaco $out/blood.hsaco $out/simd8.spv $out/simd8.hsaco"
+echo "built $out/saxpy_blood.spv $out/blocksum.spv $out/blocksum_wave.spv $out/i8gemm.spv $out/f32sum.spv $out/f32gemm.spv $out/rmsnorm.spv $out/blocksum.hsaco $out/blocksum_wave.hsaco $out/i8gemm.hsaco $out/f32sum.hsaco $out/f32gemm.hsaco $out/rmsnorm.hsaco $out/bf16gemm_wmma.hsaco $out/blood.hsaco $out/simd8.spv $out/simd8.hsaco"

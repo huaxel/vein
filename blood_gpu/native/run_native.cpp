@@ -9,6 +9,7 @@
 //        run_native f32sum.hsaco f32sum [n]
 //        run_native f32gemm.hsaco f32gemm [m n k]
 //        run_native rmsnorm.hsaco rmsnorm [rows]
+//        run_native bf16gemm_wmma.hsaco wmma [m n k]
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -22,6 +23,8 @@ static void Ok(hipError_t e, const char* what) {
   if (e != hipSuccess) { std::fprintf(stderr, "%s: %s\n", what, hipGetErrorString(e)); std::exit(2); }
 }
 static uint32_t Bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+static uint16_t ToBf16(float f) { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t(u >> 16); }
+static float FromBf16(uint16_t h) { uint32_t u = uint32_t(h) << 16; float f; std::memcpy(&f, &u, 4); return f; }
 
 static void Rms8(const float* x, const float* w, float* y) {
   float ss = x[0] * x[0];
@@ -222,6 +225,56 @@ static int RunF32Gemm(const char* module, size_t m, size_t n, size_t k) {
   return bad != 0;
 }
 
+// Runs the gfx1151 build of the BF16 WMMA GEMM kernel k_bf16gemm_wmma_kernel
+// (bf16gemm_wmma.hsaco): args (uint16_t* a, uint16_t* b, float* y, i32 m, i32 n, i32 k),
+// grid (ceil(m/16), ceil(n/16)), 32 threads. k must be a multiple of 16. Inputs are exact
+// nonnegative small-integer BF16 values (0..3) so both CPU and matrix-unit sums are exact;
+// every y[m,n] is checked bit for bit against the CPU ascending-k dot product.
+static int RunBf16WmmaGemm(const char* module, size_t m, size_t n, size_t k) {
+  if (k % 16 != 0) { std::fprintf(stderr, "wmma: k must be a multiple of 16\n"); return 2; }
+  std::vector<uint16_t> a(m * k), b(n * k);
+  std::vector<float> y(m * n);
+  uint64_t s = 0xBF16A5;
+  auto next_bf16 = [&]() {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    return ToBf16(float((s >> 8) % 4));
+  };
+  for (auto& v : a) v = next_bf16();
+  for (auto& v : b) v = next_bf16();
+  Ok(hipInit(0), "init");
+  hipModule_t mod; hipFunction_t fn;
+  Ok(hipModuleLoad(&mod, module), "module load");
+  Ok(hipModuleGetFunction(&fn, mod, "k_bf16gemm_wmma_kernel"), "get function");
+  uint16_t *da, *db; float* dy;
+  Ok(hipMalloc(&da, m * k * 2), "malloc"); Ok(hipMalloc(&db, n * k * 2), "malloc");
+  Ok(hipMalloc(&dy, m * n * 4), "malloc");
+  Ok(hipMemcpy(da, a.data(), m * k * 2, hipMemcpyHostToDevice), "h2d");
+  Ok(hipMemcpy(db, b.data(), n * k * 2, hipMemcpyHostToDevice), "h2d");
+  struct { uint16_t* a; uint16_t* b; float* y; int32_t m; int32_t n; int32_t k; } args{
+      da, db, dy, int32_t(m), int32_t(n), int32_t(k)};
+  size_t size = sizeof args;
+  void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
+  hipEvent_t e0, e1; Ok(hipEventCreate(&e0), "event"); Ok(hipEventCreate(&e1), "event");
+  Ok(hipEventRecord(e0), "record");
+  Ok(hipModuleLaunchKernel(fn, unsigned((m + 15) / 16), unsigned((n + 15) / 16), 1, 32, 1, 1, 0, nullptr, nullptr, cfg), "launch");
+  Ok(hipEventRecord(e1), "record");
+  Ok(hipDeviceSynchronize(), "sync");
+  float ms = 0; Ok(hipEventElapsedTime(&ms, e0, e1), "elapsed");
+  Ok(hipMemcpy(y.data(), dy, m * n * 4, hipMemcpyDeviceToHost), "d2h");
+  size_t bad = 0;
+  for (size_t row = 0; row < m; ++row)
+    for (size_t col = 0; col < n; ++col) {
+      float want = 0.0f;
+      for (size_t t = 0; t < k; ++t)
+        want = want + FromBf16(a[row * k + t]) * FromBf16(b[col * k + t]);
+      if (Bits(y[row * n + col]) != Bits(want)) ++bad;
+    }
+  std::printf("native gfx1151 k_bf16gemm_wmma_kernel: m=%zu n=%zu k=%zu bad=%zu ms=%.3f %s\n",
+              m, n, k, bad, ms, bad == 0 ? "PASS" : "FAIL");
+  Ok(hipModuleUnload(mod), "unload");
+  return bad != 0;
+}
+
 // Runs the gfx1151 build of the row-wise RMSNorm kernel k_rmsnorm_kernel (rmsnorm.hsaco):
 // args (float* x, float* w, float* y, i32 rows, float eps), grid rows blocks of 256 threads.
 // y[row,t] must equal ((x * 1/sqrt(sum(x^2)/256 + eps)) * w) bit for bit, with the same tree
@@ -277,6 +330,12 @@ static int RunRmsNorm(const char* module, size_t rows) {
 }
 
 int main(int argc, char** argv) {
+  if (argc >= 3 && std::strcmp(argv[2], "wmma") == 0) {
+    const size_t m = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 64u;
+    const size_t n = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 64u;
+    const size_t k = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 64u;
+    return RunBf16WmmaGemm(argv[1], m, n, k);
+  }
   if (argc >= 3 && std::strcmp(argv[2], "rmsnorm") == 0) {
     const size_t rows = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 64u;
     return RunRmsNorm(argv[1], rows);

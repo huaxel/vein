@@ -848,6 +848,23 @@ define internal void @__vein_gpu_smem_st_u32(i32 %idx, i32 %val) #902 {{
   ret void
 }}
 
+define internal void @__vein_gpu_wmma_step(i32 %lane) #902 {{
+  %l32 = mul i32 %lane, 8
+  %boff = add i32 %l32, 256
+  %coff = add i32 %l32, 512
+  %ap = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %l32
+  %aw = load <8 x i32>, ptr addrspace(3) %ap, align 4
+  %av = bitcast <8 x i32> %aw to <16 x i16>
+  %bp = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %boff
+  %bw = load <8 x i32>, ptr addrspace(3) %bp, align 4
+  %bv = bitcast <8 x i32> %bw to <16 x i16>
+  %cp = getelementptr [1024 x i32], ptr addrspace(3) @__vein_smem, i32 0, i32 %coff
+  %cw = load <8 x float>, ptr addrspace(3) %cp, align 4
+  %d = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16> %av, <16 x i16> %bv, <8 x float> %cw)
+  store <8 x float> %d, ptr addrspace(3) %cp, align 4
+  ret void
+}}
+
 attributes #901 = {{ alwaysinline nounwind }}
 attributes #902 = {{ alwaysinline nounwind }}
 declare i32 @llvm.amdgcn.workitem.id.x()
@@ -857,12 +874,14 @@ declare void @llvm.amdgcn.s.barrier()
 declare i32 @llvm.amdgcn.wave.reduce.add.i32(i32, i32)
 declare i32 @llvm.amdgcn.readlane.i32(i32, i32)
 declare float @llvm.sqrt.f32(float)
+declare <8 x float> @llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16(<16 x i16>, <16 x i16>, <8 x float>)
 declare void @llvm.trap()'''
 
 
 AMDGPU_SHIM_DECLS = {'llvm.amdgcn.workitem.id.x', 'llvm.amdgcn.workgroup.id.x', 'llvm.amdgcn.workgroup.id.y',
                      'llvm.amdgcn.s.barrier', 'llvm.amdgcn.wave.reduce.add.i32',
-                     'llvm.amdgcn.readlane.i32', 'llvm.sqrt.f32', 'llvm.trap'}
+                     'llvm.amdgcn.readlane.i32', 'llvm.sqrt.f32', 'llvm.trap',
+                     'llvm.amdgcn.wmma.f32.16x16x16.bf16.v8f32.v16i16'}
 
 
 def amdgcn_kernel(src, short, datalayout, out_path):
