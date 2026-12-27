@@ -313,6 +313,10 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     }
     let copy_w: u64 = 16
     let resume = NO_RESUME
+    // Gufo's DFlashLengthController state: starts at min(3, depth), drops
+    // below 3 when neural draft acceptance is weak, which relaxes the copy
+    // gate from 24 to 12 tokens (QwenDFlashGpuDraftBackend::TryLookup).
+    let ctrl_mean: f64 = if depth < 3 { depth.to_f64() } else { 3.0 }
     let cal_seen: Vec<f64> = Vec.new()
     let cal_hit: Vec<f64> = Vec.new()
     let cb: u64 = 0
@@ -335,10 +339,14 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
         let a0 = std.sys.Clock.now()
         let look = seq.clone()
         let nd: u64 = 0
-        // Gufo's DFlash2 backend uses the longer 24-token minimum for a
-        // strong greedy drafter (12-token boilerplate matches on code were
-        // mostly rejected and cost verification time).
-        let (start, matched) = if copy { find_copy_min(seq[..], n, resume, COPY_LONG_MIN) } else { (0u64, 0u64) }
+        // Gufo's DFlash2 backend requires 24 tokens from a strong greedy
+        // drafter and relaxes to 12 only when the neural controller state
+        // drops below min(3, depth). Offline replay of our code/readme/s300
+        // sequences: code max match 10; readme has a 12-token false trigger;
+        // s300 has matches up to 20 accepted 11/30 when weak.
+        let ctrl_min: f64 = if depth < 3 { depth.to_f64() } else { 3.0 }
+        let min_match = if ctrl_mean < ctrl_min { COPY_MIN } else { COPY_LONG_MIN }
+        let (start, matched) = if copy { find_copy_min(seq[..], n, resume, min_match) } else { (0u64, 0u64) }
         if matched != 0 {
             while nd < copy_w - 1 && start + nd < pos + 1 {
                 push_u32(mut look, std.bytes.load_u32_le(seq, (start + nd) * 4))
@@ -432,6 +440,16 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
         hip_ok(D2.inject(d2h, d.feats, pos, keep.to_u32()), 152)?
         let a4 = std.sys.Clock.now()
         if trim && policy_cal && matched == 0 {
+            // Gufo updates the neural controller only on neural drafts.
+            if nd > 0 {
+                let acc = if keep - 1 > nd { nd } else { keep - 1 }
+                if acc == nd {
+                    let next = ctrl_mean + 0.25 * acc.to_f64()
+                    ctrl_mean = if next > depth.to_f64() { depth.to_f64() } else { next }
+                } else {
+                    ctrl_mean = 0.75 * ctrl_mean + 0.25 * acc.to_f64()
+                }
+            }
             let seen_n = if nd < keep { nd } else { keep }
             let j: u64 = 0
             while j < seen_n {
