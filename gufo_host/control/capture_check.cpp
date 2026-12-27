@@ -28,6 +28,8 @@ int32_t gk_combine_mixer(float* res, const float* block_out, float* inject, cons
 int32_t gk_combine_moe(float* res, const void* down, const float* weights, const float* shared,
                        const float* router, const float* inject, uint32_t n, float eps,
                        const float* block_out, const float* defer_w);
+int32_t gk_attend(const float* query, const float* gate, const void* keys, const void* values,
+                  const uint32_t* mask, uint32_t mask_words, float* out, uint32_t n, uint32_t start);
 }
 
 #define HCHK(x) do { hipError_t e=(x); if(e!=hipSuccess){ fprintf(stderr,"HIP err %s at line %d: %s\n", #x, __LINE__, hipGetErrorString(e)); exit(2);} } while(0)
@@ -45,7 +47,7 @@ int main() {
   uint16_t *dres16;
   int32_t *dids, *dbounds, *drows_t, *drows_s, *dsig;
   float *dres_mix, *dblock, *dinj_mix, *ddefer, *dres_moe, *dsh, *dgate_r, *dmoew, *dinj_moe;
-  void *ddow;
+  void *ddow, *datt_keys, *datt_vals; float *datt_q, *datt_g, *datt_out;
   uint32_t *dcounts;
   uint16_t *dwbf, *dxbf;
   HCHK(hipMalloc(&dx, n*k*sizeof(float)));
@@ -74,6 +76,9 @@ int main() {
   HCHK(hipMalloc(&dres_moe, 4*hd*4)); HCHK(hipMalloc(&dsh, hd*4));
   HCHK(hipMalloc(&dgate_r, 257*4)); HCHK(hipMalloc(&dmoew, used*4));
   HCHK(hipMalloc(&dinj_moe, 4*1024*4)); HCHK(hipMalloc(&ddow, used*hd*2));
+  const uint32_t an = 16, aw = 16*4096, akv = 16*512;
+  HCHK(hipMalloc(&datt_q, aw*4)); HCHK(hipMalloc(&datt_g, aw*4)); HCHK(hipMalloc(&datt_out, aw*4));
+  HCHK(hipMalloc(&datt_keys, akv*2)); HCHK(hipMalloc(&datt_vals, akv*2));
   std::vector<float> hx(n*k), hg(cnt), hu(cnt);
   for (size_t i=0;i<hx.size();++i) hx[i] = float((int(i)%17)-8)*0.125f;
   for (size_t i=0;i<cnt;++i) { hg[i]=float(i%7)*0.25f; hu[i]=float(i%5)*0.125f-0.3f; }
@@ -107,6 +112,9 @@ int main() {
                          ddefer, nullptr, nullptr) != 0) { fprintf(stderr,"combine_mixer failed\n"); exit(3); }
     if (gk_combine_moe(dres_moe, ddow, dmoew, dsh, dgate_r, dinj_moe, 1, 1e-6f,
                        nullptr, nullptr) != 0) { fprintf(stderr,"combine_moe failed\n"); exit(3); }
+    if (gk_attend(datt_q, datt_g, datt_keys, datt_vals, nullptr, 0, datt_out, an, 0) != 0) {
+      fprintf(stderr,"attend failed\n"); exit(3);
+    }
   };
   run_all();
   auto snap = [&](std::vector<unsigned char>& q8, std::vector<unsigned char>& q81,
@@ -116,12 +124,12 @@ int main() {
                   std::vector<unsigned char>& bounds, std::vector<unsigned char>& rows_t,
                   std::vector<unsigned char>& rows_s, std::vector<unsigned char>& outd,
                   std::vector<unsigned char>& rmx, std::vector<unsigned char>& rmo,
-                  std::vector<unsigned char>& df) {
+                  std::vector<unsigned char>& df, std::vector<unsigned char>& att) {
     size_t szq8=gk_q8_bytes(n,k), szq81=gk_q8_1_bytes(n,k);
     q8.resize(szq8); q81.resize(szq81); bf.resize(cnt*2); half.resize(cnt*2); outf.resize(cnt*4);
     res16.resize(cnt*2); weights.resize(n*used*4); counts.resize(ec*4); bounds.resize((ec+1)*4);
     rows_t.resize(n*used*4); rows_s.resize(n*used*4); outd.resize(4*64*4);
-    rmx.resize(4*hd*4); rmo.resize(4*hd*4); df.resize(4*4);
+    rmx.resize(4*hd*4); rmo.resize(4*hd*4); df.resize(4*4); att.resize(aw*4);
     HCHK(hipStreamSynchronize(s));
     HCHK(hipMemcpy(q8.data(),dq8,q8.size(),hipMemcpyDeviceToHost));
     HCHK(hipMemcpy(q81.data(),dq81,q81.size(),hipMemcpyDeviceToHost));
@@ -138,6 +146,7 @@ int main() {
     HCHK(hipMemcpy(rmx.data(),dres_mix,rmx.size(),hipMemcpyDeviceToHost));
     HCHK(hipMemcpy(rmo.data(),dres_moe,rmo.size(),hipMemcpyDeviceToHost));
     HCHK(hipMemcpy(df.data(),ddefer,df.size(),hipMemcpyDeviceToHost));
+    HCHK(hipMemcpy(att.data(),datt_out,att.size(),hipMemcpyDeviceToHost));
   };
   // deterministic non-zero inputs for combine kernels
   std::vector<float> ones(4*hd, 1.0f), zeros(4*1024, 0.0f);
@@ -151,10 +160,16 @@ int main() {
   HCHK(hipMemcpy(dmoew, hw8.data(), used*4, hipMemcpyHostToDevice));
   HCHK(hipMemcpy(dgate_r, hgr.data(), 257*4, hipMemcpyHostToDevice));
   std::vector<uint16_t> hdown(used*hd, 0x3C00u);  // __half 1.0
+  std::vector<float> hatt(aw, 0.01f);
+  std::vector<uint16_t> hkv(akv, 0x3C00u);
+  HCHK(hipMemcpy(datt_q, hatt.data(), aw*4, hipMemcpyHostToDevice));
+  HCHK(hipMemcpy(datt_g, hatt.data(), aw*4, hipMemcpyHostToDevice));
+  HCHK(hipMemcpy(datt_keys, hkv.data(), akv*2, hipMemcpyHostToDevice));
+  HCHK(hipMemcpy(datt_vals, hkv.data(), akv*2, hipMemcpyHostToDevice));
   HCHK(hipMemcpy(ddow, hdown.data(), used*hd*2, hipMemcpyHostToDevice));
   run_all();
-  std::vector<unsigned char> Bq8,Bq81,Bbf,Bhalf,Boutf,Bres16,Bw,Bc,Bb,Brt,Brs,Bod,Brmx,Brmo,Bdf;
-  snap(Bq8,Bq81,Bbf,Bhalf,Boutf,Bres16,Bw,Bc,Bb,Brt,Brs,Bod,Brmx,Brmo,Bdf);
+  std::vector<unsigned char> Bq8,Bq81,Bbf,Bhalf,Boutf,Bres16,Bw,Bc,Bb,Brt,Brs,Bod,Brmx,Brmo,Bdf,Batt;
+  snap(Bq8,Bq81,Bbf,Bhalf,Boutf,Bres16,Bw,Bc,Bb,Brt,Brs,Bod,Brmx,Brmo,Bdf,Batt);
   HCHK(hipMemset(dres16, 0, cnt*2));
 
   hipGraph_t graph; hipGraphExec_t exec;
@@ -177,10 +192,11 @@ int main() {
   HCHK(hipMemcpyAsync(dres_mix, ones.data(), ones.size()*4, hipMemcpyHostToDevice, s));
   HCHK(hipMemcpyAsync(dres_moe, ones.data(), ones.size()*4, hipMemcpyHostToDevice, s));
   HCHK(hipMemsetAsync(ddefer, 0xA5, 4*4, s));
+  HCHK(hipMemsetAsync(datt_out, 0xA5, aw*4, s));
   HCHK(hipGraphLaunch(exec, s));
   HCHK(hipStreamSynchronize(s));
-  std::vector<unsigned char> q8,q81,bf,half,outf,res16,weights,counts,bounds,rows_t,rows_s,outd,rmx,rmo,df;
-  snap(q8,q81,bf,half,outf,res16,weights,counts,bounds,rows_t,rows_s,outd,rmx,rmo,df);
+  std::vector<unsigned char> q8,q81,bf,half,outf,res16,weights,counts,bounds,rows_t,rows_s,outd,rmx,rmo,df,att;
+  snap(q8,q81,bf,half,outf,res16,weights,counts,bounds,rows_t,rows_s,outd,rmx,rmo,df,att);
   int fails=0;
   auto cmp=[&](const char* name, std::vector<unsigned char>& a, std::vector<unsigned char>& b) {
     if (a != b) { fprintf(stderr, "MISMATCH %s (%zu vs %zu)\n", name, a.size(), b.size()); fails++; }
@@ -200,6 +216,7 @@ int main() {
   cmp("combine_mixer_res",rmx,Brmx);
   cmp("combine_moe_res",rmo,Brmo);
   cmp("combine_mixer_defer_w",df,Bdf);
+  cmp("attend_out",att,Batt);
   if (fails) { fprintf(stderr, "FAIL %d mismatches\n", fails); return 1; }
   printf("PASS: captured prefill wrappers replayed identically on explicit stream\n");
   return 0;

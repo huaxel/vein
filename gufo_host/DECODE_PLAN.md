@@ -1098,7 +1098,8 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   `route_tiles at:15` under mixed load. Verified by `capture-check`
   (`gufo_host/control/capture_check.cpp`, built by `gufo_host/build.sh`):
   captures quantize, q8_1, narrow_bf16, dense_bf16, swiglu_half, expand_res16,
-  router_topk, compact, combine_mixer and combine_moe on an explicit stream,
-  poisons outputs, replays the graph and compares byte-for-byte against eager
-  runs — all 13 checks pass, 0 kernel events. Host builds, 32/32 VM tests pass;
+  router_topk, compact, combine_mixer, combine_moe and causal attention on an
+  explicit stream, poisons outputs, replays the graph and compares byte-for-byte
+  against eager runs — all 15 checks pass, 0 kernel events. Host builds,
+  32/32 VM tests pass;
   full-model GPU re-run pending memory window.
