@@ -811,17 +811,7 @@ priv fn m_prefill_finalize(
     slots[si].decode_start_ns = t1
     let _ = m_emit_and_stop(tok, si, id0, eos, think_end_id, model_id, mut slots)
     if slots[si].finish == "stop" || slots[si].produced >= slots[si].max_tokens {
-        let raw = slots[si].raw
-        m_send_final(raw, slots[si].is_chat, slots[si].thinking_open, slots[si].out_bytes[..], slots[si].finish, model_id, slots[si].n_prompt, slots[si].base, slots[si].produced, slots[si].prompt_ns, 0u64, slots[si].realtime, slots[si].stream, slots[si].alive, slots[si].sent_bytes, slots[si].in_think, slots[si].has_tools)
-        lbs.rng_free(slots[si].rng)
-        if slots[si].alive && slots[si].produced > 0u64 {
-            m_snapshot_cache(mut slots, si)
-        } else {
-            slots[si].cache.clear()
-            slots[si].cache_valid = false
-        }
-        slots[si].active = false
-        slots[si].raw = -1i32
+        m_finish_slot(mut slots, si, model_id, 0u64)
     }
     true
 }
