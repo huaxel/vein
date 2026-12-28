@@ -948,3 +948,59 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       ~1094-1147 ms vs ~1089-1135 ms (parity within noise). Stage profile at
       N=4096: Blood gate 4.32 ms/call (Gufo 4.51), Q5_K down 3.17 (Gufo 2.62),
       Q6_K down 3.37 (Gufo 3.40).
+
+- [x] Sampled solo DFlash2 verification (2026-12-27): `use_d2_prompt` now
+      allows sampled requests (only greedy keeps the no-penalties guard) and
+      the solo `df_mode` loop verifies sampled requests from full-head logits
+      (`decode_head_logits` / `decode_head`, rows limited to <= 8 so they fit
+      the per-slot host logits buffer): each row applies penalties and samples
+      from the target distribution with the slot RNG, emits that token, and
+      continues to the next draft row only while the sample equals the draft
+      (exact target distribution, one RNG draw per emitted token). Copy-draft
+      width is capped at 8 for sampled, greedy retains up to 64. Verified on
+      Qwen4-35B-A3B + DFlash2, seeded vs no-drafter server: `rivers` 64 tokens
+      65.4 vs 51.5 tok/s (1.27x), `capital` 16 tokens 117.1 vs 53.8 (2.18x),
+      `code` 64 tokens 135.3 vs 53.0 (2.55x), all contents/finish/usage
+      byte-identical; SSE stream content deltas identical (timings differ);
+      `temperature=0.8` with repeat/presence/frequency penalties and
+      `temperature=1.0` default sampling matched plain outputs exactly.
+      `blood check` and host VM tests pass; no kernel errors or resets.
+- [x] Sampled multi-slot batch DFlash2 verification (2026-12-27): `all_df`
+      now accepts all-greedy or all-sampled active batches (mixed falls back
+      plain). All-sampled batches call `decode_head_logits`, then per slot copy
+      their `w <= 8` logits rows into the shared host buffer, apply penalties
+      and sample per verify row, and accept continuation only while the sample
+      equals the draft. Verified with two concurrent seeded requests
+      (`temperature=0.7, top_k=40, top_p=0.95`, 60+ tokens): both outputs and
+      finish reasons matched a concurrent plain-decode server byte-for-byte;
+      wall 1.57 s vs 2.01 s. Latest host package builds; `blood check` and VM
+      tests pass.
+- [x] Greedy penalty speculation and unified full-logits verification
+      (2026-12-27): slot field `full_logits = temp != 0 || penalties_on`;
+      solo and batched DFlash2 use full-head logits (penalties + sample/argmax
+      per row) whenever any active slot has penalties, while unpenalized greedy
+      keeps screened-head tokens. Verified: solo penalized greedy 32 tokens
+      matched plain content/finish and ran 60.5 vs 52.8 tok/s in one run; two
+      concurrent penalized greedy 48-token slots both matched plain content and
+      finish byte-for-byte (batch timings were noisy: 1.69 s vs 1.31 s in one
+      run, 1.45/2.05 s on repeat with a concurrent GPU job starting).
+- [x] Interleaved chunked prefill (2026-12-27): accepted completions
+      queue per-slot prefill state and return from the handler; each loop tick
+      runs one prefilling slot chunk before decode (round-robin, long one
+      4096-token pass/tick, short suffix finished in one tick), so active slots
+      decode between passes. Verified on 2-slot Qwen4-35B-A3B: 15,001-token
+      prompt 5.72 s with active-decoder worst gap 1.80 s (matches baseline);
+      queued short behind fresh 5.52 s prefill got first token in 2.69 s and
+      matched baseline byte-for-byte. 503 allocation paths still respond and
+      clean up.
+- [x] Prompt-boundary recurrent snapshots (2026-12-27): each slot stores a
+      copy of its linear-layer recurrent state (conv/state/PLE) and raw
+      prompt-end logits after prefill (~66 MB + 1 MB per slot). Cache selection
+      compares the full generated-sequence cache and the prompt snapshot;
+      matching prompts restore state (and truncate DFlash2 position), exact
+      prompts reuse logits with `prompt_n=0`, and longer prompts prefill only
+      the suffix from the prompt boundary. Verified live with DFlash2 enabled
+      on Qwen4-35B-A3B: 1,501-token prompt + 2-token suffix took 25.7 ms vs
+      727.2 ms fresh (`cache_n=1501, prompt_n=2`); exact regeneration took
+      2.2 ms vs 553.0 ms (`cache_n=1503, prompt_n=0`); both outputs matched
+      fresh byte-for-byte, and D2 session truncation kept regeneration exact.

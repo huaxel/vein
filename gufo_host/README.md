@@ -12,6 +12,9 @@ a C++ control make the same calls into the same shared library.
   and is called from Blood directly.
 - `host/host.blood` reads the GGUF, owns device memory, builds the routing and
   tile maps, launches, times and checks.
+- The host package depends on Blood's `gguf` and `http` packages, pinned in
+  `host/package.lock`; `blood pkg update` refreshes the lock and `blood check`
+  fetches missing packages into the user cache.
 
 ```sh
 gufo_host/build.sh /tmp/gh        # BLOOD_CC must be set
@@ -444,17 +447,23 @@ tokens the same read is 28%, and compute matters.
 ## HTTP server (`serve`)
 
 `blood-host serve SHARD1 SHARD2 [PORT=8000] [MODEL_ID=qwen4] [DFLASH_GGUF|-] [WEBUI_DIR|-]`
-(`host/serve_multi.blood`; the earlier single-slot `host/serve.blood` is kept as a reference) loads the model once and serves an OpenAI-compatible API
+(`host/serve_multi.blood`; `host/serve.blood` holds its shared HTTP, cache and streaming helpers) loads the model once and serves an OpenAI-compatible API
 on `127.0.0.1:PORT` with up to 8 concurrent completion slots sharing one
 batched decode tick (projections, MoE and head run once per tick across the
 active slots; each slot keeps its own KV/GDN/PLE state, sampler, streaming
-buffer and prompt cache). Prompt prefill is synchronous at accept. With `DFLASH_GGUF` and
-`temperature=0`, greedy decode uses DFlash2 speculative passes (up to 7
-drafts, calibrated per-request width policy ported from `dflash-gen`,
-prompt-lookup copy verification with adaptive width up to 64 rows, and
-per-width HIP graph replay for dense contexts `n + max_tokens + 64 <= 2048`);
-other sampling settings use plain full-head decode, with the 40 layer launches
-also graph-replayed at width 1 for dense contexts. The server always runs on
+buffer and prompt cache). Prompt prefill is synchronous at accept. With `DFLASH_GGUF`, solo decode uses
+DFlash2 speculative passes (up to 7 drafts, calibrated per-request width
+policy ported from `dflash-gen`, prompt-lookup copy verification with adaptive
+width up to 64 rows for greedy and 8 for sampled requests, and per-width HIP
+graph replay for dense contexts `n + max_tokens + 64 <= 2048`): greedy passes without penalties verify with the screened head; sampled passes
+and greedy passes with penalties (`full_logits`) compute full-head target
+logits, apply per-row penalties, sample each row from the target distribution
+(or argmax for greedy), and continue to the next draft only while the emitted
+token equals the draft, which keeps the target distribution exact without
+requiring draft probabilities. Multi-slot batches use DFlash2 when all active slots agree on verification
+mode: screened-head tokens for greedy without penalties, or full-head logits
+with per-row penalties and sampling/argmax for sampled and penalized greedy
+slots; mixed batches fall back to plain full-head decode. The server always runs on
 an explicit HIP stream with prefetch disabled during capture:
 
 - `GET /health` → `{"status":"ok"}`
@@ -605,6 +614,33 @@ CPU load 17.6), against Gufo's baseline median 313.6; 8 concurrent `docs` and
 `adc97cc053` / `f4192b4396` and all 8 concurrent outputs matched their
 single-stream baselines byte-for-byte; no kernel errors or resets.
 
+Greedy penalty speculation (2026-12-27): `full_logits` now covers any request
+with penalties even at `temperature=0` (previously penalized greedy fell back
+to plain decode). Solo penalized greedy (`repeat_penalty=1.3,
+presence_penalty=0.2, frequency_penalty=0.1`, 32 tokens) matched plain output
+exactly and ran 60.5 vs 52.8 tok/s in one comparison; a concurrent two-slot
+penalized greedy batch also matched plain output byte-for-byte on both slots
+(timings were load-sensitive; no speed claim).
+
+Batched sampled DFlash2 verification (2026-12-27): an all-sampled active batch
+now runs the same exact sampled verification over the batched verify pass:
+full-head logits for the batch are copied per slot (w <= 8 rows) into the
+shared host logits buffer, penalties are applied per verify row, and each
+draft row is compared to the target sample. Verified with two concurrent
+seeded requests (`temperature=0.7, top_k=40, top_p=0.95`, 64 tokens each):
+both contents and finish reasons matched a concurrent plain-decode server
+byte-for-byte; wall time 1.57 s vs 2.01 s (1.28x).
+
+Sampled DFlash2 verification (2026-12-27): solo sampled requests now use
+speculation too. On three seeded prompts (`temperature=0.7, top_k=40,
+top_p=0.95`) the drafter server produced byte-identical content, finish reasons
+and usage to a no-drafter server for all three: `rivers` 65.4 vs 51.5 tok/s
+(1.27x), `capital` 117.1 vs 53.8 (2.18x, stopped at 16 tokens), `code` 135.3
+vs 53.0 (2.55x); a seeded SSE stream matched every content delta (only timings
+differ), a `repeat_penalty/presence/frequency` prompt and a default
+`temperature=1.0` prompt also matched plain outputs exactly. Verification uses
+one RNG draw per emitted token, so seeded sequences equal plain decode.
+
 Cache-aware slot selection (2026-12-27): when multiple slots are free, the
 multi-slot server picks the free slot whose cached sequence has the longest
 matching prefix (`sr_cache_prefix`), rather than the first free slot. This keeps
@@ -639,3 +675,30 @@ agreement). Resident prefill: N=1024 317-323 ms vs Gufo 322-332 ms (~1-2%
 faster); N=4096 1094-1147 ms vs Gufo 1089-1135 ms (parity within noise).
 Per-stage profile at N=4096: gate 4.32 ms/call vs Gufo 4.51 (faster), Q5_K
 down 3.17 vs 2.62 (slower), Q6_K down 3.37 vs 3.40 (parity).
+
+Interleaved chunked prefill (2026-12-27): `/v1/chat/completions` requests are
+now queued into a per-slot prefill state instead of holding the accept loop
+until prefill finishes. Each main-loop tick advances one prefilling slot before
+the decode tick (round-robin across prefilling slots): a long prompt advances
+one 4096-token prefill pass per tick, while a short cached suffix (`<= 96`
+tokens) runs its decode segments in one tick. Active slots therefore continue
+decoding between prefill passes. Allocation failures during prefill still
+return 503. Verified
+live on Qwen4-35B-A3B (built with 2 slots to fit concurrent GPU memory): a
+15,001-token prompt took 5.72 s while an active streaming short request's worst
+token gap was 1.80 s (instead of one ~5 s prefill stall), output matched the
+baseline byte-for-byte; with a fresh long prompt (5.52 s) a short request
+queued behind it got its first token in 2.69 s and matched the baseline.
+
+Prompt-boundary recurrent snapshots (2026-12-27): each slot saves its GatedDeltaNet
+`state`/`conv` and PLE history, plus raw prompt-end logits, when prefill
+finishes (about 66 MB of state plus 1 MB logits per slot). A request whose
+prompt starts with a saved prompt restores the snapshot: an identical prompt
+skips prefill entirely and samples from the saved logits; a prompt with a new
+suffix prefills only that suffix from the prompt boundary. Full-sequence cache
+matching still takes precedence for normal conversation follow-ups, and DFlash2
+session positions truncate with the snapshot. Verified live on Qwen4-35B-A3B +
+DFlash2 (2 slots): a 1,501-token prompt plus 2-token suffix reused `cache_n:
+1501, prompt_n: 2` (25.7 ms prefill vs 727.2 ms fresh, output identical);
+exact regeneration reused `cache_n: 1503, prompt_n: 0` (2.2 ms vs 553.0 ms
+fresh, output identical).
