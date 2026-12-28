@@ -852,10 +852,8 @@ std::uint64_t gk_screen_kept_host() {
 int gk_head_q6k(const void* w, const void* x, void* out, int M, int N, int K,
                 hipStream_t stream) {
   if (g_head_planar && w == g_head_w)
-    qwen4exp_mmq_q6_Kp_head_preq(w, x, static_cast<float*>(out), M, N, K, stream);
-  else
-    qwen4exp_mmq_q6_K_head_wmma_preq(w, x, static_cast<float*>(out), M, N, K, stream);
-  return 0;
+    return qwen4exp_mmq_q6_Kp_head_preq(w, x, static_cast<float*>(out), M, N, K, stream);
+  return qwen4exp_mmq_q6_K_head_wmma_preq(w, x, static_cast<float*>(out), M, N, K, stream);
 }
 // Draft block (MTP) glue, as Executor::MtpBody.
 void gk_rms_norm_dim(const F* x, const F* gamma, F* out, std::uint32_t n, std::uint32_t dim,

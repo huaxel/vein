@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -67,6 +68,33 @@ struct BloodFfnState {
 
 BloodFfnState g_blood;
 
+void Cleanup() {
+  if (g_blood.uppad != nullptr) {
+    (void)hipFree(g_blood.uppad);
+    g_blood.uppad = nullptr;
+  }
+  if (g_blood.ev0 != nullptr) {
+    (void)hipEventDestroy(g_blood.ev0);
+    g_blood.ev0 = nullptr;
+  }
+  if (g_blood.ev1 != nullptr) {
+    (void)hipEventDestroy(g_blood.ev1);
+    g_blood.ev1 = nullptr;
+  }
+  for (hipModule_t* m : {&g_blood.mod_gate, &g_blood.mod_q5_gate, &g_blood.mod_q5,
+                         &g_blood.mod_q6}) {
+    if (*m != nullptr) {
+      (void)hipModuleUnload(*m);
+      *m = nullptr;
+    }
+  }
+  g_blood.fn_gate = nullptr;
+  g_blood.fn_q5_gate = nullptr;
+  g_blood.fn_q5 = nullptr;
+  g_blood.fn_q6 = nullptr;
+  g_blood.cap_rows = 0;
+}
+
 void PrintProfile() {
   if (g_blood.n_gate > 0) {
     std::fprintf(stderr,
@@ -102,6 +130,15 @@ bool ProfOn() {
           hipEventCreate(&g_blood.ev1) == hipSuccess) {
         g_blood.prof = true;
         std::atexit(PrintProfile);
+      } else {
+        if (g_blood.ev0 != nullptr) {
+          (void)hipEventDestroy(g_blood.ev0);
+          g_blood.ev0 = nullptr;
+        }
+        if (g_blood.ev1 != nullptr) {
+          (void)hipEventDestroy(g_blood.ev1);
+          g_blood.ev1 = nullptr;
+        }
       }
     }
   }
@@ -217,15 +254,33 @@ bool EnsureInit() {
                   &g_blood.mod_q5, &g_blood.fn_q5) ||
       !LoadKernel(base + "/q6kf16_moe_wmma_h.hsaco", "k_q6kf16_moe_wmma_h_kernel",
                   &g_blood.mod_q6, &g_blood.fn_q6)) {
+    Cleanup();
     g_blood.init_state = -1;
     return false;
   }
-  if (ReadKernargSize(base + "/q5kf16_moe_gate_up_swiglu_h.hsaco") == 76) {
-    g_blood.have_q5_gate = LoadKernel(base + "/q5kf16_moe_gate_up_swiglu_h.hsaco",
-                                      "k_q5kf16_moe_gate_up_swiglu_h_kernel",
+  const std::string q5_gate = base + "/q5kf16_moe_gate_up_swiglu_h.hsaco";
+  const int q5_gate_abi = ReadKernargSize(q5_gate);
+  if (q5_gate_abi == 76) {
+    g_blood.have_q5_gate = LoadKernel(q5_gate, "k_q5kf16_moe_gate_up_swiglu_h_kernel",
                                       &g_blood.mod_q5_gate, &g_blood.fn_q5_gate, true);
+    if (!g_blood.have_q5_gate) {
+      std::fprintf(stderr,
+                   "blood_ffn: q5kf16_moe_gate_up_swiglu_h module failed to load; Q5_K gate "
+                   "layers fall back to Gufo\n");
+    }
+  } else if (q5_gate_abi < 0) {
+    std::fprintf(stderr,
+                 "blood_ffn: optional q5kf16_moe_gate_up_swiglu_h.hsaco absent; Q5_K gate layers "
+                 "fall back to Gufo\n");
+  } else {
+    std::fprintf(stderr,
+                 "blood_ffn: q5kf16_moe_gate_up_swiglu_h.hsaco has kernarg size %d, expected 76 "
+                 "(incompatible Blood kernel ABI; rebuild with blood_gpu/build.sh); Q5_K gate "
+                 "layers fall back to Gufo\n",
+                 q5_gate_abi);
   }
   g_blood.init_state = 1;
+  std::atexit(Cleanup);
   return true;
 }
 

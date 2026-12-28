@@ -293,6 +293,13 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
     }
   }
 
+  constexpr std::array<int, 5> kExpectedTargetLayers = {20, 24, 28, 32, 36};
+  if (D->target_layers != kExpectedTargetLayers) {
+    std::fprintf(stderr, "d2_open: unsupported dflash.target_layers (expected 20,24,28,32,36)\n");
+    std::fclose(f);
+    delete D;
+    return 0;
+  }
   std::unordered_map<std::string, TensorRec> recs;
   for (std::uint64_t i = 0; i < n_tensors; ++i) {
     std::string name;
@@ -351,6 +358,7 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
   D->sel_hidden = mat("selector_hidden.weight");
   D->pcb = mat("selector_predecessor.weight");
   D->scb = mat("selector_successor.weight");
+  bool load_ok = D->fc.w && D->enc_norm && D->out_norm && D->sel_hidden.w && D->pcb.w && D->scb.w;
   for (int l = 0; l < kLayers; ++l) {
     const std::string b = "blk." + std::to_string(l) + ".";
     auto& Y = D->layer[l];
@@ -369,8 +377,16 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
     Y.fconv_base = f32(b + "ffn_conv_base");
     Y.aconv = mat(b + "attn_conv_proj.weight");
     Y.fconv = mat(b + "ffn_conv_proj.weight");
+    load_ok = load_ok && Y.attn_norm && Y.ffn_norm && Y.q_norm && Y.k_norm &&
+              Y.wq.w && Y.wk.w && Y.wv.w && Y.wo.w && Y.wg.w && Y.wu.w && Y.wd.w &&
+              Y.aconv_base && Y.fconv_base && Y.aconv.w && Y.fconv.w;
   }
   std::fclose(f);
+  if (!load_ok) {
+    std::fprintf(stderr, "d2_open: failed to load required tensors\n");
+    delete D;
+    return 0;
+  }
 
   const d2::Shape& sh = D->sh;
   const int E = sh.embd;
@@ -395,6 +411,13 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
   D->hid = D->Alloc<float>(R * d2::kRank);
   D->logits = D->Alloc<float>(R * static_cast<std::size_t>(D->head_rows));
   D->head2 = D->Alloc<char>(static_cast<std::size_t>(D->head_rows) * (E / 256) * 84);
+  if (!D->x || !D->h || !D->y || !D->h16 || !D->h16_d || !D->a16 || !D->q || !D->o16 ||
+      !D->succ_f || !D->pred_f || !D->panc_f || !D->k || !D->v || !D->g || !D->u ||
+      !D->coef || !D->hid || !D->logits || !D->head2) {
+    std::fprintf(stderr, "d2_open: device allocation failed before HeadToQ2K\n");
+    delete D;
+    return 0;
+  }
   d2::HeadToQ2K(nullptr, head_out, d2::RowFormat::kQ6_K, D->head_rows, E, D->head2);
   D->cand_v = D->Alloc<float>(R * d2::kShortlist);
   D->cand_x = D->Alloc<float>(R * d2::kShortlist);
@@ -417,6 +440,13 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
 
   const std::size_t ring_kv = kRingRows * sh.kv();
   auto* st_mem = D->Alloc<_Float16>(static_cast<std::size_t>(kLayers) * 2 * ring_kv + kRingRows * E);
+  if (!D->cand_v || !D->cand_x || !D->cand_i || !D->wsa || !D->tk_ws || !D->tk_vals ||
+      !D->tk_ids || !D->mask || !D->qa || !D->qs || !D->xs || !D->xs16 || !D->c16 ||
+      !D->c || !D->kraw || !D->vraw || !st_mem) {
+    std::fprintf(stderr, "d2_open: device allocation failed\n");
+    delete D;
+    return 0;
+  }
   for (int l = 0; l < kLayers; ++l) {
     D->st_k[l] = st_mem + (2 * l) * ring_kv;
     D->st_v[l] = st_mem + (2 * l + 1) * ring_kv;
