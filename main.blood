@@ -365,13 +365,13 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
             if st == 0u64 {
                 out
             } else {
+                let ids: Vec<u32> = Vec.new()
                 let i: u64 = 0
                 while i + 4 <= raw.len() {
-                    let id = std.bytes.load_u32_le(raw[..], i)
-                    lbt.token_piece(st, id, mut out, false)
+                    ids.push(std.bytes.load_u32_le(raw[..], i))
                     i += 4
                 }
-                out
+                lbt.detokenize(st, ids[..], false)
             }
         }
         std.sys.Stdio.write_out(std.text.from_utf8_lossy(v[..]))?
