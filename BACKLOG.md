@@ -204,6 +204,9 @@ under stable clocks before quoting them as wins.
   aborted-stream cleanup (`/health` answered in 0.032 s); no kernel errors in
   the server log. Forced RADV gfx1151 `blood-q8`, `blood-simd8`, and
   `blood-escape8` all passed with 0 mismatches.
+- Root lint `unwired_export` warnings for `find_copy`, `find_copy_min`, and
+  `prefill_passes` are gone after making those host-only helpers
+  package-private.
 - Server cleanup: HTTP/SSE heads and SSE delta/final frames are pure builders
   with VM tests, unused `sr_lower` and `m_send_final` clones are gone, and the
   8-slot server shares one full-vocab penalty scratch buffer instead of eight
@@ -213,9 +216,6 @@ under stable clocks before quoting them as wins.
 
 ## Pending from the 2026-12-28 Blood 0.0.25 and server pass
 
-- Root `blood lint` reports `unwired_export` for `find_copy` and
-  `prefill_passes` because only the host package uses them. Add a scoped
-  lint allow entry or move them to a shared package.
 - `blood_gpu/retarget.py` tile shim dedup is done (shared prologue, activation
   fetch, Q4_K scale decode, and epilogue helpers; generated kernels are
   byte-identical). The remaining rewrite is item 1 above.
