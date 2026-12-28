@@ -488,9 +488,9 @@ pub fn parse_ops_text(text: str) -> Vec<OpRow> {
         let flops_gflop = if flops_unit.starts_with("GFLOP") { flops } else { flops * 1.0e-3 }
         let tf = if perf_unit.starts_with("TFLOPS") { perf } else { perf / 1000.0 }
         let label: Option<str> = if inner.starts_with("type_a=f16,type_b=f16") {
-            .Some("coopmat_f16_f16_peak".clone())
+            .Some("coopmat_f16_f16_peak")
         } else if inner.starts_with("type_a=q8_0,type_b=f32,m=12288,n=2048,k=2048") {
-            .Some("coopmat_q8_0_practical".clone())
+            .Some("coopmat_q8_0_practical")
         } else {
             .None
         }

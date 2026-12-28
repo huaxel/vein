@@ -129,7 +129,7 @@ priv fn fnv(addr: u64, words: u64) -> u64 needs { std.Unsafe } {
 }
 
 priv fn load(path: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let all = read_tensors(path.clone())?
+    let all = read_tensors(path)?
     let i: u64 = 0
     while i < all.len() {
         if all[i].name == name {
@@ -221,7 +221,7 @@ priv fn abs(x: f64) -> f64 {
 }
 
 priv fn run_dense(path: str, name: str, m: u64, k: u64, n: u64, reps: u64) needs { std.Unsafe, CMem, Hip, Gufo, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
-    let w = load(path, name.clone())?
+    let w = load(path, name)?
     let bits: Vec<u16> = Vec.new()
     let xb: Vec<u8> = Vec.new()
     let s = 0x5EEDu64
@@ -311,7 +311,7 @@ priv fn run_moe(path: str, layer: str, n: u64, reps: u64) needs { std.Unsafe, CM
     gname.push(".ffn_gate_exps.weight")
     let uname = layer.clone()
     uname.push(".ffn_up_exps.weight")
-    let wg = load(path.clone(), gname)?
+    let wg = load(path, gname)?
     let wu = load(path, uname)?
     let bits: Vec<u16> = Vec.new()
     let xb: Vec<u8> = Vec.new()
@@ -726,11 +726,11 @@ priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, G
     let ws: Vec<LayerW> = Vec.new()
     for li in [0u64, 1u64, 2u64, 4u64, 5u64, 6u64, 8u64, 9u64, 10u64, 12u64] {
         ws.push(LayerW {
-            qkv: dev_from(load(path.clone(), "blk.$li.attn_qkv_gate.weight")?)?,
-            out_w: dev_from(load(path.clone(), "blk.$li.ssm_out.weight")?)?,
-            gate: dev_from(load(path.clone(), "blk.$li.ffn_gate_exps.weight")?)?,
-            up: dev_from(load(path.clone(), "blk.$li.ffn_up_exps.weight")?)?,
-            down: dev_from(load(path.clone(), "blk.$li.ffn_down_exps.weight")?)?,
+            qkv: dev_from(load(path, "blk.$li.attn_qkv_gate.weight")?)?,
+            out_w: dev_from(load(path, "blk.$li.ssm_out.weight")?)?,
+            gate: dev_from(load(path, "blk.$li.ffn_gate_exps.weight")?)?,
+            up: dev_from(load(path, "blk.$li.ffn_up_exps.weight")?)?,
+            down: dev_from(load(path, "blk.$li.ffn_down_exps.weight")?)?,
         })
     }
     // 8 streams: distinct activations, each routed to its own 8 experts
@@ -830,7 +830,6 @@ priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, G
     }
 }
 
-/// blood-host MOE_SHARD DENSE_SHARD [tokens] [reps]
 pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     if args.len() >= 6 && args[0] == "layer" {

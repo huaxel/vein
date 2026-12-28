@@ -194,6 +194,7 @@ test "routed_traffic counts weight streams and activation re-reads per feature b
 }
 
 test "routed v2 tile ownership covers each (feature, token) tile exactly once" {
+    assert 64u64 / 16 == 4u64
     // Mirrors routed_q4k_v2.comp: FT = BM/16, RMAX = FT/4, MAX_TILES = 8.
     // nsg 4 = RADV wave64, 8 = RADV wave32, 32 = llvmpipe (subgroup size 8).
     for nsg in [4u64, 8u64, 32u64] {
@@ -211,6 +212,7 @@ test "routed v2 tile ownership covers each (feature, token) tile exactly once" {
                     seen.push(0)
                     c += 1
                 }
+                assert seen.len() > 0
                 let sg: u64 = 0
                 while sg < nsg {
                     let tn0 = if wide { sg / tn0_div } else { 0u64 }
@@ -375,6 +377,7 @@ test "both block-maximum selections equal the k-th element of a sort" {
         }
         let sorted = v.clone()
         sorted.sort_by { a, b => if a > b { std.Ordering.Less } else if a < b { std.Ordering.Greater } else { std.Ordering.Equal } }
+        assert n > 0
         let k: u64 = 0
         while k < n {
             let copy = v.clone()

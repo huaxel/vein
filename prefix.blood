@@ -52,11 +52,11 @@ pub struct PrefixSummary {
 
 priv fn engine_of(path: str) -> str {
     if path.contains("gufo") {
-        "gufo".clone()
+        "gufo"
     } else if path.contains("strata") {
-        "strata".clone()
+        "strata"
     } else {
-        "halobox".clone()
+        "halobox"
     }
 }
 

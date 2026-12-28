@@ -120,10 +120,10 @@ priv fn load_layer(path: str) -> LayerWeights needs { std.Unsafe, CMem, Hip, Lay
     let hc_row = HC / 32 * 34
     let hid_row = HID / 32 * 34
     // [down 256 rows | inject 4 rows]; inject is read as F32
-    let adi = load(path.clone(), "blk.0.hc_attn_down_inject.weight")?
-    let fdi = load(path.clone(), "blk.0.hc_ffn_down_inject.weight")?
+    let adi = load(path, "blk.0.hc_attn_down_inject.weight")?
+    let fdi = load(path, "blk.0.hc_ffn_down_inject.weight")?
     // file order [beta | alpha]; the kernels take [alpha | beta] as F16
-    let ba = load(path.clone(), "blk.0.ssm_beta_alpha.weight")?
+    let ba = load(path, "blk.0.ssm_beta_alpha.weight")?
     let ab: Vec<u8> = Vec.new()
     let i: u64 = 0
     while i < 64 * hid_row {
@@ -131,34 +131,34 @@ priv fn load_layer(path: str) -> LayerWeights needs { std.Unsafe, CMem, Hip, Lay
         i += 1
     }
     // router rows, then the shared expert's gate row, as F16
-    let router = load(path.clone(), "blk.0.ffn_gate_inp.weight")?
-    for b in load(path.clone(), "blk.0.ffn_gate_inp_shexp.weight")? {
+    let router = load(path, "blk.0.ffn_gate_inp.weight")?
+    for b in load(path, "blk.0.ffn_gate_inp_shexp.weight")? {
         router.push(b)
     }
     LayerWeights {
-        attn_norm: dev_from(load(path.clone(), "blk.0.hc_attn_norm.weight")?)?,
+        attn_norm: dev_from(load(path, "blk.0.hc_attn_norm.weight")?)?,
         attn_down: dev_from(adi[0..256 * hc_row])?,
-        attn_up: dev_from(load(path.clone(), "blk.0.hc_attn_up.weight")?)?,
+        attn_up: dev_from(load(path, "blk.0.hc_attn_up.weight")?)?,
         attn_inject: dev_q8_as_f32(adi[256 * hc_row..260 * hc_row], 4 * HC)?,
-        ffn_norm: dev_from(load(path.clone(), "blk.0.hc_ffn_norm.weight")?)?,
+        ffn_norm: dev_from(load(path, "blk.0.hc_ffn_norm.weight")?)?,
         ffn_down: dev_from(fdi[0..256 * hc_row])?,
-        ffn_up: dev_from(load(path.clone(), "blk.0.hc_ffn_up.weight")?)?,
+        ffn_up: dev_from(load(path, "blk.0.hc_ffn_up.weight")?)?,
         ffn_inject: dev_q8_as_f32(fdi[256 * hc_row..260 * hc_row], 4 * HC)?,
-        ssm_in: dev_from(load(path.clone(), "blk.0.attn_qkv_gate.weight")?)?,
-        ssm_conv: dev_from(load(path.clone(), "blk.0.ssm_conv1d.weight")?)?,
+        ssm_in: dev_from(load(path, "blk.0.attn_qkv_gate.weight")?)?,
+        ssm_conv: dev_from(load(path, "blk.0.ssm_conv1d.weight")?)?,
         ssm_ab: narrowed(dev_q8_as_f32(ab, 64 * HID)?, 64 * HID)?,
-        ssm_a: dev_from(load(path.clone(), "blk.0.ssm_a")?)?,
-        ssm_dt: dev_from(load(path.clone(), "blk.0.ssm_dt.bias")?)?,
-        ssm_norm: dev_from(load(path.clone(), "blk.0.ssm_norm.weight")?)?,
-        ssm_out: dev_from(load(path.clone(), "blk.0.ssm_out.weight")?)?,
+        ssm_a: dev_from(load(path, "blk.0.ssm_a")?)?,
+        ssm_dt: dev_from(load(path, "blk.0.ssm_dt.bias")?)?,
+        ssm_norm: dev_from(load(path, "blk.0.ssm_norm.weight")?)?,
+        ssm_out: dev_from(load(path, "blk.0.ssm_out.weight")?)?,
         router: narrowed(dev_from(router)?, 257 * HID)?,
-        sh_gate: dev_from(load(path.clone(), "blk.0.ffn_gate_shexp.weight")?)?,
-        sh_up: dev_from(load(path.clone(), "blk.0.ffn_up_shexp.weight")?)?,
-        sh_down: dev_from(load(path.clone(), "blk.0.ffn_down_shexp.weight")?)?,
-        ex_gate: dev_from(load(path.clone(), "blk.0.ffn_gate_exps.weight")?)?,
-        ex_up: dev_from(load(path.clone(), "blk.0.ffn_up_exps.weight")?)?,
-        ex_down: dev_from(load(path.clone(), "blk.0.ffn_down_exps.weight")?)?,
-        gate_type: tensor_type(path.clone(), "blk.0.ffn_gate_exps.weight")?,
+        sh_gate: dev_from(load(path, "blk.0.ffn_gate_shexp.weight")?)?,
+        sh_up: dev_from(load(path, "blk.0.ffn_up_shexp.weight")?)?,
+        sh_down: dev_from(load(path, "blk.0.ffn_down_shexp.weight")?)?,
+        ex_gate: dev_from(load(path, "blk.0.ffn_gate_exps.weight")?)?,
+        ex_up: dev_from(load(path, "blk.0.ffn_up_exps.weight")?)?,
+        ex_down: dev_from(load(path, "blk.0.ffn_down_exps.weight")?)?,
+        gate_type: tensor_type(path, "blk.0.ffn_gate_exps.weight")?,
         down_type: tensor_type(path, "blk.0.ffn_down_exps.weight")?,
     }
 }
@@ -166,7 +166,7 @@ priv fn load_layer(path: str) -> LayerWeights needs { std.Unsafe, CMem, Hip, Lay
 /// Four copies of each token's embedding row (IQ4_NL), as a host f32 buffer.
 priv fn embed(path: str, tokens: [u8], n: u64) -> u64 needs { std.Unsafe, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let at: Option<u64> = .None
-    for t in read_tensors(path.clone())? {
+    for t in read_tensors(path)? {
         if t.name == "token_embd.weight" && t.ggml_type == 20u32 {
             at = .Some(t.offset)
         }
@@ -251,7 +251,7 @@ pub fn run_layer(path: str, tokens_path: str, n: u64, ref_prefix: str, ref2_pref
     }
     let eps = 0.000001f32
     let n32 = n.to_u32()
-    let w = load_layer(path.clone())?
+    let w = load_layer(path)?
     let input = embed(path, read_all(tokens_path, n * 4)?, n)?
 
     // scratch, sized for whole 128-token tiles
@@ -364,7 +364,7 @@ pub fn run_layer(path: str, tokens_path: str, n: u64, ref_prefix: str, ref2_pref
 
     let host = host_mem(n * HC * 4)?
     hip_ok(Hip.hipMemcpy(host, res, n * HC * 4, 2i32), 9)?
-    let from = read_host(joined(ref_prefix.clone(), ".in.f32"), n * HC * 4)?
+    let from = read_host(joined(ref_prefix, ".in.f32"), n * HC * 4)?
     let want = read_host(joined(ref_prefix, ".out.f32"), n * HC * 4)?
     let want2 = read_host(joined(ref2_prefix, ".out.f32"), n * HC * 4)?
     let ip = std.ffi.Ptr<u32>.from_raw(input)

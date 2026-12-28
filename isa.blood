@@ -33,7 +33,7 @@ priv fn stat_u64(lines: Vec<str>, key: str) -> u64 {
     let v: u64 = 0
     for l in lines {
         let t = l.trim()
-        if t.starts_with(key.clone()) {
+        if t.starts_with(key) {
             let rest = t[key.len()..t.len()].trim()
             v = std.num.parse_u64(rest.clone()) ?? v
         }
