@@ -1,0 +1,225 @@
+# Engineering backlog
+
+Remaining items from the 2026-12-27/28 codebase audit, after the cleanup
+batches that landed in the working tree. Ordered by expected value, not by
+effort. This is a working list, not a commitment; measure before claiming a
+win and keep the GPU-free `just ci` gate green.
+
+## Open items
+
+### 1. Replace the regex/string-template LLVM IR backend in `blood_gpu/retarget.py`
+
+`retarget.py` still parses LLVM IR with line/regex matching, rewrites SSA names
+with regexes, and holds ~20 GPU kernels as triple-quoted LLVM IR strings. It
+also relies on `exact_spv.py` to patch SPIR-V assembly after LLVM 22 emits
+wrong `NoContraction`, barrier memory semantics, and merge placement.
+
+Partial cleanup is done (`parse_module`, shared attribute/helper functions,
+`strip_site_prof`, `move_allocas_private`). The remaining work is the real
+rewrite:
+
+- Move IR parsing/rewriting to an LLVM C++ pass plugin or `llvm::parseIR` +
+  `IRBuilder` tool. Validate generated modules with `llvm-as`/`opt`.
+- Migrate one kernel family at a time; keep `exact_spv.py` until the SPIR-V
+  backend or an IR pass fixes the exactness issues.
+- Move kernel templates to checked-in `.ll` files or parameterized C++
+  builders instead of Python string literals.
+
+### 2. Refactor the monolithic benchmark loops in `gufo_host/host/batch.blood`
+
+`run_batch_gen`, `run_packed_prefill`, `run_batch_spec_gen`, and
+`run_batch_dflash_gen` still repeat setup, staging, timing, and reporting.
+Shared helpers already exist (`alloc_head_scratch`, `verify_sessions`,
+`copy_tokens`, `stage_gdn_batch`, `stage_attn_batch`, `alloc_states*`), but the
+four loops remain large and similar.
+
+- Extract a shared batched-step engine used by the CLI benchmarks and the
+  server where the semantics match.
+- Factor repeated timing/report formatting and active-set bookkeeping.
+- Keep the existing benchmark output format stable so recorded numbers remain
+  comparable.
+
+### 3. Finish the C shim error-code ABI and remove global mutable state
+
+`gufo_host/shim_abi.h` now gives the C++ shims and Blood externs one shared
+declaration source, and two real ABI drifts were fixed. Remaining issues:
+
+- Many `gk_*` wrappers still return `void` and cannot report HIP launch or
+  allocation failure. Make them return an error code and check
+  `hipGetLastError()` at the boundary.
+- `gk_embed_tokens` always returns `0`; propagate the underlying result.
+- `g_stream` in `shim.cpp` and the module/event globals in
+  `blood_ffn.hip.cpp` are not thread-safe. Replace them with an explicit
+  context or thread-local state, and make module load/cleanup failure modes
+  explicit.
+- Generate the repetitive forwarding wrappers from the Gufo headers with
+  libclang if the wrapper count keeps growing.
+
+### 4. Adopt Blood stdlib where semantics match
+
+- `tokenizer.blood` still hand-rolls open-addressing hash tables, heaps, and
+  UTF-8 helpers. Evaluate `std.Map`/`std.text` for the non-hot paths and keep
+  llama.cpp-specific mark/category flags where the stdlib differs. Benchmark
+  the hot tokenizer path before swapping containers.
+- `main.blood` and `gufo_host/host/host.blood` still parse arguments with
+  hand-written helpers. Evaluate `std.cli` for the non-performance-critical
+  commands and keep structured errors.
+- Use `std.json` consistently where JSON is built manually, unless
+  determinism requires the current byte layout.
+
+### 5. Make the build hermetic and incremental
+
+- Add a pinned `flake.nix`/devShell (or resolve all `nix build` outputs once
+  per script) and a single manifest for kernel names instead of listing them
+  in several places in `blood_gpu/build.sh`.
+- Make `gufo_host/build.sh` incremental instead of recompiling all Gufo kernel
+  objects on every invocation.
+- Keep external pins (Gufo kernel pin, reference pin, model paths) in one
+  config file. `gufo_host/build.sh` and `build-reference.sh` currently use
+  different pins.
+- Replace the inline Python patch of upstream `reference.cpp` in
+  `build-reference.sh` with a checked-in patch file or an explicit upstream
+  option.
+- Remove the `$out/pkg` copy/sync step in `gufo_host/build.sh` in favor of a
+  single package layout or symlink.
+
+### 6. Test Vulkan kernel optimization level
+
+`blood_gpu/build.sh` uses `llc -O2` for Vulkan kernels but `opt -O3` +
+`llc -O3` for AMDGPU. Try an `opt -O3` pass pipeline before `llc` for Vulkan,
+validate with `spirv-val`, and benchmark against the current exact-semantics
+postpass before changing the default.
+
+### 7. Finish `tools/*.py` cleanup
+
+`tools/common.py` and the importable `tools/gpuclients.py` removed the largest
+duplication. Remaining:
+
+- Use `argparse` for `tools/scoreboard.py` and `tools/burst_prefill.py`.
+- Consider calling the Blood CLI for tokenization/detokenization instead of
+  keeping a second GGUF tokenizer in Python.
+
+### 8. Extend tests beyond the GPU-free gate
+
+`just ci` now covers Blood checks, host VM tests, Python compile, shell syntax,
+root VM tests, GPU-free kernel build + spill gate, shader rebuild +
+`spirv-val`, and whitespace. Still missing:
+
+- Malformed-GGUF and tokenizer edge-case tests.
+- Server protocol tests (HTTP errors, SSE framing, tool-call parsing, cache
+  reuse) that do not need a GPU.
+- Python unit tests for `tools/common.py` and `tools/gpuclients.py`.
+- Optional lavapipe correctness runs for routed/dense probes.
+
+### 9. Smaller follow-ups
+
+- `serve_multi.blood` and `batch.blood` still duplicate some active-set and
+  timing/report logic; factor after the larger batch refactor.
+- `main.blood` and `host.blood` numeric argument helpers collapse parse
+  failures into generic `Malformed` errors; keep site codes if useful, but
+  surface clearer messages.
+- `blood_ffn.hip.cpp` has `atexit` cleanup, but module load failures and
+  partial initialization paths should report errors explicitly.
+- Track the upstream Blood work in [`upstream/README.md`](upstream/README.md)
+  (GPU targets, SPIR-V lowering, `std.gpu`, WMMA, `--cpu`). Until those land,
+  `retarget.py` remains the practical GPU backend.
+
+### 10. Integrate the `panel-layout` engine/kernel branch
+
+Worktree `/home/juan/worktrees/vein-panel`, branch `panel-layout`, HEAD
+`16de26e` is clean and contains the current engine/kernel work that is not
+yet on `main`: in-place expert-order panel FFN kernels, packed concurrent
+prompt prefill in the 8-slot HTTP server, row-group paired Q8_0×F16 dense
+kernel, W8A8 kernel with `m >= 512` routing, active HIP stream fix and
+`capture-check`, DFlash dynamic copy gate, and full-model verification docs.
+
+- Merge or cherry-pick the branch after the concurrent edits in the main
+  checkout settle; resolve the `DECODE_PLAN.md` / `README.md` append overlap.
+- Re-run `just ci`, `blood check`, `blood test --engine vm` (32/32), the
+  cleanup `capture-check`, and a full-model smoke after integration.
+
+### 11. Close the remaining prefill kernel gaps
+
+- **Q5_K MoE down stage loop:** at N=4096 Blood is ~3.0-3.2 ms/call versus
+  Gufo ~2.6 ms (~13% slower; Q6_K ~4%). Gufo unrolls two stages per
+  iteration while Blood keeps a runtime `stage & 3` loop; the shim extractor
+  drops LLVM loop-unroll metadata. Try a manual 2-stage unrolled shim or
+  preserve the metadata, and validate on the full model.
+- **Small F16 projections:** `router` and `ssm_ab` still run Gufo's
+  `UnquantizedF16Gemm` (~1.3% of an N=4096 pass). A 32×32-tile Blood F16
+  prototype was bit-accurate but much slower; this needs a 128×128-tile F16
+  kernel before it is worth wiring.
+- **Dense shape coverage:** `ssm_out` (`2048×4096×4096`) stays on Gufo's
+  specialized `SsmOutGemm` (Blood is 6-8% slower); `HcMix` dense stays on
+  Gufo because its fused epilogue is still separate; narrow W8A8 `m=256`
+  stays on Gufo's 64×128 BK=4 route (Blood is ~5-7% slower). Only pursue
+  these if the full-model profile shows >1% end-to-end payoff.
+- **Beyond parity:** Blood FFN+dense is now at ~1% faster at N=1024 and
+  parity at N=4096, with serving bursts ahead of Gufo. Reaching the 1.5×
+  vision needs cross-boundary fusion or scheduling wins (for example fused
+  MoE gate/up/down or better draft+batch scheduling), not more per-kernel
+  parity work.
+
+### 12. Long-context and serving gaps
+
+- **Sparse multi-user graph replay:** `batch-spec-gen` and
+  `batch-dflash-gen` fall back to eager sparse attention per session once a
+  pass crosses 2,048 tokens. Capture the sparse verify path with a fixed
+  `max_blocks` stride to keep HIP graph replay at 4K-32K context.
+- **Overlap prefill with active decode:** packed prefill batches concurrent
+  prompts when admitted, but admission still runs on the active stream and
+  pauses decoding slots. Add overlap or non-blocking admission if late-arrival
+  prompts matter.
+- **Refresh the end-to-end scoreboard** on the merged branch with a warmed GPU,
+  covering Gufo 0.45 MTP and DFlash2 across single-user and `users4`/`users8`.
+
+### 13. Stabilize residual timing measurements
+
+The GPU idles at 600 MHz and only boosts after sustained load. Short
+`model resident` runs (`reps=2`) swing by 2-4×; use `reps >= 10` at N=1024
+and longer warmed runs at N=4096. DFlash timing likewise needs a boosted
+clock. Re-measure the N=4096 prefill comparison and DFlash copy-gate speed
+under stable clocks before quoting them as wins.
+
+## Already addressed in the cleanup batches
+
+- Tokenizer allocation cleanup (`defer` in `tokenize_text`, `destroy`,
+  partial-state cleanup on create failure).
+- Reusable sampler `Work` workspace and greedy argmax fast path.
+- Shared `gufo_host/shim_abi.h` and fixed ABI drift; removed dead `gk_argmax`
+  and leak fixes in shim helpers.
+- Shared HTTP/SSE helpers and real `400` responses for malformed requests.
+- `just ci` gate, `gufo_host/check.sh`, `shaders/build.sh`, and single-call
+  Nix dependency resolution in the build scripts.
+- `tools/common.py` and importable `tools/gpuclients.py`.
+- Deduplication in `decode.blood`, `model.blood`, `batch.blood`,
+  `serve_multi.blood`, `dflash.blood`, `spec.blood`, and `layer.blood`.
+
+## Pending from the 2026-12-28 Blood 0.0.25 and server pass
+
+- Live GPU verification of the server and shim changes is still pending:
+  short-suffix prefill now runs one head per request, penalties use dense
+  token counts, stop scanning is incremental, `m_peer_closed` treats RST as
+  closed, all `gk_*` wrappers launch on `g_stream`, and `sr_read_request`
+  uses `pkg/http`. Validate on a quiet GPU (short cached suffix, long
+  `repeat_last_n`, stop sequence, aborted client, graph replay parity).
+- Finish `pkg/http` adoption: response writing and SSE framing are still
+  hand-rolled. Evaluate `http.ResponseHead` and `http.format_sse_event`
+  without adding per-token copies.
+- Validate `blood_gpu/lanes.py` 0.0.25 lowering on RADV gfx1151. Lavapipe
+  `blood-q8`, `blood-simd8`, and `blood-escape8` pass, but RADV was not run.
+- Root `blood lint` reports `unwired_export` for `find_copy` and
+  `prefill_passes` because only the host package uses them. Add a scoped
+  lint allow entry or move them to a shared package.
+- `gufo_host/host/serve.blood` `sr_lower` is now only used by a test. Remove
+  it or keep it explicitly as a test helper.
+- `gufo_host/host/serve_multi.blood` `m_send_final` still clones `text` and
+  `shown`; remove if the borrow checker allows.
+- `gufo_host/host/serve_multi.blood` allocates a full-vocab `Vec<u32>` per
+  slot for penalties (~8 MB for 8 slots). Share a scratch buffer if memory
+  becomes tight.
+- Commit the new `package.lock` files with the package manifests once the
+  shared worktree is clean.
+- `blood_gpu/retarget.py` tile shim dedup is done (shared prologue, activation
+  fetch, Q4_K scale decode, and epilogue helpers; generated kernels are
+  byte-identical). The remaining rewrite is item 1 above.
