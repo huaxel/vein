@@ -47,8 +47,10 @@ four loops remain large and similar.
   `spec-gen`/`dflash-gen`, and `load_batch_base`. `load_batch_base` adds
   prompt, decoder, position/token buffers, and head scratch for batch-gen,
   batch-spec-gen, and batch-dflash-gen. `load_dflash_head` shares the
-  raw-head/DFlash2 setup between single and batch DFlash. Remaining setup tails
-  and the full shared step engine remain.
+  raw-head/DFlash2 setup between single and batch DFlash.
+  `capture_verify_graphs` shares fixed verify graph capture between single-user
+  `spec-gen` and `dflash-gen`. Remaining setup tails and the full shared step
+  engine remain.
 - Keep the existing benchmark output format stable so recorded numbers remain
   comparable.
 
@@ -205,6 +207,10 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- Single-user graph capture (2026-12-28): `capture_verify_graphs` in
+  `gufo_host/host/graphs.blood` shares verify stream creation, pre-warm,
+  graph capture, and state reset between `spec-gen` and `dflash-gen`.
+  Verified with N=1024 K=8 runs producing the same generated tokens.
 - Prefill error cleanup (2026-12-28): `m_prefill_error` centralizes HTTP
   error reporting, socket close, feature cleanup, and slot reset for failed
   prefill buffer/feature allocations and pass mismatches. Live server suite

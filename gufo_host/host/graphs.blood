@@ -1,0 +1,58 @@
+namespace phase0
+
+/// Capture the fixed verify graphs used by single-user speculative decoding.
+/// The caller creates `gslot`; this creates the stream, disables prefetch, and
+/// captures the copy and draft widths largest first so mmq scratch pools grow
+/// before any graph records their pointers.
+pub fn capture_verify_graphs(mut d: Dec, ws: [Blk], sts: [LState], mut execs: Vec<u64>, mut warmed: Vec<bool>, gslot: u64) -> u64 needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, Graph } fails { std.Malformed } {
+    hip_ok(Graph.hipStreamCreate(gslot), 92)?
+    let gst = std.ffi.Ptr<u64>.from_raw(gslot).read()
+    Dk.set_stream(gst)
+    Dk.prefetch_enable(0i32)
+    // The warm pass writes caches and carried state; the prompt pass that
+    // follows overwrites every position it later reads, and state is zeroed
+    // again below.
+    hip_ok(Layer.hipMemset(d.res, 0i32, ROWS * HC * 4), 14)?
+    hip_ok(Layer.hipMemset(d.ple_emb, 0i32, ROWS * HID * 4), 14)?
+    let zp: Vec<u8> = Vec.new()
+    let zpi: u64 = 0
+    while zpi < (MAX_SEGS + 1) * 16 {
+        zp.push(0u8)
+        zpi += 1
+    }
+    hip_ok(Hip.upload(d.pos, zp[..], 1i32), 83)?
+    let wlist: Vec<u64> = Vec.new()
+    wlist.push(64u64)
+    wlist.push(32u64)
+    wlist.push(16u64)
+    let wi: u64 = 8
+    while wi >= 2 {
+        wlist.push(wi)
+        wi -= 1
+    }
+    let wj: u64 = 0
+    while wj < wlist.len() {
+        let w = wlist[wj]
+        d.n = w
+        d.start = 0
+        decode_layers(d, ws, sts)?
+        sync()?
+        hip_ok(Graph.hipStreamBeginCapture(gst, 1i32), 93)?
+        decode_layers(d, ws, sts)?
+        hip_ok(Graph.hipStreamEndCapture(gst, gslot), 94)?
+        let g = std.ffi.Ptr<u64>.from_raw(gslot).read()
+        hip_ok(Graph.hipGraphInstantiate(gslot, g, 0u64, 0u64, 0u64), 95)?
+        let ex = std.ffi.Ptr<u64>.from_raw(gslot).read()
+        hip_ok(Graph.hipGraphDestroy(g), 96)?
+        execs[w] = ex
+        warmed[w] = true
+        wj += 1
+    }
+    let ri: u64 = 0
+    while ri < LAYERS {
+        zero_state(sts[ri], true)?
+        ri += 1
+    }
+    sync()?
+    gst
+}
