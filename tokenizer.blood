@@ -470,8 +470,6 @@ priv fn is_number_f(f: u32) -> bool { (f & 0x0002u32) != 0u32 }
 priv fn is_accent_f(f: u32) -> bool { (f & 0x0010u32) != 0u32 }
 @inline
 priv fn is_space_f(f: u32) -> bool { (f & 0x0100u32) != 0u32 }
-@inline
-priv fn is_wordish(f: u32) -> bool { is_letter_f(f) || is_accent_f(f) || is_number_f(f) }
 
 /// unicode_split_qwen35: word boundaries as [start, len) in codepoints,
 /// written to wstart/wlen; returns the number of words.
@@ -882,8 +880,6 @@ priv fn bpe_word(st: u64, wlen: u64, out: u64, n: u64, cap: u64) -> u64 needs { 
     let sl = get_u64(st, S_SYM_LEN)
     let sn = get_u64(st, S_SYM_NEXT)
     let sp = get_u64(st, S_SYM_PREV)
-    let hc = S_SYM_CAP2
-    let _ = hc
     let o: u64 = 0
     let i: u64 = 0
     while o < wlen {
@@ -963,45 +959,79 @@ priv fn bpe_word(st: u64, wlen: u64, out: u64, n: u64, cap: u64) -> u64 needs { 
 /// Create a tokenizer: `tokens`/`merges` are `const char * const *` arrays
 /// (NUL-terminated, as llama.cpp holds them). Returns a handle, or 0.
 pub fn impl_lbt_new(tokens: u64, n_tokens: u64, merges: u64, n_merges: u64, ignore_merges: u32, byte_encode: u32) -> u64 needs { std.Unsafe, CAlloc } {
-    try {
-        
-            let st = alloc(S_SIZE)?
-            set_u64(st, S_TOKENS, tokens)
-            set_u64(st, S_NTOK, n_tokens)
-            set_u64(st, S_IGNORE_MERGES, ignore_merges.to_u64())
-            set_u64(st, S_BYTE_ENCODE, byte_encode.to_u64())
-            build_byte_map(st)?
-            let starts = unicode_starts()
-            let flags = unicode_flags()
-            let n = starts.len
-            let sb = alloc(n * 4)?
-            let fb = alloc(n * 2)?
-            let i: u64 = 0
-            while i < n {
-                set_u32(sb, i, starts[i])
-                set_u16(fb, i, flags[i])
-                i += 1
-            }
-            let wsl = unicode_whitespace()
-            let wn = wsl.len
-            let wb = alloc(wn * 4)?
-            let k: u64 = 0
-            while k < wn {
-                set_u32(wb, k, wsl[k])
-                k += 1
-            }
-            set_u64(st, S_WS_LIST, wb)
-            set_u64(st, S_WS_COUNT, wn)
-            set_u64(st, S_U_STARTS, sb)
-            set_u64(st, S_U_FLAGS, fb)
-            set_u64(st, S_U_COUNT, n)
-            build_tokens(st, tokens, n_tokens)?
-            build_merges(st, merges, n_merges)?
-            st
-        
+    let st = try {
+        alloc(S_SIZE)?
     } catch {
         std.Malformed { .. } => 0u64
     }
+    if st == 0u64 {
+        return 0u64
+    }
+    let ok = false
+    defer if !ok { destroy(st) }
+    ok = try {
+        set_u64(st, S_TOKENS, tokens)
+        set_u64(st, S_NTOK, n_tokens)
+        set_u64(st, S_IGNORE_MERGES, ignore_merges.to_u64())
+        set_u64(st, S_BYTE_ENCODE, byte_encode.to_u64())
+        build_byte_map(st)?
+        let starts = unicode_starts()
+        let flags = unicode_flags()
+        let n = starts.len
+        let sb = alloc(n * 4)?
+        set_u64(st, S_U_STARTS, sb)
+        let fb = alloc(n * 2)?
+        set_u64(st, S_U_FLAGS, fb)
+        let i: u64 = 0
+        while i < n {
+            set_u32(sb, i, starts[i])
+            set_u16(fb, i, flags[i])
+            i += 1
+        }
+        let wsl = unicode_whitespace()
+        let wn = wsl.len
+        let wb = alloc(wn * 4)?
+        set_u64(st, S_WS_LIST, wb)
+        set_u64(st, S_WS_COUNT, wn)
+        set_u64(st, S_U_COUNT, n)
+        let k: u64 = 0
+        while k < wn {
+            set_u32(wb, k, wsl[k])
+            k += 1
+        }
+        build_tokens(st, tokens, n_tokens)?
+        build_merges(st, merges, n_merges)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if ok { st } else { 0u64 }
+}
+
+/// Free a tokenizer handle created by `create`/`impl_lbt_new`. Safe on 0.
+pub fn destroy(st: u64) needs { CAlloc, std.Unsafe } {
+    if st == 0u64 {
+        return ()
+    }
+    let slots = [
+        S_TOK_SLOTS, S_TOK_OFF, S_TOK_LEN, S_TOK_ID,
+        S_MRG_SLOTS, S_MRG_OFF, S_MRG_LEN, S_MRG_RANK,
+        S_KEYBUF, S_BYTE_OFF, S_BYTE_UTF8,
+        S_WORDBUF, S_CPTS, S_BOFFS,
+        S_SYM_OFF, S_SYM_LEN, S_SYM_NEXT, S_SYM_PREV,
+        S_WSTART, S_WLEN,
+        S_HEAP_RANK, S_HEAP_LEFT, S_HEAP_SIZE,
+        S_U_STARTS, S_U_FLAGS, S_WS_LIST, S_SPEC_IDS,
+    ]
+    let i: u64 = 0
+    while i < slots.len() {
+        let p = get_u64(st, slots[i])
+        if p != 0u64 {
+            CAlloc.free(p)
+        }
+        i += 1u64
+    }
+    CAlloc.free(st)
 }
 
 /// Tokenize `text[0..len]` into `out[0..cap]`; returns the token count, or
@@ -1015,7 +1045,6 @@ pub fn impl_lbt_tokenize(st: u64, text: u64, len: u64, out: u64, cap: u64) -> i6
             set_u64(st, S_TEXT, text)
             let n = decode_cpts(st, text, len)?
             let nw = split_words(st, n)?
-            let boffs = get_u64(st, S_BOFFS)
             let ws = get_u64(st, S_WSTART)
             let wl = get_u64(st, S_WLEN)
             let count: u64 = 0
@@ -1025,7 +1054,6 @@ pub fn impl_lbt_tokenize(st: u64, text: u64, len: u64, out: u64, cap: u64) -> i6
                 count = bpe_word(st, enc, out, count, cap)?
                 w += 1
             }
-            let _ = boffs
             if count > cap { return -(count.to_i64()) }
             count.to_i64()
         
@@ -1144,6 +1172,8 @@ priv fn cstr_table(xs: [str]) -> (u64, u64) needs { CAlloc, std.Unsafe } fails {
         bytes = bytes + s.len() + 1u64
     }
     let arena = alloc(bytes)?
+    let ok = false
+    defer if !ok { CAlloc.free(arena) }
     let ptrs = alloc(n * 8)?
     let at: u64 = 0
     let i: u64 = 0
@@ -1152,6 +1182,7 @@ priv fn cstr_table(xs: [str]) -> (u64, u64) needs { CAlloc, std.Unsafe } fails {
         at = put_cstr(arena, at, xs[i].clone())
         i += 1
     }
+    ok = true
     (ptrs, arena)
 }
 
@@ -1163,15 +1194,25 @@ priv fn cstr_table(xs: [str]) -> (u64, u64) needs { CAlloc, std.Unsafe } fails {
 /// `add_bos`/`add_eos` follow the metadata flags.
 pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, byte_encode: bool, bos: u64, eos: u64, add_bos: bool, add_eos: bool) -> u64 needs { CAlloc, std.Unsafe } fails { std.Malformed } {
     let (tok_ptrs, tok_arena) = cstr_table(tokens)?
+    let ok_tok = false
+    defer if !ok_tok { CAlloc.free(tok_arena) }
+    defer if !ok_tok { CAlloc.free(tok_ptrs) }
     let (mrg_ptrs, mrg_arena) = cstr_table(merges)?
+    let ok_mrg = false
+    defer if !ok_mrg { CAlloc.free(mrg_arena) }
+    defer if !ok_mrg { CAlloc.free(mrg_ptrs) }
     let st = impl_lbt_new(tok_ptrs, tokens.len(), mrg_ptrs, merges.len(), if ignore_merges { 1u32 } else { 0u32 }, if byte_encode { 1u32 } else { 0u32 })
     CAlloc.free(tok_arena)
     CAlloc.free(tok_ptrs)
     CAlloc.free(mrg_arena)
     CAlloc.free(mrg_ptrs)
+    ok_tok = true
+    ok_mrg = true
     if st == 0u64 {
         fail std.Malformed { at: 1u64 }
     }
+    let ok = false
+    defer if !ok { destroy(st) }
     set_u64(st, S_BOS, bos)
     set_u64(st, S_EOS, eos)
     set_u64(st, S_ADD_BOS, if add_bos { 1u64 } else { 0u64 })
@@ -1209,6 +1250,7 @@ pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, b
     }
     set_u64(st, S_SPEC_IDS, ids)
     set_u64(st, S_SPEC_N, ns)
+    ok = true
     st
 }
 
@@ -1274,12 +1316,14 @@ priv fn special_at(st: u64, tbuf: u64, pos: u64, len: u64) -> u32 needs { std.Un
 pub fn tokenize_text(st: u64, text: [u8], add_special: bool, parse_special: bool) -> Vec<u32> needs { CAlloc, std.Unsafe } fails { std.Malformed } {
     let len = text.len
     let tbuf = if len > 0 { alloc(len)? } else { 0u64 }
+    defer if tbuf != 0u64 { CAlloc.free(tbuf) }
     let i: u64 = 0
     while i < len {
         set_byte(tbuf, i, text[i])
         i += 1
     }
     let out: u64 = 0
+    defer if out != 0u64 { CAlloc.free(out) }
     let cap: u64 = 0
     let n: u64 = 0
     if add_special && get_u64(st, S_ADD_BOS) != 0u64 {
@@ -1330,12 +1374,6 @@ pub fn tokenize_text(st: u64, text: [u8], add_special: bool, parse_special: bool
                 n += got.to_u64()
                 done = true
             } else if got == -1i64 {
-                if out != 0u64 {
-                    CAlloc.free(out)
-                }
-                if tbuf != 0u64 {
-                    CAlloc.free(tbuf)
-                }
                 fail std.Malformed { at: 2u64 }
             } else {
                 let need = (0i64 - got).to_u64()
@@ -1360,12 +1398,6 @@ pub fn tokenize_text(st: u64, text: [u8], add_special: bool, parse_special: bool
     while j < n {
         res.push(u32_at(out, j))
         j += 1
-    }
-    if out != 0u64 {
-        CAlloc.free(out)
-    }
-    if tbuf != 0u64 {
-        CAlloc.free(tbuf)
     }
     res
 }
@@ -1448,6 +1480,51 @@ pub fn token_piece(st: u64, id: u32, mut out: Vec<u8>, skip_special: bool) needs
             at = next - off
         }
     }
+}
+
+/// Detokenize one token for chat output: like `token_piece` with
+/// `skip_special=true`, but keeps the special `<tool_call>` / `</tool_call>`
+/// boundary tokens so clients see the full tool-call block.
+pub fn token_piece_chat(st: u64, id: u32, mut out: Vec<u8>, skip_special: bool) needs { std.Unsafe } {
+    if skip_special && is_special_id(st, id) {
+        let off = u64_at(get_u64(st, S_TOK_OFF), id.to_u64())
+        let len = u32_at(get_u64(st, S_TOK_LEN), id.to_u64()).to_u64()
+        let kb = get_u64(st, S_KEYBUF)
+        let open = std.bytes.of_str("<tool_call>")
+        let close = std.bytes.of_str("</tool_call>")
+        let keep = if len == open.len() {
+            let eq = true
+            let i: u64 = 0
+            while i < len {
+                if byte_at(kb, off + i) != open[i] {
+                    eq = false
+                }
+                i += 1u64
+            }
+            eq
+        } else if len == close.len() {
+            let eq = true
+            let i: u64 = 0
+            while i < len {
+                if byte_at(kb, off + i) != close[i] {
+                    eq = false
+                }
+                i += 1u64
+            }
+            eq
+        } else {
+            false
+        }
+        if keep {
+            let i: u64 = 0
+            while i < len {
+                out.push(byte_at(kb, off + i))
+                i += 1u64
+            }
+        }
+        return ()
+    }
+    token_piece(st, id, mut out, skip_special)
 }
 
 /// Raw byte text of a token id sequence (llama.cpp-compatible detokenize).
