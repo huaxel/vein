@@ -215,6 +215,9 @@ wrapper count keeps growing.
   executable and stream teardown between `spec-gen` and `dflash-gen`, and
   `spec-gen` releases its host `hids` scratch buffer. Verified N=1024 K=8 runs
   producing the same generated tokens.
+- Tokenizer lookup cleanup (2026-12-28): removed a dead keybuf probe
+  variable and hoisted repeated state pointer loads out of token/merge hash
+  probes. Native tokenizer tests passed.
 - Prefill error cleanup (2026-12-28): `m_prefill_error` centralizes HTTP
   error reporting, socket close, feature cleanup, and slot reset for failed
   prefill buffer/feature allocations and pass mismatches. Live server suite

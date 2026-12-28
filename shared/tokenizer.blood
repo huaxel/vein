@@ -342,7 +342,6 @@ priv fn build_tokens(st: u64, tokens: u64, n: u64) needs { CAlloc, std.Unsafe } 
     set_u64(st, S_TOK_OFF, alloc(n * 8)?)
     set_u64(st, S_TOK_LEN, alloc(n * 4)?)
     set_u64(st, S_TOK_ID, alloc(n * 4)?)
-    let keybuf_probe = 0u64 // not used before key_room
     let i: u64 = 0
     while i < n {
         let s = u64_at(tokens, i)
@@ -376,7 +375,6 @@ priv fn build_tokens(st: u64, tokens: u64, n: u64) needs { CAlloc, std.Unsafe } 
         }
         i += 1
     }
-    let _unused = keybuf_probe
 }
 
 /// Token id for the bytes `p[0..len]`, or -1.
@@ -386,6 +384,9 @@ priv fn find_token(st: u64, p: u64, len: u64) -> i64 needs { std.Unsafe } {
     let mask = get_u64(st, S_TOK_MASK)
     let slots = get_u64(st, S_TOK_SLOTS)
     let kb = get_u64(st, S_KEYBUF)
+    let offs = get_u64(st, S_TOK_OFF)
+    let lens = get_u64(st, S_TOK_LEN)
+    let ids = get_u64(st, S_TOK_ID)
     let h = hash_of(p, len)
     let j = (h & mask)
     let probes: u64 = 0
@@ -393,8 +394,8 @@ priv fn find_token(st: u64, p: u64, len: u64) -> i64 needs { std.Unsafe } {
         let v = u32_at(slots, j)
         if v == 0u32 { return -1i64 }
         let e = (v - 1u32).to_u64()
-        if key_eq(kb, u64_at(get_u64(st, S_TOK_OFF), e), u32_at(get_u64(st, S_TOK_LEN), e).to_u64(), p, len) {
-            return u32_at(get_u64(st, S_TOK_ID), e).to_i64()
+        if key_eq(kb, u64_at(offs, e), u32_at(lens, e).to_u64(), p, len) {
+            return u32_at(ids, e).to_i64()
         }
         j = (j + 1) & mask
         probes += 1
@@ -643,6 +644,9 @@ priv fn find_rank(st: u64, lp: u64, llen: u64, rp: u64, rlen: u64) -> i64 needs 
     if mask == 0u64 { return -1i64 }
     let slots = get_u64(st, S_MRG_SLOTS)
     let kb = get_u64(st, S_KEYBUF)
+    let offs = get_u64(st, S_MRG_OFF)
+    let lens = get_u64(st, S_MRG_LEN)
+    let ranks = get_u64(st, S_MRG_RANK)
     // key: left bytes, 0x00, right bytes
     let h = hash_pair(lp, llen, rp, rlen)
     let j = (h & mask)
@@ -652,11 +656,11 @@ priv fn find_rank(st: u64, lp: u64, llen: u64, rp: u64, rlen: u64) -> i64 needs 
         let v = u32_at(slots, j)
         if v == 0u32 { return -1i64 }
         let e = (v - 1u32).to_u64()
-        let off = u64_at(get_u64(st, S_MRG_OFF), e)
-        if u32_at(get_u64(st, S_MRG_LEN), e).to_u64() == total {
+        let off = u64_at(offs, e)
+        if u32_at(lens, e).to_u64() == total {
             let ok = pair_eq(kb, off, lp, llen, rp, rlen)
             if ok {
-                return u32_at(get_u64(st, S_MRG_RANK), e).to_i64()
+                return u32_at(ranks, e).to_i64()
             }
         }
         j = (j + 1) & mask
@@ -708,6 +712,9 @@ priv fn build_merges(st: u64, merges: u64, n: u64) needs { CAlloc, std.Unsafe } 
     set_u64(st, S_MRG_LEN, alloc(n * 4)?)
     set_u64(st, S_MRG_RANK, alloc(n * 4)?)
     set_u64(st, S_NMRG, n)
+    let offs = get_u64(st, S_MRG_OFF)
+    let lens = get_u64(st, S_MRG_LEN)
+    let ranks = get_u64(st, S_MRG_RANK)
     let i: u64 = 0
     while i < n {
         let s = u64_at(merges, i)
@@ -728,9 +735,9 @@ priv fn build_merges(st: u64, merges: u64, n: u64) needs { CAlloc, std.Unsafe } 
                     set_byte(kb, off + k, if k == sp { 0u8 } else { byte_at(s, k) })
                     k += 1
                 }
-                set_arr_u64(get_u64(st, S_MRG_OFF), i, off)
-                set_u32(get_u64(st, S_MRG_LEN), i, len.to_u32())
-                set_u32(get_u64(st, S_MRG_RANK), i, i.to_u32())
+                set_arr_u64(offs, i, off)
+                set_u32(lens, i, len.to_u32())
+                set_u32(ranks, i, i.to_u32())
                 let mask = get_u64(st, S_MRG_MASK)
                 let slots = get_u64(st, S_MRG_SLOTS)
                 let h = hash_merge_key(kb, off, sp, len)
