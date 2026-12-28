@@ -8,4 +8,5 @@ Package {
             libs: ["vulkan"]
         }
     }
+    deps: [Dep { name: "gguf", source: .Blood }]
 }

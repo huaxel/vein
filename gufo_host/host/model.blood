@@ -612,38 +612,33 @@ priv fn run_head(s: Bufs, h: Head, res: u64, rows: u64, hq: u64, logits: u64) ne
     }
 }
 
-/// An integer array from the GGUF metadata (type 4, 5, 10 or 11 elements), or
-/// a one-element vector for a scalar.
+/// An integer array from the GGUF metadata (integer/bool elements), or a
+/// one-element vector for a scalar. Float32 metadata yields its raw bits,
+/// matching Qwen4's `rope.freq_base` check.
 priv fn meta_ints(buf: [u8], want: str) -> Vec<u64> fails { std.Malformed } {
-    let n_kv = u64_at(buf, 16)?
-    let p: u64 = 24
-    let i: u64 = 0
-    while i < n_kv {
-        let (key, next) = str_at(buf, p)?
-        p = next
-        let ty = u32_at(buf, p)?
-        p += 4
-        if key == want {
-            let out: Vec<u64> = Vec.new()
-            if ty != 9u32 {
-                out.push(if ty == 6u32 { u32_at(buf, p)?.to_u64() } else { meta_u64(buf, p, ty)? })
-                return out
-            }
-            let et = u32_at(buf, p)?
-            let count = u64_at(buf, p + 4)?
-            p += 12
-            let j: u64 = 0
-            while j < count {
-                out.push(meta_u64(buf, p, et)?)
-                p = skip_value(buf, p, et)?
-                j += 1
-            }
-            return out
-        }
-        p = skip_value(buf, p, ty)?
-        i += 1
+    let entry = match gguf.find_kv(buf, want) {
+        .Some(e) => e,
+        .None => fail std.Malformed { at: 43u64 },
     }
-    fail std.Malformed { at: 43u64 }
+    let out: Vec<u64> = Vec.new()
+    if entry.value_type != .Array {
+        if entry.value_type == .Float32 {
+            let p = need(buf, entry.value_offset, 4)?
+            out.push(std.bytes.load_u32_le(buf, p).to_u64())
+        } else {
+            out.push(value_at_u64(buf, entry.value_offset, entry.value_type)?)
+        }
+        return out
+    }
+    let ai = entry.as_array_info(buf) ?? fail std.Malformed { at: entry.value_offset }
+    let p: u64 = ai.data_offset
+    let j: u64 = 0
+    while j < ai.count {
+        out.push(value_at_u64(buf, p, ai.elem_type)?)
+        p = gguf.skip_value(buf, p, ai.elem_type) ?? fail std.Malformed { at: p }
+        j += 1
+    }
+    out
 }
 
 /// Table rows a token gathers: 8 heads over its bigram, then 8 over its

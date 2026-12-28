@@ -1,8 +1,8 @@
 /// Pure-Blood GGUF geometry reader for the Phase 0 roofline.
 ///
-/// Reads only the leading metadata/tensor-table prefix (up to 32 MiB) through
-/// `std.sys.Fs`, then computes total and expected-active bytes/params from the
-/// GGUF tensor descriptors and block layouts.
+/// Uses the first-party `gguf` package for GGUF v2/v3 header, KV and tensor
+/// validation/iteration, then computes total and expected-active bytes/params
+/// from the tensor descriptors and block layouts.
 namespace phase0
 
 const MAX_GGUF_PREFIX: u64 = 33_554_432
@@ -26,76 +26,88 @@ priv fn need(buf: [u8], at: u64, n: u64) -> u64 fails { std.Malformed } {
     at
 }
 
-priv fn u32_at(buf: [u8], at: u64) -> u32 fails { std.Malformed } {
-    let p = need(buf, at, 4)?
-    std.bytes.load_u32_le(buf, p)
-}
-
-priv fn u64_at(buf: [u8], at: u64) -> u64 fails { std.Malformed } {
-    let p = need(buf, at, 8)?
-    std.bytes.load_u64_le(buf, p)
-}
-
-priv fn str_at(buf: [u8], at: u64) -> (str, u64) fails { std.Malformed } {
-    let n = u64_at(buf, at)?
-    let start = at + 8
-    let p = need(buf, start, n)?
-    let text = std.bytes.to_str(buf[p..p + n])?.clone()
-    (text, p + n)
-}
-
-/// Advances past one GGUF metadata value without decoding it.
-priv fn skip_value(buf: [u8], at: u64, ty: u32) -> u64 fails { std.Malformed } {
+/// Little-endian scalar at `at` as i64 (integer and bool types only).
+priv fn value_at_i64(buf: [u8], at: u64, ty: gguf.ValueType) -> i64 fails { std.Malformed } {
     match ty {
-        0 | 1 | 7 => need(buf, at, 1)? + 1,
-        2 | 3 => need(buf, at, 2)? + 2,
-        4 | 5 | 6 => need(buf, at, 4)? + 4,
-        10 | 11 | 12 => need(buf, at, 8)? + 8,
-        8 => {
-            let n = u64_at(buf, at)?
-            let start = at + 8
-            need(buf, start, n)? + n
+        .Uint8 => {
+            let p = need(buf, at, 1)?
+            buf[p].to_i64()
         },
-        9 => {
-            let elem_ty = u32_at(buf, at)?
-            let count = u64_at(buf, at + 4)?
-            let p = at + 12
-            let i: u64 = 0
-            while i < count {
-                p = skip_value(buf, p, elem_ty)?
-                i += 1
+        .Int8 => {
+            let p = need(buf, at, 1)?
+            let v = buf[p].to_i64()
+            if v >= 128i64 { v - 256i64 } else { v }
+        },
+        .Uint16 => {
+            let p = need(buf, at, 2)?
+            std.bytes.load_u16_le(buf, p).to_i64()
+        },
+        .Int16 => {
+            let p = need(buf, at, 2)?
+            std.bytes.load_i16_le(buf, p).to_i64()
+        },
+        .Uint32 => {
+            let p = need(buf, at, 4)?
+            std.bytes.load_u32_le(buf, p).to_i64()
+        },
+        .Int32 => {
+            let p = need(buf, at, 4)?
+            std.bytes.load_i32_le(buf, p).to_i64()
+        },
+        .Bool => {
+            let p = need(buf, at, 1)?
+            buf[p].to_i64()
+        },
+        .Uint64 => {
+            let p = need(buf, at, 8)?
+            let v = std.bytes.load_u64_le(buf, p)
+            if v > 0x7FFF_FFFF_FFFF_FFFFu64 {
+                fail std.Malformed { at }
             }
-            p
+            v.to_i64()
+        },
+        .Int64 => {
+            let p = need(buf, at, 8)?
+            std.bytes.load_i64_le(buf, p)
         },
         _ => fail std.Malformed { at },
     }
 }
 
-priv fn meta_u64(buf: [u8], at: u64, ty: u32) -> u64 fails { std.Malformed } {
+/// Little-endian scalar at `at` as u64 (integer types; signed values wrap as
+/// the previous parser did).
+priv fn value_at_u64(buf: [u8], at: u64, ty: gguf.ValueType) -> u64 fails { std.Malformed } {
     match ty {
-        0 => {
+        .Uint8 => {
             let p = need(buf, at, 1)?
             buf[p].to_u64()
         },
-        1 => {
+        .Int8 => {
             let p = need(buf, at, 1)?
-            std.bytes.load_i16_le(buf, p).to_u64()
+            let v = buf[p].to_i64()
+            if v >= 128i64 { (v - 256i64).to_u64() } else { v.to_u64() }
         },
-        2 => {
+        .Uint16 => {
             let p = need(buf, at, 2)?
             std.bytes.load_u16_le(buf, p).to_u64()
         },
-        3 => {
+        .Int16 => {
             let p = need(buf, at, 2)?
             std.bytes.load_i16_le(buf, p).to_u64()
         },
-        4 => u32_at(buf, at)?.to_u64(),
-        5 => {
+        .Uint32 => {
+            let p = need(buf, at, 4)?
+            std.bytes.load_u32_le(buf, p).to_u64()
+        },
+        .Int32 => {
             let p = need(buf, at, 4)?
             std.bytes.load_i32_le(buf, p).to_u64()
         },
-        10 => u64_at(buf, at)?,
-        11 => {
+        .Uint64 => {
+            let p = need(buf, at, 8)?
+            std.bytes.load_u64_le(buf, p)
+        },
+        .Int64 => {
             let p = need(buf, at, 8)?
             std.bytes.load_i64_le(buf, p).to_u64()
         },
@@ -103,90 +115,34 @@ priv fn meta_u64(buf: [u8], at: u64, ty: u32) -> u64 fails { std.Malformed } {
     }
 }
 
-/// GGML block element count and byte size for the types present in these models.
-priv fn block_layout(ty: u32) -> (u64, u64) fails { std.Malformed } {
-    match ty {
-        0 => (1, 4),
-        1 => (1, 2),
-        2 => (32, 18),
-        3 => (32, 20),
-        6 => (32, 22),
-        7 => (32, 24),
-        8 => (32, 34),
-        9 => (32, 36),
-        10 => (256, 84),
-        11 => (256, 110),
-        12 => (256, 144),
-        13 => (256, 176),
-        14 => (256, 210),
-        15 => (256, 292),
-        16 => (256, 66),
-        17 => (256, 74),
-        18 => (256, 98),
-        19 => (256, 50),
-        20 => (32, 18),
-        21 => (256, 110),
-        22 => (256, 82),
-        23 => (256, 136),
-        24 => (1, 1),
-        25 => (1, 2),
-        26 => (1, 4),
-        27 => (1, 8),
-        28 => (1, 8),
-        29 => (256, 56),
-        30 => (1, 2),
-        34 => (256, 54),
-        35 => (256, 66),
-        39 => (32, 17),
-        _ => fail std.Malformed { at: ty.to_u64() },
-    }
+priv fn kv_u64(buf: [u8], entry: gguf.KvEntry) -> u64 fails { std.Malformed } {
+    value_at_u64(buf, entry.value_offset, entry.value_type)?
 }
 
 pub fn parse_geometry(buf: [u8], file_size: u64) -> ModelGeom fails { std.Malformed } {
-    if buf.len < 24 {
-        fail std.Malformed { at: buf.len }
+    let info = gguf.inspect(buf, file_size)
+    if !info.is_ok() {
+        fail std.Malformed { at: info.tensor_table_offset }
     }
-    if std.bytes.load_u32_le(buf, 0) != 0x4655_4747u32 {
-        fail std.Malformed { at: 0 }
-    }
-    let version = u32_at(buf, 4)?
-    if version != 2 && version != 3 {
-        fail std.Malformed { at: 4 }
-    }
-    let n_tensors = u64_at(buf, 8)?
-    let n_kv = u64_at(buf, 16)?
-    let p = 24
-    let arch: str = "".clone()
+    let arch: str = ""
     let block_count: u64 = 0
     let expert_count: Option<u64> = .None
     let expert_used_count: Option<u64> = .None
-    let i_kv: u64 = 0
-    while i_kv < n_kv {
-        let (key, next) = str_at(buf, p)?
-        p = next
-        let ty = u32_at(buf, p)?
-        p += 4
-        let val_at = p
+    let kv = gguf.KvIter.new(info)
+    while kv.next(buf) is .Some(entry) {
+        let key = entry.key.to_str(buf) ?? fail std.Malformed { at: entry.key.offset }
         if key == "general.architecture" {
-            if ty != 8 {
-                fail std.Malformed { at: val_at }
+            if entry.value_type != .String {
+                fail std.Malformed { at: entry.value_offset }
             }
-            let (s, nxt) = str_at(buf, val_at)?
-            arch = s
-            p = nxt
+            arch = entry.to_str(buf) ?? fail std.Malformed { at: entry.value_offset }
         } else if key.ends_with(".block_count") {
-            block_count = meta_u64(buf, val_at, ty)?
-            p = skip_value(buf, val_at, ty)?
+            block_count = kv_u64(buf, entry)?
         } else if key.ends_with(".expert_count") {
-            expert_count = .Some(meta_u64(buf, val_at, ty)?)
-            p = skip_value(buf, val_at, ty)?
+            expert_count = .Some(kv_u64(buf, entry)?)
         } else if key.ends_with(".expert_used_count") {
-            expert_used_count = .Some(meta_u64(buf, val_at, ty)?)
-            p = skip_value(buf, val_at, ty)?
-        } else {
-            p = skip_value(buf, val_at, ty)?
+            expert_used_count = .Some(kv_u64(buf, entry)?)
         }
-        i_kv += 1
     }
 
     let n_exp = expert_count ?? 0
@@ -200,30 +156,11 @@ pub fn parse_geometry(buf: [u8], file_size: u64) -> ModelGeom fails { std.Malfor
     let active_params: f64 = 0.0
     let active_bytes: f64 = 0.0
 
-    let i_t: u64 = 0
-    while i_t < n_tensors {
-        let (name, next) = str_at(buf, p)?
-        p = next
-        let nd = u32_at(buf, p)?
-        p += 4
-        if nd > 4 {
-            fail std.Malformed { at: p }
-        }
-        let ne: u64 = 1
-        let di: u32 = 0
-        while di < nd {
-            let dim_at = need(buf, p, 8)?
-            let dim = std.bytes.load_u64_le(buf, dim_at)
-            p = dim_at + 8
-            ne = ne * dim
-            di += 1
-        }
-        let ty = u32_at(buf, p)?
-        p += 4
-        let p_off = need(buf, p, 8)?
-        p = p_off + 8
-        let (elems, nbytes) = block_layout(ty)?
-        let nb = ((ne + elems - 1) / elems) * nbytes
+    let titer = gguf.TensorIter.new(info)
+    while titer.next(buf) is .Some(t) {
+        let name = t.name.to_str(buf) ?? fail std.Malformed { at: t.name.offset }
+        let ne = t.dims[0] * t.dims[1] * t.dims[2] * t.dims[3]
+        let nb = t.byte_len
 
         total_params += ne
         total_bytes += nb
@@ -237,7 +174,6 @@ pub fn parse_geometry(buf: [u8], file_size: u64) -> ModelGeom fails { std.Malfor
                 active_bytes += nb.to_f64()
             }
         }
-        i_t += 1
     }
 
     ModelGeom {
@@ -263,65 +199,26 @@ pub struct TensorInfo {
     pub nbytes: u64,
 }
 
-/// Parses the tensor table of one GGUF file (or shard). The data section starts
-/// at the end of the table rounded up to `general.alignment` (default 32).
+/// Parses the tensor table of one GGUF file (or shard).
 pub fn parse_tensors(buf: [u8]) -> Vec<TensorInfo> fails { std.Malformed } {
-    if buf.len < 24 || std.bytes.load_u32_le(buf, 0) != 0x4655_4747u32 {
-        fail std.Malformed { at: 0 }
-    }
-    let n_tensors = u64_at(buf, 8)?
-    let n_kv = u64_at(buf, 16)?
-    let p: u64 = 24
-    let alignment: u64 = 32
-    let i_kv: u64 = 0
-    while i_kv < n_kv {
-        let (key, next) = str_at(buf, p)?
-        p = next
-        let ty = u32_at(buf, p)?
-        p += 4
-        if key == "general.alignment" {
-            alignment = meta_u64(buf, p, ty)?
-        }
-        p = skip_value(buf, p, ty)?
-        i_kv += 1
-    }
-    if alignment == 0 {
-        fail std.Malformed { at: p }
+    let info = gguf.inspect(buf, 0u64)
+    if !info.is_ok() {
+        fail std.Malformed { at: info.tensor_table_offset }
     }
     let out: Vec<TensorInfo> = Vec.new()
-    let i_t: u64 = 0
-    while i_t < n_tensors {
-        let (name, next) = str_at(buf, p)?
-        p = next
-        let nd = u32_at(buf, p)?
-        p += 4
-        if nd > 4 {
-            fail std.Malformed { at: p }
-        }
+    let it = gguf.TensorIter.new(info)
+    while it.next(buf) is .Some(t) {
+        let name = t.name.to_str(buf) ?? fail std.Malformed { at: t.name.offset }
         let dims: Vec<u64> = Vec.new()
-        let ne: u64 = 1
-        let di: u32 = 0
-        while di < nd {
-            let d = u64_at(buf, p)?
-            p += 8
-            dims.push(d)
-            ne = ne * d
-            di += 1
+        let di: u64 = 0
+        while di < t.n_dims.to_u64() {
+            dims.push(t.dims[di])
+            di += 1u64
         }
-        let ty = u32_at(buf, p)?
-        p += 4
-        let rel = u64_at(buf, p)?
-        p += 8
-        let (elems, bsz) = block_layout(ty)?
-        out.push(TensorInfo { name, ggml_type: ty, dims, offset: rel, nbytes: ((ne + elems - 1) / elems) * bsz })
-        i_t += 1
+        let span = gguf.tensor_data_span(info, t) ?? fail std.Malformed { at: t.offset }
+        out.push(TensorInfo { name, ggml_type: t.elem_type, dims, offset: span.offset, nbytes: span.len })
     }
-    let data_start = ((p + alignment - 1) / alignment) * alignment
-    let fixed: Vec<TensorInfo> = Vec.new()
-    for t in out {
-        fixed.push(TensorInfo { name: t.name.clone(), ggml_type: t.ggml_type, dims: t.dims.clone(), offset: t.offset + data_start, nbytes: t.nbytes })
-    }
-    fixed
+    out
 }
 
 pub fn read_tensors(path: str) -> Vec<TensorInfo> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -340,141 +237,89 @@ pub fn read_prefix(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.Io
 
 /// Offset and GGUF type of the metadata value `want`, if present.
 pub fn meta_find(buf: [u8], want: str) -> Option<(u32, u64)> fails { std.Malformed } {
-    if buf.len < 24 || std.bytes.load_u32_le(buf, 0) != 0x4655_4747u32 {
-        fail std.Malformed { at: 0 }
-    }
-    let n_kv = u64_at(buf, 16)?
-    let p: u64 = 24
-    let i: u64 = 0
-    while i < n_kv {
-        let (key, next) = str_at(buf, p)?
-        p = next
-        let ty = u32_at(buf, p)?
-        p += 4
-        if key == want {
-            return .Some((ty, p))
-        }
-        p = skip_value(buf, p, ty)?
-        i += 1
-    }
-    .None
-}
-
-/// Scalar GGUF integer/bool value as i64 (types 0..7, 10, 11).
-priv fn elem_i64(buf: [u8], at: u64, ty: u32) -> i64 fails { std.Malformed } {
-    match ty {
-        0 => {
-            let p = need(buf, at, 1)?
-            buf[p].to_i64()
-        },
-        1 => {
-            let p = need(buf, at, 1)?
-            let v = buf[p].to_i64()
-            if v >= 128i64 { v - 256i64 } else { v }
-        },
-        2 => {
-            let p = need(buf, at, 2)?
-            std.bytes.load_u16_le(buf, p).to_i64()
-        },
-        3 => {
-            let p = need(buf, at, 2)?
-            std.bytes.load_i16_le(buf, p).to_i64()
-        },
-        4 => {
-            let p = need(buf, at, 4)?
-            std.bytes.load_u32_le(buf, p).to_i64()
-        },
-        5 => {
-            let p = need(buf, at, 4)?
-            std.bytes.load_i32_le(buf, p).to_i64()
-        },
-        7 => {
-            let p = need(buf, at, 1)?
-            buf[p].to_i64()
-        },
-        10 => {
-            let p = need(buf, at, 8)?
-            let v = std.bytes.load_u64_le(buf, p)
-            if v > 0x7FFF_FFFF_FFFF_FFFFu64 {
-                fail std.Malformed { at }
-            }
-            v.to_i64()
-        },
-        11 => {
-            let p = need(buf, at, 8)?
-            std.bytes.load_i64_le(buf, p)
-        },
-        _ => fail std.Malformed { at },
+    match gguf.find_kv(buf, want) {
+        .Some(entry) => .Some((entry.value_type.to_u32(), entry.value_offset)),
+        .None => .None,
     }
 }
 
 /// Scalar string metadata (GGUF type 8), if present.
 pub fn meta_get_str(buf: [u8], want: str) -> Option<str> fails { std.Malformed } {
-    if meta_find(buf, want)? is .Some((ty, at)) {
-        if ty == 8u32 {
-            let (s, _) = str_at(buf, at)?
-            return .Some(s)
-        }
+    match gguf.find_kv(buf, want) {
+        .Some(entry) => {
+            if entry.value_type != .String {
+                return .None
+            }
+            let s = entry.to_str(buf) ?? fail std.Malformed { at: entry.value_offset }
+            .Some(s)
+        },
+        .None => .None,
     }
-    .None
 }
 
 /// String-array metadata (GGUF type 9 of element type 8), if present.
 pub fn meta_get_strs(buf: [u8], want: str) -> Option<Vec<str>> fails { std.Malformed } {
-    if meta_find(buf, want)? is .Some((ty, at)) {
-        if ty == 9u32 {
-            let et = u32_at(buf, at)?
-            if et != 8u32 {
-                fail std.Malformed { at }
+    match gguf.find_kv(buf, want) {
+        .Some(entry) => {
+            if entry.value_type != .Array {
+                return .None
             }
-            let count = u64_at(buf, at + 4)?
-            let p = at + 12
+            let ai = entry.as_array_info(buf) ?? fail std.Malformed { at: entry.value_offset }
+            if ai.elem_type != .String {
+                fail std.Malformed { at: entry.value_offset }
+            }
             let out: Vec<str> = Vec.new()
+            let p: u64 = ai.data_offset
             let i: u64 = 0
-            while i < count {
-                let (s, next) = str_at(buf, p)?
+            while i < ai.count {
+                let sr = gguf.read_str_span(buf, p, gguf.MAX_STR_LEN) ?? fail std.Malformed { at: p }
+                let s = sr.span.to_str(buf) ?? fail std.Malformed { at: p }
                 out.push(s)
-                p = next
-                i += 1
+                p = sr.next
+                i += 1u64
             }
-            return .Some(out)
-        }
+            .Some(out)
+        },
+        .None => .None,
     }
-    .None
 }
 
 /// Integer metadata: a one-element vector for scalar values, or every element
 /// of an integer array (GGUF type 9 with integer/bool element types).
 pub fn meta_get_ints(buf: [u8], want: str) -> Option<Vec<i64>> fails { std.Malformed } {
-    if meta_find(buf, want)? is .Some((ty, at)) {
-        let out: Vec<i64> = Vec.new()
-        if ty == 9u32 {
-            let et = u32_at(buf, at)?
-            let count = u64_at(buf, at + 4)?
-            let p = at + 12
-            let i: u64 = 0
-            while i < count {
-                out.push(elem_i64(buf, p, et)?)
-                p = skip_value(buf, p, et)?
-                i += 1
+    match gguf.find_kv(buf, want) {
+        .Some(entry) => {
+            let out: Vec<i64> = Vec.new()
+            if entry.value_type != .Array {
+                out.push(value_at_i64(buf, entry.value_offset, entry.value_type)?)
+                return .Some(out)
             }
-        } else {
-            out.push(elem_i64(buf, at, ty)?)
-        }
-        return .Some(out)
+            let ai = entry.as_array_info(buf) ?? fail std.Malformed { at: entry.value_offset }
+            let p: u64 = ai.data_offset
+            let i: u64 = 0
+            while i < ai.count {
+                out.push(value_at_i64(buf, p, ai.elem_type)?)
+                p = gguf.skip_value(buf, p, ai.elem_type) ?? fail std.Malformed { at: p }
+                i += 1u64
+            }
+            .Some(out)
+        },
+        .None => .None,
     }
-    .None
 }
 
 /// Scalar bool metadata (GGUF type 7), if present.
 pub fn meta_get_bool(buf: [u8], want: str) -> Option<bool> fails { std.Malformed } {
-    if meta_find(buf, want)? is .Some((ty, at)) {
-        if ty == 7u32 {
-            let p = need(buf, at, 1)?
-            return .Some(buf[p] != 0u8)
-        }
+    match gguf.find_kv(buf, want) {
+        .Some(entry) => {
+            if entry.value_type != .Bool {
+                return .None
+            }
+            let v = entry.as_bool(buf) ?? fail std.Malformed { at: entry.value_offset }
+            .Some(v)
+        },
+        .None => .None,
     }
-    .None
 }
 
 /// Combines split-GGUF shards: tensor sums add up; metadata (arch, blocks,

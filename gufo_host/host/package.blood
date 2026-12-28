@@ -8,4 +8,7 @@ Package {
             libs: ["gufokernels", "amdhip64"]
         }
     }
+    deps: [
+        Dep { name: "gguf", source: .Blood }
+    ]
 }

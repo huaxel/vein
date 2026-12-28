@@ -51,5 +51,6 @@ gi=(-I"$gufo" -I"$gufo/include" -I"$gufo/src/formats/gguf/include")
 "$clr/bin/hipcc" "${flags[@]}" "$here/control/moe_bench.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/moe-bench" -L"$out" -lgufokernels
 rm -rf "$out/pkg"; mkdir "$out/pkg"
 cp "$here"/host/*.blood "$here/../args.blood" "$here/../gguf.blood" "$here/../q4k.blood" "$here/../lookup.blood" "$here/../passes.blood" "$here/../tokenizer.blood" "$here/../unicode_flags.blood" "$here/../tokenizer_gguf.blood" "$here/../chat_template.blood" "$here/../sampler_llama.blood" "$out/pkg/"
+cp "$here/host/package.lock" "$out/pkg/"
 (cd "$out/pkg" && LIBRARY_PATH="$out:$clr/lib" blood build --release -o "$out/blood-host")
 echo "run with LD_LIBRARY_PATH=$out:$clr/lib"
