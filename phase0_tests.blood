@@ -598,7 +598,12 @@ test "chat template renders qwen4 prompt and rejects conflicting thinking" {
     let tool_body = std.bytes.of_str("{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"sunny\"}],\"add_generation_prompt\":true}")
     let tc = chat_qwen4_json(tool_body[..])?
     assert tc.len() > 0
-    let spliced = tc.split_once("<tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")?
+    let _spliced = tc.split_once("<tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")?
+
+    let openai_tool_body = std.bytes.of_str("{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"sunny\"}],\"add_generation_prompt\":true}")
+    let otc = chat_qwen4_json(openai_tool_body[..])?
+    assert otc.len() > 0
+    let _ospliced = otc.split_once("<tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")?
 
     let bad = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":true,\"reasoning_effort\":\"off\"}")
     let outcome = try {

@@ -57,11 +57,11 @@ pub fn chat_qwen4(
 
     let o = ""
     o.push("<|im_start|>system\nReasoning effort is set to ")
-    o.push(effort.clone())
+    o.push(effort)
     o.push(".")
-    if j_truthy(tools.clone()) {
+    if j_truthy(tools) {
         o.push("\n\n")
-        render_tools(tools.clone(), mut o)?
+        render_tools(tools, mut o)?
     }
     o.push("<|im_end|>\n")
 
@@ -106,18 +106,18 @@ pub fn chat_qwen4(
             unresolved = false
             if mi < total {
                 let m = msgs[mi].clone()
-                if j_role(m.clone()) == "assistant" {
+                if j_role(m) == "assistant" {
                     std.buf.truncate(mut call_ids, 0)
-                    match jget(m.clone(), "tool_calls") {
+                    match jget(m, "tool_calls") {
                         .Some(tc) => match tc {
                             .List { items } => {
                                 let ci = 0u64
                                 while ci < std.buf.len(items) {
                                     let call = items[ci].clone()
-                                    if j_is_object(call.clone()) {
-                                        match jget(call.clone(), "id") {
+                                    if j_is_object(call) {
+                                        match jget(call, "id") {
                                             .Some(idv) => {
-                                                if !j_is_null(idv.clone()) {
+                                                if !j_is_null(idv) {
                                                     std.buf.push(mut call_ids, j_to_str(idv))
                                                 }
                                             },
@@ -136,15 +136,15 @@ pub fn chat_qwen4(
             }
         } else {
             let m = msgs[mi].clone()
-            let content = jget(m.clone(), "content")
+            let content = jget(m, "content")
             match content.clone() {
                 .Some(cv) => match cv {
                     .List { items } => {
                         let pi = 0u64
                         while pi < std.buf.len(items) {
                             let part = items[pi].clone()
-                            let is_str = j_is_str(part.clone())
-                            let is_text = j_is_object(part.clone()) && j_get_str(part.clone(), "type") == "text"
+                            let is_str = j_is_str(part)
+                            let is_text = j_is_object(part) && j_get_str(part, "type") == "text"
                             if !is_str && !is_text {
                                 unresolved = true
                             }
@@ -157,19 +157,22 @@ pub fn chat_qwen4(
                 },
                 .None => (),
             }
-            let cid = jget(m.clone(), "tool_call_id")
+            let cid = jget(m, "tool_call_id")
             let found: i64 = -1
-            let ci = 0u64
-            while ci < std.buf.len(call_ids) {
-                match cid.clone() {
-                    .Some(c) => {
-                        if !j_is_null(c.clone()) && call_ids[ci] == j_to_str(c.clone()) && found < 0 {
-                            found = ci.to_i64()
+            match cid {
+                .Some(c) => {
+                    if !j_is_null(c) {
+                        let cid_s = j_to_str(c)
+                        let ci = 0u64
+                        while ci < std.buf.len(call_ids) {
+                            if call_ids[ci] == cid_s && found < 0 {
+                                found = ci.to_i64()
+                            }
+                            ci += 1
                         }
-                    },
-                    .None => (),
-                }
-                ci += 1
+                    }
+                },
+                .None => (),
             }
             if found < 0 {
                 unresolved = true
@@ -195,39 +198,39 @@ pub fn chat_qwen4(
     let i = 0u64
     while i < std.buf.len(order) {
         let m = order[i].clone()
-        let role = j_role(m.clone())
+        let role = j_role(m)
         let is_sys = role == "system" || role == "developer"
         if is_sys || role == "user" {
             o.push("<|im_start|>")
-            if role == "developer" { o.push("system") } else { o.push(role.clone()) }
+            if role == "developer" { o.push("system") } else { o.push(role) }
             o.push("\n")
-            o.push(render_content(jget(m.clone(), "content"))?)
+            o.push(render_content(jget(m, "content"))?)
             o.push("<|im_end|>\n")
         } else if role == "assistant" {
             let reasoning = ""
             let drop = !preserve && i.to_i64() < last_user
             if drop {
                 reasoning = ""
-            } else if jhas(m.clone(), "reasoning_content") {
-                match jget(m.clone(), "reasoning_content") {
+            } else if jhas(m, "reasoning_content") {
+                match jget(m, "reasoning_content") {
                     .Some(rv) => reasoning = render_reasoning(rv)?.trim(),
                     .None => reasoning = "",
                 }
-            } else if jhas(m.clone(), "reasoning") {
-                match jget(m.clone(), "reasoning") {
+            } else if jhas(m, "reasoning") {
+                match jget(m, "reasoning") {
                     .Some(rv) => reasoning = render_reasoning(rv)?.trim(),
                     .None => reasoning = "",
                 }
             }
-            let content = render_content(jget(m.clone(), "content"))?.trim()
+            let content = render_content(jget(m, "content"))?.trim()
             o.push("<|im_start|>assistant\n")
             o.push("<think>")
             o.push(reasoning)
             o.push("</think>")
             o.push(content)
-            match jget(m.clone(), "tool_calls") {
+            match jget(m, "tool_calls") {
                 .Some(tc) => {
-                    if j_truthy(tc.clone()) {
+                    if j_truthy(tc) {
                         render_tool_calls(tc, mut o)?
                     }
                 },
@@ -237,7 +240,7 @@ pub fn chat_qwen4(
             o.push("\n")
         } else if role == "tool" {
             o.push("<|im_start|>tool\n")
-            o.push(render_content(jget(m.clone(), "content"))?)
+            o.push(render_content(jget(m, "content"))?)
             o.push("\n<")
             o.push("|im_end|>\n")
         } else {
@@ -267,18 +270,18 @@ pub fn chat_qwen4_json(body: [u8]) -> str fails { std.Malformed } {
 /// Same as `chat_qwen4_json` on an already parsed request object: messages,
 /// tools, and the template's thinking options are read from `root`.
 pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
-    if !j_is_object(root.clone()) {
+    if !j_is_object(root) {
         fail std.Malformed { at: 407u64 }
     }
-    let messages = match jget(root.clone(), "messages") {
+    let messages = match jget(root, "messages") {
         .Some(v) => v,
         .None => fail std.Malformed { at: 408u64 },
     }
-    let tools = match jget(root.clone(), "tools") {
+    let tools = match jget(root, "tools") {
         .Some(v) => v,
         .None => std.json.Value.Null,
     }
-    let et: Option<bool> = match jget(root.clone(), "enable_thinking") {
+    let et: Option<bool> = match jget(root, "enable_thinking") {
         .None => .None,
         .Some(v) => match v {
             .Null => .None,
@@ -286,7 +289,7 @@ pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
             _ => fail std.Malformed { at: 409u64 },
         },
     }
-    let re: Option<str> = match jget(root.clone(), "reasoning_effort") {
+    let re: Option<str> = match jget(root, "reasoning_effort") {
         .None => .None,
         .Some(v) => match v {
             .Null => .None,
@@ -300,7 +303,7 @@ pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
             _ => fail std.Malformed { at: 411u64 },
         },
     }
-    let pt: Option<bool> = match jget(root.clone(), "preserve_thinking") {
+    let pt: Option<bool> = match jget(root, "preserve_thinking") {
         .None => .None,
         .Some(v) => match v {
             .Null => .None,
@@ -489,9 +492,9 @@ priv fn render_content(content: Option<std.json.Value>) -> str fails { std.Malfo
                     match item.clone() {
                         .Str { value } => o.push(value),
                         .Object { .. } => {
-                            let ty = j_get_str(item.clone(), "type")
+                            let ty = j_get_str(item, "type")
                             if ty == "text" {
-                                o.push(j_text_default(jget(item.clone(), "text")))
+                                o.push(j_text_default(jget(item, "text")))
                             } else if ty == "image" || ty == "image_url" {
                                 o.push("<|vision_start|><|image_pad|><|vision_end|>")
                             } else if ty == "video" || ty == "video_url" {
@@ -525,10 +528,10 @@ priv fn render_reasoning(reasoning: std.json.Value) -> str fails { std.Malformed
                 match item.clone() {
                     .Str { value } => o.push(value),
                     .Object { .. } => {
-                        let has_ty = jhas(item.clone(), "type")
-                        let ty = j_get_str(item.clone(), "type")
-                        if !has_ty || ty == "text" || j_is_null(jget(item.clone(), "type") ?? std.json.Value.Null) {
-                            o.push(j_text_default(jget(item.clone(), "text")))
+                        let has_ty = jhas(item, "type")
+                        let ty = j_get_str(item, "type")
+                        if !has_ty || ty == "text" || j_is_null(jget(item, "type") ?? std.json.Value.Null) {
+                            o.push(j_text_default(jget(item, "text")))
                         } else {
                             o.push(j_tojson(item))
                         }
@@ -552,15 +555,15 @@ priv fn render_tools(tools: std.json.Value, mut o: str) fails { std.Malformed } 
     let i = 0u64
     while i < std.buf.len(items) {
         let tool = items[i].clone()
-        if !j_is_object(tool.clone()) {
+        if !j_is_object(tool) {
             fail std.Malformed { at: 305u64 }
         }
-        let tn = j_get_str(tool.clone(), "type")
-        let has_fn = jhas(tool.clone(), "function")
+        let tn = j_get_str(tool, "type")
+        let has_fn = jhas(tool, "function")
         if tn == "function" && has_fn {
             o.push(j_tojson(tool))
         } else if has_fn {
-            let fnv = jget(tool.clone(), "function") ?? std.json.Value.Null
+            let fnv = jget(tool, "function") ?? std.json.Value.Null
             o.push("{\"type\": \"function\", \"function\": ")
             o.push(j_tojson(fnv))
             o.push("}")
@@ -584,24 +587,24 @@ priv fn render_tool_calls(tool_calls: std.json.Value, mut o: str) fails { std.Ma
     let i = 0u64
     while i < std.buf.len(items) {
         let call = items[i].clone()
-        if !j_is_object(call.clone()) {
+        if !j_is_object(call) {
             fail std.Malformed { at: 307u64 }
         }
         let name = ""
         let arguments: Option<std.json.Value> = .None
-        match jget(call.clone(), "function") {
+        match jget(call, "function") {
             .Some(fv) => {
-                if j_is_object(fv.clone()) {
-                    name = j_get_str(fv.clone(), "name")
+                if j_is_object(fv) {
+                    name = j_get_str(fv, "name")
                     arguments = jget(fv, "arguments")
                 } else {
-                    name = j_get_str(call.clone(), "name")
-                    arguments = jget(call.clone(), "arguments")
+                    name = j_get_str(call, "name")
+                    arguments = jget(call, "arguments")
                 }
             },
             .None => {
-                name = j_get_str(call.clone(), "name")
-                arguments = jget(call.clone(), "arguments")
+                name = j_get_str(call, "name")
+                arguments = jget(call, "arguments")
             },
         }
         o.push("<tool_call>\n<function=")
@@ -630,7 +633,33 @@ priv fn render_tool_calls(tool_calls: std.json.Value, mut o: str) fails { std.Ma
                 .Null => (),
                 .Str { value } => {
                     if value.trim() != "" {
-                        fail std.Malformed { at: 308u64 }
+                        let parsed = try {
+                            std.json.Value.parse_bytes(std.bytes.of_str(value)[..])?
+                        } catch {
+                            std.json.Bad { .. } => fail std.Malformed { at: 308u64 },
+                        }
+                        match parsed {
+                            .Object { keys, values } => {
+                                let n = std.buf.len(keys)
+                                let m = std.buf.len(values)
+                                let lim = if m < n { m } else { n }
+                                let ai = 0u64
+                                while ai < lim {
+                                    o.push("<parameter=")
+                                    o.push(keys[ai].clone())
+                                    o.push(">\n")
+                                    let val = values[ai].clone()
+                                    match val.clone() {
+                                        .Str { value } => o.push(value),
+                                        _ => o.push(j_tojson(val)),
+                                    }
+                                    o.push("\n</parameter>\n")
+                                    ai += 1
+                                }
+                            },
+                            .Null => (),
+                            _ => fail std.Malformed { at: 308u64 },
+                        }
                     }
                 },
                 _ => fail std.Malformed { at: 309u64 },
