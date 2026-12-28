@@ -10,7 +10,6 @@ namespace phase0
 pub extern service Mt {
     fn rms_norm_dim(x: u64, gamma: u64, out: u64, n: u32, dim: u32, eps: f32) = "gk_rms_norm_dim";
     fn mtp_add(embedding: u64, res: u64, n: u32) = "gk_mtp_add";
-    fn argmax(logits: u64, scratch: u64, out: u64, n: u32, vocab: u32) = "gk_argmax";
     fn draft_token(logits: u64, scratch: u64, out: u64, vocab: u32) = "gk_draft_token";
 }
 
@@ -477,16 +476,13 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         mtp_pass(m, x, src, d.res, seq[..], at0 + 1, at0)?
         at0 += d.n
     }
-    let host_ns: u64 = 0
     let dev_ns: u64 = 0
-    let setUp: u64 = 0
     let todo: Vec<(u64, u64)> = Vec.new()
     if !short {
         todo = prefill_passes(n)
     }
     for (at, len) in todo {
         let b0 = std.sys.Clock.now()
-        setUp = b0
         prefill_pass(s, ws[..], sts[..], src, prompt[..], at, len, 0, 0)?
         sync()?
         let b1 = std.sys.Clock.now()
