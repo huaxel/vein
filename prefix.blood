@@ -8,7 +8,7 @@ pub struct RunConfigJson {
     pub prefix_sha256: str = ""
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct RunTurnJson {
     pub prompt_tokens: Option<u64> = .None
     pub ttft_s: Option<f64> = .None

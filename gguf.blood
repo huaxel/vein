@@ -355,6 +355,7 @@ pub fn read_geometry(path: str) -> ModelGeom needs { std.sys.Fs } fails { std.sy
 /// (`common_batch_get_one` marks only the final token as an output) and Gufo
 /// (head pass over the requested tail rows), so they are reported separately;
 /// 1-D tensors and norms/convs/biases are vector work, not matmuls.
+@derive(Copy)
 pub struct PrefillGeom {
     pub routed_params: f64,
     pub dense_params: f64,

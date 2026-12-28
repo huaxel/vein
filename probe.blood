@@ -3,7 +3,7 @@
 /// builder can round-trip it into the ledger.
 namespace phase0
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct ProbeRequest {
     pub wall_ms: f64,
     pub prompt_n: u64,

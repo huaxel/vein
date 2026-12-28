@@ -2,11 +2,13 @@
 /// test-backend-ops GEMV rows, and memcpy/read probes.
 namespace phase0
 
+@derive(Copy)
 pub struct BenchValue {
     pub tps: f64,
     pub sd: f64,
 }
 
+@derive(Copy)
 pub struct MemcpySize {
     pub size_mib: u64,
     pub median: f64,
@@ -222,6 +224,7 @@ pub fn parse_read_probe_file(path: str) -> f64 needs { std.sys.Fs } fails { std.
 
 /// Neumaier compensated summation (same algorithm as Python >= 3.12 `sum`),
 /// so op-time totals are order-robust and reproduce the recorded ledger.
+@derive(Copy)
 pub struct NeumaierSum {
     pub sum: f64,
     pub comp: f64,

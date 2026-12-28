@@ -5,14 +5,14 @@
 /// returns the JSON-shaped timing evidence.
 namespace phase0
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct CompletionTimings {
     pub prompt_n: Option<u64> = .None,
     pub prompt_ms: Option<f64> = .None,
     pub prompt_per_second: Option<f64> = .None,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct CompletionResponse {
     pub timings: CompletionTimings,
 }

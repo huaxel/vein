@@ -6,6 +6,7 @@
 /// two pass counts and taking the slope.
 namespace phase0
 
+@derive(Copy)
 pub struct ReadBwPoint {
     pub mib: u64,
     pub gbps_slope: f64,

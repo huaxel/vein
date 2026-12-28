@@ -24,6 +24,7 @@ pub struct Cand {
     pub value: f64,
 }
 
+@derive(Copy)
 pub struct TopKConfig {
     pub temperature: f32,
     pub top_k: u64,

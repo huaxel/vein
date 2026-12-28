@@ -12,6 +12,7 @@ namespace phase0
 
 pub const SKIP_BLOCK: u64 = 64
 
+@derive(Copy)
 pub struct SamplerConfig {
     pub repeat_penalty: f32,
     pub frequency_penalty: f32,
@@ -19,6 +20,7 @@ pub struct SamplerConfig {
 }
 
 /// Sorted by token, unique tokens (same contract as GufoSamplingPenalty).
+@derive(Copy)
 pub struct Penalty {
     pub token: u32,
     pub generated_count: u32,
