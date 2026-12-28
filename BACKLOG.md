@@ -124,17 +124,11 @@ root VM tests, GPU-free kernel build + spill gate, shader rebuild +
   (GPU targets, SPIR-V lowering, `std.gpu`, WMMA, `--cpu`). Until those land,
   `retarget.py` remains the practical GPU backend.
 
-### 10. Verify the integrated `panel-layout` branch
+### 10. Refresh the end-to-end scoreboard on the merged branch
 
-`panel-layout` is merged into `main` at `1788a08`: in-place expert-order
-panel FFN kernels, packed concurrent prompt prefill in the 8-slot HTTP
-server, row-group paired Q8_0×F16 dense kernel, W8A8 kernel with `m >= 512`
-routing, active HIP stream fix and `capture-check`, DFlash dynamic copy gate,
-and full-model verification docs. Offline checks pass, including `just ci`,
-host VM tests, kernel build/spill gate, and `gufo_host/build.sh`.
-
-- Run the cleanup `capture-check` and a full-model smoke on a quiet GPU.
-- Refresh the end-to-end scoreboard on the merged branch.
+The `panel-layout` branch is merged at `1788a08` and verified. Refresh the
+end-to-end scoreboard with a warmed GPU, covering Gufo 0.45 MTP and DFlash2
+across single-user and `users4`/`users8` (see item 12).
 
 ### 11. Close the remaining prefill kernel gaps
 
@@ -196,6 +190,10 @@ under stable clocks before quoting them as wins.
   Idle servers pack concurrent fresh prompts through `prefill_packed`, while
   cached, short, long, or busy-server pending requests promote to the chunked
   per-slot prefill path. Both documentation histories were kept.
+- GPU verification after integration: `capture-check` passed all 15 wrapper
+  checks on the explicit stream, and `model resident N=1024` matched the
+  documented hashes (baseline `15180568559663681135`, Blood FFN+dense+W8A8
+  `14117746463059429240`, top1 `35427` in both).
 
 ## Pending from the 2026-12-28 Blood 0.0.25 and server pass
 
