@@ -13,37 +13,44 @@ the dated evidence and kill criteria stay in `../ai-inference-bench`.
 
 | File | Purpose |
 |---|---|
-| `gguf.blood` | Bounded pure-Blood GGUF header/tensor-table parser and active-weight roofline geometry |
+| `workspace.blood` | Blood workspace members: root CLI, `shared/`, and `gufo_host/host/` |
+| `shared/gguf.blood` | Bounded pure-Blood GGUF header/tensor-table parser and active-weight roofline geometry |
+| `shared/q4k.blood` | Pure reference math: f16 decode, ggml Q4_K dequant, deterministic routes compacted into 64-row expert tiles |
+| `shared/tokenizer.blood` + `shared/unicode_flags.blood` | Blood port of llama.cpp's Qwen4/Qwen35 byte-level BPE tokenizer (pre-tokenizer split, merges, special-token partition, byte map) |
+| `shared/tokenizer_gguf.blood` | Reads the GGUF tokenizer metadata (`tokenizer.ggml.*`) and builds the tokenizer handle |
+| `shared/chat_template.blood` | Blood renderer for Qwen4's Jinja chat template and shared OpenAI request parsing |
+| `shared/sampler_llama.blood` | Blood port of llama.cpp's CPU samplers (greedy/top-k/top-p/min-p/temp/dist), MT19937 and uniform draws |
+| `shared/libm.blood`, `shared/lookup.blood`, `shared/passes.blood`, `shared/args.blood` | Shared math, lookup, pass, and argument helpers for the root CLI and host |
 | `logs.blood` | Parsers for llama-bench, Vulkan perf trace, memcpy/read probes, and test-backend-ops GEMV rows |
-| `prefix.blood` | Recorded agentic-bench JSON scan and prefix-sharing arithmetic |
-| `probe.blood` | Typed codec for the baseline prefix-concurrency probe JSON |
-| `prefix_probe.blood` | Blood prefix-cache concurrency probe: spawns the pinned llama-server alone, drives concurrent loopback HTTP completions, emits timing JSON |
-| `vulkan_probe.blood` | Blood FFI `vkCmdCopyBuffer` bandwidth probe reporting effective read+write GB/s |
-| `coopmat_probe.blood` | Blood FFI Vulkan compute host: cooperative-matrix (WMMA) arithmetic ceiling for f16/f32, f16/f16 and int8/int32 |
-| `shaders/coopmat_peak.comp` | Register-resident `coopMatMulAdd` kernel; compiled `.spv` files sit next to it |
+| `prefix.blood`, `probe.blood`, `jsonout.blood` | Recorded agentic-bench prefix arithmetic, probe JSON codec, and deterministic JSON/float serialization |
+| `prefix_probe.blood`, `vulkan_probe.blood`, `coopmat_probe.blood` | Prefix-cache concurrency probe, Vulkan copy bandwidth probe, and cooperative-matrix ceiling probe |
 | `vkctx.blood` | Shared Vulkan compute context: device features, mapped UMA buffers, N-binding pipelines with push constants, timed dispatch |
-| `q4k.blood` | Pure reference math: f16 decode, ggml Q4_K dequant, deterministic routes compacted into 64-row expert tiles |
 | `routed_probe.blood` + `shaders/routed_q4k.comp` | Routed MoE Q4_K GEMM (v1, correctness first) on real GGUF expert weights, timed and checked against the reference |
-| `jsonout.blood` | Deterministic JSON/float serialization helpers |
-| `tokenizer.blood` + `unicode_flags.blood` | Blood port of llama.cpp's Qwen4/Qwen35 byte-level BPE tokenizer (pre-tokenizer split, merges, special-token partition, byte map) |
-| `tokenizer_gguf.blood` | Reads the GGUF tokenizer metadata (`tokenizer.ggml.*`) and builds the tokenizer handle |
-| `chat_template.blood` | Blood renderer for Qwen4's Jinja chat template (thinking effort, tools, tool calls, message ordering) |
-| `sampler_llama.blood` | Blood port of llama.cpp's CPU samplers (greedy/top-k/top-p/min-p/temp/dist), MT19937 and uniform draws, plus a logits-row `sample` wrapper |
-| `main.blood` | Subcommands: ledger/analysis build, `tokenize`, `vk-probe`, `prefix-probe` |
-| `phase0_tests.blood` | Unit tests for parsers, JSON helpers, and prefix arithmetic |
+| `dense_probe.blood`, `read_bw.blood`, `blood_kernel_run.blood`, `logits.blood` | Dense/read/kernel probes and logits fixtures |
+| `shaders/` | GLSL compute kernels and checked-in SPIR-V; `shaders/build.sh` rebuilds and verifies them |
+| `main.blood` | Root CLI: ledger/analysis build plus `tokenize`, `detokenize`, `chat-format`, `geom`, `tensors`, `q4k-check`, `prefill-geom`, `gen-logits`, `sampler-bench`, `topk-bench`, `vk-probe`, `coop-probe`, `routed-probe`, `dense-probe`, `read-bw`, `prefix-probe`, and `blood-*` kernel probes |
+| `gufo_host/host/` | Host binary (`hostentry.main`): `model`, `decode-gen`, `batch-gen`, `batch-spec-gen`, `batch-dflash-gen`, `spec-gen`, `dflash-gen`, `packed-prefill`, `serve`, and related checks |
+| `gufo_host/build.sh` | Builds pinned Gufo kernels, C++ shim/controls, and the Blood host with cached native objects |
+| `blood_gpu/build.sh` | Builds SPIR-V and gfx1151 kernels from `blood_gpu/kernels.manifest` with validation and spill gate |
+| `blood_gpu/retarget.py` | LLVM IR/SPIR-V retargeting helpers for the Blood GPU kernels |
+| `phase0_tests.blood` | Root unit tests for parsers, JSON helpers, sampler, arguments, and prefix arithmetic |
 
 ## Toolchain
 
 Built and checked with Blood `0.0.25` (`#e480e909`) and Clang 16+ (this box used
-the ROCm clang 22 toolchain). The FFI probe links `libvulkan`; point the linker
-and loader at the Vulkan loader when building/running:
+the ROCm clang 22 toolchain). The FFI probe links `libvulkan`; resolve the
+toolchain and Vulkan loader from Nix when building/running:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-export BLOOD_CC=/nix/store/zzs6pj130ixb53698pr6khgvhddm6kdv-rocm-toolchain/bin/clang
-export LIBRARY_PATH=/nix/store/s1vfc8y2v5h20ywgxhm7zhm6bavrah9m-vulkan-loader-1.4.363.0/lib
-export LD_LIBRARY_PATH=/nix/store/s1vfc8y2v5h20ywgxhm7zhm6bavrah9m-vulkan-loader-1.4.363.0/lib
+export BLOOD_CC=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.rocm-toolchain^out")/bin/clang
+loader=$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib
+export LIBRARY_PATH="$loader" LD_LIBRARY_PATH="$loader"
 ```
+
+`gufo_host/build.sh` resolves its own ROCm CLR/HIP packages; `blood_gpu/build.sh`
+resolves LLVM, SPIR-V tools, and the ROCm toolchain in one Nix call, with
+`BLOOD_GPU_ROCM` available as a bin-directory override.
 
 The root CLI, `shared/`, and `gufo_host/host/` are Blood workspace members
 (`workspace.blood`). `shared/` holds the modules both programs compile against;
@@ -314,16 +321,16 @@ loopback port; it never touches the live `halo-box` service on `:8000`.
 
 ## Tokenizer and sampling
 
-`tokenizer.blood` / `unicode_flags.blood` port llama.cpp's Qwen4/Qwen35 BPE
+`shared/tokenizer.blood` / `shared/unicode_flags.blood` port llama.cpp's Qwen4/Qwen35 BPE
 path (the `llama_vocab_regex_split` pre-tokenizer, byte encoding, merge heap,
 text→id lookups) from the `blood-sampler` branch of umallama
-(`e69f5f739`, MIT-derived). `tokenizer_gguf.blood` builds it from the GGUF
+(`e69f5f739`, MIT-derived). `shared/tokenizer_gguf.blood` builds it from the GGUF
 metadata (`tokenizer.ggml.{model,pre,tokens,merges,token_type,eos_token_id,
-add_bos_token,add_eos_token}`, the string-array reader is in `gguf.blood`).
+add_bos_token,add_eos_token}`, the string-array reader is in `shared/gguf.blood`).
 Special tokens (token_type 2/3/4) are matched longest-first as llama.cpp's
 special-token cache does, and `add_special` follows the model's BOS/EOS flags.
 
-`sampler_llama.blood` ports llama.cpp's CPU samplers (greedy, top-k, top-p,
+`shared/sampler_llama.blood` ports llama.cpp's CPU samplers (greedy, top-k, top-p,
 min-p, temp, dist), MT19937 and its P0952 uniform draw from the same branch;
 `lbs.sample(logits, temp, top_k, top_p, min_p, rng)` runs the default chain
 order (top_k → top_p → min_p → temp → dist).
@@ -348,7 +355,7 @@ on the real Qwen4 vocabulary:
 
 ## Chat template
 
-`chat_template.blood` renders Qwen4 prompts in Blood from the same rules as the
+`shared/chat_template.blood` renders Qwen4 prompts in Blood from the same rules as the
 `tokenizer.chat_template` Jinja template stored in the model's GGUF metadata
 (llama.cpp's minja renderer): `enable_thinking` / `reasoning_effort` /
 `preserve_thinking` validation and effort resolution, the system header,
@@ -374,8 +381,8 @@ blood check                # types, ownership, effects
 blood lint
 ```
 
-`just ci` also checks the host package in a temporary copy and runs its VM
-tests (`gufo_host/check.sh`).
+`just ci` also checks the host workspace package and runs its VM tests
+(`gufo_host/check.sh`).
 
 External baselines (`llama-bench`, `test-backend-ops`) remain pinned binaries in
 `../umallama-slim`; `vein` owns only the Blood measurement and analysis code.

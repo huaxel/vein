@@ -199,6 +199,10 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- README workspace refresh (2026-12-28): updated the file map to the
+  `shared/` and `gufo_host/` layout, listed the current root and host commands,
+  replaced hardcoded Nix store paths with Nix resolution commands, and removed
+  the stale temporary-copy note for host checks.
 - Kernel build toolchain resolution (2026-12-28): `blood_gpu/build.sh` now
   resolves `nixpkgs#rocmPackages.rocm-toolchain` in the same Nix call as LLVM
   and SPIR-V tools; `BLOOD_GPU_ROCM` still overrides the bin directory. `just
