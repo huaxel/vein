@@ -7,53 +7,10 @@ Sends B simultaneous short prompts of N tokens (default: 8x128, 8x256, 8x512,
 4x1024) with prompt caching off, measuring wall time to all B first tokens.
 """
 import json, os, re, struct, subprocess, sys, threading, time, urllib.error, urllib.request, statistics as st
+from common import CLR, IMG, MODELS, P, REL, S1, S2, quiet, vocab
 
-T = os.environ['TMPDIR'] + '/gh'
-P = T + '/spec/prompts'
-CLR = '/nix/store/5hxg4scxq7143gxyir24g8r2hp53c3dx-clr-7.2.4/lib'
-MODELS = '/mnt/ai_models/models'
-REL = 'gufo-qwen4-q4kxl/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000%d-of-00002.gguf'
-S1, S2 = (f'{MODELS}/{REL % i}' for i in (1, 2))
-IMG = 'ghcr.io/gufo-org/toolboxes/gufo-runtime@sha256:1a01863b63d4342e5c0f2ca0fc2be33e152421cee1f3f1ffc2b1a37603d25946'
 PORT, NAME = 18472, 'vein-burst'
 CASES = ((128, 8), (256, 8), (512, 8), (1024, 4))
-MINE = ('blood-host', 'gufo serve', '/bin/gufo')
-
-
-def foreign():
-    out = subprocess.run(['python3', T + '/gpuclients.py'], capture_output=True, text=True).stdout
-    return [l for l in out.splitlines() if l.strip() and not any(m in l for m in MINE)]
-
-
-def quiet(limit=6 * 3600):
-    end, ok = time.time() + limit, 0
-    while time.time() < end:
-        avail = int(re.search(r'MemAvailable:\s+(\d+)', open('/proc/meminfo').read())[1]) >> 20
-        busy = int(open('/sys/class/drm/card1/device/gpu_busy_percent').read())
-        load = float(open('/proc/loadavg').read().split()[0])
-        ok = ok + 1 if avail >= 34 and busy <= 5 and load < 10 and not foreign() else 0
-        if ok >= 4:
-            return
-        time.sleep(4)
-    sys.exit('no quiet window')
-
-
-def vocab():
-    f = open(S1, 'rb'); u32 = lambda: struct.unpack('<I', f.read(4))[0]; u64 = lambda: struct.unpack('<Q', f.read(8))[0]
-    f.read(8); u64(); nkv = u64(); size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-    def val(t):
-        if t == 8: return f.read(u64())
-        if t == 9:
-            e, n = u32(), u64(); return [val(e) for _ in range(n)]
-        return f.read(size[t])
-    for _ in range(nkv):
-        k = f.read(u64()).decode(); v = val(u32())
-        if k == 'tokenizer.ggml.tokens': break
-    bs = [*range(33, 127), *range(161, 173), *range(174, 256)]; cs = bs[:]
-    for b in range(256):
-        if b not in bs: bs.append(b); cs.append(256 + len(cs) - 188)
-    back = {chr(c): b for b, c in zip(bs, cs)}
-    return lambda ids: b''.join(bytes(back[c] for c in v[i].decode()) for i in ids).decode(errors='ignore')
 
 
 def slices(toks, n, b):
@@ -131,7 +88,8 @@ def vein_burst(host, tok_path, reps=3):
 def main():
     host = sys.argv[1]
     tok_path = sys.argv[2] if len(sys.argv) > 2 else f'{P}/readme.i32'
-    raw = open(tok_path, 'rb').read()
+    with open(tok_path, 'rb') as f:
+        raw = f.read()
     toks = struct.unpack(f'<{len(raw) // 4}i', raw)
     text = vocab()
     quiet()
@@ -145,4 +103,5 @@ def main():
               f'agree={vm["agree"]} rel={vm["diff"]}')
 
 
-main()
+if __name__ == '__main__':
+    main()
