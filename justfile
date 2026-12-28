@@ -38,7 +38,9 @@ test-server:
     cc=${BLOOD_CC:-$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang}; \
     clr=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.clr^out"); \
     BLOOD_CC="$cc" gufo_host/build.sh "$out" >/dev/null; \
-    VEIN_TEST_HOST="$out/blood-host" VEIN_TEST_LD_LIBRARY_PATH="$out:$clr/lib" python3 tools/server_protocol_test.py
+    BLOOD_CC="$cc" blood_gpu/build.sh "$out/kernels" >/dev/null; \
+    VEIN_TEST_HOST="$out/blood-host" VEIN_TEST_LD_LIBRARY_PATH="$out:$clr/lib" \
+    VEIN_BLOOD_FFN_DIR="$out/kernels" python3 tools/server_protocol_test.py
 
 # Rebuild every GPU kernel GPU-free: SPIR-V validation, launcher sync, spill gate.
 kernels:

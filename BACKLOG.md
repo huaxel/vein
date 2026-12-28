@@ -177,7 +177,8 @@ wrapper count keeps growing.
   `gufo_host/DECODE_PLAN.md`; the earlier `board5` DFlash2 snapshot is noted as
   a different clock window.
 - Live socket-level server protocol tests: `tools/server_protocol_test.py` and
-  `just test-server` start the built server and check static endpoints,
+  `just test-server` start the built server with the built Blood FFN kernels
+  and check static endpoints,
   400/404 paths, malformed request lines/header limits/Content-Length,
   streaming/non-streaming parity, cached long-prompt suffix reuse, a 4-way
   concurrent fresh-prompt burst, stop trimming, JSON/SSE tool calls, penalties
