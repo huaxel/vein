@@ -66,19 +66,11 @@ declaration source, and two real ABI drifts were fixed. Remaining issues:
 - Use `std.json` consistently where JSON is built manually, unless
   determinism requires the current byte layout.
 
-### 5. Make the build hermetic and incremental
+### 5. Make the build hermetic
 
 - Add a pinned `flake.nix`/devShell (or resolve all `nix build` outputs once
   per script) and a single manifest for kernel names instead of listing them
   in several places in `blood_gpu/build.sh`.
-- Make `gufo_host/build.sh` incremental instead of recompiling all Gufo kernel
-  objects on every invocation.
-- Keep external pins (Gufo kernel pin, reference pin, model paths) in one
-  config file. `gufo_host/build.sh` and `build-reference.sh` currently use
-  different pins.
-- Replace the inline Python patch of upstream `reference.cpp` in
-  `build-reference.sh` with a checked-in patch file or an explicit upstream
-  option.
 - Remove the `$out/pkg` copy/sync step in `gufo_host/build.sh` in favor of a
   single package layout or symlink.
 
@@ -211,6 +203,11 @@ under stable clocks before quoting them as wins.
   all panel modules on failure or exit. Verified with `capture-check` and
   full-model resident runs using both valid Blood kernels and an invalid
   directory fallback.
+- Build cleanup: `gufo_host/build.sh` caches Gufo objects, control binaries,
+  and the Blood host across runs (warm no-op rebuild 1 s vs 78 s cold, shim
+  change 20 s). Shared pins live in `gufo_host/pins.sh`, and
+  `build-reference.sh` applies the checked-in
+  `gufo_host/reference/reference_omp.patch` instead of an inline Python patch.
 - Server cleanup: HTTP/SSE heads and SSE delta/final frames are pure builders
   with VM tests, unused `sr_lower` and `m_send_final` clones are gone, and the
   8-slot server shares one full-vocab penalty scratch buffer instead of eight

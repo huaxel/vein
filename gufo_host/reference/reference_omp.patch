@@ -1,0 +1,13 @@
+--- a/src/families/qwen/qwen4exp_model/reference.cpp
++++ b/src/families/qwen/qwen4exp_model/reference.cpp
+@@ -58,8 +58,9 @@
+                              : std::vector<float>{};
+   if (!quantized.empty())
+     x = quantized;
+-  std::vector<float> row(weight.cols);
++#pragma omp parallel for schedule(static)
+   for (std::size_t r = 0; r < weight.rows; ++r) {
++    std::vector<float> row(weight.cols);
+     cpu::DequantizeRow(weight, expert, r, row.data());
+     double sum = 0;
+     for (std::size_t j = 0; j < x.size(); ++j)

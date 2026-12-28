@@ -2,10 +2,11 @@
 # Builds layer-ref and model-ref (CPU only) from Gufo's scalar reference. Usage: build-reference.sh OUT
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$(mkdir -p "$1/ref" && cd "$1" && pwd)
+source "$here/pins.sh"
 rm -f "$out"/ref/*.o
 repo=${GUFO:-$here/../../gufo}
 g=$repo
-pin=072d5398
+pin=$GUFO_REFERENCE_PIN
 tmp_root=""
 cleanup_ref() {
   if [ -n "$tmp_root" ]; then
@@ -39,14 +40,7 @@ src=("$m"/{config,model_traits,ngram,rope_scaling,weights,cpu_ops}.cpp "$out/ref
 CARGO_TARGET_DIR="$out/cargo" "$cargo_bin" build --release --manifest-path "$here/reference/bundle/Cargo.toml"
 # The int8-rounding mode walks matrix rows in one thread. Rows are independent,
 # so a patched copy shares them out; the results do not change.
-python3 -I - "$m/reference.cpp" "$out/ref/reference.cpp" <<'PY'
-import sys
-s = open(sys.argv[1]).read()
-a = "  std::vector<float> row(weight.cols);\n  for (std::size_t r = 0; r < weight.rows; ++r) {\n    cpu::DequantizeRow(weight, expert, r, row.data());\n"
-assert s.count(a) == 1
-s = s.replace(a, "#pragma omp parallel for schedule(static)\n  for (std::size_t r = 0; r < weight.rows; ++r) {\n    std::vector<float> row(weight.cols);\n    cpu::DequantizeRow(weight, expert, r, row.data());\n")
-open(sys.argv[2], "w").write(s)
-PY
+patch -d "$g" -p1 --quiet -o "$out/ref/reference.cpp" < "$here/reference/reference_omp.patch"
 export g gxx out
 printf '%s\n' "${src[@]}" | xargs -P 8 -I{} sh -c '"$gxx" -std=c++20 -O2 -fopenmp -ffunction-sections -I"$g" -I"$g/include" -I"$g/src/formats/gguf/include" -I"$g/src/platform/crypto/include" -I"$g/src/platform/ffi/include" -c "$1" -o "$out/ref/$(basename "$1" .cpp).o"' _ {}
 for t in layer model; do

@@ -4,8 +4,9 @@
 # Usage: gufo_host/build.sh OUT      env: GUFO (checkout), BLOOD_CC
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$(mkdir -p "$1" && cd "$1" && pwd)
+source "$here/pins.sh"
 export PATH="${BLOOD_BIN_DIR:-$HOME/.blood/bin}:$PATH"
-repo=${GUFO:-$here/../../gufo}; pin=b2825c1c
+repo=${GUFO:-$here/../../gufo}; pin=$GUFO_PIN
 # Build exactly the pinned Gufo qwen sources. If the checkout moved on (or has
 # local edits in those paths), use a temporary detached worktree at the pin so
 # the caller's checkout is never modified.
@@ -46,8 +47,31 @@ export HIP_PATH=$clr ROCM_PATH=$clr HIP_DEVICE_LIB_PATH="${nix_outs[5]}/amdgcn/b
 # Gufo's own flags (qwen4exp_engine/CMakeLists.txt)
 flags=(--offload-arch=gfx1151 -std=c++20 -fPIC -O3 -ffast-math -fno-finite-math-only -DENGINE_ENABLE_HIP=1
        -Wno-unused-command-line-argument -I"$g" -I"$g/include" "${inc[@]}")
-r=$g/src/families/qwen/qwen4exp_engine/rocm; objs=(); pids=()
-cc() { local o=$out/$1.o; shift; objs+=("$o"); "$clr/bin/hipcc" -x hip "${flags[@]}" "$@" -c -o "$o" & pids+=($!); }
+# A changed pin, toolchain, or build script invalidates every cached object.
+sig=$({ printf '%s\n' "$pin" "$clr" "$gxx" "${nix_outs[@]}"; sha256sum "$here/build.sh" "$here/pins.sh"; } | sha256sum | cut -d' ' -f1)
+sig_file="$out/.build_sig"
+if [[ ! -f "$sig_file" || "$(cat "$sig_file")" != "$sig" ]]; then
+  rm -f "$out"/*.o "$out/libgufokernels.so" "$out/cpp-host" "$out/moe-bench" "$out/capture-check" "$out/blood-host"
+  printf '%s\n' "$sig" > "$sig_file"
+fi
+r=$g/src/families/qwen/qwen4exp_engine/rocm; objs=(); pids=(); rebuild=0
+cc() {
+  local o=$out/$1.o; shift
+  objs+=("$o")
+  local src="${@: -1}"
+  local need=0
+  if [[ ! -f "$o" ]]; then
+    need=1
+  elif [[ "$src" == "$here"/* && ( "$src" -nt "$o" || "$here/shim_abi.h" -nt "$o" ) ]]; then
+    need=1
+  fi
+  if [[ $need -eq 0 ]]; then
+    return 0
+  fi
+  rebuild=1
+  "$clr/bin/hipcc" -x hip "${flags[@]}" "$@" -c -o "$o" &
+  pids+=($!)
+}
 for f in kernels kernels_gemm kernels_moe kernels_routed_gemm kernels_gdn kernels_small_gemm kernels_attention kernels_select kernels_regw_gemm; do cc $f "$r/$f.hip.cpp"; done
 cc w8a8_wave64 -mwavefrontsize64 "$r/w8a8_wave64.hip"
 cc dflash2 -Xclang -target-feature -Xclang -real-true16 "$r/dflash2.hip"
@@ -60,19 +84,39 @@ cc shim "$here/shim.cpp"
 cc blood_ffn "$here/blood_ffn.hip.cpp"
 cc blood_dense "$here/blood_dense.hip.cpp"
 cc dflash2_shim "$here/dflash2_shim.cpp"
-for x in "${pids[@]}"; do wait "$x"; done
-"$clr/bin/hipcc" -shared -Wl,-z,defs "${objs[@]}" -o "$out/libgufokernels.so"
+if [ "${#pids[@]}" -gt 0 ]; then
+  for x in "${pids[@]}"; do wait "$x"; done
+fi
+if [[ $rebuild -eq 1 || ! -f "$out/libgufokernels.so" ]]; then
+  "$clr/bin/hipcc" -shared -Wl,-z,defs "${objs[@]}" -o "$out/libgufokernels.so"
+fi
 # the control's CPU oracle: Gufo's own dequantisers, built for the host only
-gi=(-I"$g" -I"$g/include" -I"$g/src/formats/gguf/include")
-"$gxx" -std=c++20 -O2 -mavx2 -mfma -mf16c "${gi[@]}" -c "$g/src/runtime/quant/ggml_dequant.cpp" -o "$out/ref_dequant.o"
-"$gxx" -std=c++20 -O2 "${gi[@]}" -c "$here/control/moe_ref.cpp" -o "$out/ref_moe.o"
-"$clr/bin/hipcc" -std=c++20 -O3 "$here/control/control.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/cpp-host" -L"$out" -lgufokernels
-"$clr/bin/hipcc" "${flags[@]}" "$here/control/moe_bench.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/moe-bench" -L"$out" -lgufokernels
-"$clr/bin/hipcc" "${flags[@]}" "$here/control/capture_check.cpp" -x none -o "$out/capture-check" -L"$out" -lgufokernels
-rm -rf "$out/pkg"; mkdir "$out/pkg"
+control_rebuild=0
+if [[ $rebuild -eq 1 || ! -f "$out/cpp-host" || ! -f "$out/moe-bench" || ! -f "$out/capture-check" || ! -f "$out/ref_dequant.o" || ! -f "$out/ref_moe.o" ]]; then
+  control_rebuild=1
+elif find "$here/control" "$here/reference" -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) -newer "$out/cpp-host" -print -quit | grep -q .; then
+  control_rebuild=1
+fi
+if [[ $control_rebuild -eq 1 ]]; then
+  gi=(-I"$g" -I"$g/include" -I"$g/src/formats/gguf/include")
+  "$gxx" -std=c++20 -O2 -mavx2 -mfma -mf16c "${gi[@]}" -c "$g/src/runtime/quant/ggml_dequant.cpp" -o "$out/ref_dequant.o"
+  "$gxx" -std=c++20 -O2 "${gi[@]}" -c "$here/control/moe_ref.cpp" -o "$out/ref_moe.o"
+  "$clr/bin/hipcc" -std=c++20 -O3 "$here/control/control.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/cpp-host" -L"$out" -lgufokernels
+  "$clr/bin/hipcc" "${flags[@]}" "$here/control/moe_bench.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/moe-bench" -L"$out" -lgufokernels
+  "$clr/bin/hipcc" "${flags[@]}" "$here/control/capture_check.cpp" -x none -o "$out/capture-check" -L"$out" -lgufokernels
+fi
 # shellcheck source=host_sources.sh
 source "$here/host_sources.sh"
-cp "$here"/host/*.blood "${HOST_ROOT_SOURCES[@]/#/$here/../}" "$out/pkg/"
-cp "$here/host/package.lock" "$out/pkg/"
-(cd "$out/pkg" && LIBRARY_PATH="$out:$clr/lib" blood build --release -o "$out/blood-host")
+host_sig=$({ sha256sum "$here"/host/*.blood "${HOST_ROOT_SOURCES[@]/#/$here/../}" "$here/host/package.lock"; } | sha256sum | cut -d' ' -f1)
+host_sig_file="$out/.host_sig"
+if [[ $rebuild -eq 1 || ! -f "$out/blood-host" || ! -f "$host_sig_file" || "$(cat "$host_sig_file")" != "$host_sig" ]]; then
+  rm -rf "$out/pkg"; mkdir "$out/pkg"
+  cp "$here"/host/*.blood "${HOST_ROOT_SOURCES[@]/#/$here/../}" "$out/pkg/"
+  cp "$here/host/package.lock" "$out/pkg/"
+  (cd "$out/pkg" && LIBRARY_PATH="$out:$clr/lib" blood build --release -o "$out/blood-host")
+  printf '%s\n' "$host_sig" > "$host_sig_file"
+fi
+if [[ $rebuild -eq 0 && $control_rebuild -eq 0 && -f "$out/blood-host" ]]; then
+  echo "incremental: all objects up to date"
+fi
 echo "run with LD_LIBRARY_PATH=$out:$clr/lib"
