@@ -20,6 +20,18 @@ test-native:
     lib=${LIBRARY_PATH:-$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib}; \
     BLOOD_CC="$cc" LIBRARY_PATH="$lib" PATH="$HOME/.blood/bin:$PATH" blood test --engine native --tag native
 
+# Optional: run Blood SPIR-V probes on Mesa lavapipe (software Vulkan).
+test-lavapipe:
+    out=$(mktemp -d -t vein-lavapipe.XXXXXX) && trap 'rm -rf "$out"' EXIT && \
+    cc=${BLOOD_CC:-$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang}; \
+    lib=${LIBRARY_PATH:-$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib}; \
+    icd=${LAVAPIPE_ICD:-$(nix build --no-link --print-out-paths "nixpkgs#mesa^out")/share/vulkan/icd.d/lvp_icd.x86_64.json}; \
+    BLOOD_CC="$cc" blood_gpu/build.sh "$out" >/dev/null; \
+    BLOOD_CC="$cc" LIBRARY_PATH="$lib" PATH="$HOME/.blood/bin:$PATH" blood build --release -o "$out/vein" >/dev/null; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-q8 "$out/q8.spv" 4096; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-simd8 "$out/simd8.spv" 4096; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-escape8 "$out/escape8.spv" 256
+
 # Rebuild every GPU kernel GPU-free: SPIR-V validation, launcher sync, spill gate.
 kernels:
     out=$(mktemp -d -t vein-kernels.XXXXXX) && trap 'rm -rf "$out"' EXIT && blood_gpu/build.sh "$out" >/dev/null
