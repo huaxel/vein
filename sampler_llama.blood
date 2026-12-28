@@ -562,6 +562,69 @@ pub fn rng_uniform(state: u64) -> f64 needs { std.Unsafe } {
     mt_uniform01(state)
 }
 
+/// Apply the llama.cpp sampler chain in place on a `(id, logit, p)` row table
+/// already staged in `data` / `hdr`. Does not free the buffers.
+priv fn sample_select(data: u64, hdr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { std.Unsafe, LibM } {
+    std.ffi.MutPtr<u64>.from_raw(hdr).write(data)
+    std.ffi.MutPtr<u64>.from_raw(hdr + 8u64).write(n)
+    std.ffi.MutPtr<i64>.from_raw(hdr + 16u64).write(-1i64)
+    std.ffi.MutPtr<u8>.from_raw(hdr + 24u64).write(0u8)
+    if top_k > 0i32 {
+        top_k_apply(hdr, top_k)
+    }
+    if top_p < 1.0f32 {
+        top_p_apply(hdr, top_p, 0u64)
+    }
+    if min_p > 0.0f32 {
+        min_p_apply(hdr, min_p, 0u64)
+    }
+    temp_apply(hdr, temp)
+    dist_apply(hdr, mt_uniform01(rng))
+    let sel = std.ffi.Ptr<i64>.from_raw(hdr + 16u64).read()
+    let d = std.ffi.Ptr<u64>.from_raw(hdr).read()
+    if sel >= 0i64 {
+        std.ffi.Ptr<i32>.from_raw(d + 12u64 * sel.to_u64()).read().to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// The greedy result of the full llama.cpp chain when temperature is zero:
+/// top-k/top-p/min-p cannot remove the maximum logit, and `temp_apply`
+/// leaves the first maximum finite while setting every other logit to -inf.
+@inline
+priv fn argmax_row(logits: [f32]) -> u32 {
+    let best: u64 = 0
+    let best_l = logits[0]
+    let i: u64 = 1
+    while i < logits.len {
+        let l = logits[i]
+        if l > best_l {
+            best = i
+            best_l = l
+        }
+        i += 1
+    }
+    best.to_u32()
+}
+
+@inline
+priv fn argmax_raw(logits_ptr: u64, n: u64) -> u32 needs { std.Unsafe } {
+    let lp = std.ffi.Ptr<f32>.from_raw(logits_ptr)
+    let best: u64 = 0
+    let best_l = lp.read_at(0)
+    let i: u64 = 1
+    while i < n {
+        let l = lp.read_at(i)
+        if l > best_l {
+            best = i
+            best_l = l
+        }
+        i += 1
+    }
+    best.to_u32()
+}
+
 /// Sample one token from `logits` with llama.cpp's default chain order:
 /// top_k, top_p, min_p, temperature, then dist (one MT19937 uniform draw).
 /// `top_k <= 0` or `top_p >= 1` or `min_p <= 0` disable that stage;
@@ -570,6 +633,9 @@ pub fn sample(logits: [f32], temp: f32, top_k: i32, top_p: f32, min_p: f32, rng:
     let n = logits.len
     if n == 0u64 {
         return 0u32
+    }
+    if temp <= 0.0f32 {
+        return argmax_row(logits)
     }
     let data = CAlloc.malloc(n * 12u64)
     let hdr = CAlloc.malloc(32u64)
@@ -589,29 +655,84 @@ pub fn sample(logits: [f32], temp: f32, top_k: i32, top_p: f32, min_p: f32, rng:
         std.ffi.MutPtr<f32>.from_raw(data + 12u64 * i + 8u64).write(0.0f32)
         i += 1
     }
-    std.ffi.MutPtr<u64>.from_raw(hdr).write(data)
-    std.ffi.MutPtr<u64>.from_raw(hdr + 8u64).write(n)
-    std.ffi.MutPtr<i64>.from_raw(hdr + 16u64).write(-1i64)
-    std.ffi.MutPtr<u8>.from_raw(hdr + 24u64).write(0u8)
-    if top_k > 0i32 {
-        top_k_apply(hdr, top_k)
-    }
-    if top_p < 1.0f32 {
-        top_p_apply(hdr, top_p, 0u64)
-    }
-    if min_p > 0.0f32 {
-        min_p_apply(hdr, min_p, 0u64)
-    }
-    temp_apply(hdr, temp)
-    dist_apply(hdr, mt_uniform01(rng))
-    let sel = std.ffi.Ptr<i64>.from_raw(hdr + 16u64).read()
-    let d = std.ffi.Ptr<u64>.from_raw(hdr).read()
-    let tok = if sel >= 0i64 {
-        std.ffi.Ptr<i32>.from_raw(d + 12u64 * sel.to_u64()).read().to_u32()
-    } else {
-        0u32
-    }
+    let tok = sample_select(data, hdr, n, temp, top_k, top_p, min_p, rng)
     CAlloc.free(data)
     CAlloc.free(hdr)
     tok
+}
+
+/// Reusable sampling buffers. A server reuses one across requests/tokens so
+/// non-greedy sampling does not allocate the full-vocabulary table each step.
+pub struct Work {
+    data: u64,
+    hdr: u64,
+    cap: u64,
+}
+
+pub fn work_new() -> Work {
+    Work { data: 0u64, hdr: 0u64, cap: 0u64 }
+}
+
+pub fn work_free(move w: Work) needs { CAlloc } {
+    if w.data != 0u64 {
+        CAlloc.free(w.data)
+    }
+    if w.hdr != 0u64 {
+        CAlloc.free(w.hdr)
+    }
+}
+
+priv fn work_reserve(mut w: Work, n: u64) needs { CAlloc } fails { std.Malformed } {
+    if w.hdr == 0u64 {
+        let h = CAlloc.malloc(32u64)
+        if h == 0u64 {
+            fail std.Malformed { at: 9101u64 }
+        }
+        w.hdr = h
+    }
+    if n > w.cap {
+        let fresh = CAlloc.malloc(n * 12u64)
+        if fresh == 0u64 {
+            fail std.Malformed { at: 9101u64 }
+        }
+        if w.data != 0u64 {
+            CAlloc.free(w.data)
+        }
+        w.data = fresh
+        w.cap = n
+    }
+}
+
+/// Like `sample_raw`, but reuses the caller's Work buffers.
+pub fn sample_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed } {
+    if n == 0u64 {
+        return 0u32
+    }
+    if temp <= 0.0f32 {
+        return argmax_raw(logits_ptr, n)
+    }
+    work_reserve(mut w, n)?
+    let data = w.data
+    let lp = std.ffi.Ptr<f32>.from_raw(logits_ptr)
+    let i: u64 = 0
+    while i < n {
+        std.ffi.MutPtr<i32>.from_raw(data + 12u64 * i).write(i.to_i32())
+        std.ffi.MutPtr<f32>.from_raw(data + 12u64 * i + 4u64).write(lp.read_at(i))
+        std.ffi.MutPtr<f32>.from_raw(data + 12u64 * i + 8u64).write(0.0f32)
+        i += 1
+    }
+    sample_select(data, w.hdr, n, temp, top_k, top_p, min_p, rng)
+}
+
+/// Like `sample`, but reads the logits row from a raw host pointer (`*const f32`)
+/// and avoids the intermediate `Vec<f32>` copy.
+pub fn sample_raw(logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed } {
+    let w = work_new()
+    defer work_free(move w)
+    sample_raw_ws(mut w, logits_ptr, n, temp, top_k, top_p, min_p, rng)?
+}
+
+test "greedy argmax picks the first maximum logit" {
+    assert argmax_row([1.0f32, 3.0f32, 3.0f32, -2.0f32][..]) == 1u32
+    assert argmax_row([-1.0f32, -2.0f32][..]) == 0u32
 }
