@@ -1183,18 +1183,12 @@ priv fn m_prefill_step(
 pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let sw = lbs.work_new()
     defer lbs.work_free(move sw)
-    let cat = open_catalog(path0, path1)?
-    hip_ok(Model.mmq_init(0i32), 45)?
-    let src = spec_src(cat)?
-    let ws: Vec<Blk> = Vec.new()
+    let bm = load_batch_model(path0, path1)?
+    let cat = bm.cat
+    let src = bm.src
+    let ws = bm.ws
     let sts_all: Vec<LState> = Vec.new()
     let want_d2 = dflash_path.len() > 0u64
-    let il: u64 = 0
-    while il < LAYERS {
-        let b = load_block(cat, il)?
-        ws.push(b)
-        il += 1
-    }
     let wide: Vec<WideSnap> = Vec.new()
     let iw: u64 = 0
     while iw < LAYERS {
