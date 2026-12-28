@@ -7,7 +7,7 @@ files written by `vein gen-logits`. Same cases, rows and timing method as
 `vein sampler-bench`; writes `tokens.rust.u32` for a byte-exact parity check
 against `tokens.blood.u32`.
 
-Built like Gufo ships the crate: `[profile.release]` with `debug = 1`, no
+The build profile matches Gufo's crate: `[profile.release]` with `debug = 1`, no
 `target-cpu` (the crate selects AVX at run time). Only the linker is set:
 
 ```sh

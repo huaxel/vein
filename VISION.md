@@ -64,7 +64,7 @@ measurement harness. A measured "do not build" is a valid outcome.
 6. **Isolated measurements.** Live `halo-box` is read-only during experiments.
    Candidate servers run on separate ports and are cleaned up.
 
-## Direction by evidence, not by roadmap
+## Direction from evidence
 
 - **Now:** Blood measurement harness, GGUF geometry, log/trace reducers,
   Vulkan copy probe, prefix-cache probe, and the pinned Phase 0 ledger.

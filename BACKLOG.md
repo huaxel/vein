@@ -1,9 +1,8 @@
 # Engineering backlog
 
-Remaining items from the 2026-12-27/28 codebase audit, after the cleanup
-batches that landed in the working tree. Ordered by expected value, not by
-effort. This is a working list, not a commitment; measure before claiming a
-win and keep the GPU-free `just ci` gate green.
+Remaining items from the 2026-12-27/28 codebase audit after the cleanup
+batches. Ordered by expected value. This is a working list, not a commitment;
+measure before claiming a win and keep the GPU-free `just ci` gate green.
 
 ## Open items
 
@@ -15,8 +14,7 @@ also relies on `exact_spv.py` to patch SPIR-V assembly after LLVM 22 emits
 wrong `NoContraction`, barrier memory semantics, and merge placement.
 
 Partial cleanup is done (`parse_module`, shared attribute/helper functions,
-`strip_site_prof`, `move_allocas_private`). The remaining work is the real
-rewrite:
+`strip_site_prof`, `move_allocas_private`). The remaining work is:
 
 - Move IR parsing/rewriting to an LLVM C++ pass plugin or `llvm::parseIR` +
   `IRBuilder` tool. Validate generated modules with `llvm-as`/`opt`.
@@ -35,22 +33,22 @@ four loops remain large and similar.
 
 - Extract a shared batched-step engine used by the CLI benchmarks and the
   server where the semantics match.
-- Factor repeated timing/report formatting and active-set bookkeeping. Shared
-  `batch_rates` and `batch_report` compute rates and emit the verified report;
+- Factor repeated timing/report formatting and active-set bookkeeping.
+  `batch_rates` and `batch_report` compute rates and emit the verified report.
   `stage_lookahead_hints` and `stage_lookahead_rows` share lookahead staging
-  across the batch-gen and spec loops (dflash shares hints and keeps inline
-  row staging to overlap with layer 0). `alloc_gdn_batch` and
+  across the batch-gen and spec loops; dflash shares hints and keeps inline
+  row staging to overlap with layer 0. `alloc_gdn_batch` and
   `alloc_attn_batch` share GDN/attention scratch allocation and staging for
-  fixed-width batch-gen and spec. Remaining setup tails and the full shared
-  step engine remain.
-- Shared `load_model_blocks` loads the catalog and model blocks for
-  `decode-check`/`decode-gen` and `load_batch_model`; `load_batch_model` adds
+  fixed-width batch-gen and spec.
+- Share setup through `load_model_blocks` and `load_batch_model`.
+  `load_model_blocks` loads the catalog and model blocks for
+  `decode-check`/`decode-gen` and `load_batch_model`. `load_batch_model` adds
   the n-gram source for packed-prefill, the HTTP server, single-user
-  `spec-gen`/`dflash-gen`, and `load_batch_base`, which adds prompt, decoder,
-  position/token buffers, and head scratch for batch-gen, batch-spec-gen, and
-  batch-dflash-gen. `load_dflash_head` shares the raw-head/DFlash2 setup
-  between single and batch DFlash. Remaining setup tails and the full shared
-  step engine remain.
+  `spec-gen`/`dflash-gen`, and `load_batch_base`. `load_batch_base` adds
+  prompt, decoder, position/token buffers, and head scratch for batch-gen,
+  batch-spec-gen, and batch-dflash-gen. `load_dflash_head` shares the
+  raw-head/DFlash2 setup between single and batch DFlash. Remaining setup tails
+  and the full shared step engine remain.
 - Keep the existing benchmark output format stable so recorded numbers remain
   comparable.
 

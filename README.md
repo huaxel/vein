@@ -5,9 +5,9 @@ Phase 0 measurement harness. The recorded evidence, logs, conclusions, and
 kill criteria live in the sibling experiment at
 `../ai-inference-bench/experiments/20261223-strix-halo-vulkan-phase0/`.
 
-See [VISION.md](VISION.md) for the high-level, directional vision covering
-both Vulkan/RADV and ROCm/HIP paths. It is expected to shift with measurements;
-the dated evidence and kill criteria stay in `../ai-inference-bench`.
+See [VISION.md](VISION.md) for the vision covering both Vulkan/RADV and
+ROCm/HIP paths. It is expected to shift with measurements; the dated evidence
+and kill criteria stay in `../ai-inference-bench`.
 
 ## What is here
 
@@ -195,11 +195,11 @@ alternatives are f16 dequant (as routed v2) or a load-time f16 weight copy
 measurements; `q8_0_dequant`/`q8_0_row_dot_abs` are the reference for any of
 them.
 
-Blood vs Rust on the engines' own Rust (CPU, no GPU): in Gufo and Crucible
-Rust is the serving layer (Gufo: CLI, HTTP, protocols and the per-token CPU
-sampler `gufo-logit-sampler`; Crucible: server and tokenizers); the forward
-pass is C++/HIP. `sampler.blood` ports Gufo's greedy sampler and
-`controls/gufo-sampler-bench` runs Gufo's own crate on the same files:
+Blood vs Rust on the engines' CPU layer (no GPU): Gufo uses Rust for its CLI,
+HTTP, protocols, and per-token sampler `gufo-logit-sampler`; Crucible uses it
+for its server and tokenizers. The forward pass is C++/HIP. `sampler.blood`
+ports Gufo's greedy sampler and `controls/gufo-sampler-bench` runs Gufo's own
+crate on the same files:
 
 ```sh
 D=$(mktemp -d); ./vein gen-logits $D 64      # 64 x 248,320 rows + penalties
