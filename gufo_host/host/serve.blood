@@ -677,7 +677,7 @@ pub fn sr_cache_prefix(cache: [u8], prompt: [u32]) -> u64 {
 
 priv fn sr_append_piece(tok: u64, id: u32, think_end_id: u64, thinking_open: bool, mut out_bytes: Vec<u8>) needs { std.Unsafe } {
     let before = out_bytes.len()
-    lbt.token_piece(tok, id, mut out_bytes, true)
+    lbt.token_piece_chat(tok, id, mut out_bytes, true)
     if thinking_open && think_end_id != 0u64 && id.to_u64() == think_end_id && out_bytes.len() == before {
         let tag = std.bytes.of_str("</think>")
         let ti: u64 = 0
@@ -686,6 +686,211 @@ priv fn sr_append_piece(tok: u64, id: u32, think_end_id: u64, thinking_open: boo
             ti += 1
         }
     }
+}
+
+pub struct ToolCall {
+    pub name: str,
+    pub arguments: str,
+}
+
+/// Parse Qwen4 tool-call blocks from generated chat text. Returns the text
+/// outside the blocks and the parsed calls; malformed or incomplete blocks are
+/// left as content. Parameter values that are valid JSON are encoded as that
+/// JSON value, otherwise as a JSON string (matching OpenAI arguments objects).
+pub fn sr_parse_tool_calls(text: str) -> (str, Vec<ToolCall>) {
+    let b = std.bytes.of_str(text)
+    let calls: Vec<ToolCall> = Vec.new()
+    let content: Vec<u8> = Vec.new()
+    let cur: u64 = 0
+    let scanning = true
+    while scanning {
+        if cur >= b.len() {
+            break
+        }
+        let p = sr_find(b[cur..], "<tool_call>")
+        if p < 0 {
+            break
+        }
+        let s = cur + p.to_u64()
+        let e = sr_find(b[s + 11u64..], "</tool_call>")
+        if e < 0 {
+            break
+        }
+        let call_end = s + 11u64 + e.to_u64()
+        let block_end = call_end + 12u64
+        let inner_s = s + 11u64
+        let ok = true
+        let name = ""
+        let args = "{"
+        let fpos = sr_find(b[inner_s..call_end], "<function=")
+        if fpos < 0 {
+            ok = false
+        } else {
+            let fs = inner_s + fpos.to_u64() + 10u64
+            let fgt = sr_find(b[fs..call_end], ">")
+            if fgt < 0 {
+                ok = false
+            } else {
+                let fe = fs + fgt.to_u64()
+                name = std.text.from_utf8_lossy(b[fs..fe]).trim().clone()
+                if name.len() == 0u64 {
+                    ok = false
+                } else {
+                    let pos = fe + 1u64
+                    let nargs: u64 = 0
+                    let more = true
+                    while more && ok {
+                        let pp = sr_find(b[pos..call_end], "<parameter=")
+                        if pp < 0 {
+                            break
+                        }
+                        let pstart = pos + pp.to_u64() + 11u64
+                        let kgt = sr_find(b[pstart..call_end], ">")
+                        if kgt < 0 {
+                            ok = false
+                            break
+                        }
+                        let kend = pstart + kgt.to_u64()
+                        let key = std.text.from_utf8_lossy(b[pstart..kend]).trim().clone()
+                        if key.len() == 0u64 {
+                            ok = false
+                            break
+                        }
+                        let vstart = kend + 1u64
+                        let pv = sr_find(b[vstart..call_end], "</parameter>")
+                        if pv < 0 {
+                            ok = false
+                            break
+                        }
+                        let vend = vstart + pv.to_u64()
+                        let vs = vstart
+                        let ve = vend
+                        if vs < ve && b[vs] == 10u8 {
+                            vs += 1u64
+                        }
+                        if ve > vs && b[ve - 1u64] == 13u8 {
+                            ve -= 1u64
+                        }
+                        if ve > vs && b[ve - 1u64] == 10u8 {
+                            ve -= 1u64
+                        }
+                        let raw = std.text.from_utf8_lossy(b[vs..ve]).clone()
+                        let enc = try {
+                            let pval = std.json.Value.parse_bytes(b[vs..ve])?
+                            std.json.Value.encode(pval)
+                        } catch {
+                            std.json.Bad { .. } => sr_json_str(raw),
+                        }
+                        if nargs > 0u64 {
+                            args.push(",")
+                        }
+                        args.push(sr_json_str(key))
+                        args.push(":")
+                        args.push(enc)
+                        nargs += 1u64
+                        pos = vend + 12u64
+                        if pos >= call_end {
+                            more = false
+                        }
+                    }
+                }
+            }
+        }
+        if ok {
+            args.push("}")
+            let ci = cur
+            while ci < s {
+                content.push(b[ci])
+                ci += 1u64
+            }
+            calls.push(ToolCall { name: name.clone(), arguments: args })
+            cur = block_end
+        } else {
+            let ci = cur
+            while ci < block_end {
+                content.push(b[ci])
+                ci += 1u64
+            }
+            cur = block_end
+        }
+        scanning = cur < b.len()
+    }
+    let ci = cur
+    while ci < b.len() {
+        content.push(b[ci])
+        ci += 1u64
+    }
+    (std.text.from_utf8_lossy(content[..]), calls)
+}
+
+/// OpenAI `tool_calls` array (with ids) for a non-streaming chat response.
+pub fn sr_tool_calls_json(calls: [ToolCall]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < calls.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("{\"id\":\"call_")
+        out.push_u64(i)
+        out.push("\",\"type\":\"function\",\"function\":{\"name\":")
+        out.push(sr_json_str(calls[i].name))
+        out.push(",\"arguments\":")
+        out.push(sr_json_str(calls[i].arguments))
+        out.push("}}")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+/// OpenAI streaming delta `tool_calls` array (indexed, with ids).
+pub fn sr_tool_calls_delta_json(calls: [ToolCall]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < calls.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("{\"index\":")
+        out.push_u64(i)
+        out.push(",\"id\":\"call_")
+        out.push_u64(i)
+        out.push("\",\"type\":\"function\",\"function\":{\"name\":")
+        out.push(sr_json_str(calls[i].name))
+        out.push(",\"arguments\":")
+        out.push(sr_json_str(calls[i].arguments))
+        out.push("}}")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+test "sr_parse_tool_calls extracts template blocks and keeps surrounding text" {
+    let body = "before <tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call> after"
+    let (rest, calls) = sr_parse_tool_calls(body)
+    assert calls.len() == 1u64
+    assert calls[0].name == "weather"
+    assert calls[0].arguments == "{\"city\":\"Paris\",\"days\":3}"
+    assert rest == "before  after"
+}
+
+test "sr_parse_tool_calls parses JSON parameter values and multiple calls" {
+    let body = "<tool_call>\n<function=f>\n<parameter=obj>\n{\"a\":1}\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call>"
+    let (rest, calls) = sr_parse_tool_calls(body)
+    assert calls.len() == 2u64
+    assert calls[0].arguments == "{\"obj\":{\"a\":1},\"ok\":true}"
+    assert calls[1].name == "g"
+    assert calls[1].arguments == "{}"
+    assert rest.len() == 0u64
+}
+
+test "sr_parse_tool_calls leaves incomplete blocks as content" {
+    let body = "prefix <tool_call>\n<function=weather>\n<parameter=city>\nParis"
+    let (rest, calls) = sr_parse_tool_calls(body)
+    assert calls.len() == 0u64
+    assert rest == body
 }
 
 test "sr_find and sr_lower handle boundaries" {
@@ -735,6 +940,14 @@ test "sr_stream_hold reserves the longest stop and sr_safe_stream_len never spli
     b.push(0x82u8)
     b.push(0xACu8)
     assert sr_safe_stream_len(b[..], 2) == 2
+}
+
+test "sr_tool_calls_json renders OpenAI function objects" {
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(ToolCall { name: "f", arguments: "{\"x\":1}" })
+    assert sr_tool_calls_json(calls[..]) == "[{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":1}\"}}]"
+    let d = sr_tool_calls_delta_json(calls[..])
+    assert d.len() > 10u64
 }
 
 /// llama.cpp-compatible /props response for the Web UI.

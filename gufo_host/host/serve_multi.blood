@@ -9,6 +9,7 @@ struct MSlot {
     active: bool,
     raw: i32,
     is_chat: bool,
+    has_tools: bool,
     thinking_open: bool,
     n_prompt: u64,
     base: u64,
@@ -77,7 +78,7 @@ priv fn m_slot_new() -> MSlot {
         pz += 1u64
     }
     MSlot {
-        active: false, raw: -1i32, is_chat: false, thinking_open: false,
+        active: false, raw: -1i32, is_chat: false, has_tools: false, thinking_open: false,
         n_prompt: 0u64, base: 0u64, seq: Vec.new(), max_tokens: 0u64,
         temp: 0.0f32, top_k: 0i32, top_p: 1.0f32, min_p: 0.0f32,
         ignore_eos: false, stops: Vec.new(), stop_bytes: Vec.new(), realtime: false, stream: false,
@@ -112,18 +113,26 @@ priv fn m_send_final(
     raw: i32, is_chat: bool, thinking_open: bool, bytes: [u8], finish: str,
     model_id: str, n_prompt: u64, base: u64, n_comp: u64,
     prompt_ns: u64, decode_ns: u64, realtime: bool, stream: bool,
-    alive: bool, sent_bytes: u64, in_think: bool
+    alive: bool, sent_bytes: u64, in_think: bool, has_tools: bool
 ) needs { std.sys.Net } {
     if raw < 0i32 {
         return ()
     }
     let (reasoning, text) = sr_split_think(bytes, is_chat && thinking_open)
+    let shown = text.clone()
+    let calls: Vec<ToolCall> = Vec.new()
+    if is_chat && has_tools {
+        let (cp, cc) = sr_parse_tool_calls(text)
+        shown = cp
+        calls = cc
+    }
+    let finish_eff = if calls.len() > 0u64 { "tool_calls" } else { finish.clone() }
     let eval_n = if n_prompt > base { n_prompt - base } else { 0u64 }
     if realtime {
         if alive {
             let ok = sr_stream_flush(raw, is_chat, model_id, bytes, sent_bytes, in_think)
             if ok {
-                sr_sse_final(raw, is_chat, model_id, finish, n_prompt, base, n_comp, prompt_ns, decode_ns)
+                sr_sse_final(raw, is_chat, model_id, finish_eff, n_prompt, base, n_comp, prompt_ns, decode_ns)
             }
         }
     } else if stream {
@@ -132,12 +141,19 @@ priv fn m_send_final(
             st.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
             st.push(sr_json_str(model_id))
             st.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-            st.push(sr_json_str(text))
+            st.push(sr_json_str(shown))
             st.push("},\"finish_reason\":null}]}")
+            if calls.len() > 0u64 {
+                st.push("\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
+                st.push(sr_json_str(model_id))
+                st.push(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":")
+                st.push(sr_tool_calls_delta_json(calls[..]))
+                st.push("},\"finish_reason\":null}]}")
+            }
             st.push("\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
             st.push(sr_json_str(model_id))
             st.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
-            st.push(sr_json_str(finish))
+            st.push(sr_json_str(finish_eff))
             st.push("}]}\n\ndata: [DONE]\n\n")
         } else {
             st.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
@@ -157,13 +173,17 @@ priv fn m_send_final(
             body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":")
             body.push(sr_json_str(model_id))
             body.push(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
-            body.push(sr_json_str(text))
+            body.push(sr_json_str(shown))
             if reasoning.len() > 0u64 {
                 body.push(",\"reasoning_content\":")
                 body.push(sr_json_str(reasoning))
             }
+            if calls.len() > 0u64 {
+                body.push(",\"tool_calls\":")
+                body.push(sr_tool_calls_json(calls[..]))
+            }
             body.push("},\"finish_reason\":")
-            body.push(sr_json_str(finish))
+            body.push(sr_json_str(finish_eff))
             body.push("}],")
         } else {
             body.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
@@ -238,7 +258,7 @@ priv fn m_snapshot_cache(mut slots: Vec<MSlot>, si: u64) {
 
 /// Send the slot's final response, release its RNG, and deactivate it.
 priv fn m_finish_slot(mut slots: Vec<MSlot>, si: u64, model_id: str, decode_ns: u64) needs { std.sys.Net, lbs.CAlloc } {
-    m_send_final(slots[si].raw, slots[si].is_chat, slots[si].thinking_open, slots[si].out_bytes[..], slots[si].finish, model_id, slots[si].n_prompt, slots[si].base, slots[si].produced, slots[si].prompt_ns, decode_ns, slots[si].realtime, slots[si].stream, slots[si].alive, slots[si].sent_bytes, slots[si].in_think)
+    m_send_final(slots[si].raw, slots[si].is_chat, slots[si].thinking_open, slots[si].out_bytes[..], slots[si].finish, model_id, slots[si].n_prompt, slots[si].base, slots[si].produced, slots[si].prompt_ns, decode_ns, slots[si].realtime, slots[si].stream, slots[si].alive, slots[si].sent_bytes, slots[si].in_think, slots[si].has_tools)
     lbs.rng_free(slots[si].rng)
     if slots[si].alive && slots[si].produced > 0u64 {
         m_snapshot_cache(mut slots, si)
@@ -607,9 +627,20 @@ priv fn m_handle_conn(
         stop_bytes.push(std.bytes.of_str(stops[sb_i]))
         sb_i += 1u64
     }
+    let has_tools = if is_chat {
+        match jget(parsed, "tools") {
+            .Some(v) => match v {
+                .List { items } => std.buf.len(items) > 0u64,
+                _ => false,
+            },
+            .None => false,
+        }
+    } else {
+        false
+    }
     if mt == 0u64 {
         let empty: Vec<u8> = Vec.new()
-        m_send_final(raw, is_chat, thinking_open, empty[..], "length", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false)
+        m_send_final(raw, is_chat, thinking_open, empty[..], "length", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false, has_tools)
         return false
     }
     let si = MSLOTS
@@ -637,7 +668,7 @@ priv fn m_handle_conn(
     }
     let d2_here = if si < d2_slots.len() { d2_slots[si] } else { 0u64 }
     let use_d2_prompt = d2_here != 0u64
-    let realtime = stream && mt > 0u64 && n_prompt > 0u64
+    let realtime = stream && mt > 0u64 && n_prompt > 0u64 && !has_tools
     if realtime && !sr_sse_headers_raw(raw) {
         m_close_raw(raw)
         return false
@@ -675,6 +706,7 @@ priv fn m_handle_conn(
     slots[si].pf_raw = raw.to_u64()
     slots[si].raw = raw
     slots[si].is_chat = is_chat
+    slots[si].has_tools = has_tools
     slots[si].thinking_open = thinking_open
     slots[si].n_prompt = n_prompt
     slots[si].base = base
@@ -748,7 +780,7 @@ priv fn m_prefill_finalize(
     let _ = m_emit_and_stop(tok, si, id0, eos, think_end_id, model_id, mut slots)
     if slots[si].finish == "stop" || slots[si].produced >= slots[si].max_tokens {
         let raw = slots[si].raw
-        m_send_final(raw, slots[si].is_chat, slots[si].thinking_open, slots[si].out_bytes[..], slots[si].finish, model_id, slots[si].n_prompt, slots[si].base, slots[si].produced, slots[si].prompt_ns, 0u64, slots[si].realtime, slots[si].stream, slots[si].alive, slots[si].sent_bytes, slots[si].in_think)
+        m_send_final(raw, slots[si].is_chat, slots[si].thinking_open, slots[si].out_bytes[..], slots[si].finish, model_id, slots[si].n_prompt, slots[si].base, slots[si].produced, slots[si].prompt_ns, 0u64, slots[si].realtime, slots[si].stream, slots[si].alive, slots[si].sent_bytes, slots[si].in_think, slots[si].has_tools)
         lbs.rng_free(slots[si].rng)
         if slots[si].alive && slots[si].produced > 0u64 {
             m_snapshot_cache(mut slots, si)

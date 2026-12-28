@@ -477,7 +477,11 @@ an explicit HIP stream with prefetch disabled during capture:
 - `POST /v1/completions` (raw `prompt` text)
 - `POST /v1/chat/completions` (Qwen4 chat template rendered in Blood by
   `chat_template.blood`, then tokenized with `tokenizer.blood`; supports
-  `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `tools`)
+  `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `tools`; with
+  `tools`, generated `<tool_call>` blocks become OpenAI `tool_calls` with
+  `finish_reason: "tool_calls"`, in JSON responses and as SSE deltas with
+  `stream: true` — tool-enabled requests are buffered rather than streamed
+  token-by-token so the whole block is parsed before sending)
 - request fields: `max_tokens`/`n_predict`, `temperature`, `top_k`, `top_p`,
   `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`,
   `repeat_last_n`/`penalty_last_n`, `seed`, `stop` (string or list), `ignore_eos`, `stream` (SSE:
@@ -640,6 +644,19 @@ vs 53.0 (2.55x); a seeded SSE stream matched every content delta (only timings
 differ), a `repeat_penalty/presence/frequency` prompt and a default
 `temperature=1.0` prompt also matched plain outputs exactly. Verification uses
 one RNG draw per emitted token, so seeded sequences equal plain decode.
+
+Tool-call responses and short follow-up cache reuse (2026-12-27): the server
+detokenizer keeps the `<tool_call>` / `</tool_call>` special tokens instead of
+skipping them, and parses template tool-call blocks into OpenAI `tool_calls`
+(`arguments` as a JSON object string, numeric/object/boolean parameter values
+encoded as JSON, malformed blocks left as content) in both non-streaming and
+`stream: true` responses. A cached chat conversation followed by a 16-token
+suffix now resumes from the cached state (`cache_n` 32, `prompt_n` 16) instead
+of re-prefilling the whole conversation. Verified live on Qwen4-35B-A3B +
+DFlash2: `weather` tool call returned `call_0` with
+`{"city":"Paris"}` and `finish_reason: "tool_calls"` (JSON and SSE); second
+follow-up prompt `Say hello`/`Now say goodbye` returned `Bye!` after 64.5 ms
+with `cache_n: 32`.
 
 Cache-aware slot selection (2026-12-27): when multiple slots are free, the
 multi-slot server picks the free slot whose cached sequence has the longest

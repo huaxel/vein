@@ -949,6 +949,22 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       N=4096: Blood gate 4.32 ms/call (Gufo 4.51), Q5_K down 3.17 (Gufo 2.62),
       Q6_K down 3.37 (Gufo 3.40).
 
+- [x] OpenAI tool-call output and short-tail prompt-cache reuse (2026-12-27):
+      server detokenization keeps the `<tool_call>` / `</tool_call>` special
+      tokens (`tokenizer.blood::token_piece_chat`) instead of dropping them;
+      `serve_multi.blood` parses Qwen4 template tool-call blocks into OpenAI
+      `tool_calls` with `finish_reason: "tool_calls"` for JSON and SSE
+      responses (tool-enabled requests buffer instead of streaming deltas;
+      malformed blocks stay as content; parameter values that are valid JSON
+      are emitted as that JSON value, otherwise as strings). The `<96`-token
+      suffix gate on cache resume was removed, so short chat follow-ups run
+      through `decode_all` from the cached state instead of re-prefilling.
+      Verified live on Qwen4-35B-A3B + DFlash2: `weather` tool call returned
+      `call_0` with `{"city":"Paris"}` and `finish_reason: "tool_calls"` in
+      both JSON and SSE; a chat follow-up (`Say hello` → `Hi!`, then
+      `Now say goodbye.`) resumed with `cache_n: 32`, `prompt_n: 16`, returned
+      `Bye!` in 64.5 ms. `just ci` passes (root and host VM tests); full
+      `gufo_host/build.sh` builds from a detached worktree at pin `b2825c1c`.
 - [x] Sampled solo DFlash2 verification (2026-12-27): `use_d2_prompt` now
       allows sampled requests (only greedy keeps the no-penalties guard) and
       the solo `df_mode` loop verifies sampled requests from full-head logits
