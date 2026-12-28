@@ -4,14 +4,27 @@
 # Usage: gufo_host/build.sh OUT      env: GUFO (checkout), BLOOD_CC
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$(mkdir -p "$1" && cd "$1" && pwd)
+export PATH="${BLOOD_BIN_DIR:-$HOME/.blood/bin}:$PATH"
 gufo=${GUFO:-$here/../../gufo}; pin=b2825c1c
 # The checkout may move on; the code built here may not differ from the pin.
 git -C "$gufo" diff --quiet "$pin" -- src/families/qwen src/runtime/quant src/formats/gguf/include include ||
   { echo "gufo's Qwen kernels differ from $pin" >&2; exit 1; }
-# first output path (no `| head`: with pipefail an early close can fail the build)
-p() { local o; o=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.$1"); echo "${o%%$'\n'*}"; }
-clr=$(p clr); inc=(); for x in hipblas hipblas-common hipcub rocprim; do inc+=(-isystem "$(p $x)/include"); done
-export HIP_PATH=$clr ROCM_PATH=$clr HIP_DEVICE_LIB_PATH="$(p rocm-device-libs)/amdgcn/bitcode"
+# Resolve every Nix dependency in one call (outputs print in argument order).
+mapfile -t nix_outs < <(nix build --no-link --print-out-paths \
+  "nixpkgs#rocmPackages.clr^out" \
+  "nixpkgs#rocmPackages.hipblas^out" \
+  "nixpkgs#rocmPackages.hipblas-common^out" \
+  "nixpkgs#rocmPackages.hipcub^out" \
+  "nixpkgs#rocmPackages.rocprim^out" \
+  "nixpkgs#rocmPackages.rocm-device-libs^out" \
+  "nixpkgs#gcc^out")
+if [ "${#nix_outs[@]}" -ne 7 ]; then
+  echo "expected 7 Nix outputs, got ${#nix_outs[@]}" >&2; exit 1
+fi
+clr=${nix_outs[0]}
+inc=(-isystem "${nix_outs[1]}/include" -isystem "${nix_outs[2]}/include" -isystem "${nix_outs[3]}/include" -isystem "${nix_outs[4]}/include")
+gxx=${nix_outs[6]}/bin/g++
+export HIP_PATH=$clr ROCM_PATH=$clr HIP_DEVICE_LIB_PATH="${nix_outs[5]}/amdgcn/bitcode"
 # Gufo's own flags (qwen4exp_engine/CMakeLists.txt)
 flags=(--offload-arch=gfx1151 -std=c++20 -fPIC -O3 -ffast-math -fno-finite-math-only -DENGINE_ENABLE_HIP=1
        -Wno-unused-command-line-argument -I"$gufo" -I"$gufo/include" "${inc[@]}")
@@ -32,8 +45,8 @@ for x in "${pids[@]}"; do wait "$x"; done
 "$clr/bin/hipcc" -shared -Wl,-z,defs "${objs[@]}" -o "$out/libgufokernels.so"
 # the control's CPU oracle: Gufo's own dequantisers, built for the host only
 gi=(-I"$gufo" -I"$gufo/include" -I"$gufo/src/formats/gguf/include")
-nix shell nixpkgs#gcc -c g++ -std=c++20 -O2 -mavx2 -mfma -mf16c "${gi[@]}" -c "$gufo/src/runtime/quant/ggml_dequant.cpp" -o "$out/ref_dequant.o"
-nix shell nixpkgs#gcc -c g++ -std=c++20 -O2 "${gi[@]}" -c "$here/control/moe_ref.cpp" -o "$out/ref_moe.o"
+"$gxx" -std=c++20 -O2 -mavx2 -mfma -mf16c "${gi[@]}" -c "$gufo/src/runtime/quant/ggml_dequant.cpp" -o "$out/ref_dequant.o"
+"$gxx" -std=c++20 -O2 "${gi[@]}" -c "$here/control/moe_ref.cpp" -o "$out/ref_moe.o"
 "$clr/bin/hipcc" -std=c++20 -O3 "$here/control/control.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/cpp-host" -L"$out" -lgufokernels
 "$clr/bin/hipcc" "${flags[@]}" "$here/control/moe_bench.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/moe-bench" -L"$out" -lgufokernels
 rm -rf "$out/pkg"; mkdir "$out/pkg"
