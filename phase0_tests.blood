@@ -794,3 +794,51 @@ test "native tokenizer longest special match wins" {
         assert ids[0] == 1u32
     }
 }
+
+test "arg helpers report position and malformed_message formats it" {
+    let a = ["app", "notnum"]
+    let bad = try {
+        let _ = arg_u64(a[..], 1, 0u64)?
+        0u64
+    } catch {
+        std.Malformed { at } => at,
+    }
+    assert bad == 9_002_001u64
+    assert malformed_message(bad) == "invalid u64 argument at position 1"
+
+    let big = ["app", "999999999999999999999999999999"]
+    let overflow = try {
+        let _ = arg_u64(big[..], 1, 0u64)?
+        0u64
+    } catch {
+        std.Malformed { at } => at,
+    }
+    assert overflow == 9_003_001u64
+    assert malformed_message(overflow) == "u64 argument out of range at position 1"
+
+    let bad16 = ["app", "nope"]
+    let e16 = try {
+        let _ = arg_u16(bad16[..], 1, 0u16)?
+        0u64
+    } catch {
+        std.Malformed { at } => at,
+    }
+    assert e16 == 9_004_001u64
+    assert malformed_message(e16) == "invalid u16 argument at position 1"
+
+    let big16 = ["app", "70000"]
+    let o16 = try {
+        let _ = arg_u16(big16[..], 1, 0u16)?
+        0u64
+    } catch {
+        std.Malformed { at } => at,
+    }
+    assert o16 == 9_005_001u64
+    assert malformed_message(o16) == "u16 argument out of range at position 1"
+
+    assert arg_u64(["app"][..], 1, 42u64)? == 42u64
+    assert arg_str(["app"][..], 1, "def") == "def"
+    assert malformed_message(9001u64) == "no usable op-probe peak in the input logs"
+    assert malformed_message(0u64) == "missing command"
+    assert malformed_message(1234u64) == "malformed input (code 1234)"
+}

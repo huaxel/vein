@@ -182,7 +182,8 @@ the Gufo headers with libclang if the wrapper count keeps growing.
 - CLI error messages: `main.blood` and `gufo_host/host/host.blood` wrap their
   command bodies in a top-level catch and print clear stderr messages for
   malformed/overflowing numeric arguments (with argument position) and I/O
-  failures instead of a bare `blood failure: std.Malformed`.
+  failures instead of a bare `blood failure: std.Malformed`; VM tests cover the
+  position and message encoding.
 - Tools quiet-window fix: `tools/common.py` ignores foreign processes reported
   at `busy 0%` (idle GTT holders) so `quiet()` can proceed while `MemAvailable`
   and `Watch` still guard active GPU use.

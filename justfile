@@ -10,7 +10,7 @@ check:
     bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/host_sources.sh blood_gpu/build.sh shaders/build.sh
     git diff --check
 
-# Root unit tests in the VM (36 tests: parsers, JSON, prefix arithmetic, GGUF).
+# Root unit tests in the VM (37 tests: parsers, JSON, prefix arithmetic, GGUF).
 test:
     PATH="$HOME/.blood/bin:$PATH" blood test --engine vm --skip-tag native
 
