@@ -30,6 +30,9 @@ void gk_quantize_q8(const void* x, void* out, std::uint64_t n, std::uint64_t k) 
 }
 std::int32_t gk_dense_q8(const void* w, const void* xq, void* y, std::uint64_t n, std::uint64_t m,
                          std::uint64_t k) {
+  const int bw = blood_w8a8_gemm(w, xq, y, n, m, k, g_stream);
+  if (bw == 1) return 0;
+  if (bw < 0) return -1;
   return q::W8A8Gemm(w, xq, static_cast<float*>(y), n, m, k, g_stream) ? 0 : -1;
 }
 // ---- decode (one to eight tokens): the vec kernels, not the prefill tiles ----
@@ -96,6 +99,13 @@ std::uint64_t gk_padded_stride(std::uint64_t n, std::uint64_t m, std::uint64_t k
 }
 std::int32_t gk_dense_f16(const void* w, const H* x, F* out, std::uint64_t n, std::uint64_t m,
                           std::uint64_t k, std::uint64_t stride) {
+  const int bd = blood_dense_f16(w, x, out, n, m, k, stride, g_stream);
+  if (bd == 1) {
+    return 0;
+  }
+  if (bd < 0) {
+    return -1;
+  }
   return q::DenseF16Gemm(w, x, out, n, m, k, g_stream, stride) ? 0 : -1;
 }
 std::int32_t gk_small_f16(const void* w, const H* x, F* out, std::uint64_t n, std::uint64_t m,
@@ -160,7 +170,7 @@ std::int32_t gk_gdn_decode(const F* qkv, const F* z, const F* alpha_beta, const 
   // after the stream has drained.
   void* dev_item = nullptr;
   if (hipMalloc(&dev_item, sizeof(item)) != hipSuccess) return -1;
-  bool ok = hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) == hipSuccess &&
+  bool ok = hipMemcpyAsync(dev_item, &item, sizeof(item), hipMemcpyHostToDevice, g_stream) == hipSuccess &&
             q::GatedDeltaNetBatch(static_cast<const q::GdnBatchItem*>(dev_item), 1, n, 1,
                                   qkv_stride, z_stride, conv_w, a, dt, norm_w, 16, 32, eps,
                                   g_stream) &&
@@ -691,6 +701,28 @@ std::int32_t gk_attn_rows(const F* query, const F* gate, const H* keys, const H*
   }
   q::Attention(query, keys, values, sparse ? mask : nullptr, mask_words, out, partials, 8, n, pos,
                16, 2, 256, kRatio, g_stream, lists, counts, kBudget / kRatio, kBudget, sparse,
+               gate, out_q8);
+  return hipGetLastError() == hipSuccess ? 0 : -1;
+}
+// Graph-replay variant for multi-session sparse attention at depths past
+// kBudget: the launch grid covers the full mask capacity (mask_words * 32
+// blocks) and SelectBlocks derives the live range from the device position
+// pointer, so a captured graph can replay as positions advance. The host-side
+// `start` argument is unused; callers only use this when every query is
+// already beyond kBudget.
+std::int32_t gk_attn_rows_graph(const F* query, const F* gate, const H* keys,
+                               const H* values, F* out, void* out_q8, F* partials,
+                               std::uint32_t n, const std::uint32_t* pos,
+                               std::uint32_t start, const F* iq, const H* blocks,
+                               std::uint32_t* mask, std::uint32_t mask_words, F* scores,
+                               std::uint32_t* lists, std::uint32_t* counts) {
+  (void)start;
+  const std::uint32_t max_blocks = mask_words * 32;
+  q::SelectBlocks(iq, blocks, mask, scores, n, pos, 0, kIdxHeads, kIdxDim, kRatio,
+                  kBudget / kRatio, mask_words, max_blocks, g_stream, 0, nullptr, nullptr,
+                  lists, counts);
+  q::Attention(query, keys, values, mask, mask_words, out, partials, 8, n, pos,
+               16, 2, 256, kRatio, g_stream, lists, counts, kBudget / kRatio, kBudget, true,
                gate, out_q8);
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }

@@ -21,6 +21,12 @@ std::int32_t blood_moe_down(const void* w, std::uint32_t ggml_type, const void* 
                             const void* rows_slot, void* out, hipStream_t stream);
 void blood_prof_gufo_begin(hipStream_t stream);
 void blood_prof_gufo_end(int kind, hipStream_t stream);
+// Optional Blood GPU dense prefill paths (blood_dense.hip.cpp), called by shim.cpp.
+int blood_dense_f16(const void* w, const void* x, void* out, std::uint64_t n,
+                    std::uint64_t m, std::uint64_t k, std::uint64_t stride,
+                    hipStream_t stream);
+int blood_w8a8_gemm(const void* w, const void* x_tiled, void* out, std::uint64_t batch,
+                    std::uint64_t m, std::uint64_t k, hipStream_t stream);
 std::uint64_t gk_q8_bytes(std::uint64_t, std::uint64_t);
 void gk_quantize_q8(const void*, void*, std::uint64_t, std::uint64_t);
 std::int32_t gk_dense_q8(const void*, const void*, void*, std::uint64_t, std::uint64_t, std::uint64_t);

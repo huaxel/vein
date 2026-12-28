@@ -54,6 +54,7 @@ pub extern service Dk {
     fn toktab_upload(iq4: [u8], rows: u64, cols: u64) -> u64 = "gk_toktab_upload";
     fn embed_tokens(table: u64, ids: u64, res: u64, n: u32, streams: u32) -> i32 = "gk_embed_tokens";
     fn attn_rows(query: u64, gate: u64, keys: u64, values: u64, out: u64, out_q8: u64, partials: u64, n: u32, pos: u64, start: u32, iq: u64, blocks: u64, mask: u64, mask_words: u32, scores: u64, lists: u64, counts: u64) -> i32 = "gk_attn_rows";
+    fn attn_rows_graph(query: u64, gate: u64, keys: u64, values: u64, out: u64, out_q8: u64, partials: u64, n: u32, pos: u64, start: u32, iq: u64, blocks: u64, mask: u64, mask_words: u32, scores: u64, lists: u64, counts: u64) -> i32 = "gk_attn_rows_graph";
     fn set_stream(s: u64) = "gk_set_stream";
     fn curr_stream() -> u64 = "gk_curr_stream";
     fn d2_capture_feat(mixed: u64, feats: u64, n: u32, slot: u32) = "gk_d2_capture_feat";

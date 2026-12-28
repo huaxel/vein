@@ -298,6 +298,24 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   unaligned, and `k=0` shapes (`bad=0`, tolerance `5e-4*mag + 1e-4`); 50/50
   stress at 128×128×512. Measured 27.9 TF at 512×1024×2048 and 25.7 TF at
   1024×4096×2048 on gfx1151 (140 VGPR, 18 SGPR, 12,864 B LDS, 0 spills).
+- `k_w8a8gemm_wmma`: Gufo-compatible W8A8 prefill GEMM over row-major Q8_0
+  weights and Gufo's 16-token tiled Q8 activation layout (576 bytes per tile
+  per K32 block: 256 low-code bytes, 256 high-code bytes, 16 f32 scales).
+  Output is token-major F32 `[n tokens][m rows]`. Uses a 256-thread (8-wave)
+  128x128 tile, BK=2 K32 blocks per barrier with double-buffered LDS (18,432 B)
+  and software prefetching, f32 scales staged once in LDS, the float-bias
+  integer-sum trick (`0x4B400000` accumulator minus `12582912.0f`), FMA scale
+  accumulation in ascending block order, and a token-major coalesced
+  16x32-tile epilogue through per-wave LDS scratch. Bit-exact with Gufo's
+  `W8A8BlockedWmmaGEMMKernel` (rounded order `(dx * dot) * da + acc`) on
+  aligned, unaligned, and odd-K shapes (`bad=0` vs the in-repo reference,
+  max_err 0). Resources: 234 VGPR, 20 SGPR, 18,432 B LDS, 0 spills. Paired
+  same-window throughput vs Gufo: `2048x4096x4096` ~parity (28-30 TF),
+  `2048x4096x512` ~3-6% faster; narrow `m <= 512` shapes are ~5-7% slower
+  (Gufo's 64x128 BK=4 narrow route), so the host launcher falls back to Gufo
+  there. Native check/bench:
+  `run_native OUT/w8a8gemm_wmma.hsaco w8a8wmma 2048 4096 4096` and
+  `run_native OUT/w8a8gemm_wmma.hsaco w8a8bench 2048 4096 4096 50`.
 - `k_q8q8gemm_wmma`: workgroup-level fused Q8_0×Q8_0 GEMM:
   `y[row,col] = sum_k dequant_q8_0(a[row,k]) * dequant_q8_0(b[col,k])`.
   Both operands are standard ggml row-major `block_q8_0` (34 bytes per 32
@@ -777,6 +795,18 @@ sampled double-dequant down outputs (`bad=0`) and all combine outputs
 (`bad=0`, max_err ≤ 3.2e-8) pass at 1024 and 4096 tokens for uniform/skewed
 routing on layers 0/16/24/40.
 
+Panel-layout FFN variants (2026-12-27): `k_q4kf16_moe_gate_up_panel_h` /
+`k_q5kf16_moe_gate_up_panel_h` write SwiGLU output in Gufo's in-place
+expert-order 64-column panel layout (`RoutedPanelAt`), and
+`k_q5kf16_moe_panel_h` / `k_q6kf16_moe_panel_h` read that layout directly and
+scatter F16 rows to slots with `rows_out`. Arithmetic matches the slot path
+bit for bit (`panelab` `bad=0` over 67M outputs, all gate/down combos,
+uniform+skew, 1024/4096 tokens); spill gate: gate 172/178 VGPR, down
+161/166 VGPR, 0 spills. Same-process interleaved timing:
+`./moe_group_bench OLD panelab SHARD 4096 20 NEW` (OLD has the slot kernels,
+NEW the panel kernels); gate ~1-2% faster, down ~0.5-1% faster at uniform
+routing.
+
 The same chain is wired into the full 40-layer Qwen4 prefill in
 `gufo_host/blood_ffn.hip.cpp` and exercised end to end with `model stream`
 (1088 tokens, `tokens.i32`, scalar f32 reference at stride 64): all layers
@@ -797,14 +827,31 @@ ms vs Gufo 1089-1135 ms (parity within noise). Stage profile at N=4096:
 Blood gate 4.32 ms/call (Gufo 4.51), Q5_K down 3.17 (Gufo 2.62), Q6_K down
 3.37 (Gufo 3.40). Remaining measured gap is Q5_K down.
 
-Dense-kernel baseline check (gfx1151, single-shape timing): Gufo's
-`DenseF16Gemm` Q8_0×F16 path reaches ~30 TF at 2048×4096×4096 and ~28 TF at
-2048×4096×512 (18 TF at 8192×4096×256), while Blood's existing
-`k_q8f16gemm_wmma` reaches ~17 TF / ~16 TF / ~2.8 TF on the same shapes.
-Gufo's W8A8 route is ~26 TF at the shared-expert 512×4096×2048 shape and
-~33 TF at 2048×4096×4096 (Blood `k_q8q8gemm_wmma` ~25.5 TF best). Replacing
-Gufo's dense projections is therefore not a Blood win; the measured headroom
-remains the routed MoE pair/down kernels, where Blood is at parity or better.
+Dense-kernel update (gfx1151, 2026-12-27): the register-weight
+`k_q8f16reg_wmma` kernel (Gufo RegW-style 256x128 tile, grouped token raster,
+weights in registers, double-buffered 32 KiB activation LDS, output token-major
+`[n, m]`) now matches or beats Gufo's `DenseF16Gemm` on the Qwen4 prefill
+shapes (same-window paired `native/dense_regw_bench.cpp` runs, 220 VGPR, 98
+SGPR, 0 spills):
+- `2048x4096x512` 27.4 TF vs 25.4 (+7.8%);
+- `8192x4096x256` 21.2 vs 21.1 (parity);
+- `12288x4096x2048` 34.1 vs 34.3 (parity);
+- `4096x4096x4096` 30.1 vs 23.2 (+30%);
+- `2048x1024x4096` 34.2 vs 30.6 (+12%);
+- `12288x1024x2048` 36.8 vs 36.4 (+1.2%);
+- `2048x4096x4096` 28.8 vs 31.4 (-8%, still below Gufo).
+Accuracy against Gufo is `bad=0` on all bench shapes (max relative ~7.6e-5),
+including odd shapes `128x128x64`, `271x77x512`, `512x300x2048`.
+Added Gufo's `row_group` pairing (when `m % 512 == 0`, neighbouring row tiles
+run back to back and reuse the token tile's activation reads): paired
+same-process old-vs-new runs on gfx1151 gave **+3.6-5.2%** on
+`2048x4096x4096` (bringing it to ~0.90-0.93x Gufo), **+8-10%** on
+`12288x4096x2048`, **+1.6-2.5%** on `4096x4096x4096`, **+1%** on
+`12288x1024x2048`, and neutral (±2%) elsewhere, with bit-identical outputs
+(`bad=0`, `diff_old_new=0`).
+The earlier 256x64 `k_q8f16gemm_wmma` remains as the transposed `[m,n]`
+variant; `gufo_host/blood_dense.hip.cpp` routes stride-0 Q8_0xF16 prefill
+calls to `k_q8f16reg_wmma` when `VEIN_BLOOD_DENSE_DIR` points at its `.hsaco`.
 
 Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
 scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
@@ -845,3 +892,11 @@ K32 block from global memory. INT8 WMMA accumulates in i32 with the intrinsic's
 clamp bit set; test shapes stay well inside i32 range. LLVM's SPIR-V
 subgroup-size builtins are unusable, so any kernel needing them must derive
 them from shared memory or wave operations.
+
+Single-prefill fused-SSM comparison (gfx1151): on Qwen4's `ssm_in` projection
+shape (`m=12288, n=4096, k=2048`), `k_q8f16reg_wmma` measured 7.723 ms (26.7
+TF), matching Gufo's fused `DenseF16SsmGemm` at 7.724 ms (26.7 TF); Gufo's
+plain `DenseF16Gemm` was 7.452 ms (27.7 TF). Splitting fused `ssm_in` into
+Blood dense + `gdn_unconv` therefore gives no single-prefill win; the packed
+prefill server path keeps the split projection because it shares weights
+across requests.

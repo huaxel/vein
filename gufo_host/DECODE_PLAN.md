@@ -687,6 +687,18 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       `batch-dflash-gen` (adaptive widths) 31/32 teacher-forced agreement,
       105.7 / 131.6 aggregate tok/s; short-context `N=1024 B=4 K=16` regression
       unchanged (63/64 agrees each, 185.6 / 187.1 tok/s).
+      - [x] Sparse graph replay for `batch-spec-gen` (2026-12-28): added
+        `gk_attn_rows_graph`, which calls Gufo's `SelectBlocks` with a fixed
+        `max_blocks = mask_words * 32` grid and `live_blocks = 0` so the live
+        range comes from the device position pointer and a captured graph can
+        replay as positions advance. `batch-spec-gen` now captures graphs when
+        every session is sparse (`min_pos + w > 2048`) as well as when all are
+        dense (`n + k + w <= 2048`), keeping the boundary band eager. Verified
+        on `N=2200 B=2 K=16 depth=2`: same generated IDs and 31/32
+        teacher-forced agreement as eager, verify 29.65 -> 29.33 ms/pass
+        (109.8 -> 110.6 tok/s aggregate, within run noise); short
+        `N=1024 B=4` regression unchanged (63/64 agrees, 185.3 -> 186.6
+        tok/s); no kernel events.
 - [x] HTTP server speculation and screened-head greedy: optional DFlash2
       drafter argument to `blood-host serve`, confidence-trimmed 7-draft
       speculative greedy with screened head, prefilled-buffer reuse,
@@ -1027,3 +1039,218 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       727.2 ms fresh (`cache_n=1501, prompt_n=2`); exact regeneration took
       2.2 ms vs 553.0 ms (`cache_n=1503, prompt_n=0`); both outputs matched
       fresh byte-for-byte, and D2 session truncation kept regeneration exact.
+- [x] In-place expert-order panel FFN layout (2026-12-27): added Blood kernel
+      variants `k_q4/q5kf16_moe_gate_up_panel_h` (write 64-column panels into
+      compact bucket rows) and `k_q5/q6kf16_moe_panel_h` (read panels directly
+      without a `rows_in` map, scatter F16 output to slots), selected
+      automatically by `gufo_host/blood_ffn.hip.cpp` when present. Bit-identical
+      to the slot path: full-model N=4096 logits hash `12908493355752779822`;
+      `moe_group_bench OLD panelab SHARD 4096 REPS NEW` reports `bad=0` over
+      67,108,864 outputs for all four gate/down weight combos, uniform and skew,
+      at 1024/4096 tokens. Interleaved kernel A/B (`panelab`) at 4096 uniform:
+      gate ~1-2% faster, down ~0.5-1% faster; VGPR gate 172/178 vs 179/185,
+      down 161/166 vs 162/167, 0 spills. Rejected after measurement:
+      removing the per-j `sched.barrier` (bit-identical, timing neutral),
+      scalar uniform base + opaque 32-bit weight offsets (v_add_co 74->64,
+      outputs identical, timing neutral), and LLVM loop-unroll metadata
+      (metadata not preserved by the shim extractor). Remaining down gap vs
+      Gufo (~4% Q6_K, ~13% Q5_K in alternating full-model profiles) is inside
+      the stage loop, not activation layout: Gufo SASS/resource use is close
+      (Q5_K 160 VGPR/42 SGPR vs Blood 161/34; Q6_K 167/42 vs 166/31) but Gufo
+      unrolls two stages per loop iteration while Blood keeps a runtime
+      `stage & 3` loop.
+- [x] Packed concurrent prompt prefill in the multi-slot HTTP server
+      (2026-12-27): completion connections now parse into pending slots; when
+      idle, `run_serve_multi` collects a burst for up to 10 ms and `m_admit_pending`
+      runs `prefill_packed` over fresh prompts (96..4096 tokens, grouped up to
+      4096 total per pass) instead of one prefill call per request. Cached,
+      short (<96), and >4096 prompts keep the individual path. Packed prefill
+      gained DFlash2 feature capture (`d2_feats` argument on `prefill_packed` /
+      `run_block_packed`, injected per slot), and SSE headers are emitted at
+      admission. Verified bit-identical outputs to the previous server and
+      Gufo where deterministic (`code` `ad225d0c61d4`, `edit` `6683e3cdb10c`,
+      8x`s300` `26b61058ebea`, mixed burst, concurrent SSE, plain + DFlash,
+      cached multi-turn `cache_n=44/prompt_n=17`, long cached resume matching
+      baseline `f87d2166c14f`, 15,977-token prompt, packed group with >2048
+      sparse prompt `0c5bec73694f`). Same-window wall for 8 concurrent 16-token
+      requests: 8x385 tokens 1.64 s packed vs 1.97 s previous vs 2.66 s Gufo;
+      mixed `readme/code/edit`+5x`s300` 2.57 s vs 3.29 s previous vs 3.24 s
+      Gufo. Costs ~10 ms idle single-request latency for the collection window;
+      no GPU kernel errors.
+
+- Served concurrent burst comparison against Gufo 0.45 DFlash2 (2026-12-27):
+  eight simultaneous 385-token `s300` prompts, 128 greedy tokens each, raw
+  `/v1/completions`, same GGUF/DFlash2 drafter, no prompt reuse. Vein's 8-slot
+  server (packed prefill + batched DFlash2) finished in 3.88 s and 4.70 s in
+  two runs (prompt ~1.16-1.22 s, decode ~2.48-2.59 s per request; per-slot
+  decode ~50-52 tok/s, aggregate wall 218-264 tok/s). Gufo 0.45 DFlash2
+  server finished the same burst in 7.09 s and 8.76 s (aggregate 117-145
+  tok/s; per-request prompt 0.23-0.62 s sequential, decode ~24-29 tok/s per
+  slot). That is 1.5-1.9x end-to-end faster wall time on identical inputs;
+  output text differs between engines in near-ties as on earlier prompts
+  (Vein hash `852dd0f382b9`, Gufo `2441b6a889ab`). No GPU kernel events.
+
+- Kernel follow-ups after the panel layout (2026-12-27), all measured and not
+  kept: (1) LLVM `llvm.loop.unroll.count` metadata on Q5_K/Q6_K down panel
+  shims compiled and stayed bit-identical (`bad=0`) at 2x/4x, but after
+  normalizing against the interleaved old slot kernel the panel/old ratio
+  was unchanged (e.g. 3.045/3.090 baseline vs 3.018/3.073 unrolled), so it was
+  rejected; (2) double-buffered LDS for `k_q8f16gemm_wmma` was bit-accurate
+  (142 VGPR, 0 spills, 1 barrier) but slower (1024x4096x2048 31.4 -> 25.5-27.6
+  TF), rejected; (3) a 256x128-token Q8_0xF16 dense tile (211 VGPR, 0 spills)
+  was correct and much faster on the large `12288x4096x2048` shape with
+  token-fast grid order (~10 -> ~17-30 TF; swapped launch order alone gives
+  ~25-28 TF on the 256x64 tile) but loses on `2048x4096x4096` and `1024x4096x2048`
+  where weights fit L2, and Gufo's dense GEMM still reaches ~32 TF on the large
+  shape. This is recorded as a shape-dependent launch-order/occupancy clue,
+  not an integrated win.
+
+- Blood register-weight dense GEMM integrated (2026-12-27): added
+  `k_q8f16reg_wmma` (Gufo RegW-style 256x128 Q8_0xF16 tile, grouped token
+  raster, weights in registers, double-buffered 32 KiB activation LDS,
+  token-major output `[n,m]`; 220 VGPR, 98 SGPR, 0 spills) in `blood_gpu/`,
+  plus `gufo_host/blood_dense.hip.cpp` behind `VEIN_BLOOD_DENSE_DIR` for
+  `gk_dense_f16` when `stride == 0` and `k % 64 == 0` (kernarg ABI guard 36 B;
+  otherwise Gufo fallback). Paired `native/dense_regw_bench.cpp` vs Gufo
+  `DenseF16Gemm`: `2048x4096x512` 27.4 vs 25.4 TF (+7.8%),
+  `8192x4096x256` 21.2 vs 21.1, `12288x4096x2048` 34.1 vs 34.3,
+  `4096x4096x4096` 30.1 vs 23.2 (+30%), `2048x1024x4096` 34.2 vs 30.6
+  (+12%), `12288x1024x2048` 36.8 vs 36.4 (+1.2%), `2048x4096x4096` 28.8 vs
+  31.4 (-8%). Accuracy `bad=0` vs Gufo on all bench shapes including odd
+  shapes. Full model: `decode-check` identical top1/KL 0.001842,
+  `decode-gen` identical tokens, `model resident N=1024` identical logits hash
+  `15180568559663681135` and ~1-2% faster; `packed-prefill N=1024 B=4`
+  1205/1213 -> 1187/1183 ms (~1.6-2.5% faster); served 8x385 prompt phase
+  ~3.5% faster with identical output hash `852dd0f382b9`. No kernel events.
+- Single-user DFlash2 copy gate aligned with Gufo's backend (2026-12-28):
+  `dflash.blood` now tracks Gufo's `DFlashLengthController` mean (start
+  min(3, depth), updated only on neural drafts: +0.25*accepted on full
+  acceptance else 0.75*mean + 0.25*accepted) and uses `find_copy_min` with
+  24 tokens normally, relaxing to 12 only when `mean < min(3, depth)` (Gufo's
+  `weak_neural` rule in `QwenDFlashGpuDraftBackend::TryLookup`). Offline
+  replay of stored generated sequences: `code` max previous match 10 (no
+  copy either way); `readme` has a 12-token false trigger (old `copied 0/15`);
+  `s300` matches up to 20, accepted 11/30 at 12 tokens. Unit test added in
+  `phase0_tests.blood`. GPU check on full Qwen4 with Blood FFN+dense:
+  `code`/`readme`/`s300` copied 0/0 (no false triggers); `docs` copied 109/109
+  (9 passes) and `edit` 109/109 (6 passes). Copy-on vs copy-off generated token
+  IDs were identical on both `docs` and `edit`; zero kernel events.
+- Dense RegW `row_group` pairing added (2026-12-28): `k_q8f16reg_wmma` now
+  applies Gufo's neighbouring-row-tile pairing when `m % 512 == 0`. Paired
+  same-process old-vs-new: `2048x4096x4096` +3.6-5.2% (28.8->29.4-29.7 TF,
+  ~0.90-0.93x Gufo 32.1-32.2), `12288x4096x2048` +8.0-10.0% (to 35.9-36.0 TF),
+  `4096x4096x4096` +1.6-2.5%, `12288x1024x2048` +1.0%, neutral (±2%) on the
+  rest; all outputs bit-identical (`diff_old_new=0`). 220 VGPR, 98 SGPR,
+  32768 B LDS, 0 spills.
+
+- Single-prefill `ssm_in` split tested and rejected (2026-12-27): replacing
+  `Layer.ssm_in` (Gufo fused RegWGemm `kSsm` + boundary conv) with
+  `Layer.dense_f16(w.ssm_in,...)` + `Layer.gdn_unconv` was benchmarked via a
+  standalone microbench on the exact Qwen4 shape (`m=12288, n=4096, k=2048`):
+  Blood `k_q8f16reg_wmma` 7.723 ms (26.7 TF) vs Gufo fused `DenseF16SsmGemm`
+  7.724 ms (26.7 TF), while Gufo's plain `DenseF16Gemm` is 7.452 ms (27.7 TF).
+  With no dense-kernel advantage on this shape and extra unconv work, the split
+  path is not a win; single-prefill keeps Gufo's fused SSM route. (Packed
+  prefill continues to use the split dense + `gdn_unconv` path because packed
+  batching needs the shared dense projection.)
+- Combined Blood FFN panel + Blood dense kernel smoke on Qwen4-35B-A3B
+  (2026-12-27): `model resident N=1024` ran cleanly with logits hash
+  `14117746463059429240` and top1 `35427`, identical to Blood FFN-only (Blood
+  FFN rounding differs from Gufo baseline hash `15180568559663681135`, as
+  documented above); no GPU kernel events.
+
+
+- W8A8 prefill kernel (2026-12-27): ported Gufo's `W8A8BlockedWmmaGEMMKernel`
+  schedule into Blood (`k_w8a8gemm_wmma`): 128x128 tile, BK=2 K32 blocks per
+  barrier with double-buffered LDS, f32 scale staging, float-bias integer-sum
+  trick, FMA accumulation, coalesced token-major epilogue; consumes Gufo's
+  tiled Q8 activation layout directly. Verified bit-exact against Gufo
+  (`bad=0, max_abs=0` on `2048x4096x4096`, `256x4096x8192`,
+  `2048x4096x512`), and against the in-repo reference on odd/edge shapes.
+  Paired microbench: ~parity at `2048x4096x4096` (28-30 TF vs 29-30 TF),
+  ~3-6% faster at `2048x4096x512`. At the shared-expert shape
+  `m=512, n=4096, k=2048` it matches Gufo's narrow 64x128 BK=4 route
+  (0.343-0.346 ms / 25.0 TF vs 0.341-0.349 ms / 24.6-25.2 TF, bit-exact), and
+  beats it on tail token counts (`n=1038`: 0.100 vs 0.126-0.135 ms), so the
+  host integration (`blood_dense.hip.cpp` / `gk_dense_q8`) routes
+  `m >= 512, batch >= 96, k >= 64, k%32==0`; `m=256` (`attn_down`) remains
+  ~4-6% slower on that route (0.712-0.714 vs 0.668-0.689 ms) and falls back
+  to Gufo. Verified through the real host dispatch (`gk_dense_q8` with
+  `VEIN_BLOOD_DENSE_DIR`): `m=512` routed to Blood, output bit-identical and
+  faster than Gufo at both `n=1038` (0.092 vs 0.123 ms) and `n=4096`
+  (0.288 vs 0.293 ms); `m=256` fell back to Gufo. Native reference check
+  also passes (`bad=0`) on `512x1038x2048`, `512x1025x2048`, `512x4096x2048`
+  and `256x4096x8192`. Clean host build (`gufo_host/build.sh`)
+  passes with the new launcher; synthetic launcher test verifies handled and
+  fallback paths bit-exact. Tested Gufo's grouped-raster token-tile order in
+  the Blood W8A8 kernel (same output bit-for-bit): timing matched the retained
+  rows-fastest order within noise on `2048x4096x4096`/`2048x4096x512` and gave
+  the same ~5% narrow-shape deficit (Gufo's 64x128 BK=4 path), so the wrapper
+  stays simple rows-fastest and narrow shapes stay on fallback. Full-model
+  prefill verification is recorded below.
+
+- Dense-shape audit after row-group pairing (2026-12-28): paired same-process
+  Blood `k_q8f16reg_wmma` vs Gufo `DenseF16Gemm` on the remaining Qwen4 dense
+  shapes:
+  - `m=8192 n=4096 k=256` (`HcMixF16Gemm` dense part): parity (0.818-0.838 ms
+    vs 0.836-0.847 ms); Gufo's fused HC mixer epilogue is still separate, so
+    this stays on Gufo's `HcMixF16Gemm`.
+  - `m=2048 n=4096 k=512` (`sh_down`): Blood 0.310-0.315 ms vs Gufo
+    0.324-0.330 ms (3-6% faster, already routed to Blood).
+  - `m=2048 n=4096 k=4096` (`ssm_out` plain): Blood 2.307-2.308 ms vs Gufo
+    specialized `SsmOutGemm` 2.145-2.174 ms (6-8% slower); prefill keeps the
+    strided Gufo `SsmOutGemm` route.
+  - `m=12288 n=4096 k=2048` (`ssm_in` dense): Blood 6.06-6.13 ms vs Gufo
+    `DenseF16SsmGemm` 6.19-6.26 ms (1-3% faster), but splitting off the
+    convolution is slower overall: full fused GDN projection+conv+recurrence
+    measured 8.20-8.39 ms vs Gufo dense+unconvolved GDN 9.48-9.52 ms and
+    Blood dense+unconvolved GDN 9.14-9.21 ms (9-12% slower than Gufo's fused
+    route). Keeping `gk_ssm_in` fused is correct; a win there needs conv fused
+    into the Blood dense epilogue.
+  - Small F16 projections (`UnquantizedF16Gemm`: router `257x4096x2048` and
+    `ssm_ab` `64x4096x2048`): clean paired benchmark has Gufo at 0.28 ms and
+    0.125 ms per call; a prototype Blood 32x32-tile F16 WMMA kernel was
+    bit-accurate but slower (1.33 ms and 0.265 ms), so it was removed. Beating
+    Gufo there needs a 128x128-tile Blood F16 kernel; the total is ~1.3% of a
+    4096-token pass, so it is lower priority than the MoE/combine kernels.
+
+- Real-weight single-layer integration check (2026-12-28): generated Gufo CPU
+  `layer-ref` fixtures for layer 0 at
+  1,024 tokens and ran `blood-host layer` with no Blood kernels, Blood FFN,
+  Blood dense+W8A8, and all enabled (5 timed reps, 3 rounds each). All runs
+  PASS against the scalar reference (median error 0.00076, worst 0.03553,
+  identical to baseline); FFN runs change only the expected rounding hash
+  (`8636200247935298651` -> `7171701726518045398`). Median layer time:
+  baseline 8.80-8.91 ms, FFN 8.71-8.77 ms, dense+W8A8 8.45-8.77 ms, all
+  8.38-8.44 ms (~4-5% faster on this layer). This exercises the real
+  W8A8 `m=512` routing, Blood dense, panel FFN gate/up/down, and MoE path on
+  real Qwen4 weights without loading the 35 GB model.
+
+- Full-model integration verified (2026-12-28) after stopping the idle
+  `llama-server` (router PID 2721013 / model worker PID 2366548) to free GTT:
+  - `model resident code.i32 N=1024` (reps=10, boosted clocks): baseline
+    319.5-320.3 ms, logits hash `15180568559663681135`, top1 35427; Blood
+    FFN+dense+W8A8 315.3-318.6 ms, hash `14117746463059429240`, top1 35427
+    (~1% faster; rounding hash differs as expected).
+  - `model resident long.i32 N=4096` (reps=3): baseline 1100-1132 ms vs
+    Blood 1094-1178 ms (parity within clock noise), top1 321 in both.
+  - `decode-gen code.i32 N=1024 K=16`: generated token IDs identical between
+    baseline and Blood (15/16 teacher-forced agreement), no GPU errors/resets.
+  - Note: idle GPU clock is 600 MHz; short `reps=2` runs can stay below boost
+    (observed 2-4x swings). Use reps>=10 at N=1024 for timing.
+
+- [x] Route all shim launches through the active stream (2026-12-28):
+  prefill wrappers in `shim.cpp` (dense/quantize/compact/Routed* prefill,
+  GDN, Hc combine/mix, attention/indexer, PLE) still passed `nullptr`, i.e.
+  the legacy default stream, while decode wrappers used `g_stream`. Under an
+  explicit server stream those launches relied on blocking-stream implicit
+  ordering (and would miss capture); all now use `g_stream`. This closes a
+  latent ordering/profiling gap and is the likely source of the one transient
+  `route_tiles at:15` under mixed load. Verified by `capture-check`
+  (`gufo_host/control/capture_check.cpp`, built by `gufo_host/build.sh`):
+  captures quantize, q8_1, narrow_bf16, dense_bf16, swiglu_half, expand_res16,
+  router_topk, compact, combine_mixer, combine_moe and causal attention on an
+  explicit stream, poisons outputs, replays the graph and compares byte-for-byte
+  against eager runs — all 15 checks pass, 0 kernel events. Host builds,
+  32/32 VM tests pass and the full-model GPU runs above completed without
+  kernel events.

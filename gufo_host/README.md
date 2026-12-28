@@ -690,6 +690,23 @@ kernarg ABI before loading and falls back to Gufo with a warning if the
 directory holds an incompatible older build. `VEIN_BLOOD_FFN_PROFILE=1` prints
 optional per-stage HIP-event times on stderr.
 
+In-place expert-order panel variant (2026-12-27): when `q4kf16_moe_gate_up_panel_h.hsaco`,
+`q5kf16_moe_gate_up_panel_h.hsaco`, `q5kf16_moe_panel_h.hsaco` and
+`q6kf16_moe_panel_h.hsaco` are also present, the launcher uses the same
+arithmetic in Gufo's in-place panel layout: paired gate + up + SwiGLU writes
+64-column panels into compact bucket rows, and Q5_K/Q6_K down reads those
+panels directly (no `rows_in` map) before scattering F16 output to slots.
+Outputs are bit-identical to the slot-mapped path (`model resident N=4096`
+logits hash `12908493355752779822`; `moe_group_bench OLD panelab SHARD 4096 20
+NEW` reports `bad=0` over 67M outputs for every gate/down weight combination,
+uniform and skewed routing). Interleaved kernel A/B (`panelab`) shows the
+panel gate ~1-2% faster and panel down ~0.5-1% faster at uniform 4096-token
+routing (larger apparent gains under skew were within contention noise), with
+lower VGPR (gate 172/178 vs 179/185; down 161/166 vs 162/167) and no spills.
+Per-j `sched.barrier` removal and scalar-base 32-bit weight offsets were also
+tried; both were bit-identical but timing-neutral, so only the panel path is
+kept.
+
 Verified (UD-Q4_K_XL, `tokens4k.i32`): `decode-gen N=1024 K=16` produced
 identical 16/16 tokens; `decode-check N=1024` top1 6507 with mean KL 0.0236
 (Gufo baseline 0.0146; Gufo's own int8 budget 0.037); `dflash-gen` 32-token
@@ -727,3 +744,70 @@ DFlash2 (2 slots): a 1,501-token prompt plus 2-token suffix reused `cache_n:
 1501, prompt_n: 2` (25.7 ms prefill vs 727.2 ms fresh, output identical);
 exact regeneration reused `cache_n: 1503, prompt_n: 0` (2.2 ms vs 553.0 ms
 fresh, output identical).
+
+Packed concurrent prompt prefill (2026-12-27): `/v1/completions` and
+`/v1/chat/completions` requests are parsed into pending slots instead of
+prefilling inside `m_handle_conn`. When completion requests arrive together
+on an idle server, `run_serve_multi` waits up to 10 ms to collect the burst,
+then packs fresh prompts of 96..4096 tokens into shared `prefill_packed`
+passes (up to 4096 total tokens per pass) so weight-heavy projections run
+once across requests; cached-prefix, short (<96), and >4096 prompts keep the
+per-request prefill/decode path. Packed prefill captures DFlash2 features per
+prompt through a new `d2_feats` argument on `prefill_packed` / `run_block_packed`,
+and injects them into each slot's drafter session; streaming headers are sent
+at admission time. Verified same outputs as the previous 8-slot server on
+8x385-token (`s300`) and mixed `readme/code/edit` bursts (all output hashes
+identical), plain and DFlash modes, concurrent SSE, cached multi-turn reuse
+(`cache_n=44`), long cached resume, 15,977-token prompt, and a packed group
+containing a >2048-token sparse-attention prompt (hash `0c5bec73694f` matches
+solo prefill). Same-window wall times for 8 concurrent 16-token greedy
+requests: 8x385 tokens **1.64 s** packed vs 1.97 s previous server vs 2.66 s
+Gufo server; mixed burst **2.57 s** vs 3.29 s previous vs 3.24 s Gufo.
+
+Served burst against Gufo 0.45 DFlash2 (2026-12-27): eight concurrent 385-token
+`s300` completions requesting 128 greedy tokens each finished in 3.88-4.70 s
+on Vein's 8-slot server (packed prefill + batched DFlash2; prompt ~1.2 s,
+decode ~2.5 s per request) versus 7.09-8.76 s on Gufo's DFlash2 server for the
+same raw `/v1/completions` requests (1.5-1.9x wall-time speedup). Hash diffs
+between engines are the existing near-tie splits; see DECODE_PLAN.md for
+details and the dense/loop-unroll kernel experiments that were measured and
+not kept.
+
+Blood dense prefill path (`VEIN_BLOOD_DENSE_DIR`, 2026-12-27): optional
+`gufo_host/blood_dense.hip.cpp` launcher loads `q8f16reg_wmma.hsaco`
+(`k_q8f16reg_wmma_kernel`, kernarg ABI 36 B) from the directory and routes
+`gk_dense_f16` calls with `stride == 0` and `k % 64 == 0` through it, falling
+back to Gufo's `DenseF16Gemm` otherwise (and validating the kernarg size before
+launch). Full-model checks with Qwen4-35B-A3B UD-Q4_K_XL: `decode-check N=1024`
+identical top1 43771 and mean KL 0.001842; `decode-gen N=1024 K=16` identical
+generated tokens; `model resident N=1024` identical logits hash
+`15180568559663681135` and 322.2/327.5 -> 319.1/321.5 ms (~1-2% faster);
+`packed-prefill N=1024 B=4` 1205.1/1213.2 -> 1186.6/1183.1 ms (~1.6-2.5%
+faster); served 8x385-token burst prompt phase 1010-1024 -> 977-987 ms
+(~3.5% faster, wall within run noise), identical output hash
+`852dd0f382b9`. No GPU kernel errors or resets. The Blood kernel itself
+(220 VGPR, 98 SGPR, 32 KiB LDS, 0 spills) matches/beats Gufo's dense GEMM on
+most Qwen4 shapes; see `blood_gpu/README.md` and `native/dense_regw_bench.cpp`.
+
+
+### W8A8 prefill kernel (`w8a8gemm_wmma`)
+
+`VEIN_BLOOD_DENSE_DIR` can also contain `w8a8gemm_wmma.hsaco` (built by
+`blood_gpu/build.sh`). The launcher validates the 36-byte kernarg ABI and
+routes `gk_dense_q8` to the Blood W8A8 kernel when:
+`m >= 512`, `batch >= 96`, `k >= 64`, and `k % 32 == 0` — the wider
+projections and the shared-expert `m=512` gate/up shape, where it matches
+or beats Gufo's `W8A8BlockedWmmaGEMMKernel` (including tail token counts).
+The narrower `m=256` mixer-down shapes and short batches keep Gufo's
+64x128 BK=4 / tail kernels.
+
+The kernel consumes Gufo's tiled Q8 activation layout directly, needs no
+extra quantization pass, and is bit-exact with Gufo's W8A8 GEMM
+(`bad=0, max_abs=0` over 8.4M outputs on `2048x4096x4096`, 1M on
+`256x4096x8192`, and 8.4M on `2048x4096x512`). Microbench with the pinned
+Gufo library shows ~parity at `2048x4096x4096` and ~3-6% faster at
+`2048x4096x512`. Full-model verification with Blood FFN + dense + W8A8 on
+Qwen4-35B-A3B gave ~1% faster prefill at N=1024 (`315-319 ms` vs `319-320 ms`),
+parity at N=4096 within clock noise, identical decode token IDs, and no kernel
+errors. In-repo reference/bench:
+`blood_gpu/native/run_native OUT/w8a8gemm_wmma.hsaco w8a8wmma 271 77 512`.

@@ -58,6 +58,7 @@ for f in qwen4exp_ggml_stubs qwen4exp_mmq mmid head_screen q6k_head_screen mmvq 
 done
 cc shim "$here/shim.cpp"
 cc blood_ffn "$here/blood_ffn.hip.cpp"
+cc blood_dense "$here/blood_dense.hip.cpp"
 cc dflash2_shim "$here/dflash2_shim.cpp"
 for x in "${pids[@]}"; do wait "$x"; done
 "$clr/bin/hipcc" -shared -Wl,-z,defs "${objs[@]}" -o "$out/libgufokernels.so"
@@ -67,6 +68,7 @@ gi=(-I"$g" -I"$g/include" -I"$g/src/formats/gguf/include")
 "$gxx" -std=c++20 -O2 "${gi[@]}" -c "$here/control/moe_ref.cpp" -o "$out/ref_moe.o"
 "$clr/bin/hipcc" -std=c++20 -O3 "$here/control/control.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/cpp-host" -L"$out" -lgufokernels
 "$clr/bin/hipcc" "${flags[@]}" "$here/control/moe_bench.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/moe-bench" -L"$out" -lgufokernels
+"$clr/bin/hipcc" "${flags[@]}" "$here/control/capture_check.cpp" -x none -o "$out/capture-check" -L"$out" -lgufokernels
 rm -rf "$out/pkg"; mkdir "$out/pkg"
 # shellcheck source=host_sources.sh
 source "$here/host_sources.sh"
