@@ -961,18 +961,12 @@ pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs 
     if n < 96 || n + 1 > CACHE {
         fail std.Malformed { at: 86u64 }
     }
-    let cat = open_catalog(path0, path1)?
     let tokens = read_all(tokens_path, (n + 1) * 4)?
-    hip_ok(Model.mmq_init(0i32), 45)?
-    let ws: Vec<Blk> = Vec.new()
-    let sts: Vec<LState> = Vec.new()
+    let mb = load_model_blocks(path0, path1)?
+    let cat = mb.cat
+    let ws = mb.ws
+    let sts = alloc_states(ws[..], 1u64, false)?
     let il: u64 = 0
-    while il < LAYERS {
-        let b = load_block(cat, il)?
-        sts.push(new_state(b, false)?)
-        ws.push(b)
-        il += 1
-    }
     let h = load_head(cat)?
     let want_res = dev(LAYERS * HC * 4)?
     let got_res = dev(LAYERS * HC * 4)?
@@ -1032,18 +1026,11 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
     if n < 96 || n + k > CACHE || (graph != 0 && n + k > 2048) {
         fail std.Malformed { at: 89u64 }
     }
-    let cat = open_catalog(path0, path1)?
     let prompt = read_all(tokens_path, n * 4)?
-    hip_ok(Model.mmq_init(0i32), 45)?
-    let ws: Vec<Blk> = Vec.new()
-    let sts: Vec<LState> = Vec.new()
-    let il: u64 = 0
-    while il < LAYERS {
-        let b = load_block(cat, il)?
-        sts.push(new_state(b, false)?)
-        ws.push(b)
-        il += 1
-    }
+    let mb = load_model_blocks(path0, path1)?
+    let cat = mb.cat
+    let ws = mb.ws
+    let sts = alloc_states(ws[..], 1u64, false)?
     let h = load_head(cat)?
     let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
     let first_logits = dev(VOCAB * 4)?

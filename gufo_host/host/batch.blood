@@ -9,6 +9,19 @@ priv fn alloc_head_scratch() -> (u64, u64) needs { std.Unsafe, CMem, Hip, Model 
     (dev(Model.q8_1_bytes(32i32, HID.to_i32()))?, dev(VOCAB * 4)?)
 }
 
+priv struct ModelBlocks {
+    cat: Catalog,
+    ws: Vec<Blk>,
+}
+
+/// Load the catalog and model blocks shared by the host model paths.
+priv fn load_model_blocks(path0: str, path1: str) -> ModelBlocks needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let cat = open_catalog(path0, path1)?
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws = load_blocks(cat)?
+    ModelBlocks { cat, ws }
+}
+
 priv struct BatchModel {
     cat: Catalog,
     ws: Vec<Blk>,
@@ -17,9 +30,9 @@ priv struct BatchModel {
 
 /// Load the catalog, model blocks, and n-gram source shared by the batch paths.
 priv fn load_batch_model(path0: str, path1: str) -> BatchModel needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
-    let cat = open_catalog(path0, path1)?
-    hip_ok(Model.mmq_init(0i32), 45)?
-    let ws = load_blocks(cat)?
+    let mb = load_model_blocks(path0, path1)?
+    let cat = mb.cat
+    let ws = mb.ws
     let src = spec_src(cat)?
     BatchModel { cat, ws, src }
 }

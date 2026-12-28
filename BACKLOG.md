@@ -43,11 +43,13 @@ four loops remain large and similar.
   `alloc_attn_batch` share GDN/attention scratch allocation and staging for
   fixed-width batch-gen and spec. Remaining setup tails and the full shared
   step engine remain.
-- Shared `load_batch_model` loads the catalog, blocks, and n-gram source for
-  packed-prefill, the HTTP server, single-user `spec-gen`/`dflash-gen`, and
-  `load_batch_base`, which adds prompt, decoder, position/token buffers, and
-  head scratch for batch-gen, batch-spec-gen, and batch-dflash-gen. Remaining
-  setup tails and the full shared step engine remain.
+- Shared `load_model_blocks` loads the catalog and model blocks for
+  `decode-check`/`decode-gen` and `load_batch_model`; `load_batch_model` adds
+  the n-gram source for packed-prefill, the HTTP server, single-user
+  `spec-gen`/`dflash-gen`, and `load_batch_base`, which adds prompt, decoder,
+  position/token buffers, and head scratch for batch-gen, batch-spec-gen, and
+  batch-dflash-gen. Remaining setup tails and the full shared step engine
+  remain.
 - Keep the existing benchmark output format stable so recorded numbers remain
   comparable.
 
@@ -204,6 +206,10 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- Decode model-block loader (2026-12-28): `decode-check` and `decode-gen` now
+  use `load_model_blocks` and `alloc_states` instead of repeating the catalog,
+  mmq init, block load, and state setup loop. Verified with `decode-check
+  N=96` (same top1/KL output) and `decode-gen N=1024 K=8 graph=0` (58 tok/s).
 - Spec-check width bound (2026-12-28): `spec-check` looped over the full
   64-row wide budget instead of the documented 1..16 verification widths,
   causing excessive state allocation and no output. Added
