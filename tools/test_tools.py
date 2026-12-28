@@ -42,25 +42,22 @@ class CommonTests(unittest.TestCase):
             with mock.patch.object(common, 'P', d):
                 self.assertEqual(common.ids('sample'), (1, -2, 3))
 
-    def test_vocab_decodes_token_table(self):
-        tokens = [b'A', b'B', b'C']
-        buf = io.BytesIO()
-        buf.write(b'\0' * 8)          # magic + version
-        buf.write(struct.pack('<Q', 0))  # tensor count
-        buf.write(struct.pack('<Q', 1))  # kv count
-        key = b'tokenizer.ggml.tokens'
-        buf.write(struct.pack('<Q', len(key)) + key)
-        buf.write(struct.pack('<I', 9))  # array
-        buf.write(struct.pack('<I', 8))  # string elements
-        buf.write(struct.pack('<Q', len(tokens)))
-        for t in tokens:
-            buf.write(struct.pack('<Q', len(t)) + t)
-        with tempfile.NamedTemporaryFile() as f:
-            f.write(buf.getvalue())
-            f.flush()
-            with mock.patch.object(common, 'S1', f.name):
-                decode = common.vocab()
-        self.assertEqual(decode([0, 1, 2]), 'ABC')
+    def test_vocab_uses_vein_cli(self):
+        seen = {}
+        def fake_run(args, **kwargs):
+            seen['args'] = args
+            seen['kwargs'] = kwargs
+            with open(args[3], 'rb') as f:
+                seen['ids'] = struct.unpack('<3I', f.read())
+            return mock.Mock(stdout=b'ABC')
+        with mock.patch.object(common, 'vein_bin', return_value='/bin/vein'), \
+             mock.patch.object(common, 'S1', '/model.gguf'), \
+             mock.patch.object(common.subprocess, 'run', side_effect=fake_run):
+            decode = common.vocab()
+            self.assertEqual(decode([7, 8, 9]), 'ABC')
+        self.assertEqual(seen['args'][:3], ['/bin/vein', 'detokenize', '/model.gguf'])
+        self.assertEqual(seen['ids'], (7, 8, 9))
+        self.assertTrue(seen['kwargs']['check'])
 
 
 class GpuClientsTests(unittest.TestCase):

@@ -3,7 +3,7 @@
 Defaults keep the original local setup; override with environment variables so
 the scripts do not depend on a particular Nix store path or model mount.
 """
-import importlib.util, os, re, struct, subprocess, tempfile, time
+import importlib.util, os, re, shutil, struct, subprocess, tempfile, time
 
 T = os.environ.get('VEIN_GH_DIR', os.path.join(tempfile.gettempdir(), 'gh'))
 P = os.path.join(T, 'spec', 'prompts')
@@ -57,37 +57,24 @@ def quiet(limit=6 * 3600):
     raise RuntimeError('no quiet window')
 
 
+def vein_bin():
+    for p in (os.environ.get('VEIN_BIN'),
+              os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'vein'),
+              shutil.which('vein')):
+        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    raise RuntimeError('missing vein CLI (set VEIN_BIN or build ./vein)')
+
+
 def vocab():
-    with open(S1, 'rb') as f:
-        u32 = lambda: struct.unpack('<I', f.read(4))[0]
-        u64 = lambda: struct.unpack('<Q', f.read(8))[0]
-        f.read(8); u64()
-        nkv = u64()
-        size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-        def val(t):
-            if t == 8:
-                return f.read(u64())
-            if t == 9:
-                e, n = u32(), u64()
-                return [val(e) for _ in range(n)]
-            return f.read(size[t])
-        tokens = None
-        for _ in range(nkv):
-            k = f.read(u64()).decode()
-            v = val(u32())
-            if k == 'tokenizer.ggml.tokens':
-                tokens = v
-                break
-    if tokens is None:
-        raise RuntimeError(f'{S1}: tokenizer.ggml.tokens metadata not found')
-    bs = [*range(33, 127), *range(161, 173), *range(174, 256)]
-    cs = bs[:]
-    for b in range(256):
-        if b not in bs:
-            bs.append(b)
-            cs.append(256 + len(cs) - 188)
-    back = {chr(c): b for b, c in zip(bs, cs)}
-    return lambda ids: b''.join(bytes(back[c] for c in tokens[i].decode()) for i in ids).decode(errors='ignore')
+    def decode(ids):
+        with tempfile.NamedTemporaryFile(suffix='.i32') as f:
+            f.write(struct.pack(f'<{len(ids)}I', *ids))
+            f.flush()
+            r = subprocess.run([vein_bin(), 'detokenize', S1, f.name],
+                               capture_output=True, check=True)
+        return r.stdout.decode('utf-8', errors='ignore')
+    return decode
 
 
 def ids(name):

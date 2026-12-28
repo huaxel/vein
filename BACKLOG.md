@@ -72,14 +72,6 @@ prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
   single package layout for shared modules (or an upstream Blood change)
   rather than a symlink tree.
 
-### 7. Finish `tools/*.py` cleanup
-
-`tools/common.py` and the importable `tools/gpuclients.py` removed the largest
-duplication, and `scoreboard.py`/`burst_prefill.py` now use `argparse`.
-
-- Consider calling the Blood CLI for tokenization/detokenization instead of
-  keeping a second GGUF tokenizer in Python.
-
 ### 8. Extend tests beyond the GPU-free gate
 
 `just ci` now covers Blood checks, host VM tests, Python compile, shell syntax,
@@ -189,6 +181,10 @@ across single-user and `users4`/`users8` (see item 12).
   host and C++ controls propagate those failures through `hip_ok`/`Ok`.
   Verified with `capture-check`, host VM tests, and full-model resident hashes
   (`15180568559663681135` baseline, `14117746463059429240` Blood kernels).
+- Tools tokenizer cleanup: `tools/common.py` now calls the Blood CLI
+  (`vein detokenize`) through a temp token file instead of parsing GGUF
+  tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
+  and verifies the arguments and little-endian token IDs.
 - Stable timing measurements (2026-12-28): the N=4096 prefill comparison
   (6 interleaved warmed rounds, reps=5) measured baseline median 1164.1 ms vs
   Blood 1105.4 ms (~5.3% faster). Two order-reversed live server rounds with
