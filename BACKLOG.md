@@ -199,6 +199,10 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- Kernel build toolchain resolution (2026-12-28): `blood_gpu/build.sh` now
+  resolves `nixpkgs#rocmPackages.rocm-toolchain` in the same Nix call as LLVM
+  and SPIR-V tools; `BLOOD_GPU_ROCM` still overrides the bin directory. `just
+  kernels` passed with the hardcoded path removed.
 - N-gram table fd reuse (2026-12-28): `Ngram` now keeps one read-only table
   fd for hint, row, range and warm calls instead of opening and closing the
   11.5 GB shard on every row; contexts close it at cleanup. Removed the unused

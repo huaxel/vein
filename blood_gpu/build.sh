@@ -6,16 +6,17 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(realpath -m "$1"); mkdir -p "$out"
-# Resolve both Nix tools in one call (outputs print in argument order).
+# Resolve all Nix tools in one call (outputs print in argument order).
 mapfile -t nix_outs < <(nix build --no-link --print-out-paths \
   "nixpkgs#llvmPackages_22.llvm^out" \
-  "nixpkgs#spirv-tools^out")
-if [ "${#nix_outs[@]}" -ne 2 ]; then
-  echo "expected 2 Nix outputs, got ${#nix_outs[@]}" >&2; exit 1
+  "nixpkgs#spirv-tools^out" \
+  "nixpkgs#rocmPackages.rocm-toolchain^out")
+if [ "${#nix_outs[@]}" -ne 3 ]; then
+  echo "expected 3 Nix outputs, got ${#nix_outs[@]}" >&2; exit 1
 fi
-ROCM=${BLOOD_GPU_ROCM:-/nix/store/zzs6pj130ixb53698pr6khgvhddm6kdv-rocm-toolchain/bin}
 LLVM22=${nix_outs[0]}/bin
 SPIRV_TOOLS=${nix_outs[1]}/bin
+ROCM=${BLOOD_GPU_ROCM:-${nix_outs[2]}/bin}
 export PATH="$HOME/.blood/bin:$SPIRV_TOOLS:$PATH" BLOOD_CC=$ROCM/clang
 work=$(mktemp -d -t blood-gpu.XXXXXX)
 trap 'rm -rf -- "$work"' EXIT
