@@ -36,9 +36,11 @@ four loops remain large and similar.
 - Extract a shared batched-step engine used by the CLI benchmarks and the
   server where the semantics match.
 - Factor repeated timing/report formatting and active-set bookkeeping. Shared
-  `batch_rates` and `batch_report` now compute rates and emit the verified
-  report for the spec and dflash benchmarks; their setup/staging tails and
-  active-set scans remain.
+  `batch_rates` and `batch_report` compute rates and emit the verified report;
+  `stage_lookahead_hints` and `stage_lookahead_rows` share lookahead staging
+  across the batch-gen and spec loops (dflash shares hints and keeps inline
+  row staging to overlap with layer 0). Setup tails and the full shared step
+  engine remain.
 - Keep the existing benchmark output format stable so recorded numbers remain
   comparable.
 

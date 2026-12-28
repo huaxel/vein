@@ -62,6 +62,67 @@ priv fn copy_tokens(src: [u8], len: u64) -> Vec<u8> {
     out
 }
 
+priv fn look_id(seq: [u8], drafts: [u32], t0: u64, t: u64) -> u64 {
+    if t <= t0 { id_at(seq, t) } else { drafts[t - t0 - 1].to_u64() }
+}
+
+/// Stage lookahead ids, n-gram hints, embeddings, and position records for a
+/// batched step. `w_sess[s]` rows for session `s` start at `offs[s]`.
+priv fn stage_lookahead_hints(
+    src: SpecSrc, d: Dec, seqs: [Vec<u8>], drafts: [Vec<u32>], positions: [u64],
+    w_sess: [u64], offs: [u64], b: u64, r: u64, pos_dev: u64, p0: u64
+) -> () needs { std.Unsafe, Hip, Dk, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
+    let hpos = src.hres + r * 4 + 64
+    let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
+    let s: u64 = 0
+    while s < b {
+        let t0 = positions[s]
+        let off = offs[s]
+        let w_s = w_sess[s]
+        hpp.write_at(s * 2, t0.to_u32())
+        hpp.write_at(s * 2 + 1, (t0 / 4).to_u32())
+        let li: u64 = 0
+        while li < w_s {
+            let t = t0 + li
+            let x0 = look_id(seqs[s][..], drafts[s][..], t0, t)
+            let x1 = if t >= 1 { look_id(seqs[s][..], drafts[s][..], t0, t - 1) } else { src.ng.eos }
+            let x2 = if t >= 2 && x1 != src.ng.eos { look_id(seqs[s][..], drafts[s][..], t0, t - 2) } else { src.ng.eos }
+            ngram_hint(src.ng, x0, x1, x2, p0)?
+            hidp.write_at(off + li, x0.to_u32())
+            li += 1
+        }
+        s += 1
+    }
+    hip_ok(Hip.copy_async(src.ids, src.hres, r * 4, 1i32), 83)?
+    hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, r.to_u32(), 4u32), 134)?
+    hip_ok(Hip.copy_async(pos_dev, hpos, b * 8, 1i32), 83)?
+}
+
+/// Stage n-gram embedding rows and upload them for the same lookahead batch.
+priv fn stage_lookahead_rows(
+    src: SpecSrc, d: Dec, seqs: [Vec<u8>], drafts: [Vec<u32>], positions: [u64],
+    w_sess: [u64], offs: [u64], b: u64, r: u64
+) -> () needs { std.Unsafe, Hip, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let s: u64 = 0
+    while s < b {
+        let t0 = positions[s]
+        let off = offs[s]
+        let w_s = w_sess[s]
+        let li: u64 = 0
+        while li < w_s {
+            let t = t0 + li
+            let x0 = look_id(seqs[s][..], drafts[s][..], t0, t)
+            let x1 = if t >= 1 { look_id(seqs[s][..], drafts[s][..], t0, t - 1) } else { src.ng.eos }
+            let x2 = if t >= 2 && x1 != src.ng.eos { look_id(seqs[s][..], drafts[s][..], t0, t - 2) } else { src.ng.eos }
+            ngram_row(src.ng, x0, x1, x2, src.hple + (off + li) * HID * 4)?
+            li += 1
+        }
+        s += 1
+    }
+    hip_ok(Hip.copy_async(d.ple_emb, src.hple, r * HID * 4, 1i32), 83)?
+}
+
 /// One layer of a multi-stream decode pass of `b` sessions (1..=SEG).
 /// `sts` is flattened `[b * LAYERS]`, indexed by `s * LAYERS + il`.
 /// `positions` holds each session's current position; `pos_dev` holds `b`
@@ -178,6 +239,9 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
     let seqs: Vec<Vec<u8>> = Vec.new()
     let lens: Vec<u64> = Vec.new()
     let positions: Vec<u64> = Vec.new()
+    let look_ws: Vec<u64> = Vec.new()
+    let look_offs: Vec<u64> = Vec.new()
+    let look_drafts: Vec<Vec<u32>> = Vec.new()
     s_idx = 0
     while s_idx < b {
         let len_s = n - s_idx * 16
@@ -191,6 +255,9 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
         push_u32(mut seq_s, g0.to_u32())
         seqs.push(seq_s)
         positions.push(len_s)
+        look_ws.push(1u64)
+        look_offs.push(s_idx)
+        look_drafts.push(Vec.new())
         s_idx += 1
     }
 
@@ -229,35 +296,8 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
             wall0 = std.sys.Clock.now()
         }
         let p0 = std.sys.Clock.now()
-        // Hint all b n-gram lookups, stage ids & positions, embed on GPU, read n-gram rows.
-        let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
-        let hpos = src.hres + 64
-        let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
-        s_idx = 0
-        while s_idx < b {
-            let t = positions[s_idx]
-            let x0 = id_at(seqs[s_idx][..], t)
-            let x1 = if t >= 1 { id_at(seqs[s_idx][..], t - 1) } else { src.ng.eos }
-            let x2 = if t >= 2 && x1 != src.ng.eos { id_at(seqs[s_idx][..], t - 2) } else { src.ng.eos }
-            ngram_hint(src.ng, x0, x1, x2, p0)?
-            hidp.write_at(s_idx, x0.to_u32())
-            hpp.write_at(s_idx * 2, t.to_u32())
-            hpp.write_at(s_idx * 2 + 1, (t / 4).to_u32())
-            s_idx += 1
-        }
-        hip_ok(Hip.copy_async(src.ids, src.hres, b * 4, 1i32), 83)?
-        hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, b.to_u32(), 4u32), 134)?
-        hip_ok(Hip.copy_async(pos_dev, hpos, b * 8, 1i32), 83)?
-        s_idx = 0
-        while s_idx < b {
-            let t = positions[s_idx]
-            let x0 = id_at(seqs[s_idx][..], t)
-            let x1 = if t >= 1 { id_at(seqs[s_idx][..], t - 1) } else { src.ng.eos }
-            let x2 = if t >= 2 && x1 != src.ng.eos { id_at(seqs[s_idx][..], t - 2) } else { src.ng.eos }
-            ngram_row(src.ng, x0, x1, x2, src.hple + s_idx * HID * 4)?
-            s_idx += 1
-        }
-        hip_ok(Hip.copy_async(d.ple_emb, src.hple, b * HID * 4, 1i32), 83)?
+        stage_lookahead_hints(src, d, seqs[..], look_drafts[..], positions[..], look_ws[..], look_offs[..], b, b, pos_dev, p0)?
+        stage_lookahead_rows(src, d, seqs[..], look_drafts[..], positions[..], look_ws[..], look_offs[..], b, b)?
         let a = std.sys.Clock.now()
         prep_ns.push(a - p0)
 
@@ -1103,6 +1143,15 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     Dk.set_stream(st)
     let exec: u64 = 0
 
+    let w_sess: Vec<u64> = Vec.new()
+    let offs: Vec<u64> = Vec.new()
+    s_idx = 0
+    while s_idx < b {
+        w_sess.push(w)
+        offs.push(s_idx * w)
+        s_idx += 1
+    }
+
     let passes: u64 = 0
     let timed_tokens: u64 = 0
     let total_accepted: u64 = 0
@@ -1116,53 +1165,11 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
             wall0 = std.sys.Clock.now()
         }
         let p0 = std.sys.Clock.now()
-        // Build lookahead sequences, hint n-grams, stage ids & positions.
+        stage_lookahead_hints(src, d, seqs[..], drafts[..], positions[..], w_sess[..], offs[..], b, r, pos_dev, p0)?
+        stage_lookahead_rows(src, d, seqs[..], drafts[..], positions[..], w_sess[..], offs[..], b, r)?
         let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
         let hpos = src.hres + r * 4 + 64
         let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
-        let looks: Vec<Vec<u8>> = Vec.new()
-        s_idx = 0
-        while s_idx < b {
-            let t0 = positions[s_idx]
-            let lk = seqs[s_idx].clone()
-            let di: u64 = 0
-            while di < depth {
-                push_u32(mut lk, drafts[s_idx][di])
-                di += 1
-            }
-            hpp.write_at(s_idx * 2, t0.to_u32())
-            hpp.write_at(s_idx * 2 + 1, (t0 / 4).to_u32())
-            let li: u64 = 0
-            while li < w {
-                let t = t0 + li
-                let x0 = id_at(lk[..], t)
-                let x1 = if t >= 1 { id_at(lk[..], t - 1) } else { src.ng.eos }
-                let x2 = if t >= 2 && x1 != src.ng.eos { id_at(lk[..], t - 2) } else { src.ng.eos }
-                ngram_hint(src.ng, x0, x1, x2, p0)?
-                hidp.write_at(s_idx * w + li, x0.to_u32())
-                li += 1
-            }
-            looks.push(lk)
-            s_idx += 1
-        }
-        hip_ok(Hip.copy_async(src.ids, src.hres, r * 4, 1i32), 83)?
-        hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, r.to_u32(), 4u32), 134)?
-        hip_ok(Hip.copy_async(pos_dev, hpos, b * 8, 1i32), 83)?
-        s_idx = 0
-        while s_idx < b {
-            let t0 = positions[s_idx]
-            let li: u64 = 0
-            while li < w {
-                let t = t0 + li
-                let x0 = id_at(looks[s_idx][..], t)
-                let x1 = if t >= 1 { id_at(looks[s_idx][..], t - 1) } else { src.ng.eos }
-                let x2 = if t >= 2 && x1 != src.ng.eos { id_at(looks[s_idx][..], t - 2) } else { src.ng.eos }
-                ngram_row(src.ng, x0, x1, x2, src.hple + (s_idx * w + li) * HID * 4)?
-                li += 1
-            }
-            s_idx += 1
-        }
-        hip_ok(Hip.copy_async(d.ple_emb, src.hple, r * HID * 4, 1i32), 83)?
 
         let v0 = std.sys.Clock.now()
         if passes == 0 {
@@ -1442,10 +1449,6 @@ priv fn choose_dflash_widths(b: u64, depth: u64, confs: [f32], cal_seen: [f64], 
     out
 }
 
-priv fn look_id(seq: [u8], drafts: [u32], t0: u64, t: u64) -> u64 {
-    if t <= t0 { id_at(seq, t) } else { drafts[t - t0 - 1].to_u64() }
-}
-
 /// Multi-stream speculative DFlash2 decode: `b` independent sessions (`1 <= b <= 8`),
 /// each verifying `1 + k_s` tokens per pass inside one eager forward pass (or
 /// fixed `depth` drafts when `fixed != 0`). With adaptive widths, `k_s` is chosen
@@ -1680,31 +1683,7 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
             s_idx += 1
         }
         d.n = r
-        let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
-        let hpos = src.hres + r * 4 + 64
-        let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
-        s_idx = 0
-        while s_idx < b {
-            let t0 = positions[s_idx]
-            let w_s = w_sess[s_idx]
-            let off_s = offs[s_idx]
-            hpp.write_at(s_idx * 2, t0.to_u32())
-            hpp.write_at(s_idx * 2 + 1, (t0 / 4).to_u32())
-            let li: u64 = 0
-            while li < w_s {
-                let t = t0 + li
-                let x0 = look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t)
-                let x1 = if t >= 1 { look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t - 1) } else { src.ng.eos }
-                let x2 = if t >= 2 && x1 != src.ng.eos { look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t - 2) } else { src.ng.eos }
-                ngram_hint(src.ng, x0, x1, x2, p0)?
-                hidp.write_at(off_s + li, x0.to_u32())
-                li += 1
-            }
-            s_idx += 1
-        }
-        hip_ok(Hip.copy_async(src.ids, src.hres, r * 4, 1i32), 83)?
-        hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, r.to_u32(), 4u32), 134)?
-        hip_ok(Hip.copy_async(pos_dev, hpos, b * 8, 1i32), 83)?
+        stage_lookahead_hints(src, d, seqs[..], drafts[..], positions[..], w_sess[..], offs[..], b, r, pos_dev, p0)?
 
         // Stage per-pass GDN / attention tables for this width partition.
         il = 0
