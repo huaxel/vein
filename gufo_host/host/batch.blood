@@ -709,26 +709,6 @@ pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u
     std.sys.Stdio.write_out(o)?
 }
 
-/// Carried state with 1-segment rollback snapshots (up to SEG tokens per pass).
-priv fn new_state_1seg(b: Blk) -> LState needs { std.Unsafe, CMem, Hip, Dk } fails { std.Malformed } {
-    LState {
-        conv: if b.linear { dev(3 * HC * 4)? } else { 0u64 },
-        state: if b.linear { dev(32 * 128 * 128 * 4)? } else { 0u64 },
-        keys: if b.linear { 0u64 } else { dev(CACHE * 512 * 2)? },
-        values: if b.linear { 0u64 } else { dev(CACHE * 512 * 2)? },
-        ring: if b.linear { 0u64 } else { dev(RING.to_u64() * 128 * 4)? },
-        blocks: if b.linear { 0u64 } else { dev(CACHE / 4 * 128 * 2)? },
-        ple: if b.ple_key != 0 { dev(9 * HC * 4)? } else { 0u64 },
-        item: 0u64,
-        snap_state: if b.linear { dev(Dk.snap_state_floats() * 4)? } else { 0u64 },
-        snap_conv: if b.linear { dev(7 * 3 * HC * 4)? } else { 0u64 },
-        snap_ple: if b.ple_key != 0 { dev(7 * 9 * HC * 4)? } else { 0u64 },
-        w_state: 0u64,
-        w_conv: 0u64,
-        w_ple: 0u64,
-    }
-}
-
 /// One layer of a multi-stream speculative decode pass: `b` sessions packed
 /// into `r = d.n` rows (`r <= ROWS`), each session `s` occupying
 /// `[offs[s], offs[s] + ws_s[s])`. Graph-capturable within dense budget.
@@ -967,15 +947,10 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     let draft_res = dev(b * HC * 4)?
     let draft_ids_host = host_mem(b * 4)?
 
-    let sts: Vec<LState> = Vec.new()
+    let sts = alloc_states_1seg(ws[..], b)?
     let x_sts: Vec<LState> = Vec.new()
     let s_idx: u64 = 0
     while s_idx < b {
-        il = 0
-        while il < LAYERS {
-            sts.push(new_state_1seg(ws[il])?)
-            il += 1
-        }
         x_sts.push(new_state(x.w, false)?)
         s_idx += 1
     }
@@ -1579,16 +1554,7 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     let otp = std.ffi.Ptr<i32>.from_raw(out_toks)
     let ocp = std.ffi.Ptr<f32>.from_raw(out_confs)
 
-    let sts: Vec<LState> = Vec.new()
-    s_idx = 0
-    while s_idx < b {
-        il = 0
-        while il < LAYERS {
-            sts.push(new_state_1seg(ws[il])?)
-            il += 1
-        }
-        s_idx += 1
-    }
+    let sts = alloc_states_1seg(ws[..], b)?
 
     // Prefill each session and inject its prompt features into its DFlash2 ring.
     let p_rows = prefill_rows(n + k + max_w)

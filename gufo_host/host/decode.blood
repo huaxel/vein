@@ -12,11 +12,7 @@ namespace phase0
 /// The n = 1 routes not bound for prefill (shim.cpp, "decode" section).
 pub extern service Dk {
     fn small(w: u64, ty: u32, x: u64, out: u64, n: u32, m: u32, k: u32) -> i32 = "gk_small";
-    fn hc_combine(res: u64, block_out: u64, inject: u64, n: u32) = "gk_hc_combine";
     fn moe_epilogue(expert_out: u64, weights: u64, shared: u64, router: u64, out: u64, n: u32) = "gk_moe_epilogue";
-    fn sigmoid_mul(x: u64, g: u64, count: u64) = "gk_sigmoid_mul";
-    fn swiglu(gate: u64, up: u64, count: u64) = "gk_swiglu";
-    fn gdn_decode(qkv: u64, z: u64, ab: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, n: u32, eps: f32, qkv_stride: u32, z_stride: u32) -> i32 = "gk_gdn_decode";
     fn gdn_item(qkv: u64, z: u64, ab: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, n: u32) -> u64 = "gk_gdn_item";
     fn gdn_item_bytes() -> u64 = "gk_gdn_item_bytes";
     fn gdn_batch_set(dst: u64, idx: u32, qkv: u64, z: u64, ab: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, snap_state: u64, snap_conv: u64, n: u32) -> i32 = "gk_gdn_batch_set";
@@ -29,7 +25,6 @@ pub extern service Dk {
     fn attn_batch_set_sess(dst: u64, idx: u32, keys: u64, values: u64, ring: u64, blocks: u64, start_pos: u64, first_block: u64, n_tokens: u32) -> i32 = "gk_attn_batch_set_sess";
     fn attn_batch_set_sess_host(dst: u64, idx: u32, keys: u64, values: u64, ring: u64, blocks: u64, start_pos: u64, first_block: u64, n_tokens: u32) = "gk_attn_batch_set_sess_host";
     fn attn_batch_dense(packed: u64, q_norm: u64, k_norm: u64, query: u64, qgate: u64, ctx: u64, out_q8: u64, partials: u64, n_rows: u32, rows_table: u64, sess_table: u64, eps: f32) -> i32 = "gk_attn_batch_dense";
-    fn gdn_step(item: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, n: u32, eps: f32, qkv_stride: u32, z_stride: u32) -> i32 = "gk_gdn_step";
     fn gdn_fused_state_bytes() -> u64 = "gk_gdn_fused_state_bytes";
     fn gdn_fused(qkv: u64, z: u64, ab: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, conv_state: u64, conv_scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, out_q8_1: u64, fused_state: u64, ab_w: u64, ab_type: u32, ab_x: u64, ab_out: u64, ab_k: u32, n: u32, eps: f32, snap_state: u64, snap_conv: u64) -> i32 = "gk_gdn_fused";
     fn snap_state_floats() -> u64 = "gk_snap_state_floats";
@@ -39,7 +34,6 @@ pub extern service Dk {
     fn moe_rows(gt: i32, gate: u64, up: u64, xq: u64, ids: u64, gated: u64, dt: i32, down: u64, out: u64, n: u32) -> i32 = "gk_moe_rows";
     fn ple_rows(key: u64, query: u64, value: u64, gated: u64, norm: u64, conv_norm: u64, conv_w: u64, history: u64, scratch: u64, conv: u64, res: u64, n: u32, eps: f32, snap: u64) = "gk_ple_rows";
     fn attn_prepare(packed: u64, q_norm: u64, k_norm: u64, query: u64, gate: u64, keys: u64, values: u64, n: u32, start_pos: u64, eps: f32) -> i32 = "gk_attn_prepare";
-    fn attn_decode(query: u64, keys: u64, values: u64, out: u64, partials: u64, splits: u32, n: u32, start_pos: u64) -> i32 = "gk_attn_decode";
     fn hc_fused_bytes() -> u64 = "gk_hc_fused_bytes";
     fn hc_epilogue8(xn: u64, gate: u64, inject_w: u64, mixed: u64, inject: u64, mixed_q8: u64, n: u32) = "gk_hc_epilogue8";
     fn hc_combine8(res: u64, block_out: u64, inject: u64, n: u32) = "gk_hc_combine8";
@@ -136,6 +130,109 @@ priv fn new_state(b: Blk, snaps: bool) -> LState needs { std.Unsafe, CMem, Hip, 
         w_state: if snaps && b.linear { dev((MAX_SEGS - 1) * 32 * 128 * 128 * 4)? } else { 0u64 },
         w_conv: if snaps && b.linear { dev((MAX_SEGS - 1) * 3 * HC * 4)? } else { 0u64 },
         w_ple: if snaps && b.ple_key != 0 { dev((MAX_SEGS - 1) * 9 * HC * 4)? } else { 0u64 },
+    }
+}
+
+/// Carried state with 1-segment rollback snapshots (up to SEG tokens per pass).
+pub fn new_state_1seg(b: Blk) -> LState needs { std.Unsafe, CMem, Hip, Dk } fails { std.Malformed } {
+    let s = new_state(b, false)?
+    s.snap_state = if b.linear { dev(Dk.snap_state_floats() * 4)? } else { 0u64 }
+    s.snap_conv = if b.linear { dev(7 * 3 * HC * 4)? } else { 0u64 }
+    s.snap_ple = if b.ple_key != 0 { dev(7 * 9 * HC * 4)? } else { 0u64 }
+    s
+}
+
+priv fn alloc_state_stack(ws: [Blk], b: u64, snaps: bool, one_seg: bool) -> Vec<LState> needs { std.Unsafe, CMem, Hip, Dk } fails { std.Malformed } {
+    let sts: Vec<LState> = Vec.new()
+    let s: u64 = 0
+    while s < b {
+        let il: u64 = 0
+        while il < LAYERS {
+            sts.push(if one_seg { new_state_1seg(ws[il])? } else { new_state(ws[il], snaps)? })
+            il += 1
+        }
+        s += 1
+    }
+    sts
+}
+
+/// Zero a state's recurrent buffers, optionally including attention caches.
+pub fn zero_state(st: LState, caches: bool) needs { Layer } fails { std.Malformed } {
+    if st.conv != 0 {
+        hip_ok(Layer.hipMemset(st.conv, 0i32, 3 * HC * 4), 14)?
+    }
+    if st.state != 0 {
+        hip_ok(Layer.hipMemset(st.state, 0i32, 32 * 128 * 128 * 4), 14)?
+    }
+    if st.ple != 0 {
+        hip_ok(Layer.hipMemset(st.ple, 0i32, 9 * HC * 4), 14)?
+    }
+    if caches {
+        if st.ring != 0 {
+            hip_ok(Layer.hipMemset(st.ring, 0i32, RING.to_u64() * 128 * 4), 14)?
+        }
+        if st.blocks != 0 {
+            hip_ok(Layer.hipMemset(st.blocks, 0i32, CACHE / 4 * 128 * 2), 14)?
+        }
+    }
+}
+
+/// Allocate `b` independent state stacks over `ws` (one `LState` per layer).
+pub fn alloc_states(ws: [Blk], b: u64, snaps: bool) -> Vec<LState> needs { std.Unsafe, CMem, Hip, Dk } fails { std.Malformed } {
+    alloc_state_stack(ws, b, snaps, false)?
+}
+
+/// Allocate `b` independent 1-segment-snapshot state stacks over `ws`.
+pub fn alloc_states_1seg(ws: [Blk], b: u64) -> Vec<LState> needs { std.Unsafe, CMem, Hip, Dk } fails { std.Malformed } {
+    alloc_state_stack(ws, b, false, true)?
+}
+
+/// Stage GatedDeltaNetBatch items for `b` sessions of `w` rows each. When
+/// `snaps` is set, wire each session's rollback snapshot buffers.
+pub fn stage_gdn_batch(ws: [Blk], sts: [LState], d: Dec, gdn_items: u64, b: u64, w: u64, snaps: bool) -> () needs { std.Unsafe, Hip, Dk, Gufo } fails { std.Malformed } {
+    let item_bytes = Dk.gdn_item_bytes()
+    let il: u64 = 0
+    while il < LAYERS {
+        if ws[il].linear {
+            let s: u64 = 0
+            while s < b {
+                let v = seg_view(d, s * w, w, 4096)
+                let st_l = sts[s * LAYERS + il]
+                let sc = d.scratch + s * (w + 4) * HC * 4
+                let snap_state = if snaps { st_l.snap_state } else { 0u64 }
+                let snap_conv = if snaps { st_l.snap_conv } else { 0u64 }
+                hip_ok(Dk.gdn_batch_set(gdn_items + il * b * item_bytes, s.to_u32(), v.qkvz, v.qkvz + 8192 * 4, v.ab, st_l.conv, sc, v.qn, v.kn, v.raw, st_l.state, v.gout, snap_state, snap_conv, w.to_u32()), 75)?
+                s += 1
+            }
+        }
+        il += 1
+    }
+}
+
+/// Stage AttentionBatch row and per-layer session tables for `b` sessions of
+/// `w` rows each.
+pub fn stage_attn_batch(ws: [Blk], sts: [LState], attn_rows_dev: u64, attn_sess_dev: u64, pos_dev: u64, b: u64, w: u64) -> () needs { std.Unsafe, Hip, Dk } fails { std.Malformed } {
+    let sess_bytes = Dk.attn_batch_sess_bytes()
+    let s: u64 = 0
+    while s < b {
+        let loc: u64 = 0
+        while loc < w {
+            hip_ok(Dk.attn_batch_set_row(attn_rows_dev, (s * w + loc).to_u32(), pos_dev + s * 8, loc.to_u32(), s.to_u32()), 76)?
+            loc += 1
+        }
+        s += 1
+    }
+    let il: u64 = 0
+    while il < LAYERS {
+        if !ws[il].linear {
+            let s2: u64 = 0
+            while s2 < b {
+                let st_l = sts[s2 * LAYERS + il]
+                hip_ok(Dk.attn_batch_set_sess(attn_sess_dev + il * b * sess_bytes, s2.to_u32(), st_l.keys, st_l.values, st_l.ring, st_l.blocks, pos_dev + s2 * 8, pos_dev + s2 * 8 + 4, w.to_u32()), 76)?
+                s2 += 1
+            }
+        }
+        il += 1
     }
 }
 
@@ -243,25 +340,25 @@ pub struct Dec {
     pub feat_slot: i32,
 }
 
+priv fn zero_dev(bytes: u64) -> u64 needs { std.Unsafe, CMem, Hip, Layer } fails { std.Malformed } {
+    let p = dev(bytes)?
+    hip_ok(Layer.hipMemset(p, 0i32, bytes), 14)?
+    p
+}
+
 priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk } fails { std.Malformed } {
     let hb = Dk.hc_fused_bytes()
-    let hfs = dev(hb)?
-    hip_ok(Layer.hipMemset(hfs, 0i32, hb), 14)?
+    let hfs = zero_dev(hb)?
     let rb = Dk.router_fused_bytes()
-    let rfs = dev(rb)?
-    hip_ok(Layer.hipMemset(rfs, 0i32, rb), 14)?
+    let rfs = zero_dev(rb)?
     let mb = Dk.moe_down_state_bytes()
-    let mds = dev(mb)?
-    hip_ok(Layer.hipMemset(mds, 0i32, mb), 14)?
+    let mds = zero_dev(mb)?
     let gb = Dk.gdn_fused_state_bytes()
-    let gfs = dev(gb)?
-    hip_ok(Layer.hipMemset(gfs, 0i32, gb), 14)?
+    let gfs = zero_dev(gb)?
     let xb = Dk.index_fused_bytes()
-    let ifs = dev(xb)?
-    hip_ok(Layer.hipMemset(ifs, 0i32, xb), 14)?
+    let ifs = zero_dev(xb)?
     let rbb = Dk.router_batch_bytes()
-    let rbs = dev(rbb)?
-    hip_ok(Layer.hipMemset(rbs, 0i32, rbb), 14)?
+    let rbs = zero_dev(rbb)?
     Dec {
         n: 1,
         start: 0,
@@ -644,13 +741,7 @@ priv fn prefill_pass(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, tokens: [u
             b.ple_history = st.ple
         }
         if start == 0 {
-            if ws[il].linear {
-                hip_ok(Layer.hipMemset(st.conv, 0i32, 3 * HC * 4), 14)?
-                hip_ok(Layer.hipMemset(st.state, 0i32, 32 * 128 * 128 * 4), 14)?
-            }
-            if st.ple != 0 {
-                hip_ok(Layer.hipMemset(st.ple, 0i32, 9 * HC * 4), 14)?
-            }
+            zero_state(st, false)?
         }
         let more = il + 1 < LAYERS && il != 0
         let res16_in = il >= 2
@@ -851,7 +942,7 @@ pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs 
     if n < 96 || n + 1 > CACHE {
         fail std.Malformed { at: 86u64 }
     }
-    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let cat = open_catalog(path0, path1)?
     let tokens = read_all(tokens_path, (n + 1) * 4)?
     hip_ok(Model.mmq_init(0i32), 45)?
     let ws: Vec<Blk> = Vec.new()
@@ -922,7 +1013,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
     if n < 96 || n + k > CACHE || (graph != 0 && n + k > 2048) {
         fail std.Malformed { at: 89u64 }
     }
-    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let cat = open_catalog(path0, path1)?
     let prompt = read_all(tokens_path, n * 4)?
     hip_ok(Model.mmq_init(0i32), 45)?
     let ws: Vec<Blk> = Vec.new()
