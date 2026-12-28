@@ -61,10 +61,14 @@ pub struct SpecSrc {
     pub ids: u64,
 }
 
+priv fn spec_src_common(cat: Catalog, path0: str, ebase: u64, toktab: u64) -> SpecSrc needs { std.Unsafe, CMem, Hip, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    SpecSrc { path0: path0.clone(), ebase, ng: ngram_ctx(cat)?, hres: host_mem(ROWS * HC * 4)?, hple: host_mem(ROWS * HID * 4)?, toktab, ids: dev(MAX_TOKENS * 4)? }
+}
+
 priv fn spec_src(cat: Catalog) -> SpecSrc needs { std.Unsafe, CMem, Hip, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let path0 = cat.path0.clone()
-    let ebase = embed_base(path0.clone())?
-    let fd = std.sys.Fs.open(path0.clone(), std.sys.OpenHow.ReadNonBlock)?
+    let ebase = embed_base(path0)?
+    let fd = std.sys.Fs.open(path0, std.sys.OpenHow.ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move fd)
     // the whole token_embd table, once: 248,320 rows of 64 18-byte blocks
     let raw = std.sys.Fs.read_exact_at(fd, ebase, 248_320u64 * (HID / 32) * 18)?
@@ -72,15 +76,15 @@ priv fn spec_src(cat: Catalog) -> SpecSrc needs { std.Unsafe, CMem, Hip, Dk, std
     if toktab == 0u64 {
         fail std.Malformed { at: 133u64 }
     }
-    SpecSrc { path0, ebase, ng: ngram_ctx(cat)?, hres: host_mem(ROWS * HC * 4)?, hple: host_mem(ROWS * HID * 4)?, toktab, ids: dev(MAX_TOKENS * 4)? }
+    spec_src_common(cat, path0, ebase, toktab)?
 }
 
 /// Like `spec_src`, but without uploading the 540 MB Q8_0 token table; the
 /// host embeds per token instead (for memory-tight single-session servers).
 pub fn spec_src_no_table(cat: Catalog) -> SpecSrc needs { std.Unsafe, CMem, Hip, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let path0 = cat.path0.clone()
-    let ebase = embed_base(path0.clone())?
-    SpecSrc { path0, ebase, ng: ngram_ctx(cat)?, hres: host_mem(ROWS * HC * 4)?, hple: host_mem(ROWS * HID * 4)?, toktab: 0u64, ids: dev(MAX_TOKENS * 4)? }
+    let ebase = embed_base(path0)?
+    spec_src_common(cat, path0, ebase, 0u64)?
 }
 
 /// Return the recurrent state to just after row `keep` of the last pass (of
