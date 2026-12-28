@@ -68,6 +68,19 @@ int ReadKernargSize(const std::string& path) {
   return -1;
 }
 
+void CleanupDense() {
+  if (g_dense.mod != nullptr) {
+    (void)hipModuleUnload(g_dense.mod);
+    g_dense.mod = nullptr;
+  }
+  if (g_w8a8.mod != nullptr) {
+    (void)hipModuleUnload(g_w8a8.mod);
+    g_w8a8.mod = nullptr;
+  }
+  g_dense.fn = nullptr;
+  g_w8a8.fn = nullptr;
+}
+
 bool EnsureInit() {
   if (g_dense.init_state != 0) {
     return g_dense.init_state == 1;
@@ -98,11 +111,15 @@ bool EnsureInit() {
   e = hipModuleGetFunction(&g_dense.fn, g_dense.mod, "k_q8f16reg_wmma_kernel");
   if (e != hipSuccess) {
     std::fprintf(stderr, "blood_dense: hipModuleGetFunction failed: %s\n", hipGetErrorString(e));
+    (void)hipModuleUnload(g_dense.mod);
+    g_dense.mod = nullptr;
+    g_dense.fn = nullptr;
     (void)hipGetLastError();
     g_dense.init_state = -1;
     return false;
   }
   g_dense.init_state = 1;
+  std::atexit(CleanupDense);
   return true;
 }
 
@@ -138,11 +155,15 @@ bool EnsureW8A8Init() {
   e = hipModuleGetFunction(&g_w8a8.fn, g_w8a8.mod, "k_w8a8gemm_wmma_kernel");
   if (e != hipSuccess) {
     std::fprintf(stderr, "blood_w8a8: hipModuleGetFunction failed: %s\n", hipGetErrorString(e));
+    (void)hipModuleUnload(g_w8a8.mod);
+    g_w8a8.mod = nullptr;
+    g_w8a8.fn = nullptr;
     (void)hipGetLastError();
     g_w8a8.init_state = -1;
     return false;
   }
   g_w8a8.init_state = 1;
+  std::atexit(CleanupDense);
   return true;
 }
 

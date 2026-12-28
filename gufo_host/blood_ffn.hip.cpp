@@ -77,6 +77,21 @@ struct BloodFfnState {
 
 BloodFfnState g_blood;
 
+void UnloadPanel() {
+  for (hipModule_t* m : {&g_blood.mod_gate_panel, &g_blood.mod_q5_gate_panel,
+                         &g_blood.mod_q5_panel, &g_blood.mod_q6_panel}) {
+    if (*m != nullptr) {
+      (void)hipModuleUnload(*m);
+      *m = nullptr;
+    }
+  }
+  g_blood.fn_gate_panel = nullptr;
+  g_blood.fn_q5_gate_panel = nullptr;
+  g_blood.fn_q5_panel = nullptr;
+  g_blood.fn_q6_panel = nullptr;
+  g_blood.use_panel = false;
+}
+
 void Cleanup() {
   if (g_blood.uppad != nullptr) {
     (void)hipFree(g_blood.uppad);
@@ -97,10 +112,12 @@ void Cleanup() {
       *m = nullptr;
     }
   }
+  UnloadPanel();
   g_blood.fn_gate = nullptr;
   g_blood.fn_q5_gate = nullptr;
   g_blood.fn_q5 = nullptr;
   g_blood.fn_q6 = nullptr;
+  g_blood.have_q5_gate = false;
   g_blood.cap_rows = 0;
 }
 
@@ -171,6 +188,9 @@ bool LoadKernel(const std::string& path, const char* sym, hipModule_t* mod, hipF
       std::fprintf(stderr, "blood_ffn: hipModuleGetFunction(%s, %s) failed: %s\n", path.c_str(), sym,
                    hipGetErrorString(e));
     }
+    (void)hipModuleUnload(*mod);
+    *mod = nullptr;
+    *fn = nullptr;
     (void)hipGetLastError();
     return false;
   }
@@ -290,7 +310,8 @@ bool EnsureInit() {
   }
   // Optional in-place expert-order panel path: gate writes panels into uppad,
   // down reads panels without a slot map and scatters F16 output to slots.
-  if (ReadKernargSize(base + "/q4kf16_moe_gate_up_panel_h.hsaco") == 76 &&
+  const bool panel_ok =
+      ReadKernargSize(base + "/q4kf16_moe_gate_up_panel_h.hsaco") == 76 &&
       ReadKernargSize(base + "/q5kf16_moe_gate_up_panel_h.hsaco") == 76 &&
       ReadKernargSize(base + "/q5kf16_moe_panel_h.hsaco") == 68 &&
       ReadKernargSize(base + "/q6kf16_moe_panel_h.hsaco") == 68 &&
@@ -303,8 +324,11 @@ bool EnsureInit() {
       LoadKernel(base + "/q5kf16_moe_panel_h.hsaco", "k_q5kf16_moe_panel_h_kernel",
                  &g_blood.mod_q5_panel, &g_blood.fn_q5_panel, true) &&
       LoadKernel(base + "/q6kf16_moe_panel_h.hsaco", "k_q6kf16_moe_panel_h_kernel",
-                 &g_blood.mod_q6_panel, &g_blood.fn_q6_panel, true)) {
+                 &g_blood.mod_q6_panel, &g_blood.fn_q6_panel, true);
+  if (panel_ok) {
     g_blood.use_panel = true;
+  } else {
+    UnloadPanel();
   }
   g_blood.init_state = 1;
   std::atexit(Cleanup);

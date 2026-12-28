@@ -47,11 +47,10 @@ declaration source, and two real ABI drifts were fixed. Remaining issues:
 - Many `gk_*` wrappers still return `void` and cannot report HIP launch or
   allocation failure. Make them return an error code and check
   `hipGetLastError()` at the boundary.
-- `gk_embed_tokens` always returns `0`; propagate the underlying result.
-- `g_stream` in `shim.cpp` and the module/event globals in
-  `blood_ffn.hip.cpp` are not thread-safe. Replace them with an explicit
-  context or thread-local state, and make module load/cleanup failure modes
-  explicit.
+- `g_stream` in `shim.cpp` is thread-local now, but the handoff/profiling
+  globals and module/event state in `blood_ffn.hip.cpp` are still
+  process-global and not safe for concurrent threads. Replace them with an
+  explicit context.
 - Generate the repetitive forwarding wrappers from the Gufo headers with
   libclang if the wrapper count keeps growing.
 
@@ -207,6 +206,11 @@ under stable clocks before quoting them as wins.
 - Root lint `unwired_export` warnings for `find_copy`, `find_copy_min`, and
   `prefill_passes` are gone after making those host-only helpers
   package-private.
+- Shim cleanup: `gk_embed_tokens` now reports launch errors, `g_stream` is
+  thread-local, and the Blood FFN/dense module loaders unload partial loads and
+  all panel modules on failure or exit. Verified with `capture-check` and
+  full-model resident runs using both valid Blood kernels and an invalid
+  directory fallback.
 - Server cleanup: HTTP/SSE heads and SSE delta/final frames are pure builders
   with VM tests, unused `sr_lower` and `m_send_final` clones are gone, and the
   8-slot server shares one full-vocab penalty scratch buffer instead of eight

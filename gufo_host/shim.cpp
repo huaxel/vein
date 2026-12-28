@@ -21,7 +21,7 @@ namespace q = gufo::models::qwen4exp::rocm;
 // Every wrapper below launches on this stream. Null by default (the legacy
 // default stream, as before); decode sets it to an explicit stream so a
 // whole token can be captured into a HIP graph and replayed.
-static hipStream_t g_stream = nullptr;
+thread_local hipStream_t g_stream = nullptr;
 
 extern "C" {
 std::uint64_t gk_q8_bytes(std::uint64_t n, std::uint64_t k) { return q::Q8TiledBytes(n, k); }
@@ -793,7 +793,7 @@ std::int32_t gk_embed_tokens(std::uint64_t table, const std::uint32_t* ids, F* r
                              std::uint32_t n, std::uint32_t streams) {
   q::EmbedTokens(reinterpret_cast<const void*>(table), q::WeightType::kQ8_0,
                  reinterpret_cast<const std::int32_t*>(ids), res, n, kHidden, streams, g_stream);
-  return 0;
+  return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 // The Q6_K output head: converted once in place to Gufo's planar layout
 // (q6_Kp_*), which the screened head reads. All full-head calls keep the same
