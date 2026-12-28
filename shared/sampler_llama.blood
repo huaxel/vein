@@ -703,6 +703,47 @@ priv fn work_reserve(mut w: Work, n: u64) needs { CAlloc } fails { std.Malformed
     }
 }
 
+/// Default sampler chain for `top_k <= 0`, `top_p >= 1`, `min_p <= 0`:
+/// temperature scaling followed by the categorical draw. Uses `scratch` for
+/// the f32 probability row and computes scaled logits on the fly instead of
+/// staging a 12-byte `(id, logit, p)` record for every vocabulary entry,
+/// preserving the llama.cpp arithmetic order.
+priv fn sample_temp_dist_raw(logits_ptr: u64, n: u64, temp: f32, rnd: f64, scratch: u64) -> u32 needs { std.Unsafe, LibM } {
+    if n == 1u64 {
+        return 0u32
+    }
+    let lp = std.ffi.Ptr<f32>.from_raw(logits_ptr)
+    let sp = std.ffi.MutPtr<f32>.from_raw(scratch)
+    let max_l = lp.read_at(0) / temp
+    let i: u64 = 1
+    while i < n {
+        let scaled = lp.read_at(i) / temp
+        if max_l < scaled {
+            max_l = scaled
+        }
+        i += 1
+    }
+    let sum_cum = 0.0f64
+    i = 0
+    while i < n {
+        let p = LibM.expf(lp.read_at(i) / temp - max_l)
+        sp.write_at(i, p)
+        sum_cum = sum_cum + p.to_f64()
+        i += 1
+    }
+    let sum_tgt = sum_cum * rnd
+    let sum_run = 0.0f64
+    let j: u64 = 0
+    while j < n {
+        sum_run = sum_run + sp.read_at(j).to_f64()
+        if sum_run >= sum_tgt {
+            return j.to_u32()
+        }
+        j += 1
+    }
+    (n - 1u64).to_u32()
+}
+
 /// Like `sample_raw`, but reuses the caller's Work buffers.
 pub fn sample_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed } {
     if n == 0u64 {
@@ -712,6 +753,9 @@ pub fn sample_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32
         return argmax_raw(logits_ptr, n)
     }
     work_reserve(mut w, n)?
+    if temp > 0.0f32 && top_k <= 0i32 && top_p >= 1.0f32 && min_p <= 0.0f32 {
+        return sample_temp_dist_raw(logits_ptr, n, temp, mt_uniform01(rng), w.data)
+    }
     let data = w.data
     let lp = std.ffi.Ptr<f32>.from_raw(logits_ptr)
     let i: u64 = 0

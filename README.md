@@ -366,7 +366,7 @@ conflicting thinking settings).
 
 ```sh
 just ci                    # GPU-free gate: checks, VM + native tests, syntax, whitespace
-just test-native           # native tokenizer edge tests (CAlloc + host linker)
+just test-native           # native tokenizer and sampler tests (CAlloc + host linker)
 just test-lavapipe         # optional Blood SPIR-V probes on Mesa lavapipe
 just test-server           # optional live HTTP/SSE server tests with Blood FFN kernels
 blood test --engine vm --skip-tag native   # pure logic tests

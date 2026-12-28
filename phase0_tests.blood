@@ -795,6 +795,43 @@ test "native tokenizer longest special match wins" {
     }
 }
 
+@tag("native")
+test "default sampler fast path matches llama.cpp chain tokens" {
+    provide { std.Unsafe, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
+        let a = [0.1f32, -1.0f32, 2.3f32, 2.3f32, -0.5f32, 0.0f32, 1.0f32]
+        let p = lbs.CAlloc.malloc(28u64)
+        defer lbs.CAlloc.free(p)
+        let lp = std.ffi.MutPtr<f32>.from_raw(p)
+        let i: u64 = 0
+        while i < 7u64 {
+            lp.write_at(i, a[i])
+            i += 1u64
+        }
+        let r1 = lbs.rng_new(1u32)?
+        defer lbs.rng_free(r1)
+        assert lbs.sample_raw(p, 7u64, 1.0f32, 0i32, 1.0f32, 0.0f32, r1)? == 6u32
+        let r2 = lbs.rng_new(42u32)?
+        defer lbs.rng_free(r2)
+        assert lbs.sample_raw(p, 7u64, 1.0f32, 0i32, 1.0f32, 0.0f32, r2)? == 3u32
+        let r3 = lbs.rng_new(42u32)?
+        defer lbs.rng_free(r3)
+        assert lbs.sample_raw(p, 7u64, 0.7f32, 0i32, 1.0f32, 0.0f32, r3)? == 3u32
+        let r4 = lbs.rng_new(42u32)?
+        defer lbs.rng_free(r4)
+        assert lbs.sample_raw(p, 7u64, 1.0f32, 2i32, 1.0f32, 0.0f32, r4)? == 3u32
+        let r5 = lbs.rng_new(42u32)?
+        defer lbs.rng_free(r5)
+        assert lbs.sample_raw(p, 7u64, 1.0f32, 0i32, 0.5f32, 0.0f32, r5)? == 3u32
+        let one = [4.0f32]
+        let p1 = lbs.CAlloc.malloc(4u64)
+        defer lbs.CAlloc.free(p1)
+        std.ffi.MutPtr<f32>.from_raw(p1).write_at(0, one[0])
+        let r6 = lbs.rng_new(1u32)?
+        defer lbs.rng_free(r6)
+        assert lbs.sample_raw(p1, 1u64, 1.0f32, 0i32, 1.0f32, 0.0f32, r6)? == 0u32
+    }
+}
+
 test "arg helpers report position and malformed_message formats it" {
     let a = ["app", "notnum"]
     let bad = try {

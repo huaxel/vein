@@ -199,6 +199,13 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- Default server sampling fast path (2026-12-28): `sample_raw_ws` now
+  handles `top_k <= 0`, `top_p >= 1`, `min_p <= 0` directly over the raw logits
+  row with an f32 probability scratch buffer instead of staging a 12-byte
+  `(id, logit, p)` table and traversing it multiple times. A temporary
+  release benchmark over 248,320 logits measured 1.58 ms/token before and
+  0.76-0.82 ms/token after (~2x), with identical seeded tokens on synthetic
+  cases; a native regression test covers the default and filtered paths.
 - Stable timing measurements (2026-12-28): the N=4096 prefill comparison
   (6 interleaved warmed rounds, reps=5) measured baseline median 1164.1 ms vs
   Blood 1105.4 ms (~5.3% faster). Two order-reversed live server rounds with
