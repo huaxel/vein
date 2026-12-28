@@ -93,9 +93,8 @@ postpass before changing the default.
 ### 7. Finish `tools/*.py` cleanup
 
 `tools/common.py` and the importable `tools/gpuclients.py` removed the largest
-duplication. Remaining:
+duplication, and `scoreboard.py`/`burst_prefill.py` now use `argparse`.
 
-- Use `argparse` for `tools/scoreboard.py` and `tools/burst_prefill.py`.
 - Consider calling the Blood CLI for tokenization/detokenization instead of
   keeping a second GGUF tokenizer in Python.
 
@@ -105,11 +104,11 @@ duplication. Remaining:
 root VM tests, GPU-free kernel build + spill gate, shader rebuild +
 `spirv-val`, and whitespace. Still missing:
 
-- Malformed-GGUF and tokenizer edge-case tests.
+- Tokenizer edge-case tests that need native host effects (the VM engine
+  refuses tests that allocate through `lbt.CAlloc`).
 - Socket-level server protocol tests for live HTTP error paths and streaming;
   pure HTTP/SSE framing, tool-call parsing, and cache-prefix helpers now have
   VM tests.
-- Python unit tests for `tools/common.py` and `tools/gpuclients.py`.
 - Optional lavapipe correctness runs for routed/dense probes.
 
 ### 9. Smaller follow-ups
@@ -195,6 +194,8 @@ under stable clocks before quoting them as wins.
   checks on the explicit stream, and `model resident N=1024` matched the
   documented hashes (baseline `15180568559663681135`, Blood FFN+dense+W8A8
   `14117746463059429240`, top1 `35427` in both).
+- Malformed GGUF header/metadata tests and Python unit tests for
+  `tools/common.py` and `tools/gpuclients.py` run in the check gate.
 - Server cleanup: HTTP/SSE heads and SSE delta/final frames are pure builders
   with VM tests, unused `sr_lower` and `m_send_final` clones are gone, and the
   8-slot server shares one full-vocab penalty scratch buffer instead of eight
