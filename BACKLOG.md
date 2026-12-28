@@ -127,7 +127,7 @@ root VM tests, GPU-free kernel build + spill gate, shader rebuild +
 ### 10. Integrate the `panel-layout` engine/kernel branch
 
 Worktree `/home/juan/worktrees/vein-panel`, branch `panel-layout`, HEAD
-`16de26e` is clean and contains the current engine/kernel work that is not
+`e81138a` is clean and contains the current engine/kernel work that is not
 yet on `main`: in-place expert-order panel FFN kernels, packed concurrent
 prompt prefill in the 8-slot HTTP server, row-group paired Q8_0×F16 dense
 kernel, W8A8 kernel with `m >= 512` routing, active HIP stream fix and
@@ -162,10 +162,10 @@ kernel, W8A8 kernel with `m >= 512` routing, active HIP stream fix and
 
 ### 12. Long-context and serving gaps
 
-- **Sparse multi-user graph replay:** `batch-spec-gen` and
-  `batch-dflash-gen` fall back to eager sparse attention per session once a
-  pass crosses 2,048 tokens. Capture the sparse verify path with a fixed
-  `max_blocks` stride to keep HIP graph replay at 4K-32K context.
+- **Sparse multi-user graph replay:** `batch-spec-gen` now captures sparse
+  verify graphs through fixed-max-blocks `gk_attn_rows_graph` when every
+  session is past 2,048 tokens. `batch-dflash-gen` still runs eager sparse
+  attention and still needs the same graph-safe path.
 - **Overlap prefill with active decode:** packed prefill batches concurrent
   prompts when admitted, but admission still runs on the active stream and
   pauses decoding slots. Add overlap or non-blocking admission if late-arrival
