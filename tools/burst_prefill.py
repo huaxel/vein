@@ -7,7 +7,7 @@ Sends B simultaneous short prompts of N tokens (default: 8x128, 8x256, 8x512,
 4x1024) with prompt caching off, measuring wall time to all B first tokens.
 """
 import argparse, json, os, re, struct, subprocess, sys, threading, time, urllib.error, urllib.request, statistics as st
-from common import CLR, IMG, MODELS, P, REL, S1, S2, quiet, vocab
+from common import IMG, MODELS, P, REL, S1, S2, clr_lib, quiet, vocab
 
 PORT, NAME = 18472, 'vein-burst'
 CASES = ((128, 8), (256, 8), (512, 8), (1024, 4))
@@ -70,7 +70,7 @@ def gufo_burst(text, toks, reps=3):
 
 
 def vein_burst(host, tok_path, reps=3):
-    env = dict(os.environ, LD_LIBRARY_PATH=f'{host}:{CLR}')
+    env = dict(os.environ, LD_LIBRARY_PATH=f'{host}:{clr_lib()}')
     out = {}
     for n, b in CASES:
         quiet()

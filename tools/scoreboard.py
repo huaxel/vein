@@ -11,7 +11,7 @@ prompt cache off. A Gufo aggregate counts only the window in which every
 request is generating. Runs that shared the GPU are kept but marked foreign.
 """
 import argparse, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.request, statistics as st
-from common import CLR, IMG, MODELS, P, REL, S1, S2, foreign, ids, quiet, vocab
+from common import IMG, MODELS, P, REL, S1, S2, clr_lib, foreign, ids, quiet, vocab
 
 D2GGUF = os.path.join(MODELS, 'gufo-qwen4-dflash2', 'Qwen4-35B-A3B-DFlash2-%s.gguf' % os.environ.get('DFLASH', 'Q4_K_M'))
 DRAFT = '/models/gufo-qwen4-dflash2/Qwen4-35B-A3B-DFlash2-%s.gguf' % os.environ.get('DFLASH', 'Q4_K_M')
@@ -108,7 +108,7 @@ def gufo(mode, text, emit):
 
 
 def vein(host, mode, emit):
-    env = dict(os.environ, LD_LIBRARY_PATH=f'{host}:{CLR}')
+    env = dict(os.environ, LD_LIBRARY_PATH=f'{host}:{clr_lib()}')
     def run(case, *a):
         quiet(); t0 = int(time.time())
         with Watch() as w: r = subprocess.run([host + '/blood-host', *map(str, a)], env=env, capture_output=True, text=True, timeout=400)

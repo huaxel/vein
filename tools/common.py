@@ -3,11 +3,29 @@
 Defaults keep the original local setup; override with environment variables so
 the scripts do not depend on a particular Nix store path or model mount.
 """
-import contextlib, importlib.util, io, os, re, shutil, struct, subprocess, tempfile, time
+import contextlib, glob, importlib.util, io, os, re, shutil, struct, subprocess, tempfile, time
 
 T = os.environ.get('VEIN_GH_DIR', os.path.join(tempfile.gettempdir(), 'gh'))
 P = os.path.join(T, 'spec', 'prompts')
-CLR = os.environ.get('VEIN_CLR', '/nix/store/5hxg4scxq7143gxyir24g8r2hp53c3dx-clr-7.2.4/lib')
+def clr_lib():
+    """Return the ROCm CLR library directory (env override or current Nix output)."""
+    env = os.environ.get('VEIN_CLR')
+    if env:
+        return env
+    try:
+        r = subprocess.run(['nix', 'build', '--no-link', '--print-out-paths',
+                            'nixpkgs#rocmPackages.clr^out'],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode == 0 and r.stdout.strip():
+            return os.path.join(r.stdout.strip().splitlines()[-1], 'lib')
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    candidates = [p for p in glob.glob('/nix/store/*-clr-*/lib')
+                  if os.path.exists(os.path.join(p, 'libamdhip64.so'))]
+    return sorted(candidates)[-1] if candidates else ''
+
+
+CLR = os.environ.get('VEIN_CLR', '')
 MODELS = os.environ.get('VEIN_MODELS', '/mnt/ai_models/models')
 REL = 'gufo-qwen4-q4kxl/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000%d-of-00002.gguf'
 S1, S2 = (os.path.join(MODELS, REL % i) for i in (1, 2))
