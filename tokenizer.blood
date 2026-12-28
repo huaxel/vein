@@ -123,6 +123,9 @@ priv fn put_cpt(out: u64, at: u64, cpt: u32) -> u64 needs { std.Unsafe } {
 /// unicode_cpt_flags_from_cpt: flags of `cpt` from the generated ranges
 /// copied into the state at creation.
 pub fn flags_of(st: u64, cpt: u32) -> u32 needs { std.Unsafe } {
+    if cpt < 128u32 {
+        return UNICODE_ASCII_FLAGS[cpt.to_u64()].to_u32()
+    }
     let starts = get_u64(st, S_U_STARTS)
     let flags = get_u64(st, S_U_FLAGS)
     let n = get_u64(st, S_U_COUNT)
@@ -400,7 +403,6 @@ priv fn find_token(st: u64, p: u64, len: u64) -> i64 needs { std.Unsafe } {
 }
 
 /// Hash of `p[0..len]` (same function as hash_bytes).
-@overflow(wrap)
 priv fn hash_of(p: u64, len: u64) -> u64 needs { std.Unsafe } { hash_bytes(p, len) }
 
 // ---- creation ----
@@ -506,10 +508,13 @@ priv fn split_words(st: u64, n: u64) -> u64 needs { CAlloc, std.Unsafe } fails {
         }
         // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
         if !(cpt == 0x0Du32 || cpt == 0x0Au32 || is_number_f(flags)) {
-            if is_letter_f(flags) || is_accent_f(flags) || is_accent_f(fl_at(st, cpts, n, pos + 1)) || is_letter_f(fl_at(st, cpts, n, pos + 1)) {
+            let flags_next = fl_at(st, cpts, n, pos + 1)
+            if is_letter_f(flags) || is_accent_f(flags) || is_accent_f(flags_next) || is_letter_f(flags_next) {
                 pos += 1
-                while is_letter_f(fl_at(st, cpts, n, pos)) || is_accent_f(fl_at(st, cpts, n, pos)) {
+                let gpos = fl_at(st, cpts, n, pos)
+                while is_letter_f(gpos) || is_accent_f(gpos) {
                     pos += 1
+                    gpos = fl_at(st, cpts, n, pos)
                 }
                 count = emit(ws, wl, count, prev_end, pos)
                 prev_end = pos
