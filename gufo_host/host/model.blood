@@ -53,6 +53,11 @@ pub struct Catalog {
     pub shard1: Vec<TensorInfo>,
 }
 
+/// Parse both shard tensor tables into a `Catalog`.
+pub fn open_catalog(path0: str, path1: str) -> Catalog needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0)?, shard1: read_tensors(path1)? }
+}
+
 priv fn find(cat: Catalog, name: str) -> (u64, u64) fails { std.Malformed } {
     let i: u64 = 0
     while i < cat.shard0.len() {
@@ -253,6 +258,17 @@ pub fn load_block(cat: Catalog, il: u64) -> Blk needs { std.Unsafe, CMem, Hip, L
         CMem.free(std.ffi.Ptr<u8>.from_raw(h))
     }
     b
+}
+
+/// Load all `LAYERS` transformer blocks.
+pub fn load_blocks(cat: Catalog) -> Vec<Blk> needs { std.Unsafe, CMem, Hip, Layer, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let ws: Vec<Blk> = Vec.new()
+    let il: u64 = 0
+    while il < LAYERS {
+        ws.push(load_block(cat, il)?)
+        il += 1
+    }
+    ws
 }
 
 priv fn free_block(b: Blk) needs { Hip } fails { std.Malformed } {
