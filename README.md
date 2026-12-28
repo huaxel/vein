@@ -30,7 +30,7 @@ kill criteria live in the sibling experiment at
 
 ## Toolchain
 
-Built and checked with Blood `0.0.19` (`#5e13f0cd`) and Clang 16+ (this box used
+Built and checked with Blood `0.0.25` (`#e480e909`) and Clang 16+ (this box used
 the ROCm clang 22 toolchain). The FFI probe links `libvulkan`; point the linker
 and loader at the Vulkan loader when building/running:
 

@@ -96,6 +96,11 @@ trap), and `lanes.py` keeps them too:
   analogues), saturating `fptosi.sat` to compares and selects (the backend
   marks it SaturatedConversion, a Kernel-only decoration), and the NaN test
   is done on the bits (`x != x` becomes OpUnordered, also Kernel-only).
+  Blood 0.0.25's `std.simd.f32x8.to_i32` emits the x86 AVX
+  `llvm.x86.avx.cvtt.ps2dq.256` intrinsic plus a saturation fixup and
+  `fcmp ord`; `lanes.py` lowers the intrinsic to scalar truncation with
+  `INT_MIN` for out-of-range/NaN (so the fixup still saturates) and lowers
+  `fcmp ord`/`uno` to bit tests.
 - `__blood_trap_*` + `unreachable` becomes `blood_trap()` + return: the shim
   sets a flag buffer, never a GPU trap (which would hang the queue).
 - `any`/`all` masks are one subgroup ballot (`OpGroupNonUniformBallot` /
@@ -230,7 +235,7 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   `v_wmma_f32_16x16x16_bf16`) per block, and writes all accumulators back
   once. Output mapping per tile: lane `l` holds
   `y[row_tile*16 + 2*i + l/16, col_tile*16 + l%16]` for `i = 0..7`. Vector-typed
-  service calls are avoided because Blood 0.0.19's effect lowering rejects
+  service calls are avoided because Blood 0.0.19's effect lowering rejected
   them; the scalar `wmma_step2(...)` op keeps the vectors in the LLVM shim.
   The first version staged A/B fragments through shared memory for a single
   16x16 tile; global vector loads cut VGPRs from 51 to 32 on the 1x1 kernel,
@@ -809,7 +814,7 @@ tiled and untuned; WMMA is gfx1151-only (LLVM 22's SPIR-V backend exposes no
 cooperative-matrix intrinsics), assumes row-major BF16/i8 inputs with `k` a
 multiple of 16, keeps four accumulators per lane in registers across the K
 loop (marshalled through shared memory once at entry/exit because Blood 0.0.19
-rejects SIMD service args/returns), and is not tuned beyond 2x2 tiling.
+rejected SIMD service args/returns), and is not tuned beyond 2x2 tiling.
 Q4_K×Q8_0 WMMA is 2x2 tiled, supports only Q4_K weights × Q8_0 activations
 with `k` multiple of 256, stages scale fields in LDS, and uses `v_dot4` for
 activation sums; its 163 VGPR / wave limits occupancy on tiny grids.

@@ -259,11 +259,39 @@ def main():
                     out.append(f'  {d}.o = icmp {"ult" if op == "add" else "ugt"} {ity} {v if op == "add" else b}, {a}')
                 overflow[d] = (ity, v, f'{d}.o')
                 continue
+            # fcmp ord/uno lower to OpOrdered/OpUnordered, which SPIR-V only
+            # allows with the Kernel capability; test NaN on the bits instead.
+            ordc = re.match(r'fcmp (ord|uno) float ([^,]+), (.+)$', rhs2)
+            if ordc:
+                pred, a, b = ordc.groups()
+                def nan_bits(x):
+                    nb, na, nan = fresh(), fresh(), fresh()
+                    out.append(f'  {nb} = bitcast float {x} to i32')
+                    out.append(f'  {na} = and i32 {nb}, 2147483647')
+                    out.append(f'  {nan} = icmp ugt i32 {na}, 2139095040')
+                    return nan
+                na = nan_bits(a)
+                nb = nan_bits(b)
+                any_nan = fresh()
+                out.append(f'  {any_nan} = or i1 {na}, {nb}')
+                if pred == 'uno':
+                    out.append(f'  {d} = or i1 {any_nan}, false')
+                else:
+                    out.append(f'  {d} = xor i1 {any_nan}, true')
+                continue
             # saturating float -> int (Blood's to_i32/to_u32): the SPIR-V
-            # backend marks it SaturatedConversion, a Kernel-only decoration
+            # backend marks it SaturatedConversion, a Kernel-only decoration.
+            # Blood 0.0.25's std.simd.f32x8.to_i32 emits the x86 AVX
+            # vcvttps2dq intrinsic plus a saturation fixup; lower the intrinsic
+            # to the same scalar truncation with INT_MIN for out-of-range/NaN
+            # so the surrounding fixup produces the saturating result.
             sat = re.match(r'(?:tail )?call (i32) @llvm\.fpto(s|u)i\.sat\.i32\.f32\(float (.+)\)$', rhs2)
-            if sat:
-                ity, sg, x = sat.groups()
+            cvtt = re.match(r'(?:tail )?call i32 @llvm\.x86\.avx\.cvtt\.ps2dq\.256\(float (.+)\)$', rhs2)
+            if sat or cvtt:
+                if sat:
+                    ity, sg, x = sat.groups()
+                else:
+                    sg, x = 's', cvtt.group(1)
                 lo, hi = ('-2147483648', '2147483647') if sg == 's' else ('0', '-1')
                 lof, hif = ('0xC1E0000000000000', '0x41E0000000000000') if sg == 's' else ('0.000000e+00', '0x41F0000000000000')
                 c, t1, t2, nan, big, small = (fresh() for _ in range(6))
@@ -278,7 +306,14 @@ def main():
                 out.append(f'  {nan} = icmp ugt i32 {na}, 2139095040')
                 out.append(f'  {t1} = select i1 {big}, i32 {hi}, i32 {c}')
                 out.append(f'  {t2} = select i1 {small}, i32 {lo}, i32 {t1}')
-                out.append(f'  {d} = select i1 {nan}, i32 0, i32 {t2}')
+                if cvtt:
+                    # vcvttps2dq returns INT_MIN for out-of-range and NaN;
+                    # the surrounding Blood fixup turns that into saturation.
+                    bn = fresh()
+                    out.append(f'  {bn} = or i1 {big}, {nan}')
+                    out.append(f'  {d} = select i1 {bn}, i32 -2147483648, i32 {t2}')
+                else:
+                    out.append(f'  {d} = select i1 {nan}, i32 0, i32 {t2}')
                 continue
             ev = re.match(r'extractvalue \{ i\d+, i1 \} (%[\w.]+), ([01])$', rhs2)
             if ev and ev.group(1) in overflow:
