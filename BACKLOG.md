@@ -76,9 +76,6 @@ prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
 
 - `serve_multi.blood` and `batch.blood` still duplicate some active-set and
   timing/report logic; factor after the larger batch refactor.
-- `main.blood` and `host.blood` numeric argument helpers collapse parse
-  failures into generic `Malformed` errors; keep site codes if useful, but
-  surface clearer messages.
 - Track the upstream Blood work in [`upstream/README.md`](upstream/README.md)
   (GPU targets, SPIR-V lowering, `std.gpu`, WMMA, `--cpu`). Until those land,
   `retarget.py` remains the practical GPU backend.
@@ -174,6 +171,10 @@ prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
 - Optional lavapipe probe run: `just test-lavapipe` builds the kernels and CLI
   in a temp directory and runs `blood-q8`, `blood-simd8`, and `blood-escape8`
   on Mesa lavapipe. All three passed with 0 mismatches and `trap_flag=0`.
+- CLI error messages: `main.blood` and `gufo_host/host/host.blood` wrap their
+  command bodies in a top-level catch and print clear stderr messages for
+  malformed/overflowing numeric arguments (with argument position) and I/O
+  failures instead of a bare `blood failure: std.Malformed`.
 - Tools quiet-window fix: `tools/common.py` ignores foreign processes reported
   at `busy 0%` (idle GTT holders) so `quiet()` can proceed while `MemAvailable`
   and `Watch` still guard active GPU use.

@@ -203,8 +203,9 @@ priv fn path_join2(a: str, b: str) -> str {
     p
 }
 
-pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    let args = std.os.args()
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let args = std.os.args()
     if args.len() >= 1 && args[0] == "prefix-probe" {
         let port = arg_u16(args[..], 1, 8925u16)?
         let model_path = arg_str(args[..], 2, "/mnt/ai_models/models/qwen35-2b-abliterated/Huihui-Qwen3.5-2B-abliterated.Q6_K.gguf")
@@ -218,7 +219,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         }
         std.sys.Stdio.write_out(text)?
         std.sys.Stdio.write_out("\n")?
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "prefill-geom" {
         // prefill-geom SHARD...: per-prompt-token matmul params by kernel family
@@ -255,7 +256,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         std.text.push_f64(mut out, 2.0 * mm / 1.0e9, 4u8)
         out.push(" (attention-score and recurrent-scan FLOPs not included)\n")
         std.sys.Stdio.write_out(out)?
-        return ()
+        return 0u8
     }
     if args.len() >= 3 && args[0] == "gen-logits" {
         // gen-logits DIR [rows] [vocab]: DIR/rows.f32 and DIR/penalties.u32 shared with the Rust control
@@ -269,7 +270,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let pens = decisive_penalties(data[..], vocab, 64, 0xBEEFu64)?
         std.sys.Fs.write(path_join2(args[1].clone(), "penalties.u32"), penalties_bytes(pens[..]))?
         std.sys.Stdio.write_out("wrote rows.f32 and penalties.u32\n")?
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "topk-bench" {
         // topk-bench DIR [vocab] [reps] [tuned]: Gufo's Qwen4 top-k/top-p path + draw; writes DIR/topk.blood.bin
@@ -282,7 +283,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let text = provide { LibM } { topk_bench(rows[..], vocab, pens[..], reps, 0x5EEDu64, tuned, mut digest)? }
         std.sys.Fs.write(path_join2(args[1].clone(), "topk.blood.bin"), digest)?
         std.sys.Stdio.write_out(text)?
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "sampler-bench" {
         // sampler-bench DIR [vocab] [reps]: writes DIR/tokens.blood.u32
@@ -294,7 +295,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let text = sampler_bench(rows[..], vocab, pens[..], reps, mut tokens)?
         std.sys.Fs.write(path_join2(args[1].clone(), "tokens.blood.u32"), tokens)?
         std.sys.Stdio.write_out(text)?
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "geom" {
         // geom SHARD [SHARD...]: active geometry summed over split-GGUF shards.
@@ -324,7 +325,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         out.push(ju(g.file_size))
         out.push("}\n")
         std.sys.Stdio.write_out(out)?
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "tensors" {
         // tensors FILE [SUBSTRING]: name, ggml type, dims, absolute offset, bytes
@@ -353,7 +354,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
             out.push("\n")
         }
         std.sys.Stdio.write_out(out)?
-        return ()
+        return 0u8
     }
     if args.len() >= 3 && args[0] == "detokenize" {
         // detokenize MODEL IDS.i32: raw bytes of a u32 LE token list
@@ -375,14 +376,14 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
             }
         }
         std.sys.Stdio.write_out(std.text.from_utf8_lossy(v[..]))?
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "chat-format" {
         // chat-format REQUEST.json: render an OpenAI-style request with the Qwen4 template
         let body = std.sys.Fs.read(args[1].clone())?
         let text = chat_qwen4_json(body[..])?
         std.sys.Stdio.write_out(text)?
-        return ()
+        return 0u8
     }
     if args.len() >= 3 && args[0] == "tokenize" {
         // tokenize MODEL TEXT_FILE [--add-special] [--no-parse-special]
@@ -419,7 +420,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
             }
         }
         std.sys.Stdio.write_out(result)?
-        return ()
+        return 0u8
     }
     if args.len() >= 3 && args[0] == "q4k-check" {
         // q4k-check GGUF TENSOR: block-header sanity of a Q4_K tensor at its parsed offset
@@ -442,7 +443,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
                 std.text.push_f64(mut out, max_m, 6u8)
                 out.push("\n")
                 std.sys.Stdio.write_out(out)?
-                return ()
+                return 0u8
             }
         }
         fail std.Malformed { at: 20_200u64 }
@@ -691,7 +692,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
         let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_blood_saxpy(args[1].clone(), n, placement)? }
         std.sys.Stdio.write_out(text)?
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "blood-q8" {
         // blood-q8 SPV [blocks]: ggml q8_0 quantisation in Blood SIMD, lane per GPU lane
@@ -702,7 +703,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_300u64 }
         }
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "blood-escape8" {
         // blood-escape8 SPV [side]: a Blood SIMD loop mapped lane-per-lane onto the GPU
@@ -713,7 +714,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_200u64 }
         }
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "blood-simd8" {
         // blood-simd8 SPV [groups]: Blood simd<f32, 8> code mapped lane-per-lane onto the GPU
@@ -724,7 +725,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_100u64 }
         }
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "blood-i8gemm" {
         // blood-i8gemm SPV [M] [N] [K]: tiled INT8 GEMM in Blood
@@ -737,7 +738,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_600u64 }
         }
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "blood-rmsnorm" {
         // blood-rmsnorm SPV [rows] [eps_bits_hex]: row-wise RMSNorm (256-wide) in Blood
@@ -749,7 +750,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         if text.contains("FAIL") {
             fail std.Malformed { at: 41_200u64 }
         }
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "blood-f32gemm" {
         // blood-f32gemm SPV [M] [N] [K]: tiled f32 GEMM in Blood, bit-exact ascending k
@@ -762,7 +763,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         if text.contains("FAIL") {
             fail std.Malformed { at: 41_000u64 }
         }
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "blood-f32sum" {
         // blood-f32sum SPV [n]: deterministic f32 block reduction in Blood (bit-exact tree)
@@ -773,7 +774,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_800u64 }
         }
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "blood-blocksum" {
         // blood-blocksum SPV [n]: cooperative Blood kernel (tid, workgroup memory, barrier)
@@ -784,7 +785,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_400u64 }
         }
-        return ()
+        return 0u8
     }
     if args.len() >= 1 && args[0] == "dense-probe" {
         // dense-probe [M] [K] [N] [reps] [spv]: Q8_0 dense GEMM, checked per element
@@ -819,7 +820,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         if r.failed > 0u64 {
             fail std.Malformed { at: 30001 }
         }
-        return ()
+        return 0u8
     }
     if args.len() >= 1 && args[0] == "read-bw" {
         // read-bw [reps] [spv]: re-read bandwidth at 4, 16, 64, 1024 MiB (VEIN_VK_MEM=host for GTT)
@@ -829,7 +830,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let sizes: Vec<u64> = [4u64, 16u64, 64u64, 1024u64]
         let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { read_bw_text(sizes[..], spv, placement, reps)? }
         std.sys.Stdio.write_out(text)?
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "routed-probe" {
         // routed-probe GGUF [TENSOR] [tokens] [top_k] [reps] [version 1|2] [BM 64|128|256] [spv]
@@ -859,7 +860,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         if failed > 0 {
             fail std.Malformed { at: 20_100u64 }
         }
-        return ()
+        return 0u8
     }
     if args.len() >= 2 && args[0] == "isa-stats" {
         // isa-stats DUMP...: hot-loop issue mix of RADV_DEBUG=shaders dumps
@@ -871,7 +872,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
             i += 1
         }
         std.sys.Stdio.write_out(out)?
-        return ()
+        return 0u8
     }
     if args.len() >= 4 && args[0] == "vk-compile" {
         // vk-compile SPV N_BINDINGS PUSH_BYTES: create the pipeline only (no buffers,
@@ -886,7 +887,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
             vk_ctx_free(ctx)
         }
         std.sys.Stdio.write_out("compiled\n")?
-        return ()
+        return 0u8
     }
     if args.len() >= 1 && args[0] == "coop-probe" {
         // coop-probe [workgroups] [local_size] [iters] [required_subgroup 0|32|64] [reps] [spv_dir]
@@ -907,19 +908,19 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
             coopmat_probe(variants, wgs.to_u32(), ls.to_u32(), iters.to_u32(), sg.to_u32(), reps)?
         }
         std.sys.Stdio.write_out(coop_results_text(results))?
-        return ()
+        return 0u8
     }
     if args.len() >= 1 && args[0] == "vk-probe" {
         let size_mib = arg_u64(args[..], 1, 512u64)?
         let reps = arg_u64(args[..], 2, 12u64)?
         let text = provide { std.Unsafe, VkSys, CRt } { vk_probe_text(size_mib, reps)? }
         std.sys.Stdio.write_out(text)?
-        return ()
+        return 0u8
     }
     }
     if args.len() == 0 {
         std.sys.Stdio.write_out("usage: vein SUBCOMMAND ...\n       vein EXP_DIR [REPO_ROOT]  (rebuild ledger)\n")?
-        return ()
+        return 0u8
     }
     let exp_dir = args[0].clone()
     let repo_root = arg_str(args[..], 1, "/home/juan/projects/ai-inference-bench")
@@ -1131,4 +1132,30 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
     std.sys.write_text(path_join2(runs, "analysis.json"), analysis)?
 
     std.sys.Stdio.write_out("vein: wrote ledger.jsonl and runs/analysis.json\n")?
+        0u8
+    } catch {
+        std.Malformed { at } => {
+            let msg = "vein: "
+            msg.push(malformed_message(at))
+            msg.push("\n")
+            let ok = try {
+                std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(msg)[..])?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = ok
+            1u8
+        },
+        std.sys.IoError { .. } => {
+            let ok = try {
+                std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str("vein: I/O error\n")[..])?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = ok
+            1u8
+        },
+    }
 }

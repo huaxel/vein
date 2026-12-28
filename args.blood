@@ -9,8 +9,8 @@ pub fn arg_u64(args: [str], idx: u64, def: u64) -> u64 fails { std.Malformed } {
     let v = try {
         std.num.parse_u64(args[idx].clone())?
     } catch {
-        std.Overflow { .. } => fail std.Malformed { at: 9002u64 },
-        std.Malformed { .. } => fail std.Malformed { at: 9002u64 },
+        std.Overflow { .. } => fail std.Malformed { at: 9_003_000u64 + idx },
+        std.Malformed { .. } => fail std.Malformed { at: 9_002_000u64 + idx },
     }
     v
 }
@@ -32,8 +32,35 @@ pub fn arg_u16(args: [str], idx: u64, def: u16) -> u16 fails { std.Malformed } {
     let v = try {
         std.num.parse_u16(args[idx].clone())?
     } catch {
-        std.Overflow { .. } => fail std.Malformed { at: 9002u64 },
-        std.Malformed { .. } => fail std.Malformed { at: 9002u64 },
+        std.Overflow { .. } => fail std.Malformed { at: 9_005_000u64 + idx },
+        std.Malformed { .. } => fail std.Malformed { at: 9_004_000u64 + idx },
     }
     v
+}
+
+/// Human-readable text for a CLI failure site code.
+pub fn malformed_message(at: u64) -> str {
+    let msg = ""
+    if at >= 9_002_000u64 && at < 9_003_000u64 {
+        msg.push("invalid u64 argument at position ")
+        msg.push_u64(at - 9_002_000u64)
+    } else if at >= 9_003_000u64 && at < 9_004_000u64 {
+        msg.push("u64 argument out of range at position ")
+        msg.push_u64(at - 9_003_000u64)
+    } else if at >= 9_004_000u64 && at < 9_005_000u64 {
+        msg.push("invalid u16 argument at position ")
+        msg.push_u64(at - 9_004_000u64)
+    } else if at >= 9_005_000u64 && at < 9_006_000u64 {
+        msg.push("u16 argument out of range at position ")
+        msg.push_u64(at - 9_005_000u64)
+    } else if at == 9001u64 {
+        msg.push("no usable op-probe peak in the input logs")
+    } else if at == 0u64 {
+        msg.push("missing command")
+    } else {
+        msg.push("malformed input (code ")
+        msg.push_u64(at)
+        msg.push(")")
+    }
+    msg
 }
