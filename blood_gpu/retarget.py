@@ -23,11 +23,28 @@ HOST_ATTRS = [r'"target-cpu"="[^"]*"', r'"target-features"="[^"]*"', r'"probe-st
 
 
 def blood_fn(src, short):
-    m = re.search(r'(define [^\n]*@"?(blood\$kern_kern\.' + short + r'\$[0-9a-f]+)"?\(.*?\n}\n)', src, re.S)
-    if not m:
+    defs, _, _ = parse_module(src)
+    prefix = f'blood$kern_kern.{short}$'
+    matches = [(n, b) for n, b in defs.items() if n.startswith(prefix)]
+    if len(matches) != 1:
         sys.exit(f"no Blood function {short} in input")
-    body = m.group(1).replace('define internal ', 'define hidden ')
-    return body, m.group(2)
+    name, body = matches[0]
+    body = body.replace('define internal ', 'define hidden ')
+    return body, name
+
+
+def strip_site_prof(text):
+    """Drop host source-site records and branch-weight metadata."""
+    text = re.sub(r'ptr @\.site_[\w.]+', 'ptr null', text)
+    return re.sub(r', !prof !\d+', '', text)
+
+
+def move_allocas_private(text):
+    """Move allocas to addrspace(5) (private) for AMDGPU."""
+    def priv(m):
+        ind, reg, rest = m.group(1), m.group(2), m.group(3)
+        return f'{ind}{reg}.p = alloca {rest}, addrspace(5)\n{ind}{reg} = addrspacecast ptr addrspace(5) {reg}.p to ptr'
+    return re.sub(r'^(\s*)(%[\w.]+) = alloca (.*)$', priv, text, flags=re.M)
 
 
 def strip_attrs(text):
@@ -36,8 +53,15 @@ def strip_attrs(text):
     return text
 
 
+def attr_ids(bodies):
+    ids = set()
+    for b in bodies:
+        ids.update(re.findall(r'#(\d+)', b))
+    return ids
+
+
 def used_attrs(src, bodies):
-    ids = set(re.findall(r'#(\d+)', ''.join(bodies)))
+    ids = attr_ids(bodies)
     return [l for l in re.findall(r'^attributes #(\d+) = (.*)$', src, re.M) if l[0] in ids]
 
 
@@ -81,15 +105,10 @@ def amdgcn(src, datalayout):
     sax, sname = blood_fn(src, 'k_saxpy')
     dot, dname = blood_fn(src, 'k_dot')
     bodies = sax + dot
-
-    def priv(m):
-        ind, reg, rest = m.group(1), m.group(2), m.group(3)
-        return f'{ind}{reg}.p = alloca {rest}, addrspace(5)\n{ind}{reg} = addrspacecast ptr addrspace(5) {reg}.p to ptr'
-    bodies = re.sub(r'^(\s*)(%[\w.]+) = alloca (.*)$', priv, bodies, flags=re.M)
+    bodies = move_allocas_private(bodies)
     # the trap's source-site record is host data; the GPU stub ignores it
-    bodies = re.sub(r'ptr @\.site_[\w.]+', 'ptr null', bodies)
     # branch-weight metadata (cold trap paths) is not carried over
-    bodies = re.sub(r', !prof !\d+', '', bodies)
+    bodies = strip_site_prof(bodies)
     attrs = '\n'.join(f'attributes #{i} = {strip_attrs(a)}' for i, a in used_attrs(src, [sax, dot]))
     return f'''source_filename = "blood"
 target datalayout = "{datalayout}"
@@ -403,15 +422,11 @@ def closure(defs, decls, root):
 
 
 def strip_host(text):
-    for a in HOST_ATTRS:
-        text = re.sub(a, '', text)
-    return text.replace('inlinehint', 'alwaysinline')
+    return strip_attrs(text).replace('inlinehint', 'alwaysinline')
 
 
 def emit_attrs(attrs, bodies):
-    ids = set()
-    for b in bodies:
-        ids.update(re.findall(r'#(\d+)', b))
+    ids = attr_ids(bodies)
     lines = []
     for i in sorted(ids, key=int):
         if i in attrs:
@@ -432,13 +447,9 @@ def prepare_kernel(src, short, triple):
     bodies = [strip_host(b) if n != root
               else strip_host(b).replace('define internal ', 'define ', 1).replace(' alwaysinline', '')
               for n, b in seen.items()]
-    bodies = [re.sub(r'ptr @\.site_[\w.]+', 'ptr null', b) for b in bodies]
-    bodies = [re.sub(r', !prof !\d+', '', b) for b in bodies]
+    bodies = [strip_site_prof(b) for b in bodies]
     if triple.startswith('amdgcn'):
-        def priv(m):
-            ind, reg, rest = m.group(1), m.group(2), m.group(3)
-            return f'{ind}{reg}.p = alloca {rest}, addrspace(5)\n{ind}{reg} = addrspacecast ptr addrspace(5) {reg}.p to ptr'
-        bodies = [re.sub(r'^(\s*)(%[\w.]+) = alloca (.*)$', priv, b, flags=re.M) for b in bodies]
+        bodies = [move_allocas_private(b) for b in bodies]
     stage = '\n\n'.join([
         'source_filename = "blood"',
         f'target datalayout = "{DATALAYOUT}"',
