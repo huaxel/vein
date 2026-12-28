@@ -283,16 +283,10 @@ pad 20% of rows (measured 0.201), which caps useful throughput at about
 end to end, so v2 should use 16- or 32-token tiles with a wider feature tile
 (weight streaming), not 64x64.
 
-Rebuild the SPIR-V after editing the shader (glslc is not on PATH here):
+Rebuild and validate all SPIR-V after editing a shader:
 
 ```sh
-cd shaders && nix shell nixpkgs#shaderc -c glslc --target-env=vulkan1.3 -O routed_q4k.comp -o routed_q4k.spv
-for bm in 64 128 256; do nix shell nixpkgs#shaderc -c glslc --target-env=vulkan1.3 -O -DBM=$bm routed_q4k_v2.comp -o routed_q4k_v2_bm$bm.spv; done
-for v in F16_F32 F16_F16 I8_I32; do
-  nix shell nixpkgs#shaderc nixpkgs#spirv-tools -c bash -c \
-    "glslc --target-env=vulkan1.3 -O -D$v coopmat_peak.comp -o coopmat_peak_${v,,}.spv &&
-     spirv-val --target-env vulkan1.3 coopmat_peak_${v,,}.spv"
-done
+shaders/build.sh            # writes validated .spv files next to the .comp sources
 ```
 
 ```sh
@@ -364,10 +358,14 @@ conflicting thinking settings).
 ## Tests
 
 ```sh
+just ci                    # GPU-free gate: checks, VM tests, syntax, whitespace
 blood test --engine vm     # pure logic tests
 blood check                # types, ownership, effects
 blood lint
 ```
+
+`just ci` also checks the host package in a temporary copy and runs its VM
+tests (`gufo_host/check.sh`).
 
 External baselines (`llama-bench`, `test-backend-ops`) remain pinned binaries in
 `../umallama-slim`; `vein` owns only the Blood measurement and analysis code.

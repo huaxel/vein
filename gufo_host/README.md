@@ -3,9 +3,11 @@
 Tests Blood as an engine host with the GPU code held constant: a Blood host and
 a C++ control make the same calls into the same shared library.
 
-- `build.sh OUT` compiles eight files (seven from Gufo, pinned at `072d5398`, plus
-  `shim.cpp`) with Gufo's flags. Gufo's checkout is only read. The kernels need
-  nothing from the rest of its engine.
+- `build.sh OUT` compiles Gufo's qwen kernel sources (pinned at `b2825c1c`,
+  using a temporary detached worktree at that commit when the local checkout
+  has moved on), plus `shim.cpp`, `blood_ffn.hip.cpp` and `dflash2_shim.cpp`,
+  with Gufo's flags. Gufo's checkout is only read. The kernels need nothing
+  from the rest of its engine.
 - `shim.cpp` gives C names to the C++ functions. HIP's own API is already C
   and is called from Blood directly.
 - `host/host.blood` reads the GGUF, owns device memory, builds the routing and
