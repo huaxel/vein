@@ -672,16 +672,21 @@ priv fn decode_head(d: Dec, h: Head) needs { Gufo, Layer, Model, Dk } fails { st
     }
 }
 
-/// Same for only the first `vocab` tokens (rows packed `vocab` apart).
-priv fn decode_head_rows(d: Dec, h: Head, vocab: u64) needs { Gufo, Layer, Model, Dk } fails { std.Malformed } {
+/// Shared head input preparation: norm, down/up projection, and the epilogue
+/// that writes the Q8_1 rows the head reads into `d.xq`.
+priv fn head_prep(d: Dec, h: Head) needs { Gufo, Layer, Model, Dk } fails { std.Malformed } {
     Layer.rms_norm(d.res, h.norm, d.xn, d.n.to_u32(), EPS)
     hip_ok(Gufo.quantize_q8_1(d.xn, d.xqn, d.n, HC), 70)?
     hip_ok(Gufo.dense_q8_vec(h.down, 0, d.xqn, d.lo, 256, d.n, HC), 71)?
     Layer.silu_scale(d.lo, 0.25f32, 256 * d.n)
     hip_ok(Gufo.quantize_q8_1(d.lo, d.lq, d.n, 256), 70)?
     hip_ok(Gufo.dense_q8_vec(h.up, 0, d.lq, d.gate, HC, d.n, 256), 71)?
-    // the epilogue writes mixed's Q8_1 rows into d.xq; the head reads them
     Dk.hc_epilogue8(d.xn, d.gate, 0u64, d.mixed, 0u64, d.xq, d.n.to_u32())
+}
+
+/// Same for only the first `vocab` tokens (rows packed `vocab` apart).
+priv fn decode_head_rows(d: Dec, h: Head, vocab: u64) needs { Gufo, Layer, Model, Dk } fails { std.Malformed } {
+    head_prep(d, h)?
     hip_ok(Model.head_q6k(h.out, d.xq, d.logits, vocab.to_i32(), d.n.to_i32(), HID.to_i32(), Dk.curr_stream()), 81)?
 }
 
@@ -816,8 +821,7 @@ priv fn rel_diff(a: u64, b: u64, count: u64) -> f64 needs { std.Unsafe, CMem, Hi
     if den == 0.0 { 0.0 } else { std.f64.sqrt(num / den) }
 }
 
-priv fn argmax_dev(p: u64) -> (u64, f32) needs { std.Unsafe, CMem, Hip } fails { std.Malformed } {
-    let h = host_mem(VOCAB * 4)?
+priv fn argmax_dev_buf(p: u64, h: u64) -> (u64, f32) needs { std.Unsafe, CMem, Hip } fails { std.Malformed } {
     hip_ok(Hip.hipMemcpy(h, p, VOCAB * 4, 2i32), 85)?
     let lp = std.ffi.Ptr<f32>.from_raw(h)
     let bi: u64 = 0
@@ -828,9 +832,29 @@ priv fn argmax_dev(p: u64) -> (u64, f32) needs { std.Unsafe, CMem, Hip } fails {
         }
         i += 1
     }
-    let v = lp.read_at(bi)
+    (bi, lp.read_at(bi))
+}
+
+priv fn argmax_dev(p: u64) -> (u64, f32) needs { std.Unsafe, CMem, Hip } fails { std.Malformed } {
+    let h = host_mem(VOCAB * 4)?
+    let r = argmax_dev_buf(p, h)?
     CMem.free(std.ffi.Ptr<u8>.from_raw(h))
-    (bi, v)
+    r
+}
+
+/// Full-vocabulary greedy argmax of the rows in `d.res` into host `out_host`.
+priv fn head_full_argmax(d: Dec, h: Head, out_host: u64) needs { Gufo, Layer, Model, Dk, Hip, CMem, std.Unsafe } fails { std.Malformed } {
+    hip_ok(Model.head_q6k(h.out, d.xq, d.logits, VOCAB.to_i32(), d.n.to_i32(), HID.to_i32(), Dk.curr_stream()), 81)?
+    sync()?
+    let outp = std.ffi.MutPtr<u32>.from_raw(out_host)
+    let h = host_mem(VOCAB * 4)?
+    let t: u64 = 0
+    while t < d.n {
+        let (id, _) = argmax_dev_buf(d.logits + t * VOCAB * 4, h)?
+        outp.write_at(t, id.to_u32())
+        t += 1
+    }
+    CMem.free(std.ffi.Ptr<u8>.from_raw(h))
 }
 
 /// Greedy tokens of d.n rows through the screened Q6_K head into host memory
@@ -838,23 +862,10 @@ priv fn argmax_dev(p: u64) -> (u64, f32) needs { std.Unsafe, CMem, Hip } fails {
 /// at entry 0, then every row whose exact logit can win; scan them, and on
 /// any incomplete result fall back to the full head logits.
 priv fn decode_head_screen(d: Dec, h: Head, out_host: u64) needs { Gufo, Layer, Model, Dk, Hip, CMem, std.Unsafe } fails { std.Malformed } {
-    Layer.rms_norm(d.res, h.norm, d.xn, d.n.to_u32(), EPS)
-    hip_ok(Gufo.quantize_q8_1(d.xn, d.xqn, d.n, HC), 70)?
-    hip_ok(Gufo.dense_q8_vec(h.down, 0, d.xqn, d.lo, 256, d.n, HC), 71)?
-    Layer.silu_scale(d.lo, 0.25f32, 256 * d.n)
-    hip_ok(Gufo.quantize_q8_1(d.lo, d.lq, d.n, 256), 70)?
-    hip_ok(Gufo.dense_q8_vec(h.up, 0, d.lq, d.gate, HC, d.n, 256), 71)?
-    Dk.hc_epilogue8(d.xn, d.gate, 0u64, d.mixed, 0u64, d.xq, d.n.to_u32())
+    head_prep(d, h)?
     let outp = std.ffi.MutPtr<u32>.from_raw(out_host)
     if !h.screened {
-        hip_ok(Model.head_q6k(h.out, d.xq, d.logits, VOCAB.to_i32(), d.n.to_i32(), HID.to_i32(), Dk.curr_stream()), 81)?
-        sync()?
-        let t: u64 = 0
-        while t < d.n {
-            let (id, _) = argmax_dev(d.logits + t * VOCAB * 4)?
-            outp.write_at(t, id.to_u32())
-            t += 1
-        }
+        head_full_argmax(d, h, out_host)?
         return ()
     }
     hip_ok(Model.head_screen(d.xq, VOCAB.to_i32(), d.n.to_i32(), HID.to_i32()), 82)?
@@ -891,14 +902,7 @@ priv fn decode_head_screen(d: Dec, h: Head, out_host: u64) needs { Gufo, Layer, 
     if complete {
         return ()
     }
-    hip_ok(Model.head_q6k(h.out, d.xq, d.logits, VOCAB.to_i32(), d.n.to_i32(), HID.to_i32(), Dk.curr_stream()), 81)?
-    sync()?
-    let u: u64 = 0
-    while u < d.n {
-        let (id, _) = argmax_dev(d.logits + u * VOCAB * 4)?
-        outp.write_at(u, id.to_u32())
-        u += 1
-    }
+    head_full_argmax(d, h, out_host)?
 }
 
 /// The 40 layers of one pass: no head and no host sync, so this is exactly
@@ -1191,10 +1195,11 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
     sync()?
     let agree: u64 = 0
     let o = "decode-gen N=$n K=$k\ngenerated:"
+    let ah = host_mem(VOCAB * 4)?
     j = 0
     while j < k {
         let want = std.bytes.load_u32_le(seq, (n + j) * 4).to_u64()
-        let (p, _) = argmax_dev(rows_logits + j * VOCAB * 4)?
+        let (p, _) = argmax_dev_buf(rows_logits + j * VOCAB * 4, ah)?
         if p == want {
             agree += 1
         }
@@ -1204,6 +1209,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
         }
         j += 1
     }
+    CMem.free(std.ffi.Ptr<u8>.from_raw(ah))
     let ms = median(step_ns) / 1.0e6
     let prep = median(prep_ns) / 1.0e6
     let tps = 1000.0 / ms
