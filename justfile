@@ -12,7 +12,13 @@ check:
 
 # Root unit tests in the VM (36 tests: parsers, JSON, prefix arithmetic, GGUF).
 test:
-    PATH="$HOME/.blood/bin:$PATH" blood test --engine vm
+    PATH="$HOME/.blood/bin:$PATH" blood test --engine vm --skip-tag native
+
+# Native tokenizer edge cases need CAlloc and the host linker.
+test-native:
+    cc=${BLOOD_CC:-$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang}; \
+    lib=${LIBRARY_PATH:-$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib}; \
+    BLOOD_CC="$cc" LIBRARY_PATH="$lib" PATH="$HOME/.blood/bin:$PATH" blood test --engine native --tag native
 
 # Rebuild every GPU kernel GPU-free: SPIR-V validation, launcher sync, spill gate.
 kernels:
@@ -22,4 +28,4 @@ kernels:
 shaders:
     out=$(mktemp -d -t vein-shaders.XXXXXX) && trap 'rm -rf "$out"' EXIT && shaders/build.sh "$out" >/dev/null && for f in shaders/*.spv; do cmp -s "$f" "$out/${f##*/}" || { echo "shader out of sync: $f (rebuild with shaders/build.sh)" >&2; exit 1; }; done
 
-ci: check test kernels shaders
+ci: check test test-native kernels shaders

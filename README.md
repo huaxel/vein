@@ -362,8 +362,9 @@ conflicting thinking settings).
 ## Tests
 
 ```sh
-just ci                    # GPU-free gate: checks, VM tests, syntax, whitespace
-blood test --engine vm     # pure logic tests
+just ci                    # GPU-free gate: checks, VM + native tests, syntax, whitespace
+just test-native           # native tokenizer edge tests (CAlloc + host linker)
+blood test --engine vm --skip-tag native   # pure logic tests
 blood check                # types, ownership, effects
 blood lint
 ```

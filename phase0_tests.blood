@@ -729,3 +729,68 @@ test "chat template renders qwen4 prompt and rejects conflicting thinking" {
     }
     assert outcome == "malformed"
 }
+
+@tag("native")
+test "native tokenizer BPE whole-word and merges" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["a", "b", "c", "ab", "abc"]
+        let mrg = ["a b", "ab c"]
+        let ty = [1i64, 1i64, 1i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let whole = lbt.tokenize_text(st, std.bytes.of_str("abc")[..], false, false)?
+        assert whole.len() == 1u64
+        assert whole[0] == 4u32
+        let repeated = lbt.tokenize_text(st, std.bytes.of_str("abcabc")[..], false, false)?
+        assert repeated.len() == 2u64
+        assert repeated[0] == 4u32
+        assert repeated[1] == 4u32
+        let split = lbt.tokenize_text(st, std.bytes.of_str("ab c")[..], false, false)?
+        assert split.len() == 2u64
+        assert split[0] == 3u32
+        assert split[1] == 2u32
+    }
+}
+
+@tag("native")
+test "native tokenizer specials, BOS/EOS and chat detok" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["<s>", "</s>", "a", "b", "ab", "<|end|>", "<tool_call>", "</tool_call>"]
+        let mrg = ["a b"]
+        let ty = [3i64, 3i64, 1i64, 1i64, 1i64, 3i64, 3i64, 3i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], true, true, 0u64, 1u64, true, true)?
+        defer lbt.destroy(st)
+        assert lbt.special_ids(st) == (0u64, 1u64, true, true)
+        let ids = lbt.tokenize_text(st, std.bytes.of_str("a<tool_call>b</tool_call>")[..], true, true)?
+        assert ids.len() == 6u64
+        assert ids[0] == 0u32
+        assert ids[1] == 2u32
+        assert ids[2] == 6u32
+        assert ids[3] == 3u32
+        assert ids[4] == 7u32
+        assert ids[5] == 1u32
+        let out: Vec<u8> = Vec.new()
+        let i: u64 = 0
+        while i < ids.len() {
+            lbt.token_piece_chat(st, ids[i], mut out, true)
+            i += 1
+        }
+        assert std.bytes.to_str(out[..])? == "a<tool_call>b</tool_call>"
+        let plain = lbt.detokenize(st, ids[..], true)
+        assert std.bytes.to_str(plain[..])? == "ab"
+    }
+}
+
+@tag("native")
+test "native tokenizer longest special match wins" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["<s>", "<s>x", "a"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [3i64, 3i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], true, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let ids = lbt.tokenize_text(st, std.bytes.of_str("<s>x")[..], false, true)?
+        assert ids.len() == 1u64
+        assert ids[0] == 1u32
+    }
+}

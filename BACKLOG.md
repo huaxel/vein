@@ -90,11 +90,9 @@ duplication, and `scoreboard.py`/`burst_prefill.py` now use `argparse`.
 ### 8. Extend tests beyond the GPU-free gate
 
 `just ci` now covers Blood checks, host VM tests, Python compile, shell syntax,
-root VM tests, GPU-free kernel build + spill gate, shader rebuild +
-`spirv-val`, and whitespace. Still missing:
+root VM tests, native tokenizer edge tests, GPU-free kernel build + spill gate,
+shader rebuild + `spirv-val`, and whitespace. Still missing:
 
-- Tokenizer edge-case tests that need native host effects (the VM engine
-  refuses tests that allocate through `lbt.CAlloc`).
 - Socket-level server protocol tests for live HTTP error paths and streaming;
   pure HTTP/SSE framing, tool-call parsing, and cache-prefix helpers now have
   VM tests.
@@ -207,6 +205,11 @@ boosted-clock measurement before quoting its copy-gate speed as a win.
   host and C++ controls propagate those failures through `hip_ok`/`Ok`.
   Verified with `capture-check`, host VM tests, and full-model resident hashes
   (`15180568559663681135` baseline, `14117746463059429240` Blood kernels).
+- Native tokenizer edge tests: tagged `native` tests in `phase0_tests.blood`
+  cover BPE merges/whole-word matches, BOS/EOS, special-token partitioning,
+  longest-special matching, chat tool-call preservation, and plain
+  detokenization. `just test-native` runs them with the resolved Clang and
+  Vulkan loader; `just ci` includes the target.
 - Build manifest: `blood_gpu/kernels.manifest` is the single list of coop and
   WMMA kernels consumed by `blood_gpu/build.sh`. The symlink package layout
   was tested and rejected because Blood requires regular package files.
