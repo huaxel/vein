@@ -196,6 +196,14 @@ under stable clocks before quoting them as wins.
   `14117746463059429240`, top1 `35427` in both).
 - Malformed GGUF header/metadata tests and Python unit tests for
   `tools/common.py` and `tools/gpuclients.py` run in the check gate.
+- Live GPU verification on 2026-12-28: 8-slot server with DFlash2 passed
+  `/health`, `/props`, `/slots`, `/tokenize`, stop-sequence trimming, short
+  cached chat suffix (`cache_n=32`, `prompt_n=17`), streaming/non-streaming
+  parity, tool calls in JSON and SSE (`weather` with `{"city":"Paris"}`),
+  penalties with `repeat_last_n=128`, a 4-request fresh prompt burst, and
+  aborted-stream cleanup (`/health` answered in 0.032 s); no kernel errors in
+  the server log. Forced RADV gfx1151 `blood-q8`, `blood-simd8`, and
+  `blood-escape8` all passed with 0 mismatches.
 - Server cleanup: HTTP/SSE heads and SSE delta/final frames are pure builders
   with VM tests, unused `sr_lower` and `m_send_final` clones are gone, and the
   8-slot server shares one full-vocab penalty scratch buffer instead of eight
@@ -205,19 +213,9 @@ under stable clocks before quoting them as wins.
 
 ## Pending from the 2026-12-28 Blood 0.0.25 and server pass
 
-- Live GPU verification of the server and shim changes is still pending:
-  short-suffix prefill now runs one head per request, penalties use dense
-  token counts, stop scanning is incremental, `m_peer_closed` treats RST as
-  closed, all `gk_*` wrappers launch on `g_stream`, and `sr_read_request`
-  uses `pkg/http`. Validate on a quiet GPU (short cached suffix, long
-  `repeat_last_n`, stop sequence, aborted client, graph replay parity).
-- Validate `blood_gpu/lanes.py` 0.0.25 lowering on RADV gfx1151. Lavapipe
-  `blood-q8`, `blood-simd8`, and `blood-escape8` pass, but RADV was not run.
 - Root `blood lint` reports `unwired_export` for `find_copy` and
   `prefill_passes` because only the host package uses them. Add a scoped
   lint allow entry or move them to a shared package.
-- Commit the new `package.lock` files with the package manifests once the
-  shared worktree is clean.
 - `blood_gpu/retarget.py` tile shim dedup is done (shared prologue, activation
   fetch, Q4_K scale decode, and epilogue helpers; generated kernels are
   byte-identical). The remaining rewrite is item 1 above.
