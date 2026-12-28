@@ -991,6 +991,13 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       finish reasons matched a concurrent plain-decode server byte-for-byte;
       wall 1.57 s vs 2.01 s. Latest host package builds; `blood check` and VM
       tests pass.
+- [x] Client disconnect detection in the multi-slot server (2026-12-27):
+      each decode tick checks active client sockets with a non-blocking EOF peek
+      (`m_peer_closed`) and clears `alive` on disconnect, so abandoned
+      non-streaming/buffered-streaming requests stop and release their slot.
+      Verified live with 8 active `max_tokens=32767` non-streaming requests:
+      closing one socket freed a slot and a ninth request returned 200 OK in
+      0.08 s.
 - [x] Greedy penalty speculation and unified full-logits verification
       (2026-12-27): slot field `full_logits = temp != 0 || penalties_on`;
       solo and batched DFlash2 use full-head logits (penalties + sample/argmax

@@ -626,6 +626,14 @@ exactly and ran 60.5 vs 52.8 tok/s in one comparison; a concurrent two-slot
 penalized greedy batch also matched plain output byte-for-byte on both slots
 (timings were load-sensitive; no speed claim).
 
+Client disconnect cleanup (2026-12-27): the main loop checks active client
+sockets non-blockingly (`m_peer_closed`) before each decode tick and marks a
+slot dead on EOF, so abandoned non-streaming or buffered-streaming requests
+stop decoding and release their slot instead of running to `max_tokens` (or
+context limit). Verified live on the 8-slot server: with 8 non-streaming
+`max_tokens=32767` requests active, closing one socket freed its slot within a
+tick; a ninth request then returned `200 OK` in 0.08 s instead of `503 busy`.
+
 Batched sampled DFlash2 verification (2026-12-27): an all-sampled active batch
 now runs the same exact sampled verification over the batched verify pass:
 full-head logits for the batch are copied per slot (w <= 8 rows) into the
@@ -700,7 +708,7 @@ the decode tick (round-robin across prefilling slots): a long prompt advances
 one 4096-token prefill pass per tick, while a short cached suffix (`<= 96`
 tokens) runs its decode segments in one tick. Active slots therefore continue
 decoding between prefill passes. Allocation failures during prefill still
-return 503. Verified
+return 503, and a disconnected prefilling client releases its slot. Verified
 live on Qwen4-35B-A3B (built with 2 slots to fit concurrent GPU memory): a
 15,001-token prompt took 5.72 s while an active streaming short request's worst
 token gap was 1.80 s (instead of one ~5 s prefill stall), output matched the

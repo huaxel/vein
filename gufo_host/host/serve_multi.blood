@@ -108,6 +108,45 @@ priv fn m_close_raw(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(std.os.from_raw(raw))
 }
 
+/// True when the client socket has reached EOF (non-blocking peek via recv;
+/// any pending read data is discarded so pipelining is not expected anyway).
+priv fn m_peer_closed(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let nb = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let closed = false
+    if nb {
+        let rx = std.bytes.Bytes.new()
+        let n = try {
+            std.sys.Net.recv(fd, mut rx)?
+        } catch {
+            std.sys.IoError { kind, path: _ } => match kind {
+                .WouldBlock => 999u64,
+                .TimedOut => 999u64,
+                _ => {
+                    closed = true
+                    0u64
+                },
+            },
+        }
+        if n == 0u64 {
+            closed = true
+        }
+        let _ = try {
+            std.sys.Net.set_nonblocking(fd, false)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    closed
+}
+
 /// Finish a slot's HTTP response (whichever mode) and close its socket.
 priv fn m_send_final(
     raw: i32, is_chat: bool, thinking_open: bool, bytes: [u8], finish: str,
@@ -816,6 +855,18 @@ priv fn m_prefill_step(
         return (start, false)
     }
     let next_rr = if si + 1u64 < MSLOTS { si + 1u64 } else { 0u64 }
+    if m_peer_closed(slots[si].raw) {
+        if slots[si].pf_feats != 0u64 {
+            let _ = Hip.hipFree(slots[si].pf_feats)
+            slots[si].pf_feats = 0u64
+        }
+        m_close_raw(slots[si].raw)
+        slots[si].raw = -1i32
+        slots[si].prefilling = false
+        slots[si].active = false
+        slots[si].cache_valid = false
+        return (next_rr, true)
+    }
     let n_prompt = slots[si].n_prompt
     let ub = slots[si].seq.clone()
     let st_lo = si * LAYERS
@@ -1193,6 +1244,14 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             sc += 1u64
         }
         let b = b_act
+        let pc: u64 = 0
+        while pc < b {
+            let si = act[pc]
+            if slots[si].raw >= 0i32 && m_peer_closed(slots[si].raw) {
+                slots[si].alive = false
+            }
+            pc += 1u64
+        }
         if df_mode && (b != 1u64 || act[0] != df_si) {
             df_mode = false
             df_si = MSLOTS
