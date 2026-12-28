@@ -184,7 +184,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
         lens.push(len_s)
         let seq_s = copy_tokens(prompt[..], len_s)
         let base = s_idx * LAYERS
-        let last = prefill_all(buf, ws[..], sts[base..base + LAYERS], cat, seq_s[..], len_s, 0)?
+        let last = prefill_all_src(buf, ws[..], sts[base..base + LAYERS], src, seq_s[..], len_s, 0)?
         run_head(buf, h, buf.res + (last - 1) * HC * 4, 1, hq, first_logits)?
         sync()?
         let (g0, _) = argmax_dev(first_logits)?
@@ -343,7 +343,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
         let len_s = lens[s_idx]
         let total_s = len_s + k
         let base = s_idx * LAYERS
-        let last2 = prefill_all(buf, ws[..], sts[base..base + LAYERS], cat, seqs[s_idx][0..total_s * 4], total_s, 0)?
+        let last2 = prefill_all_src(buf, ws[..], sts[base..base + LAYERS], src, seqs[s_idx][0..total_s * 4], total_s, 0)?
         if last2 < k + 1 {
             fail std.Malformed { at: 141u64 }
         }
@@ -372,7 +372,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
     o.push("batch step (device, 40 layers + screened head, B=$b): median $ms ms; host input prep median $prep ms\n")
     if k > 1 {
         let wmean = wall_total.to_f64() / (k - 1).to_f64() / 1.0e6
-        let wmed = median(wall_ns.clone()) / 1.0e6
+        let wmed = median(wall_ns) / 1.0e6
         let per_tps = 1000.0 / wmean
         let agg_tps = per_tps * b.to_f64()
         o.push("whole step (prep + step), tokens 1..: mean $wmean ms (median $wmed ms) = $per_tps tok/s/session = $agg_tps aggregate tok/s\n")
@@ -638,7 +638,7 @@ pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u
     while si < b {
         let base = si * LAYERS
         let t0 = seq_offs[si] * 4
-        let last = prefill_all(buf, ws[..], sts[base..base + LAYERS], cat, flat[t0..t0 + n * 4], n, 0)?
+        let last = prefill_all_src(buf, ws[..], sts[base..base + LAYERS], src, flat[t0..t0 + n * 4], n, 0)?
         hip_ok(Hip.hipMemcpy(res_sep + si * HC * 4, buf.res + (last - 1) * HC * 4, HC * 4, 3i32), 82)?
         si += 1
     }
@@ -675,7 +675,7 @@ pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u
         while si < b {
             let base = si * LAYERS
             let off = seq_offs[si] * 4
-            let _ = prefill_all(buf, ws[..], sts[base..base + LAYERS], cat, flat[off..off + n * 4], n, 0)?
+            let _ = prefill_all_src(buf, ws[..], sts[base..base + LAYERS], src, flat[off..off + n * 4], n, 0)?
             si += 1
         }
         sync()?

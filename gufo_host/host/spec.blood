@@ -61,6 +61,23 @@ pub struct SpecSrc {
     pub ids: u64,
 }
 
+/// Releases the host staging and device buffers owned by a SpecSrc
+/// (`ng` holds only metadata vectors and needs no explicit free).
+pub fn free_spec_src(src: SpecSrc) needs { std.Unsafe, CMem, Hip } {
+    if src.hres != 0u64 {
+        CMem.free(std.ffi.Ptr<u8>.from_raw(src.hres))
+    }
+    if src.hple != 0u64 {
+        CMem.free(std.ffi.Ptr<u8>.from_raw(src.hple))
+    }
+    if src.toktab != 0u64 {
+        let _r = Hip.hipFree(src.toktab)
+    }
+    if src.ids != 0u64 {
+        let _r = Hip.hipFree(src.ids)
+    }
+}
+
 priv fn spec_src_common(cat: Catalog, path0: str, ebase: u64, toktab: u64) -> SpecSrc needs { std.Unsafe, CMem, Hip, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     SpecSrc { path0: path0.clone(), ebase, ng: ngram_ctx(cat)?, hres: host_mem(ROWS * HC * 4)?, hple: host_mem(ROWS * HID * 4)?, toktab, ids: dev(MAX_TOKENS * 4)? }
 }

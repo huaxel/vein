@@ -672,6 +672,13 @@ priv fn decode_head(d: Dec, h: Head) needs { Gufo, Layer, Model, Dk } fails { st
     }
 }
 
+/// Full-vocabulary logits for the rows in `d.res`, written to `d.logits`.
+/// Used by sampled speculative verification, where each row is sampled from
+/// the target distribution rather than only argmaxed.
+pub fn decode_head_logits(d: Dec, h: Head) needs { Gufo, Layer, Model, Dk } fails { std.Malformed } {
+    decode_head(d, h)?
+}
+
 /// Shared head input preparation: norm, down/up projection, and the epilogue
 /// that writes the Q8_1 rows the head reads into `d.xq`.
 priv fn head_prep(d: Dec, h: Head) needs { Gufo, Layer, Model, Dk } fails { std.Malformed } {
@@ -773,17 +780,24 @@ priv fn prefill_pass(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, tokens: [u
 
 /// Prefill of a whole prompt; returns the rows of the last pass, whose
 /// residuals are in s.res. `keep` takes the prompt's last row.
-priv fn prefill_all(s: Bufs, ws: [Blk], sts: [LState], cat: Catalog, tokens: [u8], n: u64, keep: u64) -> u64 needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, std.sys.Fs, Dk } fails { std.Malformed, std.sys.IoError } {
-    let src = spec_src(cat)?
+/// Caller owns `src` so loops that prefill several prompts reuse one token
+/// table and staging buffers.
+priv fn prefill_all_src(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, tokens: [u8], n: u64, keep: u64) -> u64 needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, std.sys.Fs, Dk } fails { std.Malformed, std.sys.IoError } {
     let last: u64 = 0
     for (at, len) in prefill_passes(n) {
         prefill_pass(s, ws, sts, src, tokens[0..n * 4], at, len, if at + len == n { keep } else { 0u64 }, len - 1)?
         last = len
     }
     sync()?
-    CMem.free(std.ffi.Ptr<u8>.from_raw(src.hres))
-    CMem.free(std.ffi.Ptr<u8>.from_raw(src.hple))
     last
+}
+
+/// Prefill of a whole prompt; returns the rows of the last pass, whose
+/// residuals are in s.res. `keep` takes the prompt's last row.
+priv fn prefill_all(s: Bufs, ws: [Blk], sts: [LState], cat: Catalog, tokens: [u8], n: u64, keep: u64) -> u64 needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, std.sys.Fs, Dk } fails { std.Malformed, std.sys.IoError } {
+    let src = spec_src(cat)?
+    defer free_spec_src(src)
+    prefill_all_src(s, ws, sts, src, tokens, n, keep)?
 }
 
 /// Puts token `t`'s embedding in d.res and its n-gram row (computed over the
@@ -975,7 +989,7 @@ pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs 
     let _ = prefill_all(s, ws[..], sts[..], cat, tokens[..], n, 0)?
     sync()?
     let d = alloc_dec()?
-    decode_input(d, cat, path0.clone(), tokens[..], n)?
+    decode_input(d, cat, path0, tokens[..], n)?
     d.start = n
     let pend: u32 = 0
     il = 0
@@ -1055,7 +1069,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
         }
         staged.push(x)
     }
-    let ebase = embed_base(path0.clone())?
+    let ebase = embed_base(path0)?
     let ng = ngram_ctx(cat)?
     let erow = host_mem(HC * 4)?
     let step_ns: Vec<u64> = Vec.new()
@@ -1110,7 +1124,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
         let x1 = if t >= 1 { std.bytes.load_u32_le(seq, (t - 1) * 4).to_u64() } else { ng.eos }
         let x2 = if t >= 2 && x1 != ng.eos { std.bytes.load_u32_le(seq, (t - 2) * 4).to_u64() } else { ng.eos }
         ngram_hint(ng, x0, x1, x2, p0)?
-        embed_row(path0.clone(), ebase, std.bytes.load_u32_le(seq, t * 4).to_u64(), erow)?
+        embed_row(path0, ebase, std.bytes.load_u32_le(seq, t * 4).to_u64(), erow)?
         let q1 = std.sys.Clock.now()
         hip_ok(Hip.hipMemcpy(d.res, erow, HC * 4, 1i32), 83)?
         let q2 = std.sys.Clock.now()
@@ -1217,7 +1231,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
     o.push("decode step (device, 40 layers + head): median $ms ms = $tps tokens/s; host input prep median $prep ms\n")
     if k > 1 {
         let wmean = wall_total.to_f64() / (k - 1).to_f64() / 1.0e6
-        let wmed = median(wall_ns.clone()) / 1.0e6
+        let wmed = median(wall_ns) / 1.0e6
         let wtps = 1000.0 / wmean
         o.push("whole token (prep + step + argmax), tokens 1..: mean $wmean ms = $wtps tokens/s; median $wmed ms; graph=$graph prefetch=$prefetch\n")
     }
@@ -1235,7 +1249,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
         pi += 1
     }
     // tokens well above the median, with the phase breakdown (us)
-    let slow = median(wall_ns.clone()) * 1.25
+    let slow = median(wall_ns) * 1.25
     let ti: u64 = 0
     while ti < wall_ns.len() {
         if wall_ns[ti].to_f64() > slow {
@@ -1286,7 +1300,7 @@ priv fn embed_rows_host(src: SpecSrc, tokens: [u8], t0: u64, n: u64, res: u64) n
     let i: u64 = 0
     while i < n {
         let id = std.bytes.load_u32_le(tokens, (t0 + i) * 4).to_u64()
-        embed_row(src.path0.clone(), src.ebase, id, hbuf + i * HC * 4)?
+        embed_row(src.path0, src.ebase, id, hbuf + i * HC * 4)?
         i += 1
     }
     hip_ok(Hip.hipMemcpy(res, hbuf, n * HC * 4, 1i32), 83)?
@@ -1305,7 +1319,7 @@ priv struct Ngram {
 }
 
 priv fn ngram_ctx(cat: Catalog) -> Ngram needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let fd = std.sys.Fs.open(cat.path0.clone(), std.sys.OpenHow.ReadNonBlock)?
+    let fd = std.sys.Fs.open(cat.path0, std.sys.OpenHow.ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move fd)
     let (shard, ti) = find(cat, "per_layer_token_embd.weight")?
     let head = std.sys.Fs.read_exact_at(fd, 0, 64u64 * 1024 * 1024)?
@@ -1337,9 +1351,9 @@ priv const NGRAM_ROWS: u64 = 160003584
 /// awake: after ~0.2 s with every row cached it enters a power state that
 /// costs the next cold read 9.7 ms, half a token.
 priv fn ngram_hint(ng: Ngram, t0: u64, t1: u64, t2: u64, seed: u64) needs { CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
-    let table = std.sys.Fs.open(ng.path.clone(), std.sys.OpenHow.ReadNonBlock)?
+    let table = std.sys.Fs.open(ng.path, std.sys.OpenHow.ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move table)
-    for r in ngram_rows(t0, t1, t2, ng.mul.clone(), ng.offs.clone(), ng.vocab.clone()) {
+    for r in ngram_rows(t0, t1, t2, ng.mul[..], ng.offs[..], ng.vocab[..]) {
         let _ = CMem.fadvise(table.borrow().raw_fd(), (ng.base + r * 72).to_i64(), 72i64, 3i32)
     }
     let _ = CMem.fadvise(table.borrow().raw_fd(), (ng.base + seed / 1000 % NGRAM_ROWS * 72).to_i64(), 72i64, 3i32)
@@ -1347,12 +1361,12 @@ priv fn ngram_hint(ng: Ngram, t0: u64, t1: u64, t2: u64, seed: u64) needs { CMem
 
 /// Token t's n-gram embedding row (16 x 128 F32) to host memory `out`.
 priv fn ngram_row(ng: Ngram, t0: u64, t1: u64, t2: u64, out: u64) needs { std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
-    let table = std.sys.Fs.open(ng.path.clone(), std.sys.OpenHow.ReadNonBlock)?
+    let table = std.sys.Fs.open(ng.path, std.sys.OpenHow.ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move table)
     let p = std.ffi.MutPtr<f32>.from_raw(out)
     let book = iq4nl_book()
     let g: u64 = 0
-    for r in ngram_rows(t0, t1, t2, ng.mul.clone(), ng.offs.clone(), ng.vocab.clone()) {
+    for r in ngram_rows(t0, t1, t2, ng.mul[..], ng.offs[..], ng.vocab[..]) {
         iq4nl_row(std.sys.Fs.read_exact_at(table, ng.base + r * 72, 72)?, book, p, g * 128)?
         g += 1
     }
