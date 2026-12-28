@@ -1134,6 +1134,22 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   W8A8 `m=512` routing, Blood dense, panel FFN gate/up/down, and MoE path on
   real Qwen4 weights without loading the 35 GB model.
 
+- Full-model integration verified (2026-12-28) after stopping the idle
+  `llama-server` (router PID 2721013 / model worker PID 2366548) to free GTT:
+  - `model resident code.i32 N=1024` (reps=10, boosted clocks): baseline
+    319.5-320.3 ms, logits hash `15180568559663681135`, top1 35427; Blood
+    FFN+dense+W8A8 315.3-318.6 ms, hash `14117746463059429240`, top1 35427
+    (~1% faster; rounding hash differs as expected).
+  - `model resident long.i32 N=4096` (reps=3): baseline 1100-1132 ms vs
+    Blood 1094-1178 ms (parity within clock noise), top1 321 in both.
+  - `decode-gen code.i32 N=1024 K=16`: generated token IDs identical between
+    baseline and Blood (15/16 teacher-forced agreement), no GPU errors/resets.
+  - Note: idle GPU clock is 600 MHz; short `reps=2` runs can stay below boost
+    (observed 2-4x swings). Use reps>=10 at N=1024 for timing.
+  - Earlier watcher skipped remaining DFlash copy-gate A/B because its
+    `busy<=5` check sampled the just-finished run; the full-model verification
+    above was run manually with the same host/kernels.
+
 - [x] Route all shim launches through the active stream (2026-12-28):
   prefill wrappers in `shim.cpp` (dense/quantize/compact/Routed* prefill,
   GDN, Hc combine/mix, attention/indexer, PLE) still passed `nullptr`, i.e.
