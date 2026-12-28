@@ -261,7 +261,8 @@ priv const S_BOS: u64 = 472
 priv const S_EOS: u64 = 480
 priv const S_ADD_BOS: u64 = 488
 priv const S_ADD_EOS: u64 = 496
-priv const S_SIZE: u64 = 504
+priv const S_SPEC_START: u64 = 504
+priv const S_SIZE: u64 = 512
 
 /// Ensure the buffer at `ptr_slot` (capacity at `cap_slot`) holds `bytes`.
 priv fn ensure(st: u64, ptr_slot: u64, cap_slot: u64, bytes: u64) needs { CAlloc, std.Unsafe } fails { std.Malformed } {
@@ -1033,7 +1034,7 @@ pub fn destroy(st: u64) needs { CAlloc, std.Unsafe } {
         S_SYM_OFF, S_SYM_LEN, S_SYM_NEXT, S_SYM_PREV,
         S_WSTART, S_WLEN,
         S_HEAP_RANK, S_HEAP_LEFT, S_HEAP_SIZE,
-        S_U_STARTS, S_U_FLAGS, S_WS_LIST, S_SPEC_IDS,
+        S_U_STARTS, S_U_FLAGS, S_WS_LIST, S_SPEC_IDS, S_SPEC_START,
     ]
     let i: u64 = 0
     while i < slots.len() {
@@ -1241,6 +1242,14 @@ pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, b
         i += 1
     }
     let ids = alloc(ns * 4)?
+    let starts = alloc(32)?
+    set_u64(st, S_SPEC_START, starts)
+    let smi: u64 = 0
+    while smi < 4u64 {
+        set_arr_u64(starts, smi, 0u64)
+        smi += 1u64
+    }
+    let all_bytes = false
     let tlen = get_u64(st, S_TOK_LEN)
     let j: u64 = 0
     i = 0
@@ -1250,6 +1259,14 @@ pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, b
             // insertion sort: longer token texts first
             let cur = i.to_u32()
             let clen = u32_at(tlen, i)
+            if clen == 0u32 {
+                all_bytes = true
+            } else {
+                let off = u64_at(get_u64(st, S_TOK_OFF), i)
+                let b = byte_at(get_u64(st, S_KEYBUF), off).to_u64()
+                let wi = b >> 6
+                set_arr_u64(starts, wi, u64_at(starts, wi) | (1u64 << (b & 63)))
+            }
             let k = j
             while k > 0 && u32_at(tlen, u32_at(ids, k - 1).to_u64()) < clen {
                 set_u32(ids, k, u32_at(ids, k - 1))
@@ -1259,6 +1276,13 @@ pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, b
             j += 1
         }
         i += 1
+    }
+    if all_bytes {
+        smi = 0
+        while smi < 4u64 {
+            set_arr_u64(starts, smi, 0xFFFF_FFFF_FFFF_FFFFu64)
+            smi += 1u64
+        }
     }
     set_u64(st, S_SPEC_IDS, ids)
     set_u64(st, S_SPEC_N, ns)
@@ -1293,11 +1317,19 @@ priv fn push_id(buf: u64, cap: u64, n: u64, v: u32) -> (u64, u64, u64) needs { C
 
 /// Id of the longest special token matching `tbuf[pos..len]`, or 0xFFFF_FFFF.
 priv fn special_at(st: u64, tbuf: u64, pos: u64, len: u64) -> u32 needs { std.Unsafe } {
+    let ns = get_u64(st, S_SPEC_N)
+    if ns == 0u64 || pos >= len {
+        return 0xFFFF_FFFFu32
+    }
+    let starts = get_u64(st, S_SPEC_START)
+    let b = byte_at(tbuf, pos).to_u64()
+    if (u64_at(starts, b >> 6) & (1u64 << (b & 63))) == 0u64 {
+        return 0xFFFF_FFFFu32
+    }
     let kb = get_u64(st, S_KEYBUF)
     let toff = get_u64(st, S_TOK_OFF)
     let tlen = get_u64(st, S_TOK_LEN)
     let ids = get_u64(st, S_SPEC_IDS)
-    let ns = get_u64(st, S_SPEC_N)
     let k: u64 = 0
     while k < ns {
         let id = u32_at(ids, k).to_u64()

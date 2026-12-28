@@ -218,6 +218,11 @@ wrapper count keeps growing.
 - Tokenizer lookup cleanup (2026-12-28): removed a dead keybuf probe
   variable and hoisted repeated state pointer loads out of token/merge hash
   probes. Native tokenizer tests passed.
+- Tokenizer special-token index (2026-12-28): `create` builds a 256-bit
+  first-byte mask, and `special_at` skips its special-token scan when the byte
+  at the current position starts no special token. Synthetic 100 KB text with
+  ten special tokens measured 2.95-3.01 ms/call before and 1.82-1.85 ms/call
+  after (~1.6x), with identical token counts; native tokenizer tests passed.
 - Prefill error cleanup (2026-12-28): `m_prefill_error` centralizes HTTP
   error reporting, socket close, feature cleanup, and slot reset for failed
   prefill buffer/feature allocations and pass mismatches. Live server suite
