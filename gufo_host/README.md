@@ -532,9 +532,12 @@ server's DFlash2 loop also ports `dflash-gen`'s prompt-lookup copy
 verification (adaptive width 16 -> 32 -> 64 rows, copy trust resume). Verified
 greedy output parity against the plain HTTP server on `docs` and `edit`
 (128 tokens each: identical SHA-256 prefixes `adc97cc053` / `f4192b4396`) and
-no kernel errors. Under heavy shared-machine load, same-window totals were
-65.2 vs 43.6 tok/s on `docs` and 105.0 vs 48.8 tok/s on `edit` (DFlash2 copy
-vs plain). No GPU kernel errors or resets occurred. Note: the loaded weights use ~22.4 GiB GTT,
+no kernel errors. On a warmed, quiet GPU (two order-reversed server rounds,
+128 greedy tokens), DFlash2 copy predicted 224.9-229.3 vs 57.1-57.4 tok/s on
+`docs` and 365.5-367.1 vs 58.6 tok/s on `edit`; total wall was 1.26-1.38 vs
+2.76-3.40 s on `docs` and 0.74-0.75 vs 2.56 s on `edit`. Earlier heavy-load
+figures (65.2 vs 43.6 and 105.0 vs 48.8 tok/s) were clock-limited. No GPU
+kernel errors or resets occurred. Note: the loaded weights use ~22.4 GiB GTT,
 and with DFlash2 the token table plus snapshots push it higher, so running
 alongside another large GPU model under `gpu-mem-guard.py --min-gib 8` needs
 the other model unloaded first.

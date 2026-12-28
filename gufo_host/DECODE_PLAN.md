@@ -1122,6 +1122,13 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   `15180568559663681135` and ~1-2% faster; `packed-prefill N=1024 B=4`
   1205/1213 -> 1187/1183 ms (~1.6-2.5% faster); served 8x385 prompt phase
   ~3.5% faster with identical output hash `852dd0f382b9`. No kernel events.
+- Stable DFlash2 copy-gate measurement (2026-12-28): two order-reversed live
+  8-slot server rounds on a warmed, quiet GPU, 128 greedy tokens. DFlash2 copy
+  predicted 224.9-229.3 vs 57.1-57.4 tok/s on `docs` (1370-token prompt) and
+  365.5-367.1 vs 58.6 tok/s on `edit` (1073-token prompt); total wall was
+  1.26-1.38 vs 2.76-3.40 s on `docs` and 0.74-0.75 vs 2.56 s on `edit`.
+  The earlier heavy-load numbers (65.2/43.6 and 105.0/48.8 tok/s) were
+  clock-limited; no kernel errors or resets occurred.
 - Single-user DFlash2 copy gate aligned with Gufo's backend (2026-12-28):
   `dflash.blood` now tracks Gufo's `DFlashLengthController` mean (start
   min(3, depth), updated only on neural drafts: +0.25*accepted on full

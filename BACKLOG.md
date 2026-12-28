@@ -145,15 +145,6 @@ across single-user and `users4`/`users8` (see item 12).
 - **Refresh the end-to-end scoreboard** on the merged branch with a warmed GPU,
   covering Gufo 0.45 MTP and DFlash2 across single-user and `users4`/`users8`.
 
-### 13. Stabilize residual timing measurements
-
-The GPU idles at 600 MHz and only boosts after sustained load. Short
-`model resident` runs (`reps=2`) swing by 2-4×; use `reps >= 10` at N=1024
-and longer warmed runs at N=4096. The N=4096 prefill comparison was
-re-measured after warmup (6 interleaved rounds, reps=5): baseline median
-1164.1 ms vs Blood 1105.4 ms (~5.3% faster). DFlash timing still needs a
-boosted-clock measurement before quoting its copy-gate speed as a win.
-
 ## Already addressed in the cleanup batches
 
 - Tokenizer allocation cleanup (`defer` in `tokenize_text`, `destroy`,
@@ -198,6 +189,11 @@ boosted-clock measurement before quoting its copy-gate speed as a win.
   host and C++ controls propagate those failures through `hip_ok`/`Ok`.
   Verified with `capture-check`, host VM tests, and full-model resident hashes
   (`15180568559663681135` baseline, `14117746463059429240` Blood kernels).
+- Stable timing measurements (2026-12-28): the N=4096 prefill comparison
+  (6 interleaved warmed rounds, reps=5) measured baseline median 1164.1 ms vs
+  Blood 1105.4 ms (~5.3% faster). Two order-reversed live server rounds with
+  128 greedy tokens measured DFlash2 copy vs plain at 224.9-229.3 vs
+  57.1-57.4 tok/s on `docs` and 365.5-367.1 vs 58.6 tok/s on `edit`.
 - Vulkan optimization level tested (2026-12-28): `llc -O3` produced
   byte-identical SPIR-V to `-O2` for all coop kernels. `opt -O3` before `llc`
   crashed LLVM 22's SPIR-V backend on a coop kernel; applying `opt -O3` only to
