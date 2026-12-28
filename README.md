@@ -184,16 +184,16 @@ So a routed-MoE kernel alone bounds the end-to-end prefill gain at about
 average); a 1.5x win also needs faster dense Q8_0 projections. Earlier TF
 numbers that used 2 x 3.40 B per token overstate prefill work by 15%.
 
-Dense path (not built yet): Gufo runs the Q8_0 dense projections with its own
+Dense path: Gufo runs the Q8_0 dense projections with its own
 W8A8 int8 WMMA kernel (`W8A8BlockedWmmaGEMMKernel`, 128x128 tiles, 8 waves,
 activations quantized to Q8, per-32 scales applied to int32 partials, grouped
 raster so activation tiles stay cached; `kernels_gemm.hip.cpp`). On Vulkan
 the per-element rescale needs `VK_NV_cooperative_matrix2` per-element
 operations (RADV reports `cooperativeMatrixPerElementOperations`); the
 alternatives are f16 dequant (as routed v2) or a load-time f16 weight copy
-(2x the 1.85 GB/token-class weights' memory). Choose after the GPU
-measurements; `q8_0_dequant`/`q8_0_row_dot_abs` are the reference for any of
-them.
+(2x the 1.85 GB/token-class weights' memory). The measured `dense_probe` below
+reaches 12.7 TF and misses the ~30 TF gate; `q8_0_dequant`/`q8_0_row_dot_abs`
+are the reference for follow-up kernels.
 
 Blood vs Rust on the engines' CPU layer (no GPU): Gufo uses Rust for its CLI,
 HTTP, protocols, and per-token sampler `gufo-logit-sampler`; Crucible uses it
