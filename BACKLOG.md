@@ -77,8 +77,9 @@ prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
 
 ### 9. Smaller follow-ups
 
-- `serve_multi.blood` and `batch.blood` still duplicate some active-set and
-  timing/report logic; factor after the larger batch refactor.
+- `serve_multi.blood` slot-state counting and the speculative benchmark
+  timing/report helpers are shared; remaining duplication is the batch setup
+  and staging tails tracked in item 2.
 - Track the upstream Blood work in [`upstream/README.md`](upstream/README.md)
   (GPU targets, SPIR-V lowering, `std.gpu`, WMMA, `--cpu`). Until those land,
   `retarget.py` remains the practical GPU backend.

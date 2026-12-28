@@ -840,6 +840,34 @@ priv fn m_reject_pending(mut slots: Vec<MSlot>, si: u64, msg: str) needs { std.s
     slots[si].seq.clear()
 }
 
+@derive(Copy)
+priv struct MSlotCounts {
+    active: u64,
+    prefilling: u64,
+    pending: u64,
+}
+
+/// Count slots in each scheduling state.
+priv fn m_slot_counts(slots: Vec<MSlot>) -> MSlotCounts {
+    let active: u64 = 0
+    let prefilling: u64 = 0
+    let pending: u64 = 0
+    let i: u64 = 0
+    while i < MSLOTS {
+        if slots[i].active {
+            active += 1u64
+        }
+        if slots[i].prefilling {
+            prefilling += 1u64
+        }
+        if slots[i].pending {
+            pending += 1u64
+        }
+        i += 1u64
+    }
+    MSlotCounts { active, prefilling, pending }
+}
+
 /// Prefill pending completions. When the server is idle, fresh prompts of
 /// 96..4096 tokens are packed into shared prefill passes (weights read once
 /// across requests) until the 4096-token pass budget. Cached, short, long, or
@@ -1385,35 +1413,14 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     let evs: Vec<std.sys.PollEvent> = Vec.new()
     std.sys.Stdio.write_out("vein serve: listening on 127.0.0.1:$port ($MSLOTS slots)\n")?
     while true {
-        let b_act: u64 = 0
-        let pf_act: u64 = 0
-        let pend_act: u64 = 0
-        let sc0: u64 = 0
-        while sc0 < MSLOTS {
-            if slots[sc0].active {
-                b_act = b_act + 1u64
-            }
-            if slots[sc0].prefilling {
-                pf_act = pf_act + 1u64
-            }
-            if slots[sc0].pending {
-                pend_act = pend_act + 1u64
-            }
-            sc0 += 1u64
-        }
-        let timeout: Option<u64> = if b_act == 0u64 && pf_act == 0u64 && pend_act == 0u64 { .None } else { .Some(0u64) }
+        let counts0 = m_slot_counts(slots)
+        let b_act = counts0.active
+        let timeout: Option<u64> = if counts0.active == 0u64 && counts0.prefilling == 0u64 && counts0.pending == 0u64 { .None } else { .Some(0u64) }
         let ne = std.sys.Poll.wait(mut poller, mut evs, timeout)?
         if ne > 0u64 {
             let _ = m_accept_ready(listener, tok, eos, think_end_id, model_id.clone(), chat_tmpl.clone(), webui_path.clone(), ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
-            let has_pending = false
-            let pc: u64 = 0
-            while pc < MSLOTS {
-                if slots[pc].pending {
-                    has_pending = true
-                }
-                pc += 1u64
-            }
-            if has_pending && b_act == 0u64 && pf_act == 0u64 {
+            let after_accept = m_slot_counts(slots)
+            if after_accept.pending > 0u64 && after_accept.active == 0u64 && after_accept.prefilling == 0u64 {
                 let deadline = std.sys.Clock.now() + 10_000_000u64
                 let collecting = true
                 while collecting {
@@ -1429,16 +1436,9 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                     }
                 }
             }
-            let has_pending2 = false
-            pc = 0
-            while pc < MSLOTS {
-                if slots[pc].pending {
-                    has_pending2 = true
-                }
-                pc += 1u64
-            }
-            if has_pending2 {
-                let allow_pack = b_act == 0u64 && pf_act == 0u64
+            let ready = m_slot_counts(slots)
+            if ready.pending > 0u64 {
+                let allow_pack = ready.active == 0u64 && ready.prefilling == 0u64
                 m_admit_pending(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, hq, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], pack_logits_dev, pack_res_dev, pack_pos_dev, mut pen_counts, mut pen_touched, mut sw, allow_pack)?
             }
             continue
@@ -1446,14 +1446,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         // Advance one prefilling slot by one chunk, then decode active slots.
         let (next_rr, _did) = m_prefill_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, mut pen_counts, mut pen_touched, mut sw, pf_rr)?
         pf_rr = next_rr
-        b_act = 0u64
-        let sca: u64 = 0
-        while sca < MSLOTS {
-            if slots[sca].active {
-                b_act = b_act + 1u64
-            }
-            sca += 1u64
-        }
+        b_act = m_slot_counts(slots).active
         if b_act == 0u64 {
             continue
         }
