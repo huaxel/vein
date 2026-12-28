@@ -1242,6 +1242,7 @@ pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, b
         i += 1
     }
     let ids = alloc(ns * 4)?
+    set_u64(st, S_SPEC_IDS, ids)
     let starts = alloc(32)?
     set_u64(st, S_SPEC_START, starts)
     let smi: u64 = 0
@@ -1284,7 +1285,6 @@ pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, b
             smi += 1u64
         }
     }
-    set_u64(st, S_SPEC_IDS, ids)
     set_u64(st, S_SPEC_N, ns)
     ok = true
     st
