@@ -36,6 +36,18 @@ class CommonTests(unittest.TestCase):
         with mock.patch.object(common, '_gpuclients_lines', return_value=lines):
             self.assertEqual(common.foreign(), ['456 busy 5% gtt 50 MiB python train.py'])
 
+    def test_gpuclients_legacy_script_uses_subprocess(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'gpuclients.py')
+            with open(path, 'w') as f:
+                f.write("print('legacy top level')\n")
+            with mock.patch.object(common, 'T', d), \
+                 mock.patch.object(common.subprocess, 'run',
+                                   return_value=mock.Mock(returncode=0, stdout='1 busy 2% gtt 3 MiB x\n', stderr='')) as run:
+                lines = common._gpuclients_lines()
+        self.assertEqual(lines, ['1 busy 2% gtt 3 MiB x'])
+        self.assertEqual(run.call_args[0][0], ['python3', path])
+
     def test_ids_reads_little_endian_i32(self):
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, 'sample.i32'), 'wb') as f:

@@ -3,7 +3,7 @@
 Defaults keep the original local setup; override with environment variables so
 the scripts do not depend on a particular Nix store path or model mount.
 """
-import importlib.util, os, re, shutil, struct, subprocess, tempfile, time
+import contextlib, importlib.util, io, os, re, shutil, struct, subprocess, tempfile, time
 
 T = os.environ.get('VEIN_GH_DIR', os.path.join(tempfile.gettempdir(), 'gh'))
 P = os.path.join(T, 'spec', 'prompts')
@@ -25,12 +25,20 @@ def gpuclients_path():
 
 def _gpuclients_lines():
     path = gpuclients_path()
-    spec = importlib.util.spec_from_file_location('_vein_gpuclients', path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    if hasattr(mod, 'sample'):
+    # A copied $VEIN_GH_DIR/gpuclients.py may still be the old print-only
+    # script: importing it would run its top-level sleep/print, then the
+    # fallback would run it again. Only import files that define sample().
+    try:
+        with open(path) as f:
+            source = f.read()
+    except OSError as e:
+        raise RuntimeError(f'cannot read {path}: {e}') from e
+    if 'def sample(' in source:
+        spec = importlib.util.spec_from_file_location('_vein_gpuclients', path)
+        mod = importlib.util.module_from_spec(spec)
+        with contextlib.redirect_stdout(io.StringIO()):
+            spec.loader.exec_module(mod)
         return mod.sample()
-    # A copied $VEIN_GH_DIR/gpuclients.py may still be the old print-only script.
     r = subprocess.run(['python3', path], capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f'gpuclients.py failed (exit {r.returncode}): {r.stderr.strip()}')
