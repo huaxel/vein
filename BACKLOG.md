@@ -199,6 +199,10 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- Blood lint gate (2026-12-28): `just check` now runs `blood lint`; removed
+  server-loop `clone_in_loop` copies of model/template/path strings and added
+  `blood-lint.json` allowances for the existing advice-only rules. Lint now
+  exits clean with only warning rules active.
 - Unified chat request parsing (2026-12-28): `shared/chat_template.blood`
   now owns `chat_qwen4_request`, including `chat_template_kwargs` fallback,
   `reasoning_effort` aliases, default `add_generation_prompt`, and the

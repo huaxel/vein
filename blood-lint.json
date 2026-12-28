@@ -1,0 +1,11 @@
+{
+  "allow": [
+    "bool_param_flag",
+    "large_copy_struct",
+    "shadowed_param",
+    "swappable_str_params",
+    "unmarked_copy",
+    "unused_fails",
+    "unused_needs"
+  ]
+}

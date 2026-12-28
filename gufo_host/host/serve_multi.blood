@@ -986,7 +986,7 @@ priv fn m_admit_pending(
                     while gi < group.len() {
                         let s0 = group[gi]
                         slots[s0].pending = false
-                        let _ = m_prefill_finalize(tok, s0, eos, think_end_id, model_id.clone(), logits_host + s0 * VOCAB * 4, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?
+                        let _ = m_prefill_finalize(tok, s0, eos, think_end_id, model_id, logits_host + s0 * VOCAB * 4, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?
                         gi += 1u64
                     }
                     si0 += 1u64
@@ -1032,7 +1032,7 @@ priv fn m_accept_ready(
         } catch {
             std.sys.IoError { .. } => false,
         }
-        let _ = m_handle_conn(conn, tok, eos, think_end_id, model_id.clone(), chat_tmpl.clone(), webui_path.clone(), ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
+        let _ = m_handle_conn(conn, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
         any = true
     }
     any
@@ -1408,7 +1408,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         let timeout: Option<u64> = if counts0.active == 0u64 && counts0.prefilling == 0u64 && counts0.pending == 0u64 { .None } else { .Some(0u64) }
         let ne = std.sys.Poll.wait(mut poller, mut evs, timeout)?
         if ne > 0u64 {
-            let _ = m_accept_ready(listener, tok, eos, think_end_id, model_id.clone(), chat_tmpl.clone(), webui_path.clone(), ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+            let _ = m_accept_ready(listener, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
             let after_accept = m_slot_counts(slots)
             if after_accept.pending > 0u64 && after_accept.active == 0u64 && after_accept.prefilling == 0u64 {
                 let deadline = std.sys.Clock.now() + 10_000_000u64
@@ -1421,7 +1421,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                         let rem = deadline - now
                         let ne2 = std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?
                         if ne2 > 0u64 {
-                            let _ = m_accept_ready(listener, tok, eos, think_end_id, model_id.clone(), chat_tmpl.clone(), webui_path.clone(), ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+                            let _ = m_accept_ready(listener, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
                         }
                     }
                 }

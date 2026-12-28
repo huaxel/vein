@@ -4,6 +4,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # and whitespace errors in tracked edits.
 check:
     PATH="$HOME/.blood/bin:$PATH" blood check
+    PATH="$HOME/.blood/bin:$PATH" blood lint
     gufo_host/check.sh
     python3 -m py_compile tools/*.py blood_gpu/*.py
     python3 -m unittest discover -s tools -p 'test_*.py'
