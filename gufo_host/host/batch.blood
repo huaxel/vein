@@ -4,6 +4,64 @@
 /// MoE, shared expert, and screened output head).
 namespace phase0
 
+/// Allocate the Q8_1 head scratch and one full-vocabulary logits row.
+priv fn alloc_head_scratch() -> (u64, u64) needs { std.Unsafe, CMem, Hip, Model } fails { std.Malformed } {
+    (dev(Model.q8_1_bytes(32i32, HID.to_i32()))?, dev(VOCAB * 4)?)
+}
+
+/// Verify every session's generated tokens against teacher-forced prefill.
+priv fn verify_sessions(buf: Bufs, ws: [Blk], sts: [LState], cat: Catalog, h: Head, hq: u64, first_logits: u64, seqs: [Vec<u8>], lens: [u64], positions: [u64], b: u64, k: u64) -> (u64, u64, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let total_agree: u64 = 0
+    let total_check: u64 = 0
+    let per_s = ""
+    let s_idx: u64 = 0
+    while s_idx < b {
+        let len_s = lens[s_idx]
+        let gen_s = positions[s_idx] - len_s
+        let check_k = if gen_s < k { gen_s } else { k }
+        let base = s_idx * LAYERS
+        let _ = prefill_all(buf, ws[..], sts[base..base + LAYERS], cat, seqs[s_idx][0..(len_s + check_k) * 4], len_s + check_k, 0)?
+        let pl = prefill_passes(len_s + check_k)
+        let last_len = pl[pl.len() - 1].1
+        let last_start = len_s + check_k - last_len
+        let agree_s: u64 = 0
+        let ti: u64 = 0
+        while ti < check_k {
+            let pos = len_s + ti
+            if pos >= last_start {
+                run_head(buf, h, buf.res + (pos - last_start) * HC * 4, 1, hq, first_logits)?
+                sync()?
+                let (want, _) = argmax_dev(first_logits)?
+                if want == id_at(seqs[s_idx][..], pos + 1) {
+                    agree_s += 1
+                }
+            }
+            ti += 1
+        }
+        total_agree += agree_s
+        total_check += check_k
+        per_s.push("  session $s_idx (N=$len_s, gen=$gen_s): teacher-forced agrees $agree_s/$check_k\n")
+        s_idx += 1
+    }
+    (total_agree, total_check, per_s)
+}
+
+/// Append `len` u32 token IDs from `src[from..]` to `dst`.
+priv fn push_tokens(mut dst: Vec<u8>, src: [u8], from: u64, len: u64) {
+    let i: u64 = 0
+    while i < len * 4 {
+        dst.push(src[from + i])
+        i += 1
+    }
+}
+
+/// Copy the first `len` u32 token IDs from `src` into a new byte vector.
+priv fn copy_tokens(src: [u8], len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    push_tokens(mut out, src, 0u64, len)
+    out
+}
+
 /// One layer of a multi-stream decode pass of `b` sessions (1..=SEG).
 /// `sts` is flattened `[b * LAYERS]`, indexed by `s * LAYERS + il`.
 /// `positions` holds each session's current position; `pos_dev` holds `b`
@@ -98,35 +156,21 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
     if b == 0 || b > SEG || k == 0 || n < 96 + (b - 1) * 16 || n + k > CACHE || (graph != 0 && n + k > 2048) {
         fail std.Malformed { at: 140u64 }
     }
-    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let cat = open_catalog(path0, path1)?
     let prompt = read_all(tokens_path, n * 4)?
     hip_ok(Model.mmq_init(0i32), 45)?
-    let ws: Vec<Blk> = Vec.new()
-    let il: u64 = 0
-    while il < LAYERS {
-        ws.push(load_block(cat, il)?)
-        il += 1
-    }
+    let ws = load_blocks(cat)?
     let h = load_head(cat)?
     let src = spec_src(cat)?
     let d = alloc_dec()?
     d.n = b
     let pos_dev = dev(b * 8)?
     let tok_host = host_mem(b * 4)?
-    let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
-    let first_logits = dev(VOCAB * 4)?
+    let (hq, first_logits) = alloc_head_scratch()?
 
     // Allocate `b` independent KV/GDN/PLE state stacks (no rollback snapshots).
-    let sts: Vec<LState> = Vec.new()
+    let sts = alloc_states(ws[..], b, false)?
     let s_idx: u64 = 0
-    while s_idx < b {
-        il = 0
-        while il < LAYERS {
-            sts.push(new_state(ws[il], false)?)
-            il += 1
-        }
-        s_idx += 1
-    }
 
     // Prefill each session `s` with a distinct prompt length `n - s * 16`.
     // Size `buf` for `n + k` so the teacher-forced check at the end fits too.
@@ -138,12 +182,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
     while s_idx < b {
         let len_s = n - s_idx * 16
         lens.push(len_s)
-        let seq_s: Vec<u8> = Vec.new()
-        let bi: u64 = 0
-        while bi < len_s * 4 {
-            seq_s.push(prompt[bi])
-            bi += 1
-        }
+        let seq_s = copy_tokens(prompt[..], len_s)
         let base = s_idx * LAYERS
         let last = prefill_all(buf, ws[..], sts[base..base + LAYERS], cat, seq_s[..], len_s, 0)?
         run_head(buf, h, buf.res + (last - 1) * HC * 4, 1, hq, first_logits)?
@@ -160,20 +199,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
     let gbb = b * Dk.gdn_fused_state_bytes()
     let gbfs = dev(gbb)?
     hip_ok(Layer.hipMemset(gbfs, 0i32, gbb), 14)?
-    il = 0
-    while il < LAYERS {
-        if ws[il].linear {
-            let s: u64 = 0
-            while s < b {
-                let v = seg_view(d, s, 1, 4096)
-                let st_l = sts[s * LAYERS + il]
-                let sc = d.scratch + s * 5 * HC * 4
-                hip_ok(Dk.gdn_batch_set(gdn_items + il * b * item_bytes, s.to_u32(), v.qkvz, v.qkvz + 8192 * 4, v.ab, st_l.conv, sc, v.qn, v.kn, v.raw, st_l.state, v.gout, 0u64, 0u64, 1u32), 75)?
-                s += 1
-            }
-        }
-        il += 1
-    }
+    stage_gdn_batch(ws[..], sts[..], d, gdn_items, b, 1u64, false)?
 
     let attn_rows_dev: u64 = 0
     let attn_sess_dev: u64 = 0
@@ -181,23 +207,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
     if n + k <= 2048 {
         attn_rows_dev = dev(b * Dk.attn_batch_row_bytes())?
         attn_sess_dev = dev(LAYERS * b * sess_bytes)?
-        let s: u64 = 0
-        while s < b {
-            hip_ok(Dk.attn_batch_set_row(attn_rows_dev, s.to_u32(), pos_dev + s * 8, 0u32, s.to_u32()), 76)?
-            s += 1
-        }
-        il = 0
-        while il < LAYERS {
-            if !ws[il].linear {
-                let s2: u64 = 0
-                while s2 < b {
-                    let st_l = sts[s2 * LAYERS + il]
-                    hip_ok(Dk.attn_batch_set_sess(attn_sess_dev + il * b * sess_bytes, s2.to_u32(), st_l.keys, st_l.values, st_l.ring, st_l.blocks, pos_dev + s2 * 8, pos_dev + s2 * 8 + 4, 1u32), 76)?
-                    s2 += 1
-                }
-            }
-            il += 1
-        }
+        stage_attn_batch(ws[..], sts[..], attn_rows_dev, attn_sess_dev, pos_dev, b, 1u64)?
     }
 
     let slot = host_mem(8)?
@@ -340,15 +350,17 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
         run_head(buf, h, buf.res + (last2 - k - 1) * HC * 4, k, hq, rows_logits)?
         sync()?
         let agree_s: u64 = 0
+        let ah = host_mem(VOCAB * 4)?
         j = 0
         while j < k {
             let want = std.bytes.load_u32_le(seqs[s_idx][..], (len_s + j) * 4).to_u64()
-            let (p, _) = argmax_dev(rows_logits + j * VOCAB * 4)?
+            let (p, _) = argmax_dev_buf(rows_logits + j * VOCAB * 4, ah)?
             if p == want {
                 agree_s += 1
             }
             j += 1
         }
+        CMem.free(std.ffi.Ptr<u8>.from_raw(ah))
         total_agree += agree_s
         o.push("  session $s_idx (N=$len_s): teacher-forced agrees $agree_s/$k\n")
         s_idx += 1
@@ -539,13 +551,7 @@ priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat
         si = 0
         while si < b {
             let st = sts[si * LAYERS + il]
-            if ws[il].linear {
-                hip_ok(Layer.hipMemset(st.conv, 0i32, 3 * HC * 4), 14)?
-                hip_ok(Layer.hipMemset(st.state, 0i32, 32 * 128 * 128 * 4), 14)?
-            }
-            if st.ple != 0 {
-                hip_ok(Layer.hipMemset(st.ple, 0i32, 9 * HC * 4), 14)?
-            }
+            zero_state(st, false)?
             si += 1
         }
         let more = il + 1 < LAYERS && il != 0
@@ -589,31 +595,18 @@ pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u
     if b == 0 || b > SEG || n < 96 || n > MAX_TOKENS || total < 96 || reps == 0 {
         fail std.Malformed { at: 146u64 }
     }
-    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let cat = open_catalog(path0, path1)?
     let file_bytes = std.sys.Fs.read(tokens_path)?
     let file_toks = file_bytes.len() / 4
     if file_toks < n {
         fail std.Malformed { at: 147u64 }
     }
     hip_ok(Model.mmq_init(0i32), 45)?
-    let ws: Vec<Blk> = Vec.new()
-    let il: u64 = 0
-    while il < LAYERS {
-        ws.push(load_block(cat, il)?)
-        il += 1
-    }
+    let ws = load_blocks(cat)?
     let h = load_head(cat)?
     let src = spec_src(cat)?
-    let sts: Vec<LState> = Vec.new()
+    let sts = alloc_states(ws[..], b, false)?
     let si: u64 = 0
-    while si < b {
-        il = 0
-        while il < LAYERS {
-            sts.push(new_state(ws[il], false)?)
-            il += 1
-        }
-        si += 1
-    }
 
     // Build `b` distinct prompt slices of length `n`.
     let flat: Vec<u8> = Vec.new()
@@ -625,11 +618,7 @@ pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u
         let start_tok = if file_toks >= total { si * n } else if b > 1 { si * slack / (b - 1) } else { 0u64 }
         seq_offs.push(si * n)
         lens.push(n)
-        let bi: u64 = 0
-        while bi < n * 4 {
-            flat.push(file_bytes[start_tok * 4 + bi])
-            bi += 1
-        }
+        push_tokens(mut flat, file_bytes[..], start_tok * 4, n)
         si += 1
     }
 
@@ -660,19 +649,21 @@ pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u
 
     let max_diff: f64 = 0.0
     let agree: u64 = 0
+    let ah = host_mem(VOCAB * 4)?
     si = 0
     while si < b {
         let d = rel_diff(res_packed + si * HC * 4, res_sep + si * HC * 4, HC)?
         if d > max_diff {
             max_diff = d
         }
-        let (gp, _) = argmax_dev(logits_p + si * VOCAB * 4)?
-        let (gs, _) = argmax_dev(logits_s + si * VOCAB * 4)?
+        let (gp, _) = argmax_dev_buf(logits_p + si * VOCAB * 4, ah)?
+        let (gs, _) = argmax_dev_buf(logits_s + si * VOCAB * 4, ah)?
         if gp == gs {
             agree += 1
         }
         si += 1
     }
+    CMem.free(std.ffi.Ptr<u8>.from_raw(ah))
 
     // Timed reps: separate vs packed.
     let sep_ns: Vec<u64> = Vec.new()
@@ -925,15 +916,10 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     if b == 0 || b > SEG || depth == 0 || w > SEG || r > ROWS || k == 0 || n < 96 + (b - 1) * 16 || n + k + w > CACHE {
         fail std.Malformed { at: 141u64 }
     }
-    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let cat = open_catalog(path0, path1)?
     let prompt = read_all(tokens_path, n * 4)?
     hip_ok(Model.mmq_init(0i32), 45)?
-    let ws: Vec<Blk> = Vec.new()
-    let il: u64 = 0
-    while il < LAYERS {
-        ws.push(load_block(cat, il)?)
-        il += 1
-    }
+    let ws = load_blocks(cat)?
     let h = load_head(cat)?
     let x = load_mtp(cat, h.out)?
     let src = spec_src(cat)?
@@ -942,8 +928,7 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     let m = alloc_dec()?
     let pos_dev = dev(b * 8)?
     let tok_host = host_mem(r * 4)?
-    let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
-    let first_logits = dev(VOCAB * 4)?
+    let (hq, first_logits) = alloc_head_scratch()?
     let draft_res = dev(b * HC * 4)?
     let draft_ids_host = host_mem(b * 4)?
 
@@ -965,12 +950,7 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     while s_idx < b {
         let len_s = n - s_idx * 16
         lens.push(len_s)
-        let seq_s: Vec<u8> = Vec.new()
-        let bi: u64 = 0
-        while bi < len_s * 4 {
-            seq_s.push(prompt[bi])
-            bi += 1
-        }
+        let seq_s = copy_tokens(prompt[..], len_s)
         let base = s_idx * LAYERS
         let x_s = x
         x_s.st = x_sts[s_idx]
@@ -1018,44 +998,11 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     let gbb = b * Dk.gdn_fused_state_bytes()
     let gbfs = dev(gbb)?
     hip_ok(Layer.hipMemset(gbfs, 0i32, gbb), 14)?
-    il = 0
-    while il < LAYERS {
-        if ws[il].linear {
-            let s: u64 = 0
-            while s < b {
-                let v = seg_view(d, s * w, w, 4096)
-                let st_l = sts[s * LAYERS + il]
-                let sc = d.scratch + s * (w + 4) * HC * 4
-                hip_ok(Dk.gdn_batch_set(gdn_items + il * b * item_bytes, s.to_u32(), v.qkvz, v.qkvz + 8192 * 4, v.ab, st_l.conv, sc, v.qn, v.kn, v.raw, st_l.state, v.gout, st_l.snap_state, st_l.snap_conv, w.to_u32()), 75)?
-                s += 1
-            }
-        }
-        il += 1
-    }
+    stage_gdn_batch(ws[..], sts[..], d, gdn_items, b, w, true)?
     let sess_bytes = Dk.attn_batch_sess_bytes()
     let attn_rows_dev = dev(r * Dk.attn_batch_row_bytes())?
     let attn_sess_dev = dev(LAYERS * b * sess_bytes)?
-    s_idx = 0
-    while s_idx < b {
-        let loc: u64 = 0
-        while loc < w {
-            hip_ok(Dk.attn_batch_set_row(attn_rows_dev, (s_idx * w + loc).to_u32(), pos_dev + s_idx * 8, loc.to_u32(), s_idx.to_u32()), 76)?
-            loc += 1
-        }
-        s_idx += 1
-    }
-    il = 0
-    while il < LAYERS {
-        if !ws[il].linear {
-            let s2: u64 = 0
-            while s2 < b {
-                let st_l = sts[s2 * LAYERS + il]
-                hip_ok(Dk.attn_batch_set_sess(attn_sess_dev + il * b * sess_bytes, s2.to_u32(), st_l.keys, st_l.values, st_l.ring, st_l.blocks, pos_dev + s2 * 8, pos_dev + s2 * 8 + 4, w.to_u32()), 76)?
-                s2 += 1
-            }
-        }
-        il += 1
-    }
+    stage_attn_batch(ws[..], sts[..], attn_rows_dev, attn_sess_dev, pos_dev, b, w)?
 
     // Static AttentionBatch tables for batched MTP catch-up (b * w rows using pos_dev)
     // and batched MTP drafting (b rows using mtp_pos_dev).
@@ -1275,38 +1222,7 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     Dk.set_stream(0u64)
 
     // Verify every session's generated tokens against teacher-forced prefill.
-    let total_agree: u64 = 0
-    let total_check: u64 = 0
-    let per_s = ""
-    s_idx = 0
-    while s_idx < b {
-        let len_s = lens[s_idx]
-        let gen_s = positions[s_idx] - len_s
-        let check_k = if gen_s < k { gen_s } else { k }
-        let base = s_idx * LAYERS
-        let _ = prefill_all(buf, ws[..], sts[base..base + LAYERS], cat, seqs[s_idx][0..(len_s + check_k) * 4], len_s + check_k, 0)?
-        let pl = prefill_passes(len_s + check_k)
-        let last_len = pl[pl.len() - 1].1
-        let last_start = len_s + check_k - last_len
-        let agree_s: u64 = 0
-        let ti: u64 = 0
-        while ti < check_k {
-            let pos = len_s + ti
-            if pos >= last_start {
-                run_head(buf, h, buf.res + (pos - last_start) * HC * 4, 1, hq, first_logits)?
-                sync()?
-                let (want, _) = argmax_dev(first_logits)?
-                if want == id_at(seqs[s_idx][..], pos + 1) {
-                    agree_s += 1
-                }
-            }
-            ti += 1
-        }
-        total_agree += agree_s
-        total_check += check_k
-        per_s.push("  session $s_idx (N=$len_s, gen=$gen_s): teacher-forced agrees $agree_s/$check_k\n")
-        s_idx += 1
-    }
+    let (total_agree, total_check, per_s) = verify_sessions(buf, ws[..], sts[..], cat, h, hq, first_logits, seqs[..], lens[..], positions[..], b, k)?
 
     let wall_ms = wall_ns.to_f64() / 1.0e6
     let agg_tps = timed_tokens.to_f64() * 1000.0 / wall_ms
@@ -1486,15 +1402,11 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     if b == 0 || b > SEG || depth == 0 || depth > 7 || max_w > SEG || max_r > ROWS || k == 0 || n < 96 + (b - 1) * 16 || n + k + max_w > CACHE {
         fail std.Malformed { at: 150u64 }
     }
-    let cat = Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0.clone())?, shard1: read_tensors(path1)? }
+    let cat = open_catalog(path0, path1)?
     let prompt = read_all(tokens_path, n * 4)?
     hip_ok(Model.mmq_init(0i32), 45)?
-    let ws: Vec<Blk> = Vec.new()
+    let ws = load_blocks(cat)?
     let il: u64 = 0
-    while il < LAYERS {
-        ws.push(load_block(cat, il)?)
-        il += 1
-    }
     let src = spec_src(cat)?
     let h_norm = dev_from(fetch(cat, "output_hc_norm.weight", 0u32)?)?
     let h_down = dev_from(fetch(cat, "output_hc_down.weight", 8u32)?)?
@@ -1536,8 +1448,7 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     d.feats = dev(ROWS * 5 * HID * 2)?
     let pos_dev = dev(b * 8)?
     let tok_host = host_mem(ROWS * 4)?
-    let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
-    let first_logits = dev(VOCAB * 4)?
+    let (hq, first_logits) = alloc_head_scratch()?
     let out_toks = host_mem(b * 8 * 4)?
     let out_confs = host_mem(b * 8 * 4)?
     let b_handles = host_mem(b * 8)?
@@ -1569,12 +1480,7 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     while s_idx < b {
         let len_s = n - s_idx * 16
         lens.push(len_s)
-        let seq_s: Vec<u8> = Vec.new()
-        let bi: u64 = 0
-        while bi < len_s * 4 {
-            seq_s.push(prompt[bi])
-            bi += 1
-        }
+        let seq_s = copy_tokens(prompt[..], len_s)
         let base = s_idx * LAYERS
         let d2h = d2hs[s_idx]
         for (at, plen) in prefill_passes(len_s) {
@@ -1985,38 +1891,7 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     // Verify every session's generated tokens against teacher-forced prefill.
     let vbuf = buf
     vbuf.d2_feats = 0u64
-    let total_agree: u64 = 0
-    let total_check: u64 = 0
-    let per_s = ""
-    s_idx = 0
-    while s_idx < b {
-        let len_s = lens[s_idx]
-        let gen_s = positions[s_idx] - len_s
-        let check_k = if gen_s < k { gen_s } else { k }
-        let base = s_idx * LAYERS
-        let _ = prefill_all(vbuf, ws[..], sts[base..base + LAYERS], cat, seqs[s_idx][0..(len_s + check_k) * 4], len_s + check_k, 0)?
-        let pl2 = prefill_passes(len_s + check_k)
-        let last_len = pl2[pl2.len() - 1].1
-        let last_start = len_s + check_k - last_len
-        let agree_s: u64 = 0
-        let ti: u64 = 0
-        while ti < check_k {
-            let pos = len_s + ti
-            if pos >= last_start {
-                run_head(vbuf, h, vbuf.res + (pos - last_start) * HC * 4, 1, hq, first_logits)?
-                sync()?
-                let (want, _) = argmax_dev(first_logits)?
-                if want == id_at(seqs[s_idx][..], pos + 1) {
-                    agree_s += 1
-                }
-            }
-            ti += 1
-        }
-        total_agree += agree_s
-        total_check += check_k
-        per_s.push("  session $s_idx (N=$len_s, gen=$gen_s): teacher-forced agrees $agree_s/$check_k\n")
-        s_idx += 1
-    }
+    let (total_agree, total_check, per_s) = verify_sessions(vbuf, ws[..], sts[..], cat, h, hq, first_logits, seqs[..], lens[..], positions[..], b, k)?
 
     let wall_ms = wall_ns.to_f64() / 1.0e6
     let agg_tps = timed_tokens.to_f64() * 1000.0 / wall_ms
