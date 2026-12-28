@@ -95,11 +95,13 @@ shader rebuild + `spirv-val`, and whitespace. Still missing:
 
 ### 11. Close the remaining prefill kernel gaps
 
-- **Q5_K MoE down stage loop:** at N=4096 Blood is ~3.0-3.2 ms/call versus
-  Gufo ~2.6 ms (~13% slower; Q6_K ~4%). Gufo unrolls two stages per
-  iteration while Blood keeps a runtime `stage & 3` loop; the shim extractor
-  drops LLVM loop-unroll metadata. Try a manual 2-stage unrolled shim or
-  preserve the metadata, and validate on the full model.
+- **Q5_K MoE down stage loop:** at N=4096 Blood is ~2.66-2.68 ms/call versus
+  Gufo ~2.19-2.26 ms (~18% slower). Gufo uses a two-stage ping-pong template
+  and an `f_c = half_id ^ (sub_lane & 1)` lane mapping. A
+  `llvm.loop.unroll.count = 4` metadata experiment unrolled the Blood loop
+  (assembly grew ~4x) but gained only ~1% on Q5_K down and nothing on Q6_K, so
+  it was reverted. A manual ping-pong/lane-layout shim is still needed for a
+  real win.
 - **Small F16 projections:** `router` and `ssm_ab` still run Gufo's
   `UnquantizedF16Gemm` (~1.3% of an N=4096 pass). A 32×32-tile Blood F16
   prototype was bit-accurate but much slower; this needs a 128×128-tile F16
