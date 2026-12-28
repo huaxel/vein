@@ -5,6 +5,10 @@ Phase 0 measurement harness. The recorded evidence, logs, conclusions, and
 kill criteria live in the sibling experiment at
 `../ai-inference-bench/experiments/20261223-strix-halo-vulkan-phase0/`.
 
+See [VISION.md](VISION.md) for the high-level, directional vision covering
+both Vulkan/RADV and ROCm/HIP paths. It is expected to shift with measurements;
+the dated evidence and kill criteria stay in `../ai-inference-bench`.
+
 ## What is here
 
 | File | Purpose |
