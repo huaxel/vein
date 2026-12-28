@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "shim_abi.h"
+
 namespace {
 
 constexpr std::uint32_t kHidden = 2048;

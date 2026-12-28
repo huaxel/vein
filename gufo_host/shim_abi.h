@@ -1,0 +1,57 @@
+// Shared C ABI declarations for the Gufo kernel shim functions used by the
+// C++ control. Including this header from both shim.cpp and control.cpp makes
+// the compiler check that the definitions and the test control agree.
+#pragma once
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <cstdint>
+
+extern "C" {
+void gk_set_stream(void* s);
+std::uint64_t gk_curr_stream();
+inline hipStream_t gk_curr_hip_stream() { return reinterpret_cast<hipStream_t>(gk_curr_stream()); }
+
+// Optional Blood GPU MoE FFN path (blood_ffn.hip.cpp), called by shim.cpp.
+std::int32_t blood_moe_gated(const void* gate, const void* up, std::uint32_t ggml_type,
+                             const void* x, const void* tiles, std::uint32_t n_tiles,
+                             const void* bounds, const void* rows_token, const void* rows_slot,
+                             void* out, std::uint64_t m, std::uint64_t k, hipStream_t stream);
+std::int32_t blood_moe_down(const void* w, std::uint32_t ggml_type, const void* x,
+                            const void* tiles, std::uint32_t n_tiles, const void* bounds,
+                            const void* rows_slot, void* out, hipStream_t stream);
+void blood_prof_gufo_begin(hipStream_t stream);
+void blood_prof_gufo_end(int kind, hipStream_t stream);
+std::uint64_t gk_q8_bytes(std::uint64_t, std::uint64_t);
+void gk_quantize_q8(const void*, void*, std::uint64_t, std::uint64_t);
+std::int32_t gk_dense_q8(const void*, const void*, void*, std::uint64_t, std::uint64_t, std::uint64_t);
+std::uint64_t gk_compact_rows(std::uint64_t, std::uint64_t);
+void gk_compact(const void*, const void*, void*, void*, void*, void*, std::uint32_t, std::uint32_t,
+                std::uint32_t);
+std::uint64_t gk_q8_1_bytes(std::uint64_t, std::uint64_t);
+std::int32_t gk_quantize_q8_1(const void*, void*, std::uint64_t, std::uint64_t);
+std::int32_t gk_attn_in(const void*, const __half*, const float*, const float*, float*, float*,
+                        __half*, __half*, std::uint32_t, const std::uint32_t*, float);
+std::int32_t gk_attend(const float*, const float*, const __half*, const __half*,
+                       const std::uint32_t*, std::uint32_t, float*, std::uint32_t,
+                       std::uint32_t start);
+std::int32_t gk_moe_decode(int, const void*, const void*, int, const void*, const float*,
+                           const std::int32_t*, float*, float*, std::uint32_t);
+std::int32_t gk_attn_prepare(const float*, const float*, const float*, float*, float*, __half*,
+                             __half*, std::uint32_t, const std::uint32_t*, float);
+std::int32_t gk_attn_decode(const float*, const __half*, const __half*, float*, float*,
+                            std::uint32_t, std::uint32_t, const std::uint32_t*);
+std::uint64_t gk_padded_stride(std::uint64_t, std::uint64_t, std::uint64_t);
+std::int32_t gk_ssm_in(const void*, const __half*, const float*, const float*, float*, float*,
+                       std::uint32_t);
+std::int32_t gk_gdn(const float*, const float*, const float*, const float*, const float*,
+                    const float*, float*, float*, float*, float*, __half*, std::uint32_t, float,
+                    std::uint32_t);
+std::int32_t gk_gdn_decode(const float*, const float*, const float*, const float*, const float*,
+                           const float*, const float*, float*, float*, float*, float*, float*,
+                           float*, float*, std::uint32_t, float, std::uint32_t, std::uint32_t);
+std::int32_t gk_dense_q8_vec(const void*, const void*, const void*, void*, std::uint64_t,
+                             std::uint64_t, std::uint64_t);
+std::int32_t gk_moe_gated(const void*, const void*, std::uint32_t, const void*, const void*,
+                          std::uint32_t, const void*, const void*, const void*, void*, std::uint64_t,
+                          std::uint64_t);
+}

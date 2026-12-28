@@ -14,6 +14,8 @@
 #include "src/families/qwen/qwen4exp_kernels/qwen4exp_ops.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 
+#include "shim_abi.h"
+
 namespace q = gufo::models::qwen4exp::rocm;
 
 // Every wrapper below launches on this stream. Null by default (the legacy
@@ -57,16 +59,6 @@ void gk_compact(const void* ids, const void* counts, void* bounds, void* cursors
                    static_cast<I*>(bounds), static_cast<I*>(cursors), static_cast<I*>(rows_token),
                    static_cast<I*>(rows_slot), tokens, used, experts, nullptr);
 }
-std::int32_t blood_moe_gated(const void* gate, const void* up, std::uint32_t ggml_type,
-                             const void* x, const void* tiles, std::uint32_t n_tiles,
-                             const void* bounds, const void* rows_token, const void* rows_slot,
-                             void* out, std::uint64_t m, std::uint64_t k, hipStream_t stream);
-std::int32_t blood_moe_down(const void* w, std::uint32_t ggml_type, const void* x,
-                            const void* tiles, std::uint32_t n_tiles, const void* bounds,
-                            const void* rows_slot, void* out, hipStream_t stream);
-void blood_prof_gufo_begin(hipStream_t stream);
-void blood_prof_gufo_end(int kind, hipStream_t stream);
-
 std::int32_t gk_moe_gated(const void* gate, const void* up, std::uint32_t ggml_type, const void* x,
                           const void* tiles, std::uint32_t n_tiles, const void* bounds,
                           const void* rows_token, const void* rows_slot, void* out, std::uint64_t m,
@@ -396,19 +388,12 @@ std::int32_t gk_small(const void* w, std::uint32_t type, const F* x, F* out, std
   q::SmallGemm(w, static_cast<q::WeightType>(type), x, out, n, m, k, g_stream);
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }
-// Residual update only (null gamma): res[t][s] += block_out[t] * 2*sigmoid(inject).
-void gk_hc_combine(F* res, const F* block_out, const F* inject, std::uint32_t n) {
-  q::HcCombine(res, block_out, inject, q::HcInjectPartsVec4(kHidden), nullptr, nullptr, n, kHidden,
-               kStreams, 1.0e-6F, g_stream, true);
-}
 // out = sum_s weights[s] * expert_out[s] + sigmoid(router[256]) * shared.
 void gk_moe_epilogue(const F* expert_out, const F* weights, const F* shared, const F* router,
                      F* out, std::uint32_t n) {
   q::MoeEpilogueVec4(expert_out, weights, shared, router + kExperts, kExperts + 1, out, n, kUsed,
                      kHidden, g_stream);
 }
-void gk_sigmoid_mul(F* x, const F* g, std::uint64_t count) { q::SigmoidMul(x, g, count, g_stream); }
-void gk_swiglu(F* gate, const F* up, std::uint64_t count) { q::Swiglu(gate, up, count, g_stream); }
 // GatedDeltaNetBatch's request record staged once in device memory (its
 // addresses are fixed per layer), so a decode step launches without the
 // malloc + copy + sync + free of gk_gdn_decode.
@@ -766,7 +751,10 @@ std::uint64_t gk_toktab_upload(const std::uint8_t* iq4, std::uint64_t iq4_bytes,
   }
   void* dev = nullptr;
   if (hipMalloc(&dev, bytes) != hipSuccess) return 0;
-  if (hipMemcpy(dev, out.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) return 0;
+  if (hipMemcpy(dev, out.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+    (void)hipFree(dev);
+    return 0;
+  }
   return reinterpret_cast<std::uint64_t>(dev);
 }
 std::int32_t gk_embed_tokens(std::uint64_t table, const std::uint32_t* ids, F* res,
@@ -796,7 +784,10 @@ int gk_head_planarize(const void* w, int M, int K) {
   if (bytes == 0) return -1;
   void* sketch = nullptr;
   if (hipMalloc(&sketch, bytes) != hipSuccess) return -1;
-  if (qwen4exp_mmq_q6_Kp_head_sketch(w, M, K, sketch, g_stream) != 0) return -1;
+  if (qwen4exp_mmq_q6_Kp_head_sketch(w, M, K, sketch, g_stream) != 0) {
+    (void)hipFree(sketch);
+    return -1;
+  }
   g_head_w = w;
   g_head_sketch = sketch;
   g_head_planar = true;
@@ -805,24 +796,39 @@ int gk_head_planarize(const void* w, int M, int K) {
 int gk_head_screen_prep(int M, int K) {
   if (!g_head_planar) return -1;
   const std::size_t scratch = qwen4exp_mmq_q8_0p_screen_scratch_bytes();
+  auto fail = [&]() {
+    if (g_screen_scratch != nullptr) (void)hipFree(g_screen_scratch);
+    if (g_screen_bounds != nullptr) (void)hipFree(g_screen_bounds);
+    if (g_screen_selections != nullptr) (void)hipFree(g_screen_selections);
+    if (g_screen_masks != nullptr) (void)hipFree(g_screen_masks);
+    if (g_screen_kept_host != nullptr) (void)hipHostFree(g_screen_kept_host);
+    g_screen_scratch = nullptr;
+    g_screen_bounds = nullptr;
+    g_screen_selections = nullptr;
+    g_screen_masks = nullptr;
+    g_screen_kept_host = nullptr;
+    g_screen_kept_dev = nullptr;
+    return -1;
+  };
   if (hipMalloc(&g_screen_scratch, scratch) != hipSuccess ||
       hipMemset(g_screen_scratch, 0, scratch) != hipSuccess ||
       hipMalloc(&g_screen_bounds, static_cast<std::size_t>(M) * kScreenRows * sizeof(float)) != hipSuccess ||
       hipMalloc(&g_screen_selections, kScreenRows * sizeof(*g_screen_selections)) != hipSuccess ||
       hipMalloc(&g_screen_masks, 8 * sizeof(unsigned)) != hipSuccess ||
       hipMemset(g_screen_masks, 0, 8 * sizeof(unsigned)) != hipSuccess)
-    return -1;
+    return fail();
   qwen4exp_mmq_screen_selection hs[kScreenRows] = {};
   for (int i = 0; i < kScreenRows; ++i) hs[i] = {1U, -1, -1, 0.0F, 0.0F};
-  if (hipMemcpy(g_screen_selections, hs, sizeof(hs), hipMemcpyHostToDevice) != hipSuccess) return -1;
+  if (hipMemcpy(g_screen_selections, hs, sizeof(hs), hipMemcpyHostToDevice) != hipSuccess)
+    return fail();
   void* host = nullptr;
   if (hipHostMalloc(&host, static_cast<std::size_t>(kScreenRows) * QWEN4EXP_MMQ_SCREEN_KEPT *
                                 sizeof(qwen4exp_mmq_screen_entry),
                     hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess)
-    return -1;
-  void* dev = nullptr;
-  if (hipHostGetDevicePointer(&dev, host, 0) != hipSuccess) return -1;
+    return fail();
   g_screen_kept_host = static_cast<qwen4exp_mmq_screen_entry*>(host);
+  void* dev = nullptr;
+  if (hipHostGetDevicePointer(&dev, host, 0) != hipSuccess) return fail();
   g_screen_kept_dev = static_cast<qwen4exp_mmq_screen_entry*>(dev);
   return 0;
 }
@@ -859,27 +865,6 @@ void gk_rms_norm_dim(const F* x, const F* gamma, F* out, std::uint32_t n, std::u
 }
 void gk_mtp_add(const F* embedding, F* res, std::uint32_t n) {
   q::MtpAddEmbedding(embedding, res, n, kHidden, kStreams, g_stream);
-}
-// Greedy ids of n logit rows; scratch holds n * 64 * 16 bytes. The new
-// Gufo splits the multi-row greedy path into PenalizedArgmax (up to 7 rows)
-// and SelectDraftToken (one row, with confidence). Verification rows still
-// want n token ids; gather the ArgmaxCandidate index fields into `out`.
-void gk_argmax(const F* logits, void* scratch, std::int32_t* out, std::uint32_t n,
-               std::uint32_t vocab) {
-  static q::ArgmaxCandidate* tmp = nullptr;
-  if (tmp == nullptr && hipMalloc(reinterpret_cast<void**>(&tmp), 8 * sizeof(*tmp)) != hipSuccess)
-    return;
-  q::GreedyPenaltyRows pen{};
-  for (std::uint32_t r0 = 0; r0 < n; r0 += 7) {
-    std::uint32_t m = n - r0;
-    if (m > 7) m = 7;
-    q::PenalizedArgmax(logits + std::size_t{r0} * vocab, pen, 1.0F, 0.0F, 0.0F,
-                       static_cast<q::PenaltyArgmaxCandidate*>(scratch), tmp + r0, m, vocab,
-                       g_stream);
-  }
-  hipMemcpy2DAsync(out, sizeof(std::int32_t), reinterpret_cast<const char*>(tmp) + 4,
-                   sizeof(q::ArgmaxCandidate), sizeof(std::int32_t), n,
-                   hipMemcpyDeviceToDevice, g_stream);
 }
 // Draft row's greedy token and the float bits of its softmax probability;
 // out[0..1], as old Argmax + ArgmaxConfidence together gave.
@@ -920,15 +905,6 @@ std::int32_t gk_gdn_fused(const F* qkv, const F* z, const F* alpha_beta, const F
              ? 0
              : -1;
 }
-std::int32_t gk_gdn_step(const void* dev_item, const F* conv_w, const F* a, const F* dt,
-                         const F* norm_w, std::uint32_t n, F eps, std::uint32_t qkv_stride,
-                         std::uint32_t z_stride) {
-  return q::GatedDeltaNetBatch(static_cast<const q::GdnBatchItem*>(dev_item), 1, n, 1, qkv_stride,
-                               z_stride, conv_w, a, dt, norm_w, 16, 32, eps, g_stream)
-             ? 0
-             : -1;
-}
-
 // ---- fused decode mixer (HcMixQ8Fused): combine + HC mixer in one launch ----
 std::uint64_t gk_hc_fused_bytes() { return q::HcMixQ8FusedStateBytes(); }
 // The parts HcMixEpilogue (not Vec4) and HcMixQ8Fused write: Blocks(hidden).

@@ -16,41 +16,9 @@
 #include <fstream>
 #include <vector>
 
-extern "C" {
-std::uint64_t gk_q8_bytes(std::uint64_t, std::uint64_t);
-void gk_quantize_q8(const void*, void*, std::uint64_t, std::uint64_t);
-std::int32_t gk_dense_q8(const void*, const void*, void*, std::uint64_t, std::uint64_t, std::uint64_t);
-std::uint64_t gk_compact_rows(std::uint64_t, std::uint64_t);
-void gk_compact(const void*, const void*, void*, void*, void*, void*, std::uint32_t, std::uint32_t,
-                std::uint32_t);
-std::uint64_t gk_q8_1_bytes(std::uint64_t, std::uint64_t);
-std::int32_t gk_quantize_q8_1(const void*, void*, std::uint64_t, std::uint64_t);
-std::int32_t gk_attn_in(const void*, const __half*, const float*, const float*, float*, float*,
-                        __half*, __half*, std::uint32_t, const std::uint32_t*, float);
-std::int32_t gk_attend(const float*, const float*, const __half*, const __half*,
-                       const std::uint32_t*, std::uint32_t, float*, std::uint32_t);
-int qwen4exp_mmq_init(int);
-std::int32_t gk_moe_decode(int, const void*, const void*, int, const void*, const float*,
-                           const std::int32_t*, float*, float*, std::uint32_t);
-std::int32_t gk_attn_prepare(const float*, const float*, const float*, float*, float*, __half*,
-                             __half*, std::uint32_t, const std::uint32_t*, float);
-std::int32_t gk_attn_decode(const float*, const __half*, const __half*, float*, float*,
-                            std::uint32_t, std::uint32_t, const std::uint32_t*);
-std::uint64_t gk_padded_stride(std::uint64_t, std::uint64_t, std::uint64_t);
-std::int32_t gk_ssm_in(const void*, const __half*, const float*, const float*, float*, float*,
-                       std::uint32_t);
-std::int32_t gk_gdn(const float*, const float*, const float*, const float*, const float*,
-                    const float*, float*, float*, float*, float*, __half*, std::uint32_t, float,
-                    std::uint32_t);
-std::int32_t gk_gdn_decode(const float*, const float*, const float*, const float*, const float*,
-                           const float*, const float*, float*, float*, float*, float*, float*,
-                           float*, float*, std::uint32_t, float, std::uint32_t, std::uint32_t);
-std::int32_t gk_dense_q8_vec(const void*, const void*, const void*, void*, std::uint64_t,
-                             std::uint64_t, std::uint64_t);
-std::int32_t gk_moe_gated(const void*, const void*, std::uint32_t, const void*, const void*,
-                          std::uint32_t, const void*, const void*, const void*, void*, std::uint64_t,
-                          std::uint64_t);
-}
+#include "../shim_abi.h"
+
+extern "C" int qwen4exp_mmq_init(int);
 
 using u8 = std::uint8_t;
 using u16 = std::uint16_t;
@@ -368,7 +336,7 @@ static void AttnStep(const char* path, const char* off_q, const char* off_k, con
      "attn_in");
   Ok(gk_attend(static_cast<const float*>(query), static_cast<const float*>(gate),
                static_cast<const __half*>(keys), static_cast<const __half*>(values), nullptr, 0,
-               static_cast<float*>(ctx), static_cast<std::uint32_t>(n)),
+               static_cast<float*>(ctx), static_cast<std::uint32_t>(n), 0),
      "attend");
   Sync();
   std::vector<float> want(kRow), g(kRow);

@@ -15,8 +15,7 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/dflash2_kernels.hpp"
-
-extern "C" hipStream_t gk_curr_stream();
+#include "shim_abi.h"
 
 namespace {
 
@@ -206,13 +205,13 @@ void gk_d2_capture_feat(const float* mixed, std::uint16_t* feats, std::uint32_t 
   const std::uint32_t total = n * 2048U;
   const std::uint32_t threads = 256U;
   const std::uint32_t blocks = (total + threads - 1U) / threads;
-  hipLaunchKernelGGL(CaptureFeatKernel, dim3(blocks), dim3(threads), 0, gk_curr_stream(), mixed,
+  hipLaunchKernelGGL(CaptureFeatKernel, dim3(blocks), dim3(threads), 0, gk_curr_hip_stream(), mixed,
                      reinterpret_cast<_Float16*>(feats), n, slot);
 }
 void gk_d2_capture_feat16(const std::uint16_t* mixed16, std::uint16_t* feats, std::uint32_t n,
                           std::uint32_t slot) {
   (void)hipMemcpy2DAsync(feats + static_cast<std::size_t>(slot) * 2048U, 10240U * 2U, mixed16,
-                         2048U * 2U, 2048U * 2U, n, hipMemcpyDeviceToDevice, gk_curr_stream());
+                         2048U * 2U, 2048U * 2U, n, hipMemcpyDeviceToDevice, gk_curr_hip_stream());
 }
 
 std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint64_t toktab,
@@ -447,7 +446,7 @@ std::int32_t gk_d2_inject(std::uint64_t handle, const std::uint16_t* feats_u16,
                           std::uint64_t pos0, std::uint32_t n) {
   auto* D = reinterpret_cast<D2Handle*>(handle);
   if (!D || n == 0) return 0;
-  hipStream_t s = gk_curr_stream();
+  hipStream_t s = gk_curr_hip_stream();
   const d2::Shape& sh = D->sh;
   const int E = sh.embd;
   const auto* feats = reinterpret_cast<const _Float16*>(feats_u16);
@@ -500,7 +499,7 @@ std::int32_t gk_d2_propose(std::uint64_t handle, std::int32_t anchor, std::uint6
   auto* D = reinterpret_cast<D2Handle*>(handle);
   if (!D) return -1;
   const int nd = std::clamp(static_cast<int>(n_draft), 1, kMaxDraft);
-  hipStream_t s = gk_curr_stream();
+  hipStream_t s = gk_curr_hip_stream();
   const d2::Shape& sh = D->sh;
   const int E = sh.embd;
   D->h_in[0] = anchor;
@@ -643,7 +642,7 @@ std::int32_t gk_d2_propose_batch(const std::uint64_t* handles, std::uint32_t b,
   const int nd = std::clamp(static_cast<int>(n_draft), 1, kMaxDraft);
   const int rows = B * kBlock;
   const int d_rows = B * nd;
-  hipStream_t s = gk_curr_stream();
+  hipStream_t s = gk_curr_hip_stream();
   const d2::Shape& sh = D->sh;
   const int E = sh.embd;
 
