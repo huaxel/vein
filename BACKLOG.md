@@ -241,8 +241,9 @@ wrapper count keeps growing.
   full CI.
 - Measurement helper cleanup (2026-12-28): `tools/common.py` caches the
   imported `gpuclients` module by path instead of re-reading and executing it
-  on every quiet-window/watch sample, and drops the unused `CLR` constant.
-  Added a regression test; Python tool tests 10/10.
+  on every quiet-window/watch sample, drops the unused `CLR` constant, and
+  caches the resolved CLR library path across measurement invocations. Added
+  regression coverage; Python tool tests 10/10.
 - README workspace refresh (2026-12-28): updated the file map to the
   `shared/` and `gufo_host/` layout, listed the current root and host commands,
   replaced hardcoded Nix store paths with Nix resolution commands, and removed

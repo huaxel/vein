@@ -7,22 +7,32 @@ import contextlib, glob, importlib.util, io, os, re, shutil, struct, subprocess,
 
 T = os.environ.get('VEIN_GH_DIR', os.path.join(tempfile.gettempdir(), 'gh'))
 P = os.path.join(T, 'spec', 'prompts')
+_CLR_LIB_CACHE = None
+
+
 def clr_lib():
     """Return the ROCm CLR library directory (env override or current Nix output)."""
+    global _CLR_LIB_CACHE
     env = os.environ.get('VEIN_CLR')
     if env:
         return env
+    if _CLR_LIB_CACHE is not None:
+        return _CLR_LIB_CACHE
     try:
         r = subprocess.run(['nix', 'build', '--no-link', '--print-out-paths',
                             'nixpkgs#rocmPackages.clr^out'],
                            capture_output=True, text=True, timeout=60)
         if r.returncode == 0 and r.stdout.strip():
-            return os.path.join(r.stdout.strip().splitlines()[-1], 'lib')
+            _CLR_LIB_CACHE = os.path.join(r.stdout.strip().splitlines()[-1], 'lib')
+            return _CLR_LIB_CACHE
     except (OSError, subprocess.TimeoutExpired):
         pass
     candidates = [p for p in glob.glob('/nix/store/*-clr-*/lib')
                   if os.path.exists(os.path.join(p, 'libamdhip64.so'))]
-    return sorted(candidates)[-1] if candidates else ''
+    if candidates:
+        _CLR_LIB_CACHE = sorted(candidates)[-1]
+        return _CLR_LIB_CACHE
+    return ''
 
 
 MODELS = os.environ.get('VEIN_MODELS', '/mnt/ai_models/models')

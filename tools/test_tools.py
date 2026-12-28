@@ -28,10 +28,13 @@ class CommonTests(unittest.TestCase):
     def test_clr_lib_prefers_env_and_resolves_nix(self):
         with mock.patch.dict(os.environ, {'VEIN_CLR': '/custom/clr'}):
             self.assertEqual(common.clr_lib(), '/custom/clr')
-        with mock.patch.dict(os.environ, {}, clear=True), \
+        with mock.patch.object(common, '_CLR_LIB_CACHE', None), \
+             mock.patch.dict(os.environ, {}, clear=True), \
              mock.patch.object(common.subprocess, 'run',
                                return_value=mock.Mock(returncode=0, stdout='/nix/store/clr-1\n')) as run:
             self.assertEqual(common.clr_lib(), '/nix/store/clr-1/lib')
+            self.assertEqual(common.clr_lib(), '/nix/store/clr-1/lib')
+            self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args[0][0][:2], ['nix', 'build'])
 
     def test_foreign_filters_own_processes(self):
