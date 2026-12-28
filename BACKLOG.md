@@ -36,8 +36,9 @@ four loops remain large and similar.
 - Extract a shared batched-step engine used by the CLI benchmarks and the
   server where the semantics match.
 - Factor repeated timing/report formatting and active-set bookkeeping. Shared
-  `batch_rates` now computes per-pass and per-session rates for the spec and
-  dflash benchmarks; their setup/report tails and active-set scans remain.
+  `batch_rates` and `batch_report` now compute rates and emit the verified
+  report for the spec and dflash benchmarks; their setup/staging tails and
+  active-set scans remain.
 - Keep the existing benchmark output format stable so recorded numbers remain
   comparable.
 

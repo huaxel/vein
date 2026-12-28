@@ -946,6 +946,24 @@ priv fn batch_rates(timed_tokens: u64, passes: u64, total_accepted: u64, b: u64,
     BatchRates { agg_tps, per_sess_tps, tp_pass, vms, dms }
 }
 
+/// Verify sessions, compute rates, and write the shared speculative benchmark report.
+priv fn batch_report(
+    buf: Bufs, ws: [Blk], sts: [LState], cat: Catalog, h: Head, hq: u64,
+    first_logits: u64, seqs: [Vec<u8>], lens: [u64], positions: [u64], b: u64, k: u64,
+    timed_tokens: u64, passes: u64, total_accepted: u64, total_drafted: u64,
+    verify_ns: u64, draft_ns: u64, wall_ns: u64,
+    header: str, label: str, detail: str, tail: str
+) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let (total_agree, total_check, per_s) = verify_sessions(buf, ws[..], sts[..], cat, h, hq, first_logits, seqs[..], lens[..], positions[..], b, k)?
+    let r = batch_rates(timed_tokens, passes, total_accepted, b, verify_ns, draft_ns, wall_ns)
+    let o = header.clone()
+    o.push(per_s)
+    o.push("teacher-forced prefill agrees on $total_agree/$total_check generated tokens across $b sessions\n")
+    o.push("$label: $timed_tokens timed tokens in $passes passes = ${r.tp_pass} tok/session/pass; $tail\n")
+    o.push("per pass ms: verify ${r.vms} $detail ${r.dms}; aggregate = ${r.agg_tps} tok/s (${r.per_sess_tps} tok/s/session)\n")
+    std.sys.Stdio.write_out(o)?
+}
+
 test "batch_rates computes per-pass and per-session rates" {
     let r = batch_rates(200u64, 5u64, 120u64, 4u64, 2_000_000u64, 1_000_000u64, 1_000_000_000u64)
     assert r.agg_tps == 200.0
@@ -1272,16 +1290,10 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     CMem.free(std.ffi.Ptr<u8>.from_raw(slot))
     Dk.set_stream(0u64)
 
-    // Verify every session's generated tokens against teacher-forced prefill.
-    let (total_agree, total_check, per_s) = verify_sessions(buf, ws[..], sts[..], cat, h, hq, first_logits, seqs[..], lens[..], positions[..], b, k)?
-
-    let r = batch_rates(timed_tokens, passes, total_accepted, b, verify_ns, draft_ns, wall_ns)
-    let o = "batch-spec-gen N=$n B=$b K=$k depth=$depth\n"
-    o.push(per_s)
-    o.push("teacher-forced prefill agrees on $total_agree/$total_check generated tokens across $b sessions\n")
-    o.push("spec: $timed_tokens timed tokens in $passes passes = ${r.tp_pass} tok/session/pass; drafts accepted $total_accepted/$total_drafted\n")
-    o.push("per pass ms: verify ${r.vms} draft+catchup ${r.dms}; aggregate = ${r.agg_tps} tok/s (${r.per_sess_tps} tok/s/session)\n")
-    std.sys.Stdio.write_out(o)?
+    batch_report(buf, ws[..], sts[..], cat, h, hq, first_logits, seqs[..], lens[..], positions[..], b, k,
+        timed_tokens, passes, total_accepted, total_drafted, verify_ns, draft_ns, wall_ns,
+        "batch-spec-gen N=$n B=$b K=$k depth=$depth\n", "spec", "draft+catchup",
+        "drafts accepted $total_accepted/$total_drafted")?
 }
 
 /// Multi-stream speculative DFlash2 decode: `b` independent sessions (`1 <= b <= 8`),
@@ -1933,16 +1945,10 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     }
     D2.close(d2h0)
 
-    // Verify every session's generated tokens against teacher-forced prefill.
     let vbuf = buf
     vbuf.d2_feats = 0u64
-    let (total_agree, total_check, per_s) = verify_sessions(vbuf, ws[..], sts[..], cat, h, hq, first_logits, seqs[..], lens[..], positions[..], b, k)?
-
-    let r = batch_rates(timed_tokens, passes, total_accepted, b, verify_ns, draft_ns, wall_ns)
-    let o = "batch-dflash-gen N=$n B=$b K=$k depth=$depth fixed=$fixed copy=$copy\n"
-    o.push(per_s)
-    o.push("teacher-forced prefill agrees on $total_agree/$total_check generated tokens across $b sessions\n")
-    o.push("dflash: $timed_tokens timed tokens in $passes passes = ${r.tp_pass} tok/session/pass; drafts accepted $total_accepted/$total_drafted, copied $total_copy_ok/$total_copies\n")
-    o.push("per pass ms: verify ${r.vms} draft+inject ${r.dms}; aggregate = ${r.agg_tps} tok/s (${r.per_sess_tps} tok/s/session)\n")
-    std.sys.Stdio.write_out(o)?
+    batch_report(vbuf, ws[..], sts[..], cat, h, hq, first_logits, seqs[..], lens[..], positions[..], b, k,
+        timed_tokens, passes, total_accepted, total_drafted, verify_ns, draft_ns, wall_ns,
+        "batch-dflash-gen N=$n B=$b K=$k depth=$depth fixed=$fixed copy=$copy\n", "dflash", "draft+inject",
+        "drafts accepted $total_accepted/$total_drafted, copied $total_copy_ok/$total_copies")?
 }
