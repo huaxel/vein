@@ -71,9 +71,13 @@ wrapper count keeps growing.
 ### 5. Make the build hermetic
 
 - Remove the `$out/pkg` copy/sync step in `gufo_host/build.sh`. Blood rejects
-  symbolic links for package manifests and source files, so this needs a
-  single package layout for shared modules (or an upstream Blood change)
-  rather than a symlink tree.
+  symbolic links for package manifests and source files. A workspace split
+  was prototyped: move shared modules to a `shared` package and make both
+  root and host depend on it with `allow_ffi: true`. That works for module
+  resolution, but workspace checks load all members into one `phase0`
+  namespace and reject the two `phase0.main` entry points (plus shared
+  `LibM`), so it still needs separate namespaces/entries or an upstream Blood
+  workspace change. The copy step remains until then.
 
 ### 9. Smaller follow-ups
 
