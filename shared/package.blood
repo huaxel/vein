@@ -1,0 +1,8 @@
+Package {
+    name: "shared"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["malloc", "free", "exp", "expf", "logf"]
+    }
+    deps: [Dep { name: "gguf", source: .Blood }]
+}

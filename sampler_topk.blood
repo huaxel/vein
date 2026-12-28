@@ -14,10 +14,6 @@
 /// does not skip NaN the way the Rust AVX path does).
 namespace phase0
 
-pub extern service LibM {
-    fn exp(x: f64) -> f64 = "exp";
-}
-
 @derive(Copy)
 pub struct Cand {
     pub token: u32,

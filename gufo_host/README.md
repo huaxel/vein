@@ -12,9 +12,13 @@ a C++ control make the same calls into the same shared library.
   and is called from Blood directly.
 - `host/host.blood` reads the GGUF, owns device memory, builds the routing and
   tile maps, launches, times and checks.
-- The host package depends on Blood's `gguf` and `http` packages, pinned in
-  `host/package.lock`; `blood pkg update` refreshes the lock and `blood check`
-  fetches missing packages into the user cache.
+- `gufo_host/host/` is a Blood workspace member beside the root package and
+  the shared modules in `shared/` (`workspace.blood`). It depends on `shared`,
+  Blood's `gguf` package, and `http`, pinned in `host/package.lock`; `blood
+  pkg lock` refreshes the workspace locks and `blood check` fetches missing
+  packages into the user cache. The host entry is `hostentry.main` so both the
+  root CLI and host can be workspace members. `build.sh` builds directly from
+  `gufo_host/host` with no copied package tree.
 
 ```sh
 gufo_host/build.sh /tmp/gh        # BLOOD_CC must be set

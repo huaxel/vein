@@ -68,17 +68,6 @@ wrapper count keeps growing.
 - Use `std.json` consistently where JSON is built manually, unless
   determinism requires the current byte layout.
 
-### 5. Make the build hermetic
-
-- Remove the `$out/pkg` copy/sync step in `gufo_host/build.sh`. Blood rejects
-  symbolic links for package manifests and source files. A workspace split
-  was prototyped: move shared modules to a `shared` package and make both
-  root and host depend on it with `allow_ffi: true`. That works for module
-  resolution, but workspace checks load all members into one `phase0`
-  namespace and reject the two `phase0.main` entry points (plus shared
-  `LibM`), so it still needs separate namespaces/entries or an upstream Blood
-  workspace change. The copy step remains until then.
-
 ### 9. Smaller follow-ups
 
 - `serve_multi.blood` slot-state counting and the speculative benchmark
@@ -220,6 +209,18 @@ wrapper count keeps growing.
 - Build manifest: `blood_gpu/kernels.manifest` is the single list of coop and
   WMMA kernels consumed by `blood_gpu/build.sh`. The symlink package layout
   was tested and rejected because Blood requires regular package files.
+- Hermetic workspace layout (2026-12-28): root CLI, `shared/`, and
+  `gufo_host/host/` are Blood workspace members in `workspace.blood`. The ten
+  root modules shared with the host moved to `shared/` once instead of being
+  copied into `$out/pkg`; `shared/libm.blood` holds the single `phase0.LibM`,
+  the host entry is `hostentry.main` with `phase0.host_cli`, host grants live
+  in `workspace.blood`, and `package.lock` is regenerated for the workspace.
+  `gufo_host/build.sh` now builds directly from `gufo_host/host`; warm rebuild
+  remains 0 s with no package copy, and `gufo_host/check.sh` checks and tests
+  the host package in place. Verified with `just ci`, full native host build,
+  `capture-check`, full-model resident hashes (baseline
+  `15180568559663681135`, Blood kernels `14117746463059429240`), and the
+  10-test live server suite.
 - Build cleanup: `gufo_host/build.sh` caches Gufo objects, control binaries,
   and the Blood host across runs (warm no-op rebuild 1 s vs 78 s cold, shim
   change 20 s). Shared pins live in `gufo_host/pins.sh`, and

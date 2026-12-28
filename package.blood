@@ -14,5 +14,5 @@ Package {
             frameworks: ["Foundation", "Metal"]
         }
     }
-    deps: [Dep { name: "gguf", source: .Blood }]
+    deps: [Dep { name: "shared", source: .Path { path: "shared" }, allow_ffi: true }]
 }

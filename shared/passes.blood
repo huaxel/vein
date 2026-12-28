@@ -15,7 +15,7 @@ pub const PREFILL_MIN: u64 = 96
 /// then a last one of at least 1,024, borrowing rows from the pass before.
 /// Starts are multiples of 4, which sparse prefill needs to group queries as
 /// a single pass would.
-priv fn prefill_passes(n: u64) -> Vec<(u64, u64)> {
+pub fn prefill_passes(n: u64) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = Vec.new()
     let at: u64 = 0
     while n - at > MAX_TOKENS {

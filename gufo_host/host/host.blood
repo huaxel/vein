@@ -1,6 +1,7 @@
 /// Blood host for Gufo's HIP prefill kernels: Blood reads the GGUF, owns device
 /// memory, builds the routing and tile maps, launches, times and checks.
-/// `gguf.blood` and `q4k.blood` are vein's own (copied in by build.sh).
+/// Shared Blood modules (`gguf.blood`, `q4k.blood`, and the rest) live in the
+/// workspace `shared/` package.
 namespace phase0
 
 pub extern service Hip {
@@ -63,10 +64,6 @@ pub extern service CMem {
     fn free(ptr: std.ffi.Ptr<u8>) = "free";
     /// Readahead hint (advice 3 = POSIX_FADV_WILLNEED); starts I/O, does not wait.
     fn fadvise(fd: i32, at: i64, len: i64, advice: i32) -> i32 = "posix_fadvise";
-}
-
-pub extern service LibM {
-    fn exp(x: f64) -> f64 = "exp";
 }
 
 priv fn hip_ok(rc: i32, site: u64) -> () fails { std.Malformed } {
@@ -834,15 +831,12 @@ priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, G
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Mt, Graph, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     try {
-        let args = std.os.args()
     if args.len() >= 6 && args[0] == "layer" {
         let count = arg_u64(args[..], 3, 0u64)?
         let reps = arg_u64(args[..], 6, 20u64)?
-        provide { std.Unsafe, CMem, Hip, Gufo, Layer } {
-            run_layer(args[1].clone(), args[2].clone(), count, args[4].clone(), args[5].clone(), reps)?
-        }
+        run_layer(args[1].clone(), args[2].clone(), count, args[4].clone(), args[5].clone(), reps)?
         return 0u8
     }
     if args.len() >= 6 && args[0] == "decode-gen" {
@@ -851,17 +845,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let steps = arg_u64(args[..], 5, 32u64)?
         let graph = arg_u64(args[..], 6, 0u64)?
         let prefetch = arg_u64(args[..], 7, 1u64)?
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph } {
-            run_decode_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, graph, prefetch)?
-        }
+        run_decode_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, graph, prefetch)?
         return 0u8
     }
     if args.len() >= 5 && args[0] == "decode-check" {
         // decode-check SHARD1 SHARD2 TOKENS N: decode token N vs prefill N+1
         let count = arg_u64(args[..], 4, 1024u64)?
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk } {
-            run_decode_check(args[1].clone(), args[2].clone(), args[3].clone(), count)?
-        }
+        run_decode_check(args[1].clone(), args[2].clone(), args[3].clone(), count)?
         return 0u8
     }
     if args.len() >= 3 && args[0] == "serve" {
@@ -870,27 +860,21 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let mid = if args.len() >= 5 { args[4].clone() } else { "qwen4" }
         let dpath = if args.len() >= 6 && args[5] != "-" { args[5].clone() } else { "" }
         let wpath = if args.len() >= 7 && args[6] != "-" { args[6].clone() } else { "" }
-        provide { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
-            run_serve_multi(args[1].clone(), args[2].clone(), port, mid, dpath, wpath)?
-        }
+        run_serve_multi(args[1].clone(), args[2].clone(), port, mid, dpath, wpath)?
         return 0u8
     }
     if args.len() >= 8 && args[0] == "model" {
         let count = arg_u64(args[..], 5, 0u64)?
         let reps = arg_u64(args[..], 8, 3u64)?
         let stride = arg_u64(args[..], 9, 64u64)?
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model } {
-            run_model(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, args[6].clone(), args[7].clone(), reps, stride)?
-        }
+        run_model(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, args[6].clone(), args[7].clone(), reps, stride)?
         return 0u8
     }
     if args.len() >= 5 && args[0] == "spec-check" {
         // spec-check SHARD1 SHARD2 TOKENS N [reps]
         let count = arg_u64(args[..], 4, 1024u64)?
         let reps = arg_u64(args[..], 5, 5u64)?
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk } {
-            run_spec_check(args[1].clone(), args[2].clone(), args[3].clone(), count, reps)?
-        }
+        run_spec_check(args[1].clone(), args[2].clone(), args[3].clone(), count, reps)?
         return 0u8
     }
     if args.len() >= 7 && args[0] == "spec-gen" {
@@ -899,9 +883,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let steps = arg_u64(args[..], 5, 64u64)?
         let depth = arg_u64(args[..], 6, 3u64)?
         let conf = arg_u64(args[..], 7, 0u64)?
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, Graph } {
-            run_spec_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, depth, conf, args.len() < 9 || args[8] != "0")?
-        }
+        run_spec_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, depth, conf, args.len() < 9 || args[8] != "0")?
         return 0u8
     }
     if args.len() >= 7 && args[0] == "dflash-gen" {
@@ -914,9 +896,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let prefix = arg_u64(args[..], 10, 98304u64)?
         let fixed_w = arg_u64(args[..], 11, 0u64)?
         let policy_cal = args.len() < 13 || args[12] != "0"
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph } {
-            run_dflash_gen(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, steps, depth, copy, trim, prefix, fixed_w, policy_cal)?
-        }
+        run_dflash_gen(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, steps, depth, copy, trim, prefix, fixed_w, policy_cal)?
         return 0u8
     }
     if args.len() >= 7 && args[0] == "batch-gen" {
@@ -925,9 +905,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let b = arg_u64(args[..], 5, 4u64)?
         let steps = arg_u64(args[..], 6, 64u64)?
         let graph = arg_u64(args[..], 7, 1u64)?
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph } {
-            run_batch_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, b, steps, graph)?
-        }
+        run_batch_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, b, steps, graph)?
         return 0u8
     }
     if args.len() >= 8 && args[0] == "batch-spec-gen" {
@@ -936,9 +914,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let b = arg_u64(args[..], 5, 4u64)?
         let steps = arg_u64(args[..], 6, 128u64)?
         let depth = arg_u64(args[..], 7, 2u64)?
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, Graph } {
-            run_batch_spec_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, b, steps, depth)?
-        }
+        run_batch_spec_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, b, steps, depth)?
         return 0u8
     }
     if args.len() >= 8 && args[0] == "batch-dflash-gen" {
@@ -950,9 +926,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let prefix = arg_u64(args[..], 9, 98304u64)?
         let fixed = arg_u64(args[..], 10, 0u64)?
         let copy = args.len() < 12 || args[11] != "0"
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph } {
-            run_batch_dflash_gen(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, b, steps, depth, prefix, fixed, copy)?
-        }
+        run_batch_dflash_gen(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, b, steps, depth, prefix, fixed, copy)?
         return 0u8
     }
     if args.len() >= 6 && args[0] == "packed-prefill" {
@@ -960,23 +934,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let count = arg_u64(args[..], 4, 128u64)?
         let b = arg_u64(args[..], 5, 8u64)?
         let reps = arg_u64(args[..], 6, 3u64)?
-        provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk } {
-            run_packed_prefill(args[1].clone(), args[2].clone(), args[3].clone(), count, b, reps)?
-        }
+        run_packed_prefill(args[1].clone(), args[2].clone(), args[3].clone(), count, b, reps)?
         return 0u8
     }
     if args.len() >= 2 && args[0] == "batch" {
         let tokens = arg_u64(args[..], 2, 20u64)?
-        provide { std.Unsafe, CMem, Hip, Gufo, Graph } {
-            run_batch(args[1].clone(), tokens)?
-        }
+        run_batch(args[1].clone(), tokens)?
         return 0u8
     }
     if args.len() >= 3 && args[0] == "chain" {
         let tokens = arg_u64(args[..], 2, 50u64)?
-        provide { std.Unsafe, CMem, Hip, Gufo, Graph } {
-            run_chain(args[1].clone(), tokens, args.len() >= 4 && args[3] == "graph")?
-        }
+        run_chain(args[1].clone(), tokens, args.len() >= 4 && args[3] == "graph")?
         return 0u8
     }
     if args.len() < 2 {
@@ -984,12 +952,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     }
     let n = arg_u64(args[..], 2, 2048u64)?
     let reps = arg_u64(args[..], 3, 50u64)?
-    provide { std.Unsafe, CMem, LibM, Hip, Gufo } {
-        run_moe(args[0].clone(), "blk.0", n, reps)?
-        run_dense(args[1].clone(), "blk.0.attn_qkv_gate.weight", 12288, 2048, n, reps)?
-        run_dense(args[1].clone(), "blk.0.ssm_out.weight", 2048, 4096, n, reps)?
-    }
-        0u8
+    run_moe(args[0].clone(), "blk.0", n, reps)?
+    run_dense(args[1].clone(), "blk.0.attn_qkv_gate.weight", 12288, 2048, n, reps)?
+    run_dense(args[1].clone(), "blk.0.ssm_out.weight", 2048, 4096, n, reps)?
+    0u8
     } catch {
         std.Malformed { at } => {
             let msg = "blood-host: "
@@ -1014,5 +980,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             let _ = ok
             1u8
         },
+    }
+}
+
+/// Host entry point lives in its own namespace so a workspace containing the
+/// root CLI package can have both programs without duplicate `phase0.main`.
+namespace hostentry
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let args = std.os.args()
+    provide { std.Unsafe, phase0.CMem, phase0.LibM, phase0.LibLog, phase0.Hip, phase0.Gufo, phase0.Layer, phase0.Model, phase0.Dk, phase0.D2, phase0.Mt, phase0.Graph, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
+        return phase0.host_cli(args)
     }
 }

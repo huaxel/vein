@@ -22,7 +22,7 @@ priv fn tok(seq: [u8], i: u64) -> u32 {
 /// `resume` is where the last good copy would continue, or NO_RESUME.
 /// `min_match` is the required match length outside the resume window.
 /// Longest match wins, then the most recent.
-priv fn find_copy_min(seq: [u8], prompt: u64, resume: u64, min_match: u64) -> (u64, u64) {
+pub fn find_copy_min(seq: [u8], prompt: u64, resume: u64, min_match: u64) -> (u64, u64) {
     let len = seq.len / 4
     if len <= prompt {
         return (0, 0)
@@ -48,6 +48,6 @@ priv fn find_copy_min(seq: [u8], prompt: u64, resume: u64, min_match: u64) -> (u
 }
 
 /// Default prompt lookup copy matcher (`min_match = COPY_MIN`).
-priv fn find_copy(seq: [u8], prompt: u64, resume: u64) -> (u64, u64) {
+pub fn find_copy(seq: [u8], prompt: u64, resume: u64) -> (u64, u64) {
     find_copy_min(seq, prompt, resume, COPY_MIN)
 }

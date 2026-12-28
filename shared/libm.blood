@@ -1,0 +1,8 @@
+/// Platform libm shared by the root CLI and host package.
+namespace phase0
+
+/// `exp` is the platform libm's, as Rust's `f64::exp` is, so outputs can be
+/// compared bit for bit.
+pub extern service LibM {
+    fn exp(x: f64) -> f64 = "exp";
+}

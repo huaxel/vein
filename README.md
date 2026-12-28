@@ -45,9 +45,12 @@ export LIBRARY_PATH=/nix/store/s1vfc8y2v5h20ywgxhm7zhm6bavrah9m-vulkan-loader-1.
 export LD_LIBRARY_PATH=/nix/store/s1vfc8y2v5h20ywgxhm7zhm6bavrah9m-vulkan-loader-1.4.363.0/lib
 ```
 
-The root package depends on Blood's `gguf` package (pinned in `package.lock`);
-`blood pkg update` refreshes the lock and `blood check` fetches missing
-packages into the user cache.
+The root CLI, `shared/`, and `gufo_host/host/` are Blood workspace members
+(`workspace.blood`). `shared/` holds the modules both programs compile against;
+the root package depends on `shared`, which depends on Blood's `gguf` package.
+The workspace lock is `package.lock`, with member locks beside each package;
+`blood pkg lock` refreshes them and `blood check` fetches missing packages
+into the user cache.
 
 ## Build the Phase 0 ledger
 

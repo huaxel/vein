@@ -1,0 +1,10 @@
+/// Workspace members: the root CLI, the host-specific package, and the shared
+/// Blood modules both compile against.
+Workspace {
+    members: [".", "shared", "gufo_host/host"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

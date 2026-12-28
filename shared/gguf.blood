@@ -19,7 +19,7 @@ pub struct ModelGeom {
     pub file_size: u64,
 }
 
-priv fn need(buf: [u8], at: u64, n: u64) -> u64 fails { std.Malformed } {
+pub fn need(buf: [u8], at: u64, n: u64) -> u64 fails { std.Malformed } {
     if at > buf.len || n > buf.len - at {
         fail std.Malformed { at }
     }
@@ -76,7 +76,7 @@ priv fn value_at_i64(buf: [u8], at: u64, ty: gguf.ValueType) -> i64 fails { std.
 
 /// Little-endian scalar at `at` as u64 (integer types; signed values wrap as
 /// the previous parser did).
-priv fn value_at_u64(buf: [u8], at: u64, ty: gguf.ValueType) -> u64 fails { std.Malformed } {
+pub fn value_at_u64(buf: [u8], at: u64, ty: gguf.ValueType) -> u64 fails { std.Malformed } {
     match ty {
         .Uint8 => {
             let p = need(buf, at, 1)?
