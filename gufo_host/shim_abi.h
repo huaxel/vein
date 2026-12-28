@@ -12,15 +12,17 @@ std::uint64_t gk_curr_stream();
 inline hipStream_t gk_curr_hip_stream() { return reinterpret_cast<hipStream_t>(gk_curr_stream()); }
 
 // Optional Blood GPU MoE FFN path (blood_ffn.hip.cpp), called by shim.cpp.
-std::int32_t blood_moe_gated(const void* gate, const void* up, std::uint32_t ggml_type,
+void* blood_ffn_ctx_new();
+void blood_ffn_ctx_free(void* ctx);
+std::int32_t blood_moe_gated(void* ctx, const void* gate, const void* up, std::uint32_t ggml_type,
                              const void* x, const void* tiles, std::uint32_t n_tiles,
                              const void* bounds, const void* rows_token, const void* rows_slot,
                              void* out, std::uint64_t m, std::uint64_t k, hipStream_t stream);
-std::int32_t blood_moe_down(const void* w, std::uint32_t ggml_type, const void* x,
+std::int32_t blood_moe_down(void* ctx, const void* w, std::uint32_t ggml_type, const void* x,
                             const void* tiles, std::uint32_t n_tiles, const void* bounds,
                             const void* rows_slot, void* out, hipStream_t stream);
-void blood_prof_gufo_begin(hipStream_t stream);
-void blood_prof_gufo_end(int kind, hipStream_t stream);
+void blood_prof_gufo_begin(void* ctx, hipStream_t stream);
+void blood_prof_gufo_end(void* ctx, int kind, hipStream_t stream);
 // Optional Blood GPU dense prefill paths (blood_dense.hip.cpp), called by shim.cpp.
 int blood_dense_f16(const void* w, const void* x, void* out, std::uint64_t n,
                     std::uint64_t m, std::uint64_t k, std::uint64_t stride,
@@ -57,7 +59,12 @@ std::int32_t gk_gdn_decode(const float*, const float*, const float*, const float
                            float*, float*, std::uint32_t, float, std::uint32_t, std::uint32_t);
 std::int32_t gk_dense_q8_vec(const void*, const void*, const void*, void*, std::uint64_t,
                              std::uint64_t, std::uint64_t);
-std::int32_t gk_moe_gated(const void*, const void*, std::uint32_t, const void*, const void*,
-                          std::uint32_t, const void*, const void*, const void*, void*, std::uint64_t,
-                          std::uint64_t);
+std::uint64_t gk_ffn_ctx_new();
+void gk_ffn_ctx_free(std::uint64_t ctx);
+std::int32_t gk_moe_gated(std::uint64_t, const void*, const void*, std::uint32_t, const void*,
+                          const void*, std::uint32_t, const void*, const void*, const void*, void*,
+                          std::uint64_t, std::uint64_t);
+std::int32_t gk_moe_down(std::uint64_t, const void*, std::uint32_t, const __half*,
+                         const std::int32_t*, std::uint32_t, const std::int32_t*,
+                         const std::int32_t*, __half*);
 }

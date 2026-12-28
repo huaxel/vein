@@ -10,10 +10,12 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -75,100 +77,125 @@ struct BloodFfnState {
   std::uint64_t n_gufo_q6 = 0;
 };
 
-BloodFfnState g_blood;
+std::mutex g_ctx_mu;
+std::vector<BloodFfnState*> g_ctxs;
 
-void UnloadPanel() {
-  for (hipModule_t* m : {&g_blood.mod_gate_panel, &g_blood.mod_q5_gate_panel,
-                         &g_blood.mod_q5_panel, &g_blood.mod_q6_panel}) {
+void Cleanup(BloodFfnState& s);
+void PrintProfile(const BloodFfnState& s);
+
+void PrintAllProfiles() {
+  std::lock_guard<std::mutex> lock(g_ctx_mu);
+  for (BloodFfnState* s : g_ctxs) {
+    PrintProfile(*s);
+  }
+}
+
+void CleanupAll() {
+  std::lock_guard<std::mutex> lock(g_ctx_mu);
+  for (BloodFfnState* s : g_ctxs) {
+    Cleanup(*s);
+  }
+}
+
+void RegisterAtexit() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    std::atexit(PrintAllProfiles);
+    std::atexit(CleanupAll);
+  });
+}
+
+void UnloadPanel(BloodFfnState& s) {
+  for (hipModule_t* m : {&s.mod_gate_panel, &s.mod_q5_gate_panel,
+                         &s.mod_q5_panel, &s.mod_q6_panel}) {
     if (*m != nullptr) {
       (void)hipModuleUnload(*m);
       *m = nullptr;
     }
   }
-  g_blood.fn_gate_panel = nullptr;
-  g_blood.fn_q5_gate_panel = nullptr;
-  g_blood.fn_q5_panel = nullptr;
-  g_blood.fn_q6_panel = nullptr;
-  g_blood.use_panel = false;
+  s.fn_gate_panel = nullptr;
+  s.fn_q5_gate_panel = nullptr;
+  s.fn_q5_panel = nullptr;
+  s.fn_q6_panel = nullptr;
+  s.use_panel = false;
 }
 
-void Cleanup() {
-  if (g_blood.uppad != nullptr) {
-    (void)hipFree(g_blood.uppad);
-    g_blood.uppad = nullptr;
+void Cleanup(BloodFfnState& s) {
+  if (s.uppad != nullptr) {
+    (void)hipFree(s.uppad);
+    s.uppad = nullptr;
   }
-  if (g_blood.ev0 != nullptr) {
-    (void)hipEventDestroy(g_blood.ev0);
-    g_blood.ev0 = nullptr;
+  if (s.ev0 != nullptr) {
+    (void)hipEventDestroy(s.ev0);
+    s.ev0 = nullptr;
   }
-  if (g_blood.ev1 != nullptr) {
-    (void)hipEventDestroy(g_blood.ev1);
-    g_blood.ev1 = nullptr;
+  if (s.ev1 != nullptr) {
+    (void)hipEventDestroy(s.ev1);
+    s.ev1 = nullptr;
   }
-  for (hipModule_t* m : {&g_blood.mod_gate, &g_blood.mod_q5_gate, &g_blood.mod_q5,
-                         &g_blood.mod_q6}) {
+  for (hipModule_t* m : {&s.mod_gate, &s.mod_q5_gate, &s.mod_q5,
+                         &s.mod_q6}) {
     if (*m != nullptr) {
       (void)hipModuleUnload(*m);
       *m = nullptr;
     }
   }
-  UnloadPanel();
-  g_blood.fn_gate = nullptr;
-  g_blood.fn_q5_gate = nullptr;
-  g_blood.fn_q5 = nullptr;
-  g_blood.fn_q6 = nullptr;
-  g_blood.have_q5_gate = false;
-  g_blood.cap_rows = 0;
+  UnloadPanel(s);
+  s.fn_gate = nullptr;
+  s.fn_q5_gate = nullptr;
+  s.fn_q5 = nullptr;
+  s.fn_q6 = nullptr;
+  s.have_q5_gate = false;
+  s.cap_rows = 0;
 }
 
-void PrintProfile() {
-  if (g_blood.n_gate > 0) {
+void PrintProfile(const BloodFfnState& s) {
+  if (s.n_gate > 0) {
     std::fprintf(stderr,
                  "[blood_ffn profile] calls=%llu gate=%.2f ms (%.3f/call) q5(%llu)=%.2f ms "
                  "(%.3f/call) q6(%llu)=%.2f ms (%.3f/call) total=%.2f ms\n",
-                 static_cast<unsigned long long>(g_blood.n_gate), g_blood.gate_ms,
-                 g_blood.gate_ms / g_blood.n_gate, static_cast<unsigned long long>(g_blood.n_q5),
-                 g_blood.q5_ms, g_blood.n_q5 ? g_blood.q5_ms / g_blood.n_q5 : 0.0,
-                 static_cast<unsigned long long>(g_blood.n_q6), g_blood.q6_ms,
-                 g_blood.n_q6 ? g_blood.q6_ms / g_blood.n_q6 : 0.0,
-                 g_blood.gate_ms + g_blood.q5_ms + g_blood.q6_ms);
+                 static_cast<unsigned long long>(s.n_gate), s.gate_ms,
+                 s.gate_ms / s.n_gate, static_cast<unsigned long long>(s.n_q5),
+                 s.q5_ms, s.n_q5 ? s.q5_ms / s.n_q5 : 0.0,
+                 static_cast<unsigned long long>(s.n_q6), s.q6_ms,
+                 s.n_q6 ? s.q6_ms / s.n_q6 : 0.0,
+                 s.gate_ms + s.q5_ms + s.q6_ms);
   }
-  if (g_blood.n_gufo_gate > 0) {
+  if (s.n_gufo_gate > 0) {
     std::fprintf(stderr,
                  "[gufo_ffn profile]  calls=%llu gate=%.2f ms (%.3f/call) q5(%llu)=%.2f ms "
                  "(%.3f/call) q6(%llu)=%.2f ms (%.3f/call) total=%.2f ms\n",
-                 static_cast<unsigned long long>(g_blood.n_gufo_gate), g_blood.gufo_gate_ms,
-                 g_blood.gufo_gate_ms / g_blood.n_gufo_gate,
-                 static_cast<unsigned long long>(g_blood.n_gufo_q5), g_blood.gufo_q5_ms,
-                 g_blood.n_gufo_q5 ? g_blood.gufo_q5_ms / g_blood.n_gufo_q5 : 0.0,
-                 static_cast<unsigned long long>(g_blood.n_gufo_q6), g_blood.gufo_q6_ms,
-                 g_blood.n_gufo_q6 ? g_blood.gufo_q6_ms / g_blood.n_gufo_q6 : 0.0,
-                 g_blood.gufo_gate_ms + g_blood.gufo_q5_ms + g_blood.gufo_q6_ms);
+                 static_cast<unsigned long long>(s.n_gufo_gate), s.gufo_gate_ms,
+                 s.gufo_gate_ms / s.n_gufo_gate,
+                 static_cast<unsigned long long>(s.n_gufo_q5), s.gufo_q5_ms,
+                 s.n_gufo_q5 ? s.gufo_q5_ms / s.n_gufo_q5 : 0.0,
+                 static_cast<unsigned long long>(s.n_gufo_q6), s.gufo_q6_ms,
+                 s.n_gufo_q6 ? s.gufo_q6_ms / s.n_gufo_q6 : 0.0,
+                 s.gufo_gate_ms + s.gufo_q5_ms + s.gufo_q6_ms);
   }
 }
 
-bool ProfOn() {
-  if (g_blood.prof_init == 0) {
-    g_blood.prof_init = 1;
+bool ProfOn(BloodFfnState& s) {
+  if (s.prof_init == 0) {
+    s.prof_init = 1;
     const char* p = std::getenv("VEIN_BLOOD_FFN_PROFILE");
     if (p && p[0] != '\0' && p[0] != '0') {
-      if (hipEventCreate(&g_blood.ev0) == hipSuccess &&
-          hipEventCreate(&g_blood.ev1) == hipSuccess) {
-        g_blood.prof = true;
-        std::atexit(PrintProfile);
+      if (hipEventCreate(&s.ev0) == hipSuccess &&
+          hipEventCreate(&s.ev1) == hipSuccess) {
+        s.prof = true;
       } else {
-        if (g_blood.ev0 != nullptr) {
-          (void)hipEventDestroy(g_blood.ev0);
-          g_blood.ev0 = nullptr;
+        if (s.ev0 != nullptr) {
+          (void)hipEventDestroy(s.ev0);
+          s.ev0 = nullptr;
         }
-        if (g_blood.ev1 != nullptr) {
-          (void)hipEventDestroy(g_blood.ev1);
-          g_blood.ev1 = nullptr;
+        if (s.ev1 != nullptr) {
+          (void)hipEventDestroy(s.ev1);
+          s.ev1 = nullptr;
         }
       }
     }
   }
-  return g_blood.prof;
+  return s.prof;
 }
 
 bool LoadKernel(const std::string& path, const char* sym, hipModule_t* mod, hipFunction_t* fn,
@@ -258,13 +285,13 @@ bool CheckAbi(const std::string& path, int want, const char* what) {
   return true;
 }
 
-bool EnsureInit() {
-  if (g_blood.init_state != 0) {
-    return g_blood.init_state == 1;
+bool EnsureInit(BloodFfnState& s) {
+  if (s.init_state != 0) {
+    return s.init_state == 1;
   }
   const char* dir = std::getenv("VEIN_BLOOD_FFN_DIR");
   if (!dir || dir[0] == '\0') {
-    g_blood.init_state = -1;
+    s.init_state = -1;
     return false;
   }
   const std::string base(dir);
@@ -274,25 +301,25 @@ bool EnsureInit() {
   if (!CheckAbi(base + "/q4kf16_moe_gate_up_swiglu_h.hsaco", 76, "q4kf16_moe_gate_up_swiglu_h") ||
       !CheckAbi(base + "/q5kf16_moe_wmma_h.hsaco", 68, "q5kf16_moe_wmma_h") ||
       !CheckAbi(base + "/q6kf16_moe_wmma_h.hsaco", 68, "q6kf16_moe_wmma_h")) {
-    g_blood.init_state = -1;
+    s.init_state = -1;
     return false;
   }
   if (!LoadKernel(base + "/q4kf16_moe_gate_up_swiglu_h.hsaco",
-                  "k_q4kf16_moe_gate_up_swiglu_h_kernel", &g_blood.mod_gate, &g_blood.fn_gate) ||
+                  "k_q4kf16_moe_gate_up_swiglu_h_kernel", &s.mod_gate, &s.fn_gate) ||
       !LoadKernel(base + "/q5kf16_moe_wmma_h.hsaco", "k_q5kf16_moe_wmma_h_kernel",
-                  &g_blood.mod_q5, &g_blood.fn_q5) ||
+                  &s.mod_q5, &s.fn_q5) ||
       !LoadKernel(base + "/q6kf16_moe_wmma_h.hsaco", "k_q6kf16_moe_wmma_h_kernel",
-                  &g_blood.mod_q6, &g_blood.fn_q6)) {
-    Cleanup();
-    g_blood.init_state = -1;
+                  &s.mod_q6, &s.fn_q6)) {
+    Cleanup(s);
+    s.init_state = -1;
     return false;
   }
   const std::string q5_gate = base + "/q5kf16_moe_gate_up_swiglu_h.hsaco";
   const int q5_gate_abi = ReadKernargSize(q5_gate);
   if (q5_gate_abi == 76) {
-    g_blood.have_q5_gate = LoadKernel(q5_gate, "k_q5kf16_moe_gate_up_swiglu_h_kernel",
-                                      &g_blood.mod_q5_gate, &g_blood.fn_q5_gate, true);
-    if (!g_blood.have_q5_gate) {
+    s.have_q5_gate = LoadKernel(q5_gate, "k_q5kf16_moe_gate_up_swiglu_h_kernel",
+                                      &s.mod_q5_gate, &s.fn_q5_gate, true);
+    if (!s.have_q5_gate) {
       std::fprintf(stderr,
                    "blood_ffn: q5kf16_moe_gate_up_swiglu_h module failed to load; Q5_K gate "
                    "layers fall back to Gufo\n");
@@ -316,38 +343,37 @@ bool EnsureInit() {
       ReadKernargSize(base + "/q5kf16_moe_panel_h.hsaco") == 68 &&
       ReadKernargSize(base + "/q6kf16_moe_panel_h.hsaco") == 68 &&
       LoadKernel(base + "/q4kf16_moe_gate_up_panel_h.hsaco",
-                 "k_q4kf16_moe_gate_up_panel_h_kernel", &g_blood.mod_gate_panel,
-                 &g_blood.fn_gate_panel, true) &&
+                 "k_q4kf16_moe_gate_up_panel_h_kernel", &s.mod_gate_panel,
+                 &s.fn_gate_panel, true) &&
       LoadKernel(base + "/q5kf16_moe_gate_up_panel_h.hsaco",
-                 "k_q5kf16_moe_gate_up_panel_h_kernel", &g_blood.mod_q5_gate_panel,
-                 &g_blood.fn_q5_gate_panel, true) &&
+                 "k_q5kf16_moe_gate_up_panel_h_kernel", &s.mod_q5_gate_panel,
+                 &s.fn_q5_gate_panel, true) &&
       LoadKernel(base + "/q5kf16_moe_panel_h.hsaco", "k_q5kf16_moe_panel_h_kernel",
-                 &g_blood.mod_q5_panel, &g_blood.fn_q5_panel, true) &&
+                 &s.mod_q5_panel, &s.fn_q5_panel, true) &&
       LoadKernel(base + "/q6kf16_moe_panel_h.hsaco", "k_q6kf16_moe_panel_h_kernel",
-                 &g_blood.mod_q6_panel, &g_blood.fn_q6_panel, true);
+                 &s.mod_q6_panel, &s.fn_q6_panel, true);
   if (panel_ok) {
-    g_blood.use_panel = true;
+    s.use_panel = true;
   } else {
-    UnloadPanel();
+    UnloadPanel(s);
   }
-  g_blood.init_state = 1;
-  std::atexit(Cleanup);
+  s.init_state = 1;
   return true;
 }
 
-bool EnsureCapacity(std::size_t rows) {
-  if (rows <= g_blood.cap_rows) {
+bool EnsureCapacity(BloodFfnState& s, std::size_t rows) {
+  if (rows <= s.cap_rows) {
     return true;
   }
-  if (g_blood.uppad) {
-    (void)hipFree(g_blood.uppad);
-    g_blood.uppad = nullptr;
+  if (s.uppad) {
+    (void)hipFree(s.uppad);
+    s.uppad = nullptr;
   }
-  g_blood.cap_rows = 0;
-  if (hipMalloc(&g_blood.uppad, rows * kInter * sizeof(__half)) != hipSuccess) {
+  s.cap_rows = 0;
+  if (hipMalloc(&s.uppad, rows * kInter * sizeof(__half)) != hipSuccess) {
     return false;
   }
-  g_blood.cap_rows = rows;
+  s.cap_rows = rows;
   return true;
 }
 
@@ -383,27 +409,60 @@ struct DownScatterInArgs {
 extern "C" {
 
 // Returns 0 if handled by Blood FFN, -1 to fall back to Gufo.
-std::int32_t blood_moe_gated(const void* gate, const void* up, std::uint32_t ggml_type,
+void* blood_ffn_ctx_new() {
+  auto* s = new BloodFfnState();
+  RegisterAtexit();
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_mu);
+    g_ctxs.push_back(s);
+  }
+  return s;
+}
+
+void blood_ffn_ctx_free(void* ctx) {
+  if (ctx == nullptr) {
+    return;
+  }
+  auto* s = static_cast<BloodFfnState*>(ctx);
+  {
+    std::lock_guard<std::mutex> lock(g_ctx_mu);
+    for (std::size_t i = 0; i < g_ctxs.size(); ++i) {
+      if (g_ctxs[i] == s) {
+        g_ctxs.erase(g_ctxs.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+      }
+    }
+  }
+  PrintProfile(*s);
+  Cleanup(*s);
+  delete s;
+}
+
+std::int32_t blood_moe_gated(void* ctx, const void* gate, const void* up, std::uint32_t ggml_type,
                              const void* x, const void* tiles, std::uint32_t n_tiles,
                              const void* bounds, const void* rows_token, const void* rows_slot,
                              void* out, std::uint64_t m, std::uint64_t k, hipStream_t stream) {
-  g_blood.active = false;
-  if (!EnsureInit()) {
+  auto* s = static_cast<BloodFfnState*>(ctx);
+  if (s == nullptr) {
+    return -1;
+  }
+  s->active = false;
+  if (!EnsureInit(*s)) {
     return -1;
   }
   hipFunction_t gate_fn = nullptr;
-  if (g_blood.use_panel) {
+  if (s->use_panel) {
     if (ggml_type == 12u) {
-      gate_fn = g_blood.fn_gate_panel;
+      gate_fn = s->fn_gate_panel;
     } else if (ggml_type == 13u) {
-      gate_fn = g_blood.fn_q5_gate_panel;
+      gate_fn = s->fn_q5_gate_panel;
     } else {
       return -1;
     }
   } else if (ggml_type == 12u) {
-    gate_fn = g_blood.fn_gate;
-  } else if (ggml_type == 13u && g_blood.have_q5_gate) {
-    gate_fn = g_blood.fn_q5_gate;
+    gate_fn = s->fn_gate;
+  } else if (ggml_type == 13u && s->have_q5_gate) {
+    gate_fn = s->fn_q5_gate;
   } else {
     return -1;
   }
@@ -411,14 +470,14 @@ std::int32_t blood_moe_gated(const void* gate, const void* up, std::uint32_t ggm
     return -1;
   }
   const std::size_t n_cap = static_cast<std::size_t>(n_tiles) * 128u;
-  if (!EnsureCapacity(n_cap)) {
+  if (!EnsureCapacity(*s, n_cap)) {
     return -1;
   }
 
   GatePairMappedArgs args{gate,
                           up,
                           x,
-                          g_blood.uppad,
+                          s->uppad,
                           tiles,
                           bounds,
                           rows_token,
@@ -429,9 +488,9 @@ std::int32_t blood_moe_gated(const void* gate, const void* up, std::uint32_t ggm
   std::size_t arg_sz = 76;  // 8 pointers + 3 int32
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_sz,
                  HIP_LAUNCH_PARAM_END};
-  const bool prof = ProfOn();
+  const bool prof = ProfOn(*s);
   if (prof) {
-    (void)hipEventRecord(g_blood.ev0, stream);
+    (void)hipEventRecord(s->ev0, stream);
   }
   const unsigned gx = static_cast<unsigned>((m + 63) / 64);
   const hipError_t e =
@@ -441,72 +500,73 @@ std::int32_t blood_moe_gated(const void* gate, const void* up, std::uint32_t ggm
     return -1;
   }
   if (prof) {
-    (void)hipEventRecord(g_blood.ev1, stream);
-    (void)hipEventSynchronize(g_blood.ev1);
+    (void)hipEventRecord(s->ev1, stream);
+    (void)hipEventSynchronize(s->ev1);
     float ms = 0.0f;
-    (void)hipEventElapsedTime(&ms, g_blood.ev0, g_blood.ev1);
-    g_blood.gate_ms += ms;
-    g_blood.n_gate += 1;
+    (void)hipEventElapsedTime(&ms, s->ev0, s->ev1);
+    s->gate_ms += ms;
+    s->n_gate += 1;
   }
 
-  g_blood.active = true;
-  g_blood.up_tag = out;
-  g_blood.tiles = tiles;
-  g_blood.bounds = bounds;
-  g_blood.n_tiles = n_tiles;
-  g_blood.n_cap = static_cast<std::int32_t>(n_cap);
+  s->active = true;
+  s->up_tag = out;
+  s->tiles = tiles;
+  s->bounds = bounds;
+  s->n_tiles = n_tiles;
+  s->n_cap = static_cast<std::int32_t>(n_cap);
   return 0;
 }
 
 // Returns 0 if handled by Blood FFN, -1 to fall back to Gufo, -2 on hard error
 // (blood_moe_gated consumed the input into uppad, so Gufo cannot read `x`).
-std::int32_t blood_moe_down(const void* w, std::uint32_t ggml_type, const void* x,
+std::int32_t blood_moe_down(void* ctx, const void* w, std::uint32_t ggml_type, const void* x,
                             const void* tiles, std::uint32_t n_tiles, const void* bounds,
                             const void* rows_slot, void* out, hipStream_t stream) {
-  if (!g_blood.active) {
+  auto* s = static_cast<BloodFfnState*>(ctx);
+  if (s == nullptr || !s->active) {
     return -1;
   }
-  g_blood.active = false;
-  if (x != g_blood.up_tag || tiles != g_blood.tiles || bounds != g_blood.bounds ||
-      n_tiles != g_blood.n_tiles) {
+  s->active = false;
+  if (x != s->up_tag || tiles != s->tiles || bounds != s->bounds ||
+      n_tiles != s->n_tiles) {
     std::fprintf(stderr, "blood_ffn: moe_down handoff mismatch\n");
     return -2;
   }
   hipFunction_t fn = nullptr;
-  if (g_blood.use_panel) {
+  if (s->use_panel) {
     if (ggml_type == 13u) {
-      fn = g_blood.fn_q5_panel;
+      fn = s->fn_q5_panel;
     } else if (ggml_type == 14u) {
-      fn = g_blood.fn_q6_panel;
+      fn = s->fn_q6_panel;
     } else {
       std::fprintf(stderr, "blood_ffn: unsupported down ggml_type=%u\n", ggml_type);
       return -2;
     }
   } else if (ggml_type == 13u) {
-    fn = g_blood.fn_q5;
+    fn = s->fn_q5;
   } else if (ggml_type == 14u) {
-    fn = g_blood.fn_q6;
+    fn = s->fn_q6;
   } else {
     std::fprintf(stderr, "blood_ffn: unsupported down ggml_type=%u\n", ggml_type);
     return -2;
   }
 
   DownScatterInArgs args{w,
-                         g_blood.uppad,
+                         s->uppad,
                          out,
                          tiles,
                          bounds,
-                         g_blood.use_panel ? nullptr : rows_slot,
+                         s->use_panel ? nullptr : rows_slot,
                          rows_slot,
                          static_cast<std::int32_t>(kHidden),
-                         g_blood.n_cap,
+                         s->n_cap,
                          static_cast<std::int32_t>(kInter)};
   std::size_t arg_sz = 68;  // 7 pointers + 3 int32
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_sz,
                  HIP_LAUNCH_PARAM_END};
-  const bool prof = ProfOn();
+  const bool prof = ProfOn(*s);
   if (prof) {
-    (void)hipEventRecord(g_blood.ev0, stream);
+    (void)hipEventRecord(s->ev0, stream);
   }
   const unsigned gx = (kHidden + 127u) / 128u;
   const hipError_t e =
@@ -516,44 +576,46 @@ std::int32_t blood_moe_down(const void* w, std::uint32_t ggml_type, const void* 
     return -2;
   }
   if (prof) {
-    (void)hipEventRecord(g_blood.ev1, stream);
-    (void)hipEventSynchronize(g_blood.ev1);
+    (void)hipEventRecord(s->ev1, stream);
+    (void)hipEventSynchronize(s->ev1);
     float ms = 0.0f;
-    (void)hipEventElapsedTime(&ms, g_blood.ev0, g_blood.ev1);
+    (void)hipEventElapsedTime(&ms, s->ev0, s->ev1);
     if (ggml_type == 13u) {
-      g_blood.q5_ms += ms;
-      g_blood.n_q5 += 1;
+      s->q5_ms += ms;
+      s->n_q5 += 1;
     } else {
-      g_blood.q6_ms += ms;
-      g_blood.n_q6 += 1;
+      s->q6_ms += ms;
+      s->n_q6 += 1;
     }
   }
   return 0;
 }
 
-void blood_prof_gufo_begin(hipStream_t stream) {
-  if (ProfOn()) {
-    (void)hipEventRecord(g_blood.ev0, stream);
+void blood_prof_gufo_begin(void* ctx, hipStream_t stream) {
+  auto* s = static_cast<BloodFfnState*>(ctx);
+  if (s != nullptr && ProfOn(*s)) {
+    (void)hipEventRecord(s->ev0, stream);
   }
 }
 
-void blood_prof_gufo_end(int kind, hipStream_t stream) {
-  if (!ProfOn()) {
+void blood_prof_gufo_end(void* ctx, int kind, hipStream_t stream) {
+  auto* s = static_cast<BloodFfnState*>(ctx);
+  if (s == nullptr || !ProfOn(*s)) {
     return;
   }
-  (void)hipEventRecord(g_blood.ev1, stream);
-  (void)hipEventSynchronize(g_blood.ev1);
+  (void)hipEventRecord(s->ev1, stream);
+  (void)hipEventSynchronize(s->ev1);
   float ms = 0.0f;
-  (void)hipEventElapsedTime(&ms, g_blood.ev0, g_blood.ev1);
+  (void)hipEventElapsedTime(&ms, s->ev0, s->ev1);
   if (kind == 0) {
-    g_blood.gufo_gate_ms += ms;
-    g_blood.n_gufo_gate += 1;
+    s->gufo_gate_ms += ms;
+    s->n_gufo_gate += 1;
   } else if (kind == 13) {
-    g_blood.gufo_q5_ms += ms;
-    g_blood.n_gufo_q5 += 1;
+    s->gufo_q5_ms += ms;
+    s->n_gufo_q5 += 1;
   } else if (kind == 14) {
-    g_blood.gufo_q6_ms += ms;
-    g_blood.n_gufo_q6 += 1;
+    s->gufo_q6_ms += ms;
+    s->n_gufo_q6 += 1;
   }
 }
 

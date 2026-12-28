@@ -42,19 +42,15 @@ four loops remain large and similar.
 - Keep the existing benchmark output format stable so recorded numbers remain
   comparable.
 
-### 3. Remove global mutable state from the C shims
+### 3. Generate repetitive C shim wrappers if wrapper count grows
 
 `gufo_host/shim_abi.h` gives the C++ shims and Blood externs one shared
-declaration source, and kernel-launching `gk_*` wrappers now return an error
-code checked by the Blood host (host-only helpers, set-stream, best-effort
-prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
-
-- `g_stream` in `shim.cpp` is thread-local now, but the handoff/profiling
-  globals and module/event state in `blood_ffn.hip.cpp` are still
-  process-global and not safe for concurrent threads. Replace them with an
-  explicit context.
-- Generate the repetitive forwarding wrappers from the Gufo headers with
-  libclang if the wrapper count keeps growing.
+declaration source, and kernel-launching `gk_*` wrappers return an error code
+checked by the Blood host. `g_stream` is thread-local, and the Blood FFN
+module, event, handoff, and profiling state now lives in an explicit context
+owned by `Catalog`/`Blk` and passed to every `gk_moe_gated`/`gk_moe_down`
+call. Remaining follow-up: generate the repetitive forwarding wrappers from
+the Gufo headers with libclang if the wrapper count keeps growing.
 
 ### 4. Adopt Blood stdlib where semantics match
 
@@ -86,13 +82,13 @@ prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
 
 ### 11. Close the remaining prefill kernel gaps
 
-- **Q5_K MoE down stage loop:** at N=4096 Blood is ~2.66-2.68 ms/call versus
-  Gufo ~2.19-2.26 ms (~18% slower). Gufo uses a two-stage ping-pong template
-  and an `f_c = half_id ^ (sub_lane & 1)` lane mapping. A
-  `llvm.loop.unroll.count = 4` metadata experiment unrolled the Blood loop
-  (assembly grew ~4x) but gained only ~1% on Q5_K down and nothing on Q6_K, so
-  it was reverted. A manual ping-pong/lane-layout shim is still needed for a
-  real win.
+- **Q5_K MoE down stage loop (resolved 2026-12-28):** Gufo's
+  `f_c = half_id ^ (sub_lane & 1)` lane mapping, fixed K32 B quarters and Q6_K
+  zero-bias FMA are ported into `_down_f16_reg_shim_prefix`; Q5_K/Q6_K down
+  now match Gufo's `RoutedDownF16Kernel` bit-for-bit on real weights/routing
+  (67,108,864 outputs each at 4096 tokens) and beat the pre-change shim in
+  same-process real-weight A/B (~13-17%). A two-stage ping-pong loop rewrite
+  was tried and reverted (slower: 2.507 vs 2.285 ms Q5_K; 177 vs 160 VGPR).
 - **Small F16 projections:** `router` and `ssm_ab` still run Gufo's
   `UnquantizedF16Gemm` (~1.3% of an N=4096 pass). A 32×32-tile Blood F16
   prototype was bit-accurate but much slower; this needs a 128×128-tile F16
@@ -157,6 +153,13 @@ prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
   all panel modules on failure or exit. Verified with `capture-check` and
   full-model resident runs using both valid Blood kernels and an invalid
   directory fallback.
+- Explicit Blood FFN context: `blood_ffn.hip.cpp` no longer uses a global
+  module/event/handoff/profiling object. Each `Catalog` owns a context passed
+  through `Blk` to `gk_moe_gated`/`gk_moe_down`; profiling cleanup is registered
+  per context and prints on exit. Verified with `capture-check`, full-model
+  `model resident N=1024` with Blood kernels (`logits_hash` matches the
+  documented `14117746463059429240` when built from HEAD kernels), profiling
+  output, and the 10-test live server suite.
 - C shim error codes: all kernel-launching and async-capture `gk_*` wrappers
   now return `i32` and check `hipGetLastError()` at the C boundary. The Blood
   host and C++ controls propagate those failures through `hip_ok`/`Ok`.

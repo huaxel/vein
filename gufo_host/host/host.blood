@@ -48,7 +48,9 @@ pub extern service Gufo {
     fn dense_q8(w: u64, xq: u64, y: u64, n: u64, m: u64, k: u64) -> i32 = "gk_dense_q8";
     fn compact_rows(slots: u64, experts: u64) -> u64 = "gk_compact_rows";
     fn compact(ids: u64, counts: u64, bounds: u64, cursors: u64, rows_token: u64, rows_slot: u64, tokens: u32, used: u32, experts: u32) -> i32 = "gk_compact";
-    fn moe_gated(gate: u64, up: u64, ty: u32, x: u64, tiles: u64, n_tiles: u32, bounds: u64, rows_token: u64, rows_slot: u64, out: u64, m: u64, k: u64) -> i32 = "gk_moe_gated";
+    fn ffn_ctx_new() -> u64 = "gk_ffn_ctx_new";
+    fn ffn_ctx_free(ctx: u64) = "gk_ffn_ctx_free";
+    fn moe_gated(ctx: u64, gate: u64, up: u64, ty: u32, x: u64, tiles: u64, n_tiles: u32, bounds: u64, rows_token: u64, rows_slot: u64, out: u64, m: u64, k: u64) -> i32 = "gk_moe_gated";
     fn q8_1_bytes(n: u64, k: u64) -> u64 = "gk_q8_1_bytes";
     fn quantize_q8_1(x: u64, out: u64, n: u64, k: u64) -> i32 = "gk_quantize_q8_1";
     fn dense_q8_vec(w: u64, w_gate: u64, xq: u64, y: u64, m: u64, n: u64, k: u64) -> i32 = "gk_dense_q8_vec";
@@ -303,6 +305,8 @@ priv fn run_dense(path: str, name: str, m: u64, k: u64, n: u64, reps: u64) needs
 }
 
 priv fn run_moe(path: str, layer: str, n: u64, reps: u64) needs { std.Unsafe, CMem, LibM, Hip, Gufo, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let ffn_ctx = Gufo.ffn_ctx_new()
+    defer Gufo.ffn_ctx_free(ffn_ctx)
     let m: u64 = 512
     let k: u64 = 2048
     let experts: u64 = 256
@@ -395,7 +399,7 @@ priv fn run_moe(path: str, layer: str, n: u64, reps: u64) needs { std.Unsafe, CM
     let rep: u64 = 0
     while rep < reps + 3 {
         let t0 = std.sys.Clock.now()
-        hip_ok(Gufo.moe_gated(dg, du, 12u32, dx, dt, n_tiles, db, drt, drs, dy, m, k), 11)?
+        hip_ok(Gufo.moe_gated(ffn_ctx, dg, du, 12u32, dx, dt, n_tiles, db, drt, drs, dy, m, k), 11)?
         sync()?
         if rep >= 3 {
             one.push(std.sys.Clock.now() - t0)
@@ -405,7 +409,7 @@ priv fn run_moe(path: str, layer: str, n: u64, reps: u64) needs { std.Unsafe, CM
     let t0 = std.sys.Clock.now()
     rep = 0
     while rep < reps {
-        hip_ok(Gufo.moe_gated(dg, du, 12u32, dx, dt, n_tiles, db, drt, drs, dy, m, k), 11)?
+        hip_ok(Gufo.moe_gated(ffn_ctx, dg, du, 12u32, dx, dt, n_tiles, db, drt, drs, dy, m, k), 11)?
         rep += 1
     }
     let t1 = std.sys.Clock.now()

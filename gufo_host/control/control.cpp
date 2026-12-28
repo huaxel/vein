@@ -135,11 +135,13 @@ static void Moe(char** a, u64 n, u64 reps) {
        *drt = Dev(compact * 4), *drs = Dev(compact * 4), *dy = Dev(slots * m * 2);
   Ok(gk_compact(di, dc, db, dcur, drt, drs, static_cast<u32>(n), U, E) == 0, "compact");
   Sync();
+  const u64 ffn_ctx = gk_ffn_ctx_new();
   Measure("blk.0.moe_gate_up_swiglu", 4.0 * double(m * k) * double(slots), reps, dy, slots * m * 2,
           [&] {
-            return gk_moe_gated(dg, du, 12, dx, dt, static_cast<u32>(tiles.size()), db, drt, drs, dy,
-                                m, k);
+            return gk_moe_gated(ffn_ctx, dg, du, 12, dx, dt, static_cast<u32>(tiles.size()), db, drt,
+                                drs, dy, m, k);
           });
+  gk_ffn_ctx_free(ffn_ctx);
   for (void* p : {dg, du, dx, di, dc, dt, db, dcur, drt, drs, dy}) Ok(hipFree(p), "free");
 }
 

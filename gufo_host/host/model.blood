@@ -51,11 +51,12 @@ pub struct Catalog {
     pub path1: str,
     pub shard0: Vec<TensorInfo>,
     pub shard1: Vec<TensorInfo>,
+    pub ffn_ctx: u64,
 }
 
 /// Parse both shard tensor tables into a `Catalog`.
-pub fn open_catalog(path0: str, path1: str) -> Catalog needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0)?, shard1: read_tensors(path1)? }
+pub fn open_catalog(path0: str, path1: str) -> Catalog needs { std.sys.Fs, Gufo } fails { std.sys.IoError, std.Malformed } {
+    Catalog { path0: path0.clone(), path1: path1.clone(), shard0: read_tensors(path0)?, shard1: read_tensors(path1)?, ffn_ctx: Gufo.ffn_ctx_new() }
 }
 
 priv fn find(cat: Catalog, name: str) -> (u64, u64) fails { std.Malformed } {
@@ -96,6 +97,7 @@ priv fn type_of(cat: Catalog, name: str) -> u32 fails { std.Malformed } {
 @derive(Copy)
 pub struct Blk {
     pub linear: bool,
+    pub ffn_ctx: u64,
     pub attn_norm: u64,
     pub attn_down: u64,
     pub attn_up: u64,
@@ -167,6 +169,7 @@ pub fn load_block(cat: Catalog, il: u64) -> Blk needs { std.Unsafe, CMem, Hip, L
     let dt = type_of(cat, blk_name(il, "ffn_down_exps.weight"))?
     let b = Blk {
         linear,
+        ffn_ctx: cat.ffn_ctx,
         attn_norm: put(cat, il, "hc_attn_norm.weight", 0u32)?,
         attn_down: ad,
         attn_up: put(cat, il, "hc_attn_up.weight", 8u32)?,
@@ -552,8 +555,8 @@ priv fn run_block(s: Bufs, w: Blk, n: u64, normed: bool, next_norm: u64, next_in
     hip_ok(Layer.dense_f16(w.sh_down, s.sh, s.so, n, HID, 512, 0), 32)?
     let n_tiles = route_tiles(s, n)?
     hip_ok(Gufo.compact(s.ids, s.counts, s.bounds, s.cursors, s.rows_token, s.rows_slot, n32, USED.to_u32(), EXPERTS.to_u32()), 161u64)?
-    hip_ok(Gufo.moe_gated(w.ex_gate, w.ex_up, w.gate_type, s.x_half, s.tiles, n_tiles, s.bounds, s.rows_token, s.rows_slot, s.up, 512, HID), 33)?
-    hip_ok(Layer.moe_down(w.ex_down, w.down_type, s.up, s.tiles, n_tiles, s.bounds, s.rows_slot, s.down), 34)?
+    hip_ok(Gufo.moe_gated(w.ffn_ctx, w.ex_gate, w.ex_up, w.gate_type, s.x_half, s.tiles, n_tiles, s.bounds, s.rows_token, s.rows_slot, s.up, 512, HID), 33)?
+    hip_ok(Layer.moe_down(w.ffn_ctx, w.ex_down, w.down_type, s.up, s.tiles, n_tiles, s.bounds, s.rows_slot, s.down), 34)?
     if next_norm == 0 {
         if res16_in {
             hip_ok(Model.expand_res16(s.res16, s.res, n * HC), 166u64)?

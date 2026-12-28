@@ -153,6 +153,7 @@ priv fn load_mtp(cat: Catalog, out: u64) -> Mtp needs { std.Unsafe, CMem, Hip, G
     }
     let w = Blk {
         linear: false,
+        ffn_ctx: cat.ffn_ctx,
         attn_norm: put0(cat, "hc_attn_norm.weight")?,
         attn_down: dev_from(a[0..256 * row])?,
         attn_up: put8(cat, "hc_attn_up.weight")?,

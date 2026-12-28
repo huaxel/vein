@@ -24,7 +24,7 @@ pub extern service Layer {
     fn hc_mix(up: u64, lo: u64, xn: u64, mixed: u64, mixed_q8: u64, n: u32) -> i32 = "gk_hc_mix";
     fn router_topk(logits: u64, ids: u64, weights: u64, counts: u64, n: u32) -> i32 = "gk_router_topk";
     fn swiglu_half(gate: u64, up: u64, out: u64, count: u64) -> i32 = "gk_swiglu_half";
-    fn moe_down(w: u64, ty: u32, x: u64, tiles: u64, n_tiles: u32, bounds: u64, rows_slot: u64, out: u64) -> i32 = "gk_moe_down";
+    fn moe_down(ctx: u64, w: u64, ty: u32, x: u64, tiles: u64, n_tiles: u32, bounds: u64, rows_slot: u64, out: u64) -> i32 = "gk_moe_down";
     fn combine_moe(res: u64, down: u64, weights: u64, shared: u64, router: u64, inject: u64, n: u32, eps: f32, block_out: u64, defer_w: u64) -> i32 = "gk_combine_moe";
 }
 
@@ -246,6 +246,8 @@ priv fn joined(prefix: str, suffix: str) -> str {
 
 /// blood-host layer SHARD TOKENS.i32 N REF_PREFIX REF2_PREFIX [reps]
 pub fn run_layer(path: str, tokens_path: str, n: u64, ref_prefix: str, ref2_prefix: str, reps: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let ffn_ctx = Gufo.ffn_ctx_new()
+    defer Gufo.ffn_ctx_free(ffn_ctx)
     if n < 1024 {
         fail std.Malformed { at: 13u64 }
     }
@@ -352,8 +354,8 @@ pub fn run_layer(path: str, tokens_path: str, n: u64, ref_prefix: str, ref2_pref
         }
         hip_ok(Hip.upload(tiles, tb, 1i32), 3)?
         hip_ok(Gufo.compact(ids, counts, bounds, cursors, rows_token, rows_slot, n32, USED.to_u32(), EXPERTS.to_u32()), 161u64)?
-        hip_ok(Gufo.moe_gated(w.ex_gate, w.ex_up, w.gate_type, x_half, tiles, n_tiles, bounds, rows_token, rows_slot, up, 512, HID), 33)?
-        hip_ok(Layer.moe_down(w.ex_down, w.down_type, up, tiles, n_tiles, bounds, rows_slot, down), 34)?
+        hip_ok(Gufo.moe_gated(ffn_ctx, w.ex_gate, w.ex_up, w.gate_type, x_half, tiles, n_tiles, bounds, rows_token, rows_slot, up, 512, HID), 33)?
+        hip_ok(Layer.moe_down(ffn_ctx, w.ex_down, w.down_type, up, tiles, n_tiles, bounds, rows_slot, down), 34)?
         hip_ok(Layer.combine_moe(res, down, weights, so, router, inject, n32, eps, block_out, defer_w), 35)?
         sync()?
         if rep >= 3 {

@@ -497,8 +497,8 @@ priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], l
     hip_ok(Layer.dense_f16(w.sh_down, s.sh, s.so, total, HID, 512, 0), 32)?
     let n_tiles = route_tiles(s, total)?
     hip_ok(Gufo.compact(s.ids, s.counts, s.bounds, s.cursors, s.rows_token, s.rows_slot, n32, USED.to_u32(), EXPERTS.to_u32()), 161u64)?
-    hip_ok(Gufo.moe_gated(w.ex_gate, w.ex_up, w.gate_type, s.x_half, s.tiles, n_tiles, s.bounds, s.rows_token, s.rows_slot, s.up, 512, HID), 33)?
-    hip_ok(Layer.moe_down(w.ex_down, w.down_type, s.up, s.tiles, n_tiles, s.bounds, s.rows_slot, s.down), 34)?
+    hip_ok(Gufo.moe_gated(w.ffn_ctx, w.ex_gate, w.ex_up, w.gate_type, s.x_half, s.tiles, n_tiles, s.bounds, s.rows_token, s.rows_slot, s.up, 512, HID), 33)?
+    hip_ok(Layer.moe_down(w.ffn_ctx, w.ex_down, w.down_type, s.up, s.tiles, n_tiles, s.bounds, s.rows_slot, s.down), 34)?
     if next_norm == 0 {
         if res16_in {
             hip_ok(Model.expand_res16(s.res16, s.res, total * HC), 166u64)?
