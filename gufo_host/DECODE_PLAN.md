@@ -687,6 +687,18 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       `batch-dflash-gen` (adaptive widths) 31/32 teacher-forced agreement,
       105.7 / 131.6 aggregate tok/s; short-context `N=1024 B=4 K=16` regression
       unchanged (63/64 agrees each, 185.6 / 187.1 tok/s).
+      - [x] Sparse graph replay for `batch-spec-gen` (2026-12-28): added
+        `gk_attn_rows_graph`, which calls Gufo's `SelectBlocks` with a fixed
+        `max_blocks = mask_words * 32` grid and `live_blocks = 0` so the live
+        range comes from the device position pointer and a captured graph can
+        replay as positions advance. `batch-spec-gen` now captures graphs when
+        every session is sparse (`min_pos + w > 2048`) as well as when all are
+        dense (`n + k + w <= 2048`), keeping the boundary band eager. Verified
+        on `N=2200 B=2 K=16 depth=2`: same generated IDs and 31/32
+        teacher-forced agreement as eager, verify 29.65 -> 29.33 ms/pass
+        (109.8 -> 110.6 tok/s aggregate, within run noise); short
+        `N=1024 B=4` regression unchanged (63/64 agrees, 185.3 -> 186.6
+        tok/s); no kernel events.
 - [x] HTTP server speculation and screened-head greedy: optional DFlash2
       drafter argument to `blood-host serve`, confidence-trimmed 7-draft
       speculative greedy with screened head, prefilled-buffer reuse,

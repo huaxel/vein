@@ -722,6 +722,28 @@ std::int32_t gk_attn_rows(const F* query, const F* gate, const H* keys, const H*
                gate, out_q8);
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }
+// Graph-replay variant for multi-session sparse attention at depths past
+// kBudget: the launch grid covers the full mask capacity (mask_words * 32
+// blocks) and SelectBlocks derives the live range from the device position
+// pointer, so a captured graph can replay as positions advance. The host-side
+// `start` argument is unused; callers only use this when every query is
+// already beyond kBudget.
+std::int32_t gk_attn_rows_graph(const F* query, const F* gate, const H* keys,
+                               const H* values, F* out, void* out_q8, F* partials,
+                               std::uint32_t n, const std::uint32_t* pos,
+                               std::uint32_t start, const F* iq, const H* blocks,
+                               std::uint32_t* mask, std::uint32_t mask_words, F* scores,
+                               std::uint32_t* lists, std::uint32_t* counts) {
+  (void)start;
+  const std::uint32_t max_blocks = mask_words * 32;
+  q::SelectBlocks(iq, blocks, mask, scores, n, pos, 0, kIdxHeads, kIdxDim, kRatio,
+                  kBudget / kRatio, mask_words, max_blocks, g_stream, 0, nullptr, nullptr,
+                  lists, counts);
+  q::Attention(query, keys, values, mask, mask_words, out, partials, 8, n, pos,
+               16, 2, 256, kRatio, g_stream, lists, counts, kBudget / kRatio, kBudget, true,
+               gate, out_q8);
+  return hipGetLastError() == hipSuccess ? 0 : -1;
+}
 // Token embeddings on the device, as Gufo's DeviceModel keeps them: the
 // model's IQ4_NL table re-encoded once as Q8_0 (exactly: both are 32-value
 // blocks with one F16 scale, and the IQ4_NL code book is int8), then rows

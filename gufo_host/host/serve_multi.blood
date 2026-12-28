@@ -1517,7 +1517,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             hip_ok(Hip.copy_async(d.ple_emb, src.hple, r_df * HID * 4, 1i32), 83)?
             d.n = r_df
             d.start = 0u64
-            decode_layers_batch_spec_var(d, ws[..], act_sts[..], gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, ws_sess[..], 8u64, offs_df[..], positions[..], pos_dev)?
+            decode_layers_batch_spec_var(d, ws[..], act_sts[..], gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, ws_sess[..], 8u64, offs_df[..], positions[..], pos_dev, 0u32)?
             decode_heads(d, h, tok_host)?
             sync()?
             let tp = std.ffi.Ptr<u32>.from_raw(tok_host)
