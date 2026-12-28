@@ -106,8 +106,9 @@ root VM tests, GPU-free kernel build + spill gate, shader rebuild +
 `spirv-val`, and whitespace. Still missing:
 
 - Malformed-GGUF and tokenizer edge-case tests.
-- Server protocol tests (HTTP errors, SSE framing, tool-call parsing, cache
-  reuse) that do not need a GPU.
+- Socket-level server protocol tests for live HTTP error paths and streaming;
+  pure HTTP/SSE framing, tool-call parsing, and cache-prefix helpers now have
+  VM tests.
 - Python unit tests for `tools/common.py` and `tools/gpuclients.py`.
 - Optional lavapipe correctness runs for routed/dense probes.
 
@@ -194,6 +195,12 @@ under stable clocks before quoting them as wins.
   checks on the explicit stream, and `model resident N=1024` matched the
   documented hashes (baseline `15180568559663681135`, Blood FFN+dense+W8A8
   `14117746463059429240`, top1 `35427` in both).
+- Server cleanup: HTTP/SSE heads and SSE delta/final frames are pure builders
+  with VM tests, unused `sr_lower` and `m_send_final` clones are gone, and the
+  8-slot server shares one full-vocab penalty scratch buffer instead of eight
+  (~8 MB saved). Evaluated `pkg/http`: `ResponseHead` has no wire serializer and
+  `format_sse_event` copies payloads per event, so the hand-rolled builders
+  stay and are tested directly.
 
 ## Pending from the 2026-12-28 Blood 0.0.25 and server pass
 
@@ -203,21 +210,11 @@ under stable clocks before quoting them as wins.
   closed, all `gk_*` wrappers launch on `g_stream`, and `sr_read_request`
   uses `pkg/http`. Validate on a quiet GPU (short cached suffix, long
   `repeat_last_n`, stop sequence, aborted client, graph replay parity).
-- Finish `pkg/http` adoption: response writing and SSE framing are still
-  hand-rolled. Evaluate `http.ResponseHead` and `http.format_sse_event`
-  without adding per-token copies.
 - Validate `blood_gpu/lanes.py` 0.0.25 lowering on RADV gfx1151. Lavapipe
   `blood-q8`, `blood-simd8`, and `blood-escape8` pass, but RADV was not run.
 - Root `blood lint` reports `unwired_export` for `find_copy` and
   `prefill_passes` because only the host package uses them. Add a scoped
   lint allow entry or move them to a shared package.
-- `gufo_host/host/serve.blood` `sr_lower` is now only used by a test. Remove
-  it or keep it explicitly as a test helper.
-- `gufo_host/host/serve_multi.blood` `m_send_final` still clones `text` and
-  `shown`; remove if the borrow checker allows.
-- `gufo_host/host/serve_multi.blood` allocates a full-vocab `Vec<u32>` per
-  slot for penalties (~8 MB for 8 slots). Share a scratch buffer if memory
-  becomes tight.
 - Commit the new `package.lock` files with the package manifests once the
   shared worktree is clean.
 - `blood_gpu/retarget.py` tile shim dedup is done (shared prologue, activation

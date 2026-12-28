@@ -55,8 +55,6 @@ struct MSlot {
     presence_penalty: f32,
     frequency_penalty: f32,
     penalty_last_n: i64,
-    pen_counts: Vec<u32>,
-    pen_touched: Vec<u64>,
     prefilling: bool,
     pf_exact: bool,
     pf_base: u64,
@@ -72,12 +70,6 @@ struct MSlot {
 }
 
 priv fn m_slot_new() -> MSlot {
-    let pc: Vec<u32> = Vec.with_capacity(VOCAB)
-    let pz: u64 = 0
-    while pz < VOCAB {
-        pc.push(0u32)
-        pz += 1u64
-    }
     MSlot {
         active: false, pending: false, raw: -1i32, is_chat: false, has_tools: false, thinking_open: false,
         n_prompt: 0u64, base: 0u64, seq: Vec.new(), max_tokens: 0u64,
@@ -91,7 +83,7 @@ priv fn m_slot_new() -> MSlot {
         full_logits: false, d2_ready: false, d2_avail: false,
         d2_seen: Vec.new(), d2_hit: Vec.new(), d2_resume: NO_RESUME, d2_copy_trust: 1.0f64,
         repeat_penalty: 1.0f32, presence_penalty: 0.0f32, frequency_penalty: 0.0f32,
-        penalty_last_n: 64i64, pen_counts: pc, pen_touched: Vec.new(),
+        penalty_last_n: 64i64,
         prefilling: false, pf_exact: false, pf_base: 0u64, pf_at: 0u64, pf_short: false,
         pf_use_d2: false, pf_d2: 0u64, pf_feats: 0u64, pf_last_len: 0u64,
         pf_t0: 0u64, pf_seed: 0u64, pf_raw: 0u64,
@@ -158,15 +150,14 @@ priv fn m_send_final(
     if raw < 0i32 {
         return ()
     }
-    let (reasoning, text) = sr_split_think(bytes, is_chat && thinking_open)
-    let shown = text.clone()
+    let (reasoning, shown) = sr_split_think(bytes, is_chat && thinking_open)
     let calls: Vec<ToolCall> = Vec.new()
     if is_chat && has_tools {
-        let (cp, cc) = sr_parse_tool_calls(text)
+        let (cp, cc) = sr_parse_tool_calls(shown)
         shown = cp
         calls = cc
     }
-    let finish_eff = if calls.len() > 0u64 { "tool_calls" } else { finish.clone() }
+    let finish_eff = if calls.len() > 0u64 { "tool_calls" } else { finish }
     let eval_n = if n_prompt > base { n_prompt - base } else { 0u64 }
     if realtime {
         if alive {
@@ -199,7 +190,7 @@ priv fn m_send_final(
             st.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
             st.push(sr_json_str(model_id))
             st.push(",\"choices\":[{\"text\":")
-            st.push(sr_json_str(text))
+            st.push(sr_json_str(shown))
             st.push(",\"index\":0,\"finish_reason\":null,\"logprobs\":null}]}\n\ndata: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
             st.push(sr_json_str(model_id))
             st.push(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":")
@@ -229,7 +220,7 @@ priv fn m_send_final(
             body.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
             body.push(sr_json_str(model_id))
             body.push(",\"choices\":[{\"text\":")
-            body.push(sr_json_str(text))
+            body.push(sr_json_str(shown))
             body.push(",\"index\":0,\"finish_reason\":")
             body.push(sr_json_str(finish))
             body.push(",\"logprobs\":null}],")
@@ -803,14 +794,14 @@ priv fn m_handle_conn(
 /// append it, start streaming or respond immediately if it already ends.
 priv fn m_prefill_finalize(
     tok: u64, si: u64, eos: u64, think_end_id: u64, model_id: str, logits_host: u64,
-    sts_all: [LState], mut slots: Vec<MSlot>, mut sw: lbs.Work
+    sts_all: [LState], mut slots: Vec<MSlot>, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>, mut sw: lbs.Work
 ) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let ub = slots[si].seq.clone()
     m_capture_prompt_state(si, sts_all, mut slots, logits_host)?
     slots[si].pcache = ub.clone()
     slots[si].pcache_valid = true
     let rng = lbs.rng_new(slots[si].pf_seed.to_u32())?
-    let id0 = m_sample_row(mut sw, logits_host, ub[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, rng, mut slots[si].pen_counts, mut slots[si].pen_touched)?
+    let id0 = m_sample_row(mut sw, logits_host, ub[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, rng, mut pen_counts, mut pen_touched)?
     slots[si].produced = 0u64
     slots[si].rng = rng
     slots[si].active = true
@@ -859,6 +850,7 @@ priv fn m_admit_pending(
     hq: u64, logits_host: u64, mut pbuf: Bufs, mut pbuf_rows: u64,
     mut slots: Vec<MSlot>, d2_slots: [u64],
     pack_logits_dev: u64, pack_res_dev: u64, pack_pos_dev: u64,
+    mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>,
     mut sw: lbs.Work, allow_pack: bool
 ) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     if allow_pack {
@@ -976,7 +968,7 @@ priv fn m_admit_pending(
                     while gi < group.len() {
                         let s0 = group[gi]
                         slots[s0].pending = false
-                        let _ = m_prefill_finalize(tok, s0, eos, think_end_id, model_id.clone(), logits_host + s0 * VOCAB * 4, sts_all[..], mut slots, mut sw)?
+                        let _ = m_prefill_finalize(tok, s0, eos, think_end_id, model_id.clone(), logits_host + s0 * VOCAB * 4, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?
                         gi += 1u64
                     }
                     si0 += 1u64
@@ -1035,7 +1027,7 @@ priv fn m_prefill_step(
     tok: u64, eos: u64, think_end_id: u64, model_id: str, ws: [Blk],
     sts_all: Vec<LState>, h: Head, src: SpecSrc, mut d: Dec, hq: u64,
     plogits_dev: u64, logits_host: u64, mut pbuf: Bufs, mut pbuf_rows: u64,
-    mut slots: Vec<MSlot>, mut sw: lbs.Work, start: u64
+    mut slots: Vec<MSlot>, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>, mut sw: lbs.Work, start: u64
 ) -> (u64, bool) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let si = MSLOTS
     let i: u64 = 0
@@ -1068,7 +1060,7 @@ priv fn m_prefill_step(
     let st_slice = sts_all[st_lo..st_lo + LAYERS]
     if slots[si].pf_exact {
         hip_ok(Hip.hipMemcpy(logits_host, slots[si].snap_logits, VOCAB * 4, 2i32), 164)?
-        return (next_rr, m_prefill_finalize(tok, si, eos, think_end_id, model_id, logits_host, sts_all[..], mut slots, mut sw)?)
+        return (next_rr, m_prefill_finalize(tok, si, eos, think_end_id, model_id, logits_host, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?)
     }
     if slots[si].pf_short {
         let at0 = slots[si].pf_at
@@ -1086,7 +1078,7 @@ priv fn m_prefill_step(
         slots[si].pf_at = n_prompt
         decode_head_logits(d, h)?
         hip_ok(Hip.hipMemcpy(logits_host, d.logits + (d.n - 1u64) * VOCAB * 4, VOCAB * 4, 2i32), 85)?
-        return (next_rr, m_prefill_finalize(tok, si, eos, think_end_id, model_id, logits_host, sts_all[..], mut slots, mut sw)?)
+        return (next_rr, m_prefill_finalize(tok, si, eos, think_end_id, model_id, logits_host, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?)
     }
     let base = slots[si].pf_base
     let rem = n_prompt - base
@@ -1165,7 +1157,7 @@ priv fn m_prefill_step(
             pbuf.d2_feats = 0u64
         }
         hip_ok(Hip.hipMemcpy(logits_host, plogits_dev, VOCAB * 4, 2i32), 85)?
-        return (next_rr, m_prefill_finalize(tok, si, eos, think_end_id, model_id, logits_host, sts_all[..], mut slots, mut sw)?)
+        return (next_rr, m_prefill_finalize(tok, si, eos, think_end_id, model_id, logits_host, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?)
     }
     (next_rr, true)
 }
@@ -1363,6 +1355,13 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         slots.push(sl)
         si0 += 1
     }
+    let pen_counts: Vec<u32> = Vec.with_capacity(VOCAB)
+    let pz: u64 = 0
+    while pz < VOCAB {
+        pen_counts.push(0u32)
+        pz += 1u64
+    }
+    let pen_touched: Vec<u64> = Vec.new()
     let last_act: Vec<u64> = Vec.new()
     let act_sts: Vec<LState> = Vec.new()
     let positions: Vec<u64> = Vec.new()
@@ -1440,12 +1439,12 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             }
             if has_pending2 {
                 let allow_pack = b_act == 0u64 && pf_act == 0u64
-                m_admit_pending(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, hq, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], pack_logits_dev, pack_res_dev, pack_pos_dev, mut sw, allow_pack)?
+                m_admit_pending(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, hq, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], pack_logits_dev, pack_res_dev, pack_pos_dev, mut pen_counts, mut pen_touched, mut sw, allow_pack)?
             }
             continue
         }
         // Advance one prefilling slot by one chunk, then decode active slots.
-        let (next_rr, _did) = m_prefill_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, mut sw, pf_rr)?
+        let (next_rr, _did) = m_prefill_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, mut pen_counts, mut pen_touched, mut sw, pf_rr)?
         pf_rr = next_rr
         b_act = 0u64
         let sca: u64 = 0
@@ -1568,7 +1567,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             while ok {
                 let ri = keep
                 let id = if full_logits {
-                    m_sample_row(mut sw, logits_host + ri * VOCAB * 4, slots[si].seq[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, slots[si].rng, mut slots[si].pen_counts, mut slots[si].pen_touched)?
+                    m_sample_row(mut sw, logits_host + ri * VOCAB * 4, slots[si].seq[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, slots[si].rng, mut pen_counts, mut pen_touched)?
                 } else {
                     ids_p.read_at(ri)
                 }
@@ -1864,7 +1863,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                 while ok {
                     let ri = keep
                     let id = if all_full {
-                        m_sample_row(mut sw, logits_host + ri * VOCAB * 4, slots[si].seq[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, slots[si].rng, mut slots[si].pen_counts, mut slots[si].pen_touched)?
+                        m_sample_row(mut sw, logits_host + ri * VOCAB * 4, slots[si].seq[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, slots[si].rng, mut pen_counts, mut pen_touched)?
                     } else {
                         tp.read_at(off + ri)
                     }
@@ -2007,7 +2006,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             let id = if all_screened {
                 tp2.read_at(jj2)
             } else {
-                m_sample_row(mut sw, logits_host + jj2 * VOCAB * 4, slots[si].seq[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, slots[si].rng, mut slots[si].pen_counts, mut slots[si].pen_touched)?
+                m_sample_row(mut sw, logits_host + jj2 * VOCAB * 4, slots[si].seq[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, slots[si].rng, mut pen_counts, mut pen_touched)?
             }
             let _ = m_emit_and_stop(tok, si, id, eos, think_end_id, model_id, mut slots)
             if slots[si].finish == "stop" || slots[si].produced >= slots[si].max_tokens {
