@@ -23,6 +23,9 @@ cp "$here/kern/package.blood" "$here/kern/kern.blood" "$work/"
 (cd "$work" && blood check >/dev/null && blood build kern.main --release --emit ir -o ir >/dev/null)
 shard=$(grep -l 'kern_kern\.k_saxpy\$' "$work"/ir/*.ll | sed -n '1p')
 # Vulkan
+# Keep llc -O2: llc -O3 produced byte-identical SPIR-V for coop kernels, and
+# opt -O3 before llc crashes LLVM 22's SPIR-V backend on them. opt -O3 on the
+# simd/escape probes changed code size and timing without a clear win.
 python3 -I "$here/retarget.py" vulkan "$shard" "$out/saxpy_vk.ll"
 "$LLVM22/llc" -O2 -filetype=obj "$out/saxpy_vk.ll" -o "$out/saxpy_blood.spv"
 spirv-val --target-env vulkan1.3 "$out/saxpy_blood.spv"

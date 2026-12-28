@@ -72,13 +72,6 @@ prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
   single package layout for shared modules (or an upstream Blood change)
   rather than a symlink tree.
 
-### 6. Test Vulkan kernel optimization level
-
-`blood_gpu/build.sh` uses `llc -O2` for Vulkan kernels but `opt -O3` +
-`llc -O3` for AMDGPU. Try an `opt -O3` pass pipeline before `llc` for Vulkan,
-validate with `spirv-val`, and benchmark against the current exact-semantics
-postpass before changing the default.
-
 ### 7. Finish `tools/*.py` cleanup
 
 `tools/common.py` and the importable `tools/gpuclients.py` removed the largest
@@ -205,6 +198,11 @@ boosted-clock measurement before quoting its copy-gate speed as a win.
   host and C++ controls propagate those failures through `hip_ok`/`Ok`.
   Verified with `capture-check`, host VM tests, and full-model resident hashes
   (`15180568559663681135` baseline, `14117746463059429240` Blood kernels).
+- Vulkan optimization level tested (2026-12-28): `llc -O3` produced
+  byte-identical SPIR-V to `-O2` for all coop kernels. `opt -O3` before `llc`
+  crashed LLVM 22's SPIR-V backend on a coop kernel; applying `opt -O3` only to
+  the simd/escape probes changed code size/timing without a clear win, and
+  `blood-simd8`/`blood-escape8` stayed exact. The default remains `llc -O2`.
 - Native tokenizer edge tests: tagged `native` tests in `phase0_tests.blood`
   cover BPE merges/whole-word matches, BOS/EOS, special-token partitioning,
   longest-special matching, chat tool-call preservation, and plain
