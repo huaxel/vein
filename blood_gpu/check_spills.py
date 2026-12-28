@@ -55,10 +55,14 @@ def main():
         base = os.path.basename(path)
         for k in kernels:
             name = k.get('name', '<unknown>')
-            vgpr = int(k.get('vgpr_count', '0'))
-            sgpr = int(k.get('sgpr_count', '0'))
-            vspill = int(k.get('vgpr_spill_count', '0'))
-            sspill = int(k.get('sgpr_spill_count', '0'))
+            required = ('vgpr_count', 'sgpr_count', 'vgpr_spill_count', 'sgpr_spill_count')
+            missing = [key for key in required if key not in k]
+            if missing:
+                sys.exit(f'check_spills.py: {base}::{name} metadata missing {missing}')
+            vgpr = int(k['vgpr_count'])
+            sgpr = int(k['sgpr_count'])
+            vspill = int(k['vgpr_spill_count'])
+            sspill = int(k['sgpr_spill_count'])
             lds = int(k.get('group_segment_fixed_size', '0'))
             priv = int(k.get('private_segment_fixed_size', '0'))
             status = 'FAIL(spill)' if (vspill > 0 or sspill > 0) else 'ok'
