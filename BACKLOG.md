@@ -199,6 +199,10 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- Measurement helper cleanup (2026-12-28): `tools/common.py` caches the
+  imported `gpuclients` module by path instead of re-reading and executing it
+  on every quiet-window/watch sample, and drops the unused `CLR` constant.
+  Added a regression test; Python tool tests 10/10.
 - README workspace refresh (2026-12-28): updated the file map to the
   `shared/` and `gufo_host/` layout, listed the current root and host commands,
   replaced hardcoded Nix store paths with Nix resolution commands, and removed

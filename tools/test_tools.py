@@ -45,6 +45,22 @@ class CommonTests(unittest.TestCase):
         with mock.patch.object(common, '_gpuclients_lines', return_value=lines):
             self.assertEqual(common.foreign(), ['456 busy 5% gtt 50 MiB python train.py'])
 
+    def test_gpuclients_module_is_loaded_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'gpuclients.py')
+            count = os.path.join(d, 'loads')
+            with open(path, 'w') as f:
+                f.write("import os\n"
+                        "with open(os.environ['VEIN_TEST_LOADS'], 'a') as fh:\n"
+                        "    fh.write('x')\n"
+                        "def sample():\n    return ['1 busy 2% gtt 3 MiB x']\n")
+            with mock.patch.dict(os.environ, {'VEIN_TEST_LOADS': count}), \
+                 mock.patch.object(common, 'T', d):
+                self.assertEqual(common._gpuclients_lines(), ['1 busy 2% gtt 3 MiB x'])
+                self.assertEqual(common._gpuclients_lines(), ['1 busy 2% gtt 3 MiB x'])
+            with open(count) as f:
+                self.assertEqual(f.read(), 'x')
+
     def test_gpuclients_legacy_script_uses_subprocess(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, 'gpuclients.py')

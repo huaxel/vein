@@ -25,7 +25,6 @@ def clr_lib():
     return sorted(candidates)[-1] if candidates else ''
 
 
-CLR = os.environ.get('VEIN_CLR', '')
 MODELS = os.environ.get('VEIN_MODELS', '/mnt/ai_models/models')
 REL = 'gufo-qwen4-q4kxl/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000%d-of-00002.gguf'
 S1, S2 = (os.path.join(MODELS, REL % i) for i in (1, 2))
@@ -41,8 +40,14 @@ def gpuclients_path():
     raise RuntimeError('missing gpuclients.py (checked $VEIN_GH_DIR and tools/); refusing to report a quiet GPU')
 
 
+_GPUCLIENTS_MODS = {}
+
+
 def _gpuclients_lines():
     path = gpuclients_path()
+    mod = _GPUCLIENTS_MODS.get(path)
+    if mod is not None:
+        return mod.sample()
     # A copied $VEIN_GH_DIR/gpuclients.py may still be the old print-only
     # script: importing it would run its top-level sleep/print, then the
     # fallback would run it again. Only import files that define sample().
@@ -56,6 +61,7 @@ def _gpuclients_lines():
         mod = importlib.util.module_from_spec(spec)
         with contextlib.redirect_stdout(io.StringIO()):
             spec.loader.exec_module(mod)
+        _GPUCLIENTS_MODS[path] = mod
         return mod.sample()
     r = subprocess.run(['python3', path], capture_output=True, text=True)
     if r.returncode != 0:
