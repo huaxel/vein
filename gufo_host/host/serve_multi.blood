@@ -460,7 +460,7 @@ priv fn m_emit_and_stop(tok: u64, si: u64, id: u32, eos: u64, think_end_id: u64,
 
 priv fn m_prompt_text(parsed: std.json.Value, is_chat: bool) -> (str, bool) fails { std.Malformed } {
     if is_chat {
-        sr_chat_prompt(parsed)?
+        chat_qwen4_request(parsed)?
     } else {
         let pt = match jget(parsed, "prompt") {
             .Some(v) => match v {

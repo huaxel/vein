@@ -720,6 +720,14 @@ test "chat template renders qwen4 prompt and rejects conflicting thinking" {
     assert otc.len() > 0
     let _ospliced = otc.split_once("<tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")?
 
+    let kw_body = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"none\"}}")
+    let kw = chat_qwen4_json(kw_body[..])?
+    assert kw == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+
+    let mid_body = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"reasoning_effort\":\"medium\",\"add_generation_prompt\":false}")
+    let mid = chat_qwen4_json(mid_body[..])?
+    assert mid == "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"
+
     let bad = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"enable_thinking\":true,\"reasoning_effort\":\"off\"}")
     let outcome = try {
         let _ = chat_qwen4_json(bad[..])?

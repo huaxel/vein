@@ -264,12 +264,17 @@ pub fn chat_qwen4_json(body: [u8]) -> str fails { std.Malformed } {
     let root = std.json.Value.parse_bytes(body) catch {
         std.json.Bad { .. } => fail std.Malformed { at: 405u64 },
     }
-    chat_qwen4_root(root)?
+    let (prompt, _) = chat_qwen4_request(root)?
+    prompt
 }
 
-/// Same as `chat_qwen4_json` on an already parsed request object: messages,
-/// tools, and the template's thinking options are read from `root`.
-pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
+/// Render an OpenAI chat request object and report whether the rendered prompt
+/// ends inside an open `<think>` block. This is the single request-parsing path
+/// for both `chat-format` and the HTTP server: `chat_template_kwargs` is a
+/// fallback for the thinking options, `reasoning_effort` accepts the WebUI
+/// aliases (`medium` -> `high`, `none` -> `off`), and
+/// `add_generation_prompt` defaults to true.
+pub fn chat_qwen4_request(root: std.json.Value) -> (str, bool) fails { std.Malformed } {
     if !j_is_object(root) {
         fail std.Malformed { at: 407u64 }
     }
@@ -281,7 +286,15 @@ pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
         .Some(v) => v,
         .None => std.json.Value.Null,
     }
-    let et: Option<bool> = match jget(root, "enable_thinking") {
+    let kwargs = match jget(root, "chat_template_kwargs") {
+        .Some(v) => if j_is_object(v) { v } else { std.json.Value.Null },
+        .None => std.json.Value.Null,
+    }
+    let et_val: Option<std.json.Value> = match jget(root, "enable_thinking") {
+        .Some(v) => .Some(v),
+        .None => jget(kwargs, "enable_thinking"),
+    }
+    let et: Option<bool> = match et_val {
         .None => .None,
         .Some(v) => match v {
             .Null => .None,
@@ -289,13 +302,21 @@ pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
             _ => fail std.Malformed { at: 409u64 },
         },
     }
-    let re: Option<str> = match jget(root, "reasoning_effort") {
+    let re_val: Option<std.json.Value> = match jget(root, "reasoning_effort") {
+        .Some(v) => .Some(v),
+        .None => jget(kwargs, "reasoning_effort"),
+    }
+    let re: Option<str> = match re_val {
         .None => .None,
         .Some(v) => match v {
             .Null => .None,
             .Str { value } => {
                 if value == "xhigh" || value == "high" || value == "low" || value == "off" {
                     .Some(value)
+                } else if value == "medium" {
+                    .Some("high")
+                } else if value == "none" {
+                    .Some("off")
                 } else {
                     fail std.Malformed { at: 410u64 }
                 }
@@ -303,7 +324,11 @@ pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
             _ => fail std.Malformed { at: 411u64 },
         },
     }
-    let pt: Option<bool> = match jget(root, "preserve_thinking") {
+    let pt_val: Option<std.json.Value> = match jget(root, "preserve_thinking") {
+        .Some(v) => .Some(v),
+        .None => jget(kwargs, "preserve_thinking"),
+    }
+    let pt: Option<bool> = match pt_val {
         .None => .None,
         .Some(v) => match v {
             .Null => .None,
@@ -312,8 +337,12 @@ pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
         },
     }
     let agp = match jget(root, "add_generation_prompt") {
-        .Some(v) => j_truthy(v),
-        .None => false,
+        .Some(v) => match v {
+            .Bool { value } => value,
+            .Null => true,
+            _ => true,
+        },
+        .None => true,
     }
     let opts = ChatOpts {
         add_generation_prompt: agp,
@@ -321,7 +350,16 @@ pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
         reasoning_effort: re,
         preserve_thinking: pt,
     }
-    chat_qwen4(messages, tools, opts)?
+    let prompt = chat_qwen4(messages, tools, opts)?
+    let thinking_open = agp && prompt.ends_with("<think>")
+    (prompt, thinking_open)
+}
+
+/// Same as `chat_qwen4_json` on an already parsed request object: messages,
+/// tools, and the template's thinking options are read from `root`.
+pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
+    let (prompt, _) = chat_qwen4_request(root)?
+    prompt
 }
 
 // ---- JSON helpers ----

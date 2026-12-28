@@ -199,6 +199,12 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- Unified chat request parsing (2026-12-28): `shared/chat_template.blood`
+  now owns `chat_qwen4_request`, including `chat_template_kwargs` fallback,
+  `reasoning_effort` aliases, default `add_generation_prompt`, and the
+  `thinking_open` result. The duplicate `sr_chat_prompt` in
+  `gufo_host/host/serve.blood` was removed and the server calls the shared
+  path; VM tests cover kwargs, aliases and the default generation prompt.
 - Default server sampling fast path (2026-12-28): `sample_raw_ws` now
   handles `top_k <= 0`, `top_p >= 1`, `min_p <= 0` directly over the raw logits
   row with an f32 probability scratch buffer instead of staging a 12-byte
