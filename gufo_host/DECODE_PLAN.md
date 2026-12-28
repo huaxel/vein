@@ -1040,8 +1040,10 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   replay of stored generated sequences: `code` max previous match 10 (no
   copy either way); `readme` has a 12-token false trigger (old `copied 0/15`);
   `s300` matches up to 20, accepted 11/30 at 12 tokens. Unit test added in
-  `phase0_tests.blood`. GPU A/B of the copy gate on code/readme/s300 has not
-  been run; full-model output parity with the Blood kernels is recorded below.
+  `phase0_tests.blood`. GPU check on full Qwen4 with Blood FFN+dense:
+  `code`/`readme`/`s300` copied 0/0 (no false triggers); `docs` copied 109/109
+  (9 passes) and `edit` 109/109 (6 passes). Copy-on vs copy-off generated token
+  IDs were identical on both `docs` and `edit`; zero kernel events.
 - Dense RegW `row_group` pairing added (2026-12-28): `k_q8f16reg_wmma` now
   applies Gufo's neighbouring-row-tile pairing when `m % 512 == 0`. Paired
   same-process old-vs-new: `2048x4096x4096` +3.6-5.2% (28.8->29.4-29.7 TF,
