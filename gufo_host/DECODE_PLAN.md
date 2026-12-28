@@ -634,6 +634,19 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       identical draft counts (e.g. `code` 61 rounds / 251 drafts / 193
       accepted), so use `vein` 141.9 / 254.6 / 317.1 against Gufo's baseline
       medians (144.8 / 250.5 / 313.6) for a conservative comparison.
+- [x] Refreshed end-to-end scoreboard on merged `main` (2026-12-28, 1 clean
+      round, 28 runs, 0 shared-GPU runs, Blood FFN+dense+W8A8 enabled):
+      `tools/scoreboard.py OUT HOST 1 "gufo mtp,vein spec,gufo dflash2,vein dflash"`
+      with `VEIN_BLOOD_FFN_DIR`/`VEIN_BLOOD_DENSE_DIR` set to the host build.
+      Single-user 256-token decode (tok/s): `code` Gufo MTP 109.0 / vein spec
+      92.2 / Gufo DFlash2 160.5 / vein dflash 140.1; `readme` 98.7 / 87.4 /
+      102.6 / 109.0; `docs` 323.2 / 336.0 / 312.8 / 206.5; `edit` 358.7 / 370.3
+      / 361.5 / 372.7; `s300` 101.4 / 80.0 / 93.9 / 85.8. Multi-user 128-token
+      streams (aggregate tok/s): `users4` 202.5 / 194.7 / 250.6 / 229.9;
+      `users8` 270.1 / 226.6 / 315.8 / 297.6. Teacher-forced agreement:
+      vein spec `511/512` and `1018/1024`, vein dflash `511/512` and
+      `1018/1024`. This is a single-round snapshot; earlier `board5` DFlash2
+      numbers came from a different clock window.
 - [x] Per-session prompt lookup copies in multi-user `batch-dflash-gen`
       (2026-12-26): added `find_copy_min` / `COPY_LONG_MIN = 24` in
       `lookup.blood` and per-session `resumes` + `copy_trust` EMA (0.7/0.3,

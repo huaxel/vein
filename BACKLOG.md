@@ -90,17 +90,9 @@ shader rebuild + `spirv-val`, and whitespace. Still missing:
 - `main.blood` and `host.blood` numeric argument helpers collapse parse
   failures into generic `Malformed` errors; keep site codes if useful, but
   surface clearer messages.
-- `blood_ffn.hip.cpp` has `atexit` cleanup, but module load failures and
-  partial initialization paths should report errors explicitly.
 - Track the upstream Blood work in [`upstream/README.md`](upstream/README.md)
   (GPU targets, SPIR-V lowering, `std.gpu`, WMMA, `--cpu`). Until those land,
   `retarget.py` remains the practical GPU backend.
-
-### 10. Refresh the end-to-end scoreboard on the merged branch
-
-The `panel-layout` branch is merged at `1788a08` and verified. Refresh the
-end-to-end scoreboard with a warmed GPU, covering Gufo 0.45 MTP and DFlash2
-across single-user and `users4`/`users8` (see item 12).
 
 ### 11. Close the remaining prefill kernel gaps
 
@@ -134,9 +126,6 @@ across single-user and `users4`/`users8` (see item 12).
   prompts when admitted, but admission still runs on the active stream and
   pauses decoding slots. Add overlap or non-blocking admission if late-arrival
   prompts matter.
-- **Refresh the end-to-end scoreboard** on the merged branch with a warmed GPU,
-  covering Gufo 0.45 MTP and DFlash2 across single-user and `users4`/`users8`.
-
 ## Already addressed in the cleanup batches
 
 - Tokenizer allocation cleanup (`defer` in `tokenize_text`, `destroy`,
@@ -181,6 +170,14 @@ across single-user and `users4`/`users8` (see item 12).
   host and C++ controls propagate those failures through `hip_ok`/`Ok`.
   Verified with `capture-check`, host VM tests, and full-model resident hashes
   (`15180568559663681135` baseline, `14117746463059429240` Blood kernels).
+- End-to-end scoreboard refreshed on merged `main` (2026-12-28, one clean
+  round, 28 runs, 0 shared-GPU runs): single-user and `users4`/`users8` results
+  for Gufo 0.45 MTP/DFlash2 and vein spec/dflash are recorded in
+  `gufo_host/DECODE_PLAN.md`; the earlier `board5` DFlash2 snapshot is noted as
+  a different clock window.
+- Tools quiet-window fix: `tools/common.py` ignores foreign processes reported
+  at `busy 0%` (idle GTT holders) so `quiet()` can proceed while `MemAvailable`
+  and `Watch` still guard active GPU use.
 - Tools tokenizer cleanup: `tools/common.py` now calls the Blood CLI
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
