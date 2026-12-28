@@ -331,7 +331,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let filter = arg_str(args[..], 2, "")
         let out = ""
         for t in read_tensors(args[1].clone())? {
-            if filter.len() > 0 && !t.name.contains(filter.clone()) {
+            if filter.len() > 0 && !t.name.contains(filter) {
                 continue
             }
             out.push(t.name.clone())
@@ -374,7 +374,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
                 out
             }
         }
-        std.sys.Stdio.write_out(std.bytes.to_str(v[..])?)?
+        std.sys.Stdio.write_out(std.text.from_utf8_lossy(v[..]))?
         return ()
     }
     if args.len() >= 2 && args[0] == "chat-format" {
@@ -609,7 +609,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
             n.push(".spv")
             n
         } else {
-            "shaders/routed_q4k.spv".clone()
+            "shaders/routed_q4k.spv"
         }
         // VEIN_VK_MEM=host: allocate from a non-DEVICE_LOCAL host-visible type (GTT)
         let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
@@ -660,7 +660,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let dir = arg_str(args[..], 6, "shaders")
         let variants: Vec<CoopVariant> = Vec.new()
         for name in ["f16_f32", "f16_f16", "i8_i32"] {
-            let spv = path_join2(dir.clone(), "coopmat_peak_")
+            let spv = path_join2(dir, "coopmat_peak_")
             spv.push(name)
             spv.push(".spv")
             variants.push(CoopVariant { name: name.clone(), spv, in_bytes: 0, acc_bytes: 0 })
@@ -678,7 +678,11 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         std.sys.Stdio.write_out(text)?
         return ()
     }
-    let exp_dir = if args.len() >= 1 { args[0].clone() } else { "/home/juan/projects/ai-inference-bench/experiments/20261223-strix-halo-vulkan-phase0".clone() }
+    if args.len() == 0 {
+        std.sys.Stdio.write_out("usage: vein SUBCOMMAND ...\n       vein EXP_DIR [REPO_ROOT]  (rebuild ledger)\n")?
+        return ()
+    }
+    let exp_dir = args[0].clone()
     let repo_root = arg_str(args[..], 1, "/home/juan/projects/ai-inference-bench")
     let runs = path_join2(exp_dir.clone(), "runs")
 
@@ -733,6 +737,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         }
     }
 
+    if peak <= 0.0 {
+        fail std.Malformed { at: 9001u64 }
+    }
+
     let models = "{"
     let model_defs: [(str, str, str, str, str, str)] = [
         (
@@ -772,8 +780,8 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
     for d in model_defs {
         let (label, model_path, dec_file, pp_file, _trace_label, _trace_file) = d
         let geom = read_geometry(model_path)?
-        let dec = parse_bench_file(path_join2(runs.clone(), dec_file), "decode".clone())?
-        let pp = parse_bench_file(path_join2(runs.clone(), pp_file), "prefill".clone())?
+        let dec = parse_bench_file(path_join2(runs, dec_file), "decode")?
+        let pp = parse_bench_file(path_join2(runs, pp_file), "prefill")?
         if !mfirst {
             models.push(",")
         }
@@ -836,7 +844,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let name = "prefix-concurrency-probe-"
         name.push(tag)
         name.push(".json")
-        let pp_path = path_join2(runs.clone(), name)
+        let pp_path = path_join2(runs, name)
         if std.sys.Fs.exists(pp_path.clone())? {
             let text = std.sys.Fs.read_text(pp_path.clone())?
             if text.trim().len() > 0 {
