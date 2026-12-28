@@ -1,0 +1,214 @@
+/// Metal compute host bindings (macOS arm64).
+///
+/// `mac/metal_ctx.m` owns the Objective-C Metal objects behind opaque u64
+/// handles; this file declares the C ABI and the small Blood wrappers the
+/// engine uses. Buffers are shared-storage (unified memory), so the CPU sees
+/// results through `vm_buf_ptr` without a copy, and GGUF weights are wrapped
+/// zero-copy from an mmap'd file.
+namespace phase0
+
+pub extern service MetalSys {
+    fn vm_ctx_new(mut err: [u8]) -> u64 = "vm_ctx_new";
+    fn vm_ctx_info(ctx: u64, mut out: [u8]) = "vm_ctx_info";
+    fn vm_ctx_free(ctx: u64) = "vm_ctx_free";
+    fn vm_buf_new(ctx: u64, bytes: u64) -> u64 = "vm_buf_new";
+    fn vm_buf_wrap(ctx: u64, ptr: u64, bytes: u64) -> u64 = "vm_buf_wrap";
+    fn vm_buf_ptr(buf: u64) -> u64 = "vm_buf_ptr";
+    fn vm_buf_len(buf: u64) -> u64 = "vm_buf_len";
+    fn vm_buf_free(buf: u64) = "vm_buf_free";
+    fn vm_map_file(path: [u8], mut out_len: [u64], mut err: [u8]) -> u64 = "vm_map_file";
+    fn vm_unmap_file(ptr: u64, len: u64) = "vm_unmap_file";
+    fn vm_map_file_rw(path: [u8], len: u64, mut out_len: [u64], mut err: [u8]) -> u64 = "vm_map_file_rw";
+    fn vm_lib_new(ctx: u64, src: [u8], mut err: [u8]) -> u64 = "vm_lib_new";
+    fn vm_pipe_new(ctx: u64, lib: u64, name: [u8], mut err: [u8]) -> u64 = "vm_pipe_new";
+    fn vm_pipe_max_threads(pipe: u64) -> u32 = "vm_pipe_max_threads";
+    fn vm_pipe_free(pipe: u64) = "vm_pipe_free";
+    fn vm_lib_free(lib: u64) = "vm_lib_free";
+    fn vm_cmd_begin(ctx: u64) = "vm_cmd_begin";
+    fn vm_cmd_dispatch(ctx: u64, pipe: u64, bufs: [u64], offs: [u64], gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32, params: [u8]) -> i32 = "vm_cmd_dispatch";
+    fn vm_cmd_dispatch_smem(ctx: u64, pipe: u64, bufs: [u64], offs: [u64], gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32, params: [u8], smem: u64) -> i32 = "vm_cmd_dispatch_smem";
+    fn vm_cmd_dispatch_threads(ctx: u64, pipe: u64, bufs: [u64], offs: [u64], gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32, params: [u8]) -> i32 = "vm_cmd_dispatch_threads";
+    fn vm_cmd_commit(ctx: u64) -> i32 = "vm_cmd_commit";
+    fn vm_cmd_wait(ctx: u64) -> i32 = "vm_cmd_wait";
+    fn vm_cmd_gpu_ms(ctx: u64) -> f64 = "vm_cmd_gpu_ms";
+    fn vm_last_error_copy(ctx: u64, mut out: [u8]) = "vm_last_error_copy";
+    fn vm_err_copy(mut out: [u8]) = "vm_err_copy";
+    fn vm_q4_0_repack_row_bytes(K: u64) -> u64 = "vm_q4_0_repack_row_bytes";
+    fn vm_q4_0_repack_bytes(M: u64, K: u64) -> u64 = "vm_q4_0_repack_bytes";
+    fn vm_repack_q4_0(dst: u64, src: u64, M: u64, K: u64) = "vm_repack_q4_0";
+    fn vm_copy_bytes(dst: u64, src: u64, n: u64) = "vm_copy_bytes";
+}
+
+/// A Metal context: device + command queue.
+@derive(Copy)
+pub struct MetalCtx {
+    pub h: u64,
+}
+
+/// A shared-storage Metal buffer. `ptr` is the CPU-visible base address.
+@derive(Copy)
+pub struct MetalBuf {
+    pub h: u64,
+    pub ptr: u64,
+    pub len: u64,
+}
+
+pub fn metal_ctx_new() -> MetalCtx needs { MetalSys } fails { std.Malformed } {
+    let err = [0u8; 512]
+    let h = MetalSys.vm_ctx_new(mut err[..])
+    if h == 0u64 {
+        fail std.Malformed { at: 30_001u64 }
+    }
+    MetalCtx { h }
+}
+
+pub fn metal_ctx_info(ctx: MetalCtx) -> str needs { MetalSys } {
+    let out = [0u8; 512]
+    MetalSys.vm_ctx_info(ctx.h, mut out[..])
+    let n: u64 = 0
+    while n < 512 && out[n] != 0u8 {
+        n += 1
+    }
+    std.text.from_utf8_slice(out[..n]) ?? ""
+}
+
+pub fn metal_ctx_free(ctx: MetalCtx) needs { MetalSys } {
+    MetalSys.vm_ctx_free(ctx.h)
+}
+
+pub fn metal_buf_new(ctx: MetalCtx, bytes: u64) -> MetalBuf needs { MetalSys } fails { std.Malformed } {
+    let h = MetalSys.vm_buf_new(ctx.h, bytes)
+    if h == 0u64 {
+        fail std.Malformed { at: 30_002u64 }
+    }
+    MetalBuf { h, ptr: MetalSys.vm_buf_ptr(h), len: bytes }
+}
+
+pub fn metal_buf_wrap(ctx: MetalCtx, ptr: u64, bytes: u64) -> MetalBuf needs { MetalSys } fails { std.Malformed } {
+    let h = MetalSys.vm_buf_wrap(ctx.h, ptr, bytes)
+    if h == 0u64 {
+        fail std.Malformed { at: 30_003u64 }
+    }
+    MetalBuf { h, ptr, len: bytes }
+}
+
+pub fn metal_buf_free(buf: MetalBuf) needs { MetalSys } {
+    MetalSys.vm_buf_free(buf.h)
+}
+
+/// mmap a file read-only and wrap it zero-copy as a Metal buffer. Returns the
+/// buffer and the mapped length (page-rounded); keep `mapped` to unmap later.
+pub fn metal_map_file(ctx: MetalCtx, path: str) -> (MetalBuf, u64) needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+    let pb = std.bytes.of_str(path)
+    let out_len = [0u64; 1]
+    let err = [0u8; 512]
+    let ptr = MetalSys.vm_map_file(pb[..], mut out_len[..], mut err[..])
+    if ptr == 0u64 {
+        fail std.Malformed { at: 30_004u64 }
+    }
+    let mapped = out_len[0]
+    let buf = metal_buf_wrap(ctx, ptr, mapped)?
+    (buf, mapped)
+}
+
+pub fn metal_unmap_file(ptr: u64, mapped: u64) needs { MetalSys } {
+    MetalSys.vm_unmap_file(ptr, mapped)
+}
+
+/// Create/truncate a file and mmap it read-write; returns the base pointer.
+pub fn metal_map_file_rw(path: str, len: u64) -> u64 needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+    let pb = std.bytes.of_str(path)
+    let out_len = [0u64; 1]
+    let err = [0u8; 512]
+    let ptr = MetalSys.vm_map_file_rw(pb[..], len, mut out_len[..], mut err[..])
+    if ptr == 0u64 {
+        fail std.Malformed { at: 30_007u64 }
+    }
+    ptr
+}
+
+/// Compile MSL source into a library handle.
+pub fn metal_lib_new(ctx: MetalCtx, src: str) -> u64 needs { MetalSys } fails { std.Malformed } {
+    let sb = std.bytes.of_str(src)
+    let err = [0u8; 1024]
+    let h = MetalSys.vm_lib_new(ctx.h, sb[..], mut err[..])
+    if h == 0u64 {
+        fail std.Malformed { at: 30_005u64 }
+    }
+    h
+}
+
+/// Build a compute pipeline for `name` from a library handle.
+pub fn metal_pipe_new(ctx: MetalCtx, lib: u64, name: str) -> u64 needs { MetalSys } fails { std.Malformed } {
+    let nb = std.bytes.of_str(name)
+    let err = [0u8; 1024]
+    let h = MetalSys.vm_pipe_new(ctx.h, lib, nb[..], mut err[..])
+    if h == 0u64 {
+        fail std.Malformed { at: 30_006u64 }
+    }
+    h
+}
+
+pub fn metal_pipe_free(pipe: u64) needs { MetalSys } {
+    MetalSys.vm_pipe_free(pipe)
+}
+
+pub fn metal_lib_free(lib: u64) needs { MetalSys } {
+    MetalSys.vm_lib_free(lib)
+}
+
+/// Read a u32 from a CPU-visible buffer at byte offset `off`.
+pub fn metal_read_u32(buf: MetalBuf, off: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr<u32>.from_raw(buf.ptr + off).read()
+}
+
+/// Read an f32 from a CPU-visible buffer at byte offset `off`.
+pub fn metal_read_f32(buf: MetalBuf, off: u64) -> f32 needs { std.Unsafe } {
+    std.ffi.Ptr<f32>.from_raw(buf.ptr + off).read()
+}
+
+/// Write an f32 to a CPU-visible buffer at byte offset `off`.
+pub fn metal_write_f32(buf: MetalBuf, off: u64, v: f32) needs { std.Unsafe } {
+    std.ffi.MutPtr<f32>.from_raw(buf.ptr + off).write(v)
+}
+
+/// Write a u16 (f16 bits) to a CPU-visible buffer at byte offset `off`.
+pub fn metal_write_u16(buf: MetalBuf, off: u64, v: u16) needs { std.Unsafe } {
+    std.ffi.MutPtr<u16>.from_raw(buf.ptr + off).write(v)
+}
+
+/// Write a u32 to a CPU-visible buffer at byte offset `off`.
+pub fn metal_write_u32(buf: MetalBuf, off: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr<u32>.from_raw(buf.ptr + off).write(v)
+}
+
+/// Write raw bytes into a CPU-visible buffer at byte offset `off`.
+pub fn metal_write_bytes(buf: MetalBuf, off: u64, data: [u8]) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < data.len {
+        std.ffi.MutPtr<u8>.from_raw(buf.ptr + off + i).write(data[i])
+        i += 1
+    }
+}
+
+/// Read raw bytes out of a CPU-visible buffer at byte offset `off`.
+pub fn metal_read_bytes(buf: MetalBuf, off: u64, n: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        out.push(std.ffi.Ptr<u8>.from_raw(buf.ptr + off + i).read())
+        i += 1
+    }
+    out
+}
+
+/// Last Metal error message (shader compile, pipeline, command buffer).
+pub fn metal_last_error() -> str needs { MetalSys } {
+    let out = [0u8; 1024]
+    MetalSys.vm_err_copy(mut out[..])
+    let n: u64 = 0
+    while n < 1024 && out[n] != 0u8 {
+        n += 1
+    }
+    std.text.from_utf8_slice(out[..n]) ?? ""
+}

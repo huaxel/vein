@@ -3,9 +3,15 @@ Package {
     version: "0.1.0"
     entry: "phase0.main"
     ffi: Ffi {
-        symbols: ["vk*", "malloc", "free", "exp", "expf", "logf"]
+        symbols: ["vk*", "vm_*", "malloc", "free", "exp", "expf", "logf"]
         linux: Link {
             libs: ["vulkan"]
+        }
+        macos: Link {
+            c_sources: ["mac/metal_ctx.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["Foundation", "Metal"]
         }
     }
     deps: [Dep { name: "gguf", source: .Blood }]

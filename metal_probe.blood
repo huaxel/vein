@@ -1,0 +1,467 @@
+/// Metal GEMV probe: run a quantized GEMV kernel on a real GGUF tensor,
+/// check it against a CPU reference, and report effective bandwidth.
+///
+/// This is the first Metal kernel in vein. It measures the decode roofline
+/// directly: bytes read per call divided by wall time, compared with the
+/// machine's achievable memory bandwidth.
+namespace phase0
+
+priv fn mprobe_read_u8(base: u64, off: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr<u8>.from_raw(base + off).read()
+}
+
+priv fn mprobe_read_u16(base: u64, off: u64) -> u16 needs { std.Unsafe } {
+    std.ffi.Ptr<u16>.from_raw(base + off).read()
+}
+
+/// Reference dot of one Q4_0 row (18-byte blocks) with f16 activations.
+priv fn ref_q4_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed } {
+    let acc: f64 = 0.0
+    let nb = k / 32u64
+    let b: u64 = 0
+    while b < nb {
+        let blk = base + b * 18u64
+        let d = f16_value(mprobe_read_u16(blk, 0u64).to_u32())?
+        let j: u64 = 0
+        while j < 16u64 {
+            let q = mprobe_read_u8(blk, 2u64 + j)
+            let v0 = (q & 0x0Fu8).to_f64() - 8.0
+            let v1 = (q >> 4u8).to_f64() - 8.0
+            let x0 = std.f16.to_f32(x[b * 32u64 + j]).to_f64()
+            let x1 = std.f16.to_f32(x[b * 32u64 + j + 16u64]).to_f64()
+            acc += d * v0 * x0 + d * v1 * x1
+            j += 1u64
+        }
+        b += 1u64
+    }
+    acc
+}
+
+/// Reference dot of one Q8_0 row (34-byte blocks) with f16 activations.
+priv fn ref_q8_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed } {
+    let acc: f64 = 0.0
+    let nb = k / 32u64
+    let b: u64 = 0
+    while b < nb {
+        let blk = base + b * 34u64
+        let d = f16_value(mprobe_read_u16(blk, 0u64).to_u32())?
+        let j: u64 = 0
+        while j < 32u64 {
+            let c = mprobe_read_u8(blk, 2u64 + j).to_i64()
+            let code = if c >= 128i64 { c - 256i64 } else { c }
+            let xv = std.f16.to_f32(x[b * 32u64 + j]).to_f64()
+            acc += d * code.to_f64() * xv
+            j += 1u64
+        }
+        b += 1u64
+    }
+    acc
+}
+
+/// Reference dot of one F16 row with f16 activations.
+priv fn ref_f16_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed } {
+    let acc: f64 = 0.0
+    let j: u64 = 0
+    while j < k {
+        let w = f16_value(mprobe_read_u16(base, j * 2u64).to_u32())?
+        acc += w * std.f16.to_f32(x[j]).to_f64()
+        j += 1u64
+    }
+    acc
+}
+
+pub fn metal_probe_info() -> str needs { MetalSys } fails { std.Malformed } {
+    let ctx = metal_ctx_new()?
+    let info = metal_ctx_info(ctx)
+    metal_ctx_free(ctx)
+    info
+}
+
+/// Run a GEMV on `tensor_name` in `model_path` and report correctness + GB/s.
+pub fn metal_probe_gemv(
+    model_path: str,
+    tensor_name: str,
+    reps: u64,
+    shader_path: str,
+    variant: str,
+) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    let tensors = read_tensors(model_path)?
+    let found: Vec<TensorInfo> = Vec.new()
+    for t in tensors {
+        if t.name == tensor_name {
+            found.push(t.clone())
+        }
+    }
+    if found.len() == 0u64 {
+        fail std.Malformed { at: 31_001u64 }
+    }
+    let t = found[0]
+    if t.dims.len() < 2u64 {
+        fail std.Malformed { at: 31_002u64 }
+    }
+    let k = t.dims[0]
+    let m = t.dims[1]
+    let ty = t.ggml_type
+    let base_kernel = if ty == 2u32 {
+        "gemv_q4_0"
+    } else if ty == 8u32 {
+        "gemv_q8_0"
+    } else if ty == 1u32 {
+        "gemv_f16"
+    } else {
+        fail std.Malformed { at: 31_003u64 }
+    }
+    let kernel = if variant.len() > 0u64 { variant.clone() } else { base_kernel.clone() }
+    let use_smem = kernel.ends_with("_smem")
+    let row_stride = if ty == 2u32 {
+        (k / 32u64) * 18u64
+    } else if ty == 8u32 {
+        (k / 32u64) * 34u64
+    } else {
+        k * 2u64
+    }
+
+    let ctx = metal_ctx_new()?
+    let (wbuf, mapped) = metal_map_file(ctx, model_path)?
+    let xbuf = metal_buf_new(ctx, k * 2u64)?
+    let ybuf = metal_buf_new(ctx, m * 4u64)?
+
+    // Deterministic activations in [-1, 1).
+    let xs: Vec<f16> = Vec.new()
+    let i: u64 = 0
+    while i < k {
+        let h = (i * 2654435761u64) >> 16u64
+        let v = ((h & 255u64).to_f64() / 128.0) - 1.0
+        let hv = std.f32.to_f16(v.to_f32())
+        xs.push(hv)
+        metal_write_u16(xbuf, i * 2u64, std.f16.to_bits(hv))
+        i += 1u64
+    }
+
+    let src = std.sys.Fs.read_text(shader_path)?
+    let lib = metal_lib_new(ctx, src)?
+    let pipe = metal_pipe_new(ctx, lib, kernel)?
+
+    let pb = std.bytes.Bytes.new()
+    pb.push_u32_le(m.to_u32())
+    pb.push_u32_le(k.to_u32())
+    pb.push_u32_le(row_stride.to_u32())
+    pb.push_u32_le(0u32)
+    let params = pb.view_of()
+
+    let gx = ((m + 3u64) / 4u64).to_u32()
+    let bufs = [wbuf.h, xbuf.h, ybuf.h]
+    let offs = [t.offset, 0u64, 0u64]
+    let smem = 16u64 + 4u64 * row_stride
+
+    // One warmup dispatch, then check.
+    MetalSys.vm_cmd_begin(ctx.h)
+    let rc0 = if use_smem {
+        MetalSys.vm_cmd_dispatch_smem(ctx.h, pipe, bufs[..], offs[..], gx, 1u32, 1u32, 128u32, 1u32, 1u32, params, smem)
+    } else {
+        MetalSys.vm_cmd_dispatch(ctx.h, pipe, bufs[..], offs[..], gx, 1u32, 1u32, 128u32, 1u32, 1u32, params)
+    }
+    if rc0 != 0i32 {
+        fail std.Malformed { at: 31_004u64 }
+    }
+    let _ = MetalSys.vm_cmd_commit(ctx.h)
+    let rcw = MetalSys.vm_cmd_wait(ctx.h)
+    if rcw != 0i32 {
+        fail std.Malformed { at: 31_005u64 }
+    }
+
+    // Check 16 rows spread across the matrix.
+    let checked: u64 = 0
+    let ok: u64 = 0
+    let worst: f64 = 0.0
+    let r: u64 = 0
+    while r < 16u64 {
+        let row = (r * (m - 1u64)) / 15u64
+        let base = wbuf.ptr + t.offset + row * row_stride
+        let ref = if ty == 2u32 {
+            ref_q4_0_row(base, k, xs[..])?
+        } else if ty == 8u32 {
+            ref_q8_0_row(base, k, xs[..])?
+        } else {
+            ref_f16_row(base, k, xs[..])?
+        }
+        let got = metal_read_f32(ybuf, row * 4u64).to_f64()
+        let denom = if ref < 0.0 { 0.0 - ref } else { ref }
+        let err = if denom > 1.0e-9 { (got - ref) / denom } else { got - ref }
+        let aerr = if err < 0.0 { 0.0 - err } else { err }
+        if aerr > worst {
+            worst = aerr
+        }
+        if aerr < 1.0e-3 {
+            ok += 1u64
+        }
+        checked += 1u64
+        r += 1u64
+    }
+
+    // Warm the GPU clock: the fanless M5 ramps over ~100 ms of load, so a
+    // short loop measures the ramp, not the kernel. Run at least 200 warmup
+    // dispatches (or `reps`, whichever is larger) before timing.
+    let warmup = if reps < 200u64 { 200u64 } else { reps }
+    MetalSys.vm_cmd_begin(ctx.h)
+    let wrep: u64 = 0
+    while wrep < warmup {
+        let rcw2 = if use_smem {
+            MetalSys.vm_cmd_dispatch_smem(ctx.h, pipe, bufs[..], offs[..], gx, 1u32, 1u32, 128u32, 1u32, 1u32, params, smem)
+        } else {
+            MetalSys.vm_cmd_dispatch(ctx.h, pipe, bufs[..], offs[..], gx, 1u32, 1u32, 128u32, 1u32, 1u32, params)
+        }
+        if rcw2 != 0i32 {
+            fail std.Malformed { at: 31_008u64 }
+        }
+        wrep += 1u64
+    }
+    let _ = MetalSys.vm_cmd_commit(ctx.h)
+    let rcw3 = MetalSys.vm_cmd_wait(ctx.h)
+    if rcw3 != 0i32 {
+        fail std.Malformed { at: 31_009u64 }
+    }
+
+    // Timed loop: `reps` dispatches in one command buffer.
+    let t0 = std.sys.Clock.now()
+    MetalSys.vm_cmd_begin(ctx.h)
+    let rep: u64 = 0
+    while rep < reps {
+        let rc = if use_smem {
+            MetalSys.vm_cmd_dispatch_smem(ctx.h, pipe, bufs[..], offs[..], gx, 1u32, 1u32, 128u32, 1u32, 1u32, params, smem)
+        } else {
+            MetalSys.vm_cmd_dispatch(ctx.h, pipe, bufs[..], offs[..], gx, 1u32, 1u32, 128u32, 1u32, 1u32, params)
+        }
+        if rc != 0i32 {
+            fail std.Malformed { at: 31_006u64 }
+        }
+        rep += 1u64
+    }
+    let _ = MetalSys.vm_cmd_commit(ctx.h)
+    let rc2 = MetalSys.vm_cmd_wait(ctx.h)
+    if rc2 != 0i32 {
+        fail std.Malformed { at: 31_007u64 }
+    }
+    let t1 = std.sys.Clock.now()
+    let host_ms = (t1 - t0).to_f64() / 1.0e6
+    let gpu_ms = MetalSys.vm_cmd_gpu_ms(ctx.h)
+    let bytes = m * row_stride * reps
+    let gbps = bytes.to_f64() / (host_ms * 1.0e6)
+    let gpu_gbps = bytes.to_f64() / (gpu_ms * 1.0e6)
+
+    let out = "device: "
+    out.push(metal_ctx_info(ctx))
+    out.push("\ntensor: ")
+    out.push(t.name)
+    out.push(" type=")
+    out.push_u64(ty.to_u64())
+    out.push(" M=")
+    out.push_u64(m)
+    out.push(" K=")
+    out.push_u64(k)
+    out.push(" row_stride=")
+    out.push_u64(row_stride)
+    out.push(" bytes=")
+    out.push_u64(t.nbytes)
+    out.push("\nkernel: ")
+    out.push(kernel)
+    out.push(" grid=")
+    out.push_u64(gx.to_u64())
+    out.push("x1x1 tg=128x1x1")
+    out.push("\ncheck: ")
+    out.push_u64(ok)
+    out.push("/")
+    out.push_u64(checked)
+    out.push(" rows within 1e-3, worst rel err=")
+    std.text.push_f64(mut out, worst, 6u8)
+    out.push("\ntime: reps=")
+    out.push_u64(reps)
+    out.push(" host_ms=")
+    std.text.push_f64(mut out, host_ms, 3u8)
+    out.push(" gpu_ms=")
+    std.text.push_f64(mut out, gpu_ms, 3u8)
+    out.push(" GB/s=")
+    std.text.push_f64(mut out, gbps, 2u8)
+    out.push(" gpu_GB/s=")
+    std.text.push_f64(mut out, gpu_gbps, 2u8)
+    out.push("\n")
+
+    metal_pipe_free(pipe)
+    metal_lib_free(lib)
+    metal_buf_free(xbuf)
+    metal_buf_free(ybuf)
+    metal_buf_free(wbuf)
+    metal_unmap_file(wbuf.ptr, mapped)
+    metal_ctx_free(ctx)
+    out
+}
+
+/// Run the repacked Q4_0 GEMV: repack the tensor at load time into the aligned
+/// layout, then time the kernel at steady-state GPU clock.
+pub fn metal_probe_gemv_repacked(
+    model_path: str,
+    tensor_name: str,
+    reps: u64,
+    shader_path: str,
+) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    let tensors = read_tensors(model_path)?
+    let found: Vec<TensorInfo> = Vec.new()
+    for t in tensors {
+        if t.name == tensor_name {
+            found.push(t.clone())
+        }
+    }
+    if found.len() == 0u64 {
+        fail std.Malformed { at: 32_001u64 }
+    }
+    let t = found[0]
+    if t.dims.len() < 2u64 || t.ggml_type != 2u32 {
+        fail std.Malformed { at: 32_002u64 }
+    }
+    let k = t.dims[0]
+    let m = t.dims[1]
+    let nb = k / 32u64
+    let dstride = ((nb * 2u64 + 15u64) / 16u64) * 16u64
+    let qstride = nb * 16u64
+    let rowbytes = dstride + qstride
+    let total = m * rowbytes
+
+    let ctx = metal_ctx_new()?
+    let (wbuf, mapped) = metal_map_file(ctx, model_path)?
+    let rbuf = metal_buf_new(ctx, total)?
+    MetalSys.vm_repack_q4_0(rbuf.ptr, wbuf.ptr + t.offset, m, k)
+
+    let xbuf = metal_buf_new(ctx, k * 2u64)?
+    let ybuf = metal_buf_new(ctx, m * 4u64)?
+    let xs: Vec<f16> = Vec.new()
+    let i: u64 = 0
+    while i < k {
+        let h = (i * 2654435761u64) >> 16u64
+        let v = ((h & 255u64).to_f64() / 128.0) - 1.0
+        let hv = std.f32.to_f16(v.to_f32())
+        xs.push(hv)
+        metal_write_u16(xbuf, i * 2u64, std.f16.to_bits(hv))
+        i += 1u64
+    }
+
+    let src = std.sys.Fs.read_text(shader_path)?
+    let lib = metal_lib_new(ctx, src)?
+    let pipe = metal_pipe_new(ctx, lib, "gemv_q4_0_repacked")?
+
+    let pb = std.bytes.Bytes.new()
+    pb.push_u32_le(m.to_u32())
+    pb.push_u32_le(k.to_u32())
+    pb.push_u32_le(nb.to_u32())
+    pb.push_u32_le(dstride.to_u32())
+    pb.push_u32_le(qstride.to_u32())
+    pb.push_u32_le(0u32)
+    let params = pb.view_of()
+
+    let gx = ((m + 7u64) / 8u64).to_u32()
+    let bufs = [rbuf.h, xbuf.h, ybuf.h]
+    let offs = [0u64, 0u64, 0u64]
+
+    // Warmup + correctness check.
+    let warmup = if reps < 200u64 { 200u64 } else { reps }
+    MetalSys.vm_cmd_begin(ctx.h)
+    let wrep: u64 = 0
+    while wrep < warmup {
+        let rc = MetalSys.vm_cmd_dispatch(ctx.h, pipe, bufs[..], offs[..], gx, 1u32, 1u32, 256u32, 1u32, 1u32, params)
+        if rc != 0i32 {
+            fail std.Malformed { at: 32_003u64 }
+        }
+        wrep += 1u64
+    }
+    let _ = MetalSys.vm_cmd_commit(ctx.h)
+    let rcw = MetalSys.vm_cmd_wait(ctx.h)
+    if rcw != 0i32 {
+        fail std.Malformed { at: 32_004u64 }
+    }
+
+    let checked: u64 = 0
+    let ok: u64 = 0
+    let worst: f64 = 0.0
+    let r: u64 = 0
+    while r < 16u64 {
+        let row = (r * (m - 1u64)) / 15u64
+        let base = wbuf.ptr + t.offset + row * nb * 18u64
+        let ref = ref_q4_0_row(base, k, xs[..])?
+        let got = metal_read_f32(ybuf, row * 4u64).to_f64()
+        let denom = if ref < 0.0 { 0.0 - ref } else { ref }
+        let err = if denom > 1.0e-9 { (got - ref) / denom } else { got - ref }
+        let aerr = if err < 0.0 { 0.0 - err } else { err }
+        if aerr > worst {
+            worst = aerr
+        }
+        if aerr < 1.0e-3 {
+            ok += 1u64
+        }
+        checked += 1u64
+        r += 1u64
+    }
+
+    let t0 = std.sys.Clock.now()
+    MetalSys.vm_cmd_begin(ctx.h)
+    let rep: u64 = 0
+    while rep < reps {
+        let rc = MetalSys.vm_cmd_dispatch(ctx.h, pipe, bufs[..], offs[..], gx, 1u32, 1u32, 256u32, 1u32, 1u32, params)
+        if rc != 0i32 {
+            fail std.Malformed { at: 32_005u64 }
+        }
+        rep += 1u64
+    }
+    let _ = MetalSys.vm_cmd_commit(ctx.h)
+    let rc2 = MetalSys.vm_cmd_wait(ctx.h)
+    if rc2 != 0i32 {
+        fail std.Malformed { at: 32_006u64 }
+    }
+    let t1 = std.sys.Clock.now()
+    let host_ms = (t1 - t0).to_f64() / 1.0e6
+    let gpu_ms = MetalSys.vm_cmd_gpu_ms(ctx.h)
+    let bytes = total * reps
+    let gbps = bytes.to_f64() / (host_ms * 1.0e6)
+    let gpu_gbps = bytes.to_f64() / (gpu_ms * 1.0e6)
+
+    let out = "device: "
+    out.push(metal_ctx_info(ctx))
+    out.push("\ntensor: ")
+    out.push(t.name)
+    out.push(" repacked M=")
+    out.push_u64(m)
+    out.push(" K=")
+    out.push_u64(k)
+    out.push(" rowbytes=")
+    out.push_u64(rowbytes)
+    out.push(" bytes=")
+    out.push_u64(total)
+    out.push("\nkernel: gemv_q4_0_repacked grid=")
+    out.push_u64(gx.to_u64())
+    out.push("x1x1 tg=256x1x1")
+    out.push("\ncheck: ")
+    out.push_u64(ok)
+    out.push("/")
+    out.push_u64(checked)
+    out.push(" rows within 1e-3, worst rel err=")
+    std.text.push_f64(mut out, worst, 6u8)
+    out.push("\ntime: reps=")
+    out.push_u64(reps)
+    out.push(" host_ms=")
+    std.text.push_f64(mut out, host_ms, 3u8)
+    out.push(" gpu_ms=")
+    std.text.push_f64(mut out, gpu_ms, 3u8)
+    out.push(" GB/s=")
+    std.text.push_f64(mut out, gbps, 2u8)
+    out.push(" gpu_GB/s=")
+    std.text.push_f64(mut out, gpu_gbps, 2u8)
+    out.push("\n")
+
+    metal_pipe_free(pipe)
+    metal_lib_free(lib)
+    metal_buf_free(xbuf)
+    metal_buf_free(ybuf)
+    metal_buf_free(rbuf)
+    metal_buf_free(wbuf)
+    metal_unmap_file(wbuf.ptr, mapped)
+    metal_ctx_free(ctx)
+    out
+}
