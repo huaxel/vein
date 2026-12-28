@@ -1038,6 +1038,22 @@ priv fn m_accept_ready(
     any
 }
 
+/// Report a failed prefill to the client, close its socket, and return the
+/// slot to the free state.
+priv fn m_prefill_error(mut slots: Vec<MSlot>, si: u64, status: u64, msg: str, free_feats: bool) needs { std.Unsafe, Hip, std.sys.Net } {
+    if free_feats && slots[si].pf_feats != 0u64 {
+        let _ = Hip.hipFree(slots[si].pf_feats)
+        slots[si].pf_feats = 0u64
+    }
+    let raw = slots[si].raw
+    if raw >= 0i32 {
+        let _ = sr_http_raw(raw, status, "application/json", sr_err_body(msg))
+        m_close_raw(raw)
+    }
+    slots[si].raw = -1i32
+    slots[si].prefilling = false
+}
+
 /// Advance one prefilling slot by one chunk and return whether work was done.
 /// Short suffix prefill runs one 8-row decode segment per tick; long prefill
 /// runs one pass per tick, so active slots decode between passes.
@@ -1106,11 +1122,7 @@ priv fn m_prefill_step(
             alloc_bufs(need_rows)?
         } catch {
             std.Malformed { .. } => {
-                let raw = slots[si].raw
-                let _ = sr_http_raw(raw, 503u64, "application/json", sr_err_body("out of memory growing prefill buffers"))
-                m_close_raw(raw)
-                slots[si].raw = -1i32
-                slots[si].prefilling = false
+                m_prefill_error(mut slots, si, 503u64, "out of memory growing prefill buffers", false)
                 return (next_rr, true)
             },
         }
@@ -1123,11 +1135,7 @@ priv fn m_prefill_step(
             dev(need_rows * 5 * HID * 2)?
         } catch {
             std.Malformed { .. } => {
-                let raw = slots[si].raw
-                let _ = sr_http_raw(raw, 503u64, "application/json", sr_err_body("out of memory allocating DFlash features"))
-                m_close_raw(raw)
-                slots[si].raw = -1i32
-                slots[si].prefilling = false
+                m_prefill_error(mut slots, si, 503u64, "out of memory allocating DFlash features", false)
                 return (next_rr, true)
             },
         }
@@ -1143,15 +1151,7 @@ priv fn m_prefill_step(
         }
     }
     if !found {
-        if slots[si].pf_feats != 0u64 {
-            let _ = Hip.hipFree(slots[si].pf_feats)
-            slots[si].pf_feats = 0u64
-        }
-        let raw = slots[si].raw
-        let _ = sr_http_raw(raw, 500u64, "application/json", sr_err_body("prefill pass mismatch"))
-        m_close_raw(raw)
-        slots[si].raw = -1i32
-        slots[si].prefilling = false
+        m_prefill_error(mut slots, si, 500u64, "prefill pass mismatch", true)
         return (next_rr, true)
     }
     if slots[si].pf_use_d2 {

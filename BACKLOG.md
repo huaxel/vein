@@ -207,6 +207,10 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- Prefill error cleanup (2026-12-28): `m_prefill_error` centralizes HTTP
+  error reporting, socket close, feature cleanup, and slot reset for failed
+  prefill buffer/feature allocations and pass mismatches. Live server suite
+  passed 10/10.
 - DFlash head setup (2026-12-28): `load_dflash_head` shares the raw Q6_K
   output-weight upload, DFlash2 open, head planarization/screen setup between
   `dflash-gen` and `batch-dflash-gen`. Verified with small GPU runs: single
