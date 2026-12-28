@@ -124,19 +124,17 @@ root VM tests, GPU-free kernel build + spill gate, shader rebuild +
   (GPU targets, SPIR-V lowering, `std.gpu`, WMMA, `--cpu`). Until those land,
   `retarget.py` remains the practical GPU backend.
 
-### 10. Integrate the `panel-layout` engine/kernel branch
+### 10. Verify the integrated `panel-layout` branch
 
-Worktree `/home/juan/worktrees/vein-panel`, branch `panel-layout`, HEAD
-`e81138a` is clean and contains the current engine/kernel work that is not
-yet on `main`: in-place expert-order panel FFN kernels, packed concurrent
-prompt prefill in the 8-slot HTTP server, row-group paired Q8_0×F16 dense
-kernel, W8A8 kernel with `m >= 512` routing, active HIP stream fix and
-`capture-check`, DFlash dynamic copy gate, and full-model verification docs.
+`panel-layout` is merged into `main` at `1788a08`: in-place expert-order
+panel FFN kernels, packed concurrent prompt prefill in the 8-slot HTTP
+server, row-group paired Q8_0×F16 dense kernel, W8A8 kernel with `m >= 512`
+routing, active HIP stream fix and `capture-check`, DFlash dynamic copy gate,
+and full-model verification docs. Offline checks pass, including `just ci`,
+host VM tests, kernel build/spill gate, and `gufo_host/build.sh`.
 
-- Merge or cherry-pick the branch after the concurrent edits in the main
-  checkout settle; resolve the `DECODE_PLAN.md` / `README.md` append overlap.
-- Re-run `just ci`, `blood check`, `blood test --engine vm` (32/32), the
-  cleanup `capture-check`, and a full-model smoke after integration.
+- Run the cleanup `capture-check` and a full-model smoke on a quiet GPU.
+- Refresh the end-to-end scoreboard on the merged branch.
 
 ### 11. Close the remaining prefill kernel gaps
 
@@ -194,6 +192,10 @@ under stable clocks before quoting them as wins.
 - `tools/common.py` and importable `tools/gpuclients.py`.
 - Deduplication in `decode.blood`, `model.blood`, `batch.blood`,
   `serve_multi.blood`, `dflash.blood`, `spec.blood`, and `layer.blood`.
+- Integrated the `panel-layout` engine/kernel branch into `main` at `1788a08`.
+  Idle servers pack concurrent fresh prompts through `prefill_packed`, while
+  cached, short, long, or busy-server pending requests promote to the chunked
+  per-slot prefill path. Both documentation histories were kept.
 
 ## Pending from the 2026-12-28 Blood 0.0.25 and server pass
 
