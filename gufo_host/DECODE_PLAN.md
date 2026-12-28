@@ -646,7 +646,9 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       `users8` 270.1 / 226.6 / 315.8 / 297.6. Teacher-forced agreement:
       vein spec `511/512` and `1018/1024`, vein dflash `511/512` and
       `1018/1024`. This is a single-round snapshot; earlier `board5` DFlash2
-      numbers came from a different clock window.
+      numbers came from a different clock window. A quiet-window recheck of
+      solo `vein dflash` on `docs` measured 303.9 / 352.4 / 346.6 tok/s over
+      three runs, so the 206.5 scoreboard figure was clock-limited.
 - [x] Per-session prompt lookup copies in multi-user `batch-dflash-gen`
       (2026-12-26): added `find_copy_min` / `COPY_LONG_MIN = 24` in
       `lookup.blood` and per-session `resumes` + `copy_trust` EMA (0.7/0.3,
