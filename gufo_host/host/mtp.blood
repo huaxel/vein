@@ -347,14 +347,14 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
     if n == 0 || n + k + ROWS > CACHE || depth == 0 || depth >= SEG || k == 0 {
         fail std.Malformed { at: 127u64 }
     }
-    let cat = open_catalog(path0, path1)?
     let prompt = read_all(tokens_path, n * 4)?
-    hip_ok(Model.mmq_init(0i32), 45)?
-    let ws = load_blocks(cat)?
+    let bm = load_batch_model(path0, path1)?
+    let cat = bm.cat
+    let ws = bm.ws
+    let src = bm.src
     let sts = alloc_states(ws[..], 1u64, true)?
     let h = load_head(cat)?
     let x = load_mtp(cat, h.out)?
-    let src = spec_src(cat)?
     let d = alloc_dec()?
     let m = alloc_dec()?
     let use_graph = n + k + ROWS <= 2048

@@ -96,12 +96,12 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     if n == 0 || n + k + ROWS > CACHE || depth == 0 || depth >= SEG || k == 0 {
         fail std.Malformed { at: 150u64 }
     }
-    let cat = open_catalog(path0, path1)?
     let prompt = read_all(tokens_path, n * 4)?
-    hip_ok(Model.mmq_init(0i32), 45)?
-    let ws = load_blocks(cat)?
+    let bm = load_batch_model(path0, path1)?
+    let cat = bm.cat
+    let ws = bm.ws
+    let src = bm.src
     let sts = alloc_states(ws[..], 1u64, true)?
-    let src = spec_src(cat)?
     // Upload raw Q6_K output.weight and open DFlash2 BEFORE head_planarize
     // converts output.weight in-place to q6_Kp (HeadToQ2K reads raw Q6_K;
     // Rescore reads q6_Kp once planarized).

@@ -44,10 +44,10 @@ four loops remain large and similar.
   fixed-width batch-gen and spec. Remaining setup tails and the full shared
   step engine remain.
 - Shared `load_batch_model` loads the catalog, blocks, and n-gram source for
-  packed-prefill, the HTTP server, and `load_batch_base`, which adds prompt,
-  decoder, position/token buffers, and head scratch for batch-gen,
-  batch-spec-gen, and batch-dflash-gen. Remaining setup tails and the full
-  shared step engine remain.
+  packed-prefill, the HTTP server, single-user `spec-gen`/`dflash-gen`, and
+  `load_batch_base`, which adds prompt, decoder, position/token buffers, and
+  head scratch for batch-gen, batch-spec-gen, and batch-dflash-gen. Remaining
+  setup tails and the full shared step engine remain.
 - Keep the existing benchmark output format stable so recorded numbers remain
   comparable.
 
@@ -210,7 +210,9 @@ wrapper count keeps growing.
   setup across batch-gen, batch-spec-gen, and batch-dflash-gen. Verified with
   small GPU runs: packed-prefill argmax 2/2, batch-gen 16/16, batch-spec-gen
   16/16, and batch-dflash-gen 16/16 teacher-forced agreement. The HTTP server
-  now uses the same loader; live protocol suite passed 10/10.
+  now uses the same loader; live protocol suite passed 10/10. Single-user
+  `spec-gen` and `dflash-gen` also reuse the loader and matched the same
+  greedy outputs on N=1024/K=8 runs.
 - N-gram row lookup allocation (2026-12-28): `ngram_rows` returns a fixed
   `[u64; 16]` instead of allocating a `Vec` per token; hint, row, warm, and
   range callers reuse the value. Verified by the 10-test live server suite and
