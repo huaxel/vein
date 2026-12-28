@@ -213,10 +213,6 @@ priv fn read_u32(addr: u64, index: u64) -> u32 needs { std.Unsafe } {
     std.ffi.Ptr<u32>.from_raw(addr).read_at(index)
 }
 
-priv fn write_u64(addr: u64, index: u64, value: u64) needs { std.Unsafe } {
-    std.ffi.MutPtr<u64>.from_raw(addr).write_at(index, value)
-}
-
 priv fn release(addr: u64) needs { std.Unsafe, CRt } {
     CRt.free(std.ffi.Ptr<u8>.from_raw(addr))
 }
