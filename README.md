@@ -365,6 +365,7 @@ conflicting thinking settings).
 just ci                    # GPU-free gate: checks, VM + native tests, syntax, whitespace
 just test-native           # native tokenizer edge tests (CAlloc + host linker)
 just test-lavapipe         # optional Blood SPIR-V probes on Mesa lavapipe
+just test-server           # optional live socket-level HTTP/SSE server tests
 blood test --engine vm --skip-tag native   # pure logic tests
 blood check                # types, ownership, effects
 blood lint

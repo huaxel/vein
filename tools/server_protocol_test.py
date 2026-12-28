@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Live socket-level checks for the multi-slot HTTP/SSE server.
+
+Run with VEIN_TEST_HOST pointing at a built blood-host binary. Model paths
+default to the local Qwen4 shard layout and can be overridden with
+VEIN_TEST_SHARD1, VEIN_TEST_SHARD2, and VEIN_TEST_DFLASH.
+"""
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import unittest
+
+HOST = os.environ.get('VEIN_TEST_HOST')
+SHARD1 = os.environ.get(
+    'VEIN_TEST_SHARD1',
+    '/mnt/ai_models/models/gufo-qwen4-q4kxl/UD-Q4_K_XL/'
+    'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf')
+SHARD2 = os.environ.get(
+    'VEIN_TEST_SHARD2',
+    '/mnt/ai_models/models/gufo-qwen4-q4kxl/UD-Q4_K_XL/'
+    'Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf')
+DFLASH = os.environ.get(
+    'VEIN_TEST_DFLASH',
+    '/mnt/ai_models/models/gufo-qwen4-dflash2/'
+    'Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf')
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def wait_ready(proc, port, timeout=120.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+            conn.request('GET', '/health')
+            r = conn.getresponse()
+            body = r.read()
+            conn.close()
+            if r.status == 200 and json.loads(body).get('status') == 'ok':
+                return
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        time.sleep(0.2)
+    proc.terminate()
+    try:
+        out, err = proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+    raise RuntimeError(f'server did not become ready (rc={proc.returncode})\n'
+                       f'stdout:\n{out}\nstderr:\n{err}')
+
+
+class ServerProtocolTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not HOST or not os.path.isfile(HOST):
+            raise unittest.SkipTest('set VEIN_TEST_HOST to a built blood-host binary')
+        missing = [p for p in (SHARD1, SHARD2, DFLASH) if not os.path.isfile(p)]
+        if missing:
+            raise unittest.SkipTest('missing model files: ' + ', '.join(missing))
+        cls.port = free_port()
+        env = dict(os.environ)
+        if os.environ.get('VEIN_TEST_LD_LIBRARY_PATH'):
+            env['LD_LIBRARY_PATH'] = os.environ['VEIN_TEST_LD_LIBRARY_PATH']
+        cls.proc = subprocess.Popen(
+            [HOST, 'serve', SHARD1, SHARD2, str(cls.port), 'qwen4', DFLASH, '-'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        try:
+            wait_ready(cls.proc, cls.port)
+        except Exception:
+            cls.proc = None
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        proc = getattr(cls, 'proc', None)
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+
+    def request(self, method, path, body=None, headers=None, timeout=120):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            r = conn.getresponse()
+            data = r.read()
+            return r.status, r.getheader('Content-Type'), data
+        finally:
+            conn.close()
+
+    def post_json(self, path, obj, timeout=120):
+        body = json.dumps(obj)
+        return self.request('POST', path, body,
+                            {'Content-Type': 'application/json',
+                             'Content-Length': str(len(body))},
+                            timeout=timeout)
+
+    def raw_request(self, data, timeout=5):
+        with socket.create_connection(('127.0.0.1', self.port), timeout=timeout) as s:
+            s.sendall(data)
+            s.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                try:
+                    b = s.recv(65536)
+                except (socket.timeout, ConnectionResetError):
+                    break
+                if not b:
+                    break
+                chunks.append(b)
+            return b''.join(chunks)
+
+    def test_static_endpoints(self):
+        st, _, body = self.request('GET', '/health')
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), {'status': 'ok'})
+
+        st, _, body = self.request('GET', '/v1/models')
+        self.assertEqual(st, 200)
+        models = json.loads(body)
+        self.assertEqual(models['data'][0]['id'], 'qwen4')
+
+        st, _, body = self.request('GET', '/props')
+        self.assertEqual(st, 200)
+        props = json.loads(body)
+        self.assertEqual(props['total_slots'], 8)
+        self.assertEqual(props['model_path'], 'qwen4')
+        self.assertIn('chat_template', props)
+
+        st, _, body = self.request('GET', '/slots')
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), [])
+
+        st, _, body = self.post_json('/tokenize', {'content': 'hello'})
+        self.assertEqual(st, 200)
+        toks = json.loads(body)['tokens']
+        self.assertTrue(toks and all(isinstance(t, int) for t in toks))
+
+    def test_http_errors(self):
+        st, _, body = self.request('GET', '/v1/completions')
+        self.assertEqual(st, 404)
+        self.assertIn('not found', json.loads(body)['error']['message'])
+
+        st, _, body = self.request('POST', '/nope', b'{}',
+                                   {'Content-Type': 'application/json',
+                                    'Content-Length': '2'})
+        self.assertEqual(st, 404)
+
+        st, _, body = self.request('POST', '/v1/completions', b'not json',
+                                   {'Content-Type': 'application/json',
+                                    'Content-Length': '8'})
+        self.assertEqual(st, 400)
+        self.assertIn('JSON object', json.loads(body)['error']['message'])
+
+        st, _, body = self.post_json('/v1/completions', [])
+        self.assertEqual(st, 400)
+
+        st, _, body = self.post_json('/v1/completions', {})
+        self.assertEqual(st, 400)
+        self.assertIn('invalid request', json.loads(body)['error']['message'])
+
+        st, _, body = self.post_json('/v1/completions', {'prompt': ''})
+        self.assertEqual(st, 400)
+        self.assertIn('prompt must not be empty', json.loads(body)['error']['message'])
+
+        st, _, body = self.post_json('/v1/chat/completions', {})
+        self.assertEqual(st, 400)
+        self.assertIn('invalid request', json.loads(body)['error']['message'])
+
+    def test_malformed_http_requests(self):
+        raw = self.raw_request(b'BAD\r\n\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 400'), raw[:80])
+        self.assertIn(b'malformed request', raw)
+
+        raw = self.raw_request(b'GET /health HTTP/1.1\r\nHost: x\r\n'
+                               b'Content-Length: nope\r\n\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 400'), raw[:80])
+
+        headers = b''.join(b'X%d: a\r\n' % i for i in range(300))
+        raw = self.raw_request(b'GET /health HTTP/1.1\r\nHost: x\r\n' +
+                               headers + b'\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 400'), raw[:80])
+
+    def test_streaming_and_non_streaming_parity(self):
+        req = {'prompt': 'Say hello', 'max_tokens': 4, 'temperature': 0}
+        st, _, body = self.post_json('/v1/completions', req)
+        self.assertEqual(st, 200)
+        plain = json.loads(body)
+        self.assertEqual(plain['object'], 'text_completion')
+        self.assertEqual(plain['usage']['completion_tokens'],
+                         plain['timings']['predicted_n'])
+        self.assertGreater(plain['usage']['completion_tokens'], 0)
+
+        req['stream'] = True
+        st, ctype, body = self.post_json('/v1/completions', req)
+        self.assertEqual(st, 200)
+        self.assertEqual(ctype, 'text/event-stream')
+        text = body.decode()
+        self.assertTrue(text.endswith('data: [DONE]\n\n'))
+        deltas = []
+        final = None
+        for frame in text.split('\n\n'):
+            if not frame.startswith('data: '):
+                continue
+            payload = frame[len('data: '):]
+            if payload == '[DONE]':
+                continue
+            obj = json.loads(payload)
+            choice = obj['choices'][0]
+            if choice.get('finish_reason') is None:
+                deltas.append(choice['text'])
+            else:
+                final = obj
+        self.assertIsNotNone(final)
+        self.assertEqual(''.join(deltas), plain['choices'][0]['text'])
+        self.assertIn('usage', final)
+        self.assertIn('timings', final)
+        self.assertEqual(final['usage']['completion_tokens'],
+                         plain['usage']['completion_tokens'])
+
+    def test_chat_tool_call_and_stop_sequence(self):
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': 'What is the capital of France? Answer in one word.',
+            'max_tokens': 8, 'temperature': 0, 'stop': ['.']})
+        self.assertEqual(st, 200)
+        obj = json.loads(body)
+        text = obj['choices'][0]['text']
+        self.assertIn('Paris', text)
+        self.assertNotIn('.', text)
+
+        req = {
+            'messages': [{'role': 'user', 'content': 'What is the weather in Paris?'}],
+            'tools': [{
+                'type': 'function',
+                'function': {
+                    'name': 'weather',
+                    'description': 'Get the weather',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {'city': {'type': 'string'}},
+                        'required': ['city'],
+                    },
+                },
+            }],
+            'max_tokens': 64, 'temperature': 0,
+        }
+        st, _, body = self.post_json('/v1/chat/completions', req)
+        self.assertEqual(st, 200)
+        obj = json.loads(body)
+        choice = obj['choices'][0]
+        self.assertEqual(choice['finish_reason'], 'tool_calls')
+        call = choice['message']['tool_calls'][0]
+        self.assertEqual(call['function']['name'], 'weather')
+        self.assertEqual(json.loads(call['function']['arguments']),
+                         {'city': 'Paris'})
+
+    def test_aborted_stream_cleans_up(self):
+        req = json.dumps({'prompt': 'Write a long paragraph.',
+                          'max_tokens': 256, 'temperature': 0, 'stream': True}).encode()
+        with socket.create_connection(('127.0.0.1', self.port), timeout=10) as s:
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n'
+                      b'Content-Type: application/json\r\n'
+                      b'Content-Length: ' + str(len(req)).encode() + b'\r\n\r\n' + req)
+            s.settimeout(10)
+            first = s.recv(4096)
+            self.assertTrue(first.startswith(b'HTTP/1.1 200'), first[:80])
+        t0 = time.time()
+        st, _, body = self.request('GET', '/health', timeout=5)
+        elapsed = time.time() - t0
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), {'status': 'ok'})
+        self.assertLess(elapsed, 2.0)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

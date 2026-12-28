@@ -72,16 +72,6 @@ prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
   single package layout for shared modules (or an upstream Blood change)
   rather than a symlink tree.
 
-### 8. Extend tests beyond the GPU-free gate
-
-`just ci` now covers Blood checks, host VM tests, Python compile, shell syntax,
-root VM tests, native tokenizer edge tests, GPU-free kernel build + spill gate,
-shader rebuild + `spirv-val`, and whitespace. Still missing:
-
-- Socket-level server protocol tests for live HTTP error paths and streaming;
-  pure HTTP/SSE framing, tool-call parsing, and cache-prefix helpers now have
-  VM tests.
-
 ### 9. Smaller follow-ups
 
 - `serve_multi.blood` and `batch.blood` still duplicate some active-set and
@@ -176,6 +166,11 @@ shader rebuild + `spirv-val`, and whitespace. Still missing:
   for Gufo 0.45 MTP/DFlash2 and vein spec/dflash are recorded in
   `gufo_host/DECODE_PLAN.md`; the earlier `board5` DFlash2 snapshot is noted as
   a different clock window.
+- Live socket-level server protocol tests: `tools/server_protocol_test.py` and
+  `just test-server` start the built server and check static endpoints,
+  400/404 paths, malformed request lines/header limits/Content-Length,
+  streaming/non-streaming parity, stop trimming, tool calls, and aborted
+  client cleanup.
 - Optional lavapipe probe run: `just test-lavapipe` builds the kernels and CLI
   in a temp directory and runs `blood-q8`, `blood-simd8`, and `blood-escape8`
   on Mesa lavapipe. All three passed with 0 mismatches and `trap_flag=0`.

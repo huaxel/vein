@@ -32,6 +32,14 @@ test-lavapipe:
     VK_ICD_FILENAMES="$icd" "$out/vein" blood-simd8 "$out/simd8.spv" 4096; \
     VK_ICD_FILENAMES="$icd" "$out/vein" blood-escape8 "$out/escape8.spv" 256
 
+# Optional: live socket-level HTTP/SSE server tests (needs model files and GPU).
+test-server:
+    out=$(mktemp -d -t vein-server-test.XXXXXX) && trap 'rm -rf "$out"' EXIT && \
+    cc=${BLOOD_CC:-$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang}; \
+    clr=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.clr^out"); \
+    BLOOD_CC="$cc" gufo_host/build.sh "$out" >/dev/null; \
+    VEIN_TEST_HOST="$out/blood-host" VEIN_TEST_LD_LIBRARY_PATH="$out:$clr/lib" python3 tools/server_protocol_test.py
+
 # Rebuild every GPU kernel GPU-free: SPIR-V validation, launcher sync, spill gate.
 kernels:
     out=$(mktemp -d -t vein-kernels.XXXXXX) && trap 'rm -rf "$out"' EXIT && blood_gpu/build.sh "$out" >/dev/null
