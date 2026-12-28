@@ -31,6 +31,7 @@ class CommonTests(unittest.TestCase):
             '123 busy 10% gtt 100 MiB blood-host serve',
             '456 busy 5% gtt 50 MiB python train.py',
             '789 busy 1% gtt 10 MiB /bin/gufo serve',
+            '790 busy 0% gtt 1106 MiB tts-server',
         ]
         with mock.patch.object(common, '_gpuclients_lines', return_value=lines):
             self.assertEqual(common.foreign(), ['456 busy 5% gtt 50 MiB python train.py'])

@@ -38,7 +38,17 @@ def _gpuclients_lines():
 
 
 def foreign():
-    return [l for l in _gpuclients_lines() if l.strip() and not any(m in l for m in MINE)]
+    lines = [l for l in _gpuclients_lines() if l.strip() and not any(m in l for m in MINE)]
+    # Idle processes that only hold GTT memory should not block the quiet
+    # window; MemAvailable still guards memory pressure and Watch keeps any
+    # process that becomes active during a run.
+    out = []
+    for l in lines:
+        m = re.search(r' busy (\d+)%', l)
+        if m is not None and int(m[1]) == 0:
+            continue
+        out.append(l)
+    return out
 
 
 def quiet(limit=6 * 3600):
