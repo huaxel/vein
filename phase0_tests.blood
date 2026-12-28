@@ -790,6 +790,26 @@ test "native tokenizer specials, BOS/EOS and chat detok" {
 }
 
 @tag("native")
+test "native tokenizer special first-byte mask" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["<s>", "[X]", "a", "b", "c"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [3i64, 3i64, 1i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let plain = lbt.tokenize_text(st, std.bytes.of_str("abc")[..], false, true)?
+        assert plain.len() == 3u64
+        assert plain[0] == 2u32 && plain[1] == 3u32 && plain[2] == 4u32
+        let bracket = lbt.tokenize_text(st, std.bytes.of_str("[X]")[..], false, true)?
+        assert bracket.len() == 1u64 && bracket[0] == 1u32
+        let mixed = lbt.tokenize_text(st, std.bytes.of_str("a[X]b<s>c")[..], false, true)?
+        assert mixed.len() == 5u64
+        assert mixed[0] == 2u32 && mixed[1] == 1u32 && mixed[2] == 3u32
+        assert mixed[3] == 0u32 && mixed[4] == 4u32
+    }
+}
+
+@tag("native")
 test "native tokenizer longest special match wins" {
     provide { std.Unsafe, lbt.CAlloc } {
         let toks = ["<s>", "<s>x", "a"]
