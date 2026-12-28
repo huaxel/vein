@@ -1122,6 +1122,18 @@ that touch a kernel pointer must stay inside the buffer it replaces.
     Gufo there needs a 128x128-tile Blood F16 kernel; the total is ~1.3% of a
     4096-token pass, so it is lower priority than the MoE/combine kernels.
 
+- Real-weight single-layer integration check (2026-12-28, full model still
+  memory-blocked): generated Gufo CPU `layer-ref` fixtures for layer 0 at
+  1,024 tokens and ran `blood-host layer` with no Blood kernels, Blood FFN,
+  Blood dense+W8A8, and all enabled (5 timed reps, 3 rounds each). All runs
+  PASS against the scalar reference (median error 0.00076, worst 0.03553,
+  identical to baseline); FFN runs change only the expected rounding hash
+  (`8636200247935298651` -> `7171701726518045398`). Median layer time:
+  baseline 8.80-8.91 ms, FFN 8.71-8.77 ms, dense+W8A8 8.45-8.77 ms, all
+  8.38-8.44 ms (~4-5% faster on this layer). This exercises the real
+  W8A8 `m=512` routing, Blood dense, panel FFN gate/up/down, and MoE path on
+  real Qwen4 weights without loading the 35 GB model.
+
 - [x] Route all shim launches through the active stream (2026-12-28):
   prefill wrappers in `shim.cpp` (dense/quantize/compact/Routed* prefill,
   GDN, Hc combine/mix, attention/indexer, PLE) still passed `nullptr`, i.e.
