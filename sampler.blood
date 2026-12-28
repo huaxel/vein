@@ -300,7 +300,7 @@ pub fn sampler_bench(rows: [f32], vocab: u64, pens: [Penalty], reps: u64, mut to
             sum = sum + t.to_u64()
         }
         out.push("blood greedy case=")
-        out.push(case.name.clone())
+        out.push(case.name)
         out.push(" rows=")
         out.push_u64(n_rows)
         out.push(" reps=")

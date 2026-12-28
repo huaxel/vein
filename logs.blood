@@ -278,9 +278,9 @@ pub fn parse_trace_text(text: str) -> TraceSummary fails { std.Malformed } {
         } else if line.contains(" x ") && line.contains(" us = ") {
             if rsplit_owned(line, ": ") is .Some(bp) {
                 if split_owned(bp.1, " x ") is .Some(p1) {
-                    let cnt = parse_u64_prefix(p1.0.clone())?
+                    let cnt = parse_u64_prefix(p1.0)?
                     if split_owned(p1.1, " us = ") is .Some(p2) {
-                        let per = parse_f64_prefix(p2.0.clone())?
+                        let per = parse_f64_prefix(p2.0)?
                         let t0 = p2.1.split_whitespace()
                         if t0.len() < 1 {
                             fail std.Malformed { at: 0 }
@@ -356,7 +356,7 @@ priv fn param_u64(inner: str, marker: str) -> Option<u64> {
     if split_owned(inner, marker) is .Some(p) {
         let t = p.1.trim_start()
         try {
-            .Some(parse_u64_prefix(t.clone())?)
+            .Some(parse_u64_prefix(t)?)
         } catch {
             std.Malformed { .. } => .None,
         }
@@ -368,7 +368,7 @@ priv fn param_u64(inner: str, marker: str) -> Option<u64> {
 priv fn param_bs(inner: str) -> u64 {
     if split_owned(inner, "bs=[") is .Some(p) {
         try {
-            parse_u64_prefix(p.1.clone())?
+            parse_u64_prefix(p.1)?
         } catch {
             std.Malformed { .. } => 1,
         }
@@ -380,7 +380,7 @@ priv fn param_bs(inner: str) -> u64 {
 priv fn parse_op_metrics(metrics: str) -> Option<(u64, f64, f64, str, f64, str)> {
     if split_owned(metrics, " runs - ") is .Some(p) {
         let runs = try {
-            parse_u64_prefix(p.0.clone())?
+            parse_u64_prefix(p.0)?
         } catch {
             std.Malformed { .. } => return .None,
         }
@@ -447,7 +447,7 @@ pub fn parse_ops_text(text: str) -> Vec<OpRow> {
             continue
         }
         seen.push(inner.clone())
-        let type_name = param_str(inner.clone(), "type_a=") ?? ""
+        let type_name = param_str(inner, "type_a=") ?? ""
         let bpe = match bpe_for(type_name) {
             .Some(v) => v,
             .None => continue,
@@ -457,9 +457,9 @@ pub fn parse_ops_text(text: str) -> Vec<OpRow> {
             .Some(v) => v,
             .None => continue,
         }
-        let mm = param_u64(inner.clone(), "m=") ?? 0
-        let n = param_u64(inner.clone(), "n=") ?? 1
-        let k = param_u64(inner.clone(), "k=") ?? 0
+        let mm = param_u64(inner, "m=") ?? 0
+        let n = param_u64(inner, "n=") ?? 1
+        let k = param_u64(inner, "k=") ?? 0
         let wbytes = 0.0
         let extra = 0.0
         let shape = "m="
@@ -469,8 +469,8 @@ pub fn parse_ops_text(text: str) -> Vec<OpRow> {
         shape.push(" k=")
         shape.push(ju(k))
         if is_id {
-            let nm = param_u64(inner.clone(), "n_mats=") ?? 0
-            let nu = param_u64(inner.clone(), "n_used=") ?? 0
+            let nm = param_u64(inner, "n_mats=") ?? 0
+            let nu = param_u64(inner, "n_used=") ?? 0
             wbytes = nu.to_f64() * mm.to_f64() * k.to_f64() * bpe
             extra = k.to_f64() * n.to_f64() * nu.to_f64() * 4.0 + mm.to_f64() * n.to_f64() * nu.to_f64() * 4.0
             shape.push(" n_mats=")
@@ -478,7 +478,7 @@ pub fn parse_ops_text(text: str) -> Vec<OpRow> {
             shape.push(" n_used=")
             shape.push(ju(nu))
         } else {
-            let bs = param_bs(inner.clone())
+            let bs = param_bs(inner)
             wbytes = bs.to_f64() * mm.to_f64() * k.to_f64() * bpe
             extra = bs.to_f64() * (k.to_f64() * n.to_f64() * 4.0 + mm.to_f64() * n.to_f64() * 4.0)
             shape.push(" bs=")

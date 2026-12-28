@@ -371,7 +371,7 @@ pub fn topk_bench(rows: [f32], vocab: u64, pens: [Penalty], reps: u64, seed: u64
         }
         times.sort_by { a, b => a.cmp(b) }
         text.push(if tuned { "blood-tuned topk case=" } else { "blood topk case=" })
-        text.push(case.name.clone())
+        text.push(case.name)
         text.push(" rows=")
         text.push_u64(n_rows)
         text.push(" reps=")

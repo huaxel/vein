@@ -35,7 +35,7 @@ priv fn stat_u64(lines: Vec<str>, key: str) -> u64 {
         let t = l.trim()
         if t.starts_with(key) {
             let rest = t[key.len()..t.len()].trim()
-            v = std.num.parse_u64(rest.clone()) ?? v
+            v = std.num.parse_u64(rest) ?? v
         }
     }
     v
@@ -104,7 +104,7 @@ pub fn isa_hot_loop(text: str) -> IsaLoop fails { std.Malformed } {
     if best_to == 0 {
         fail std.Malformed { at: 1 }
     }
-    let out = IsaLoop { header: best_label, lines: 0, wmma: 0, valu: 0, lds: 0, vmem: 0, smem: 0, salu: 0, wait: 0, vgprs: stat_u64(all.clone(), "VGPRs:"), spilled_vgprs: stat_u64(all.clone(), "Spilled VGPRs:"), subgroups_per_simd: stat_u64(all.clone(), "Subgroups per SIMD:") }
+    let out = IsaLoop { header: best_label, lines: 0, wmma: 0, valu: 0, lds: 0, vmem: 0, smem: 0, salu: 0, wait: 0, vgprs: stat_u64(all, "VGPRs:"), spilled_vgprs: stat_u64(all, "Spilled VGPRs:"), subgroups_per_simd: stat_u64(all, "Subgroups per SIMD:") }
     let n = best_from + 1
     while n <= best_to {
         let t = body[n].trim()
@@ -141,7 +141,7 @@ pub fn wmma_share(l: IsaLoop, valu_cycles: f64) -> f64 {
 pub fn isa_loop_text(name: str, l: IsaLoop) -> str {
     let out = name.clone()
     out.push(" loop@")
-    out.push(l.header.clone())
+    out.push(l.header)
     out.push(" instrs=")
     out.push_u64(l.lines)
     out.push(" wmma=")

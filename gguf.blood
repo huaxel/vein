@@ -236,7 +236,7 @@ pub fn read_prefix(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.Io
 }
 
 /// Offset and GGUF type of the metadata value `want`, if present.
-pub fn meta_find(buf: [u8], want: str) -> Option<(u32, u64)> fails { std.Malformed } {
+pub fn meta_find(buf: [u8], want: str) -> Option<(u32, u64)> {
     match gguf.find_kv(buf, want) {
         .Some(entry) => .Some((entry.value_type.to_u32(), entry.value_offset)),
         .None => .None,

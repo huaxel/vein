@@ -147,8 +147,8 @@ pub fn parse_runs(root: str) -> PrefixSummary needs { std.sys.Fs } {
         files_with_prefix_sha += 1
         let full_hash = run.config.prefix_sha256.clone()
         let hash = if full_hash.len() > 16 { full_hash[0..16].clone() } else { full_hash.clone() }
-        let engine = engine_of(rel.clone())
-        add_cohort(mut cohorts, hash.clone(), engine.clone())
+        let engine = engine_of(rel)
+        add_cohort(mut cohorts, hash, engine)
 
         if rel.contains("restart") || !rel.contains("warm") {
             continue

@@ -170,7 +170,7 @@ test "make_groups splits same-expert tile runs at max_tiles and covers every til
     let g = make_groups(te, 2)
     assert g == [0u32, 0u32, 2u32, 0u32, 2u32, 1u32, 1u32, 3u32, 1u32, 2u32, 4u32, 2u32, 2u32, 6u32, 2u32, 2u32, 8u32, 1u32]
     let r = make_routes(4096, 256, 8, 9, 16)
-    let groups = make_groups(r.tile_expert.clone(), 8)
+    let groups = make_groups(r.tile_expert, 8)
     let covered: u64 = 0
     let i: u64 = 0
     while i < groups.len() {
@@ -428,7 +428,7 @@ test "find_copy proposes what followed the longest recent match" {
     for i in 5u32..17u32 {
         xs.push(100u32 + i)
     }
-    let (from, m) = find_copy(ids_bytes(xs.clone())[..], 40, NO_RESUME)
+    let (from, m) = find_copy(ids_bytes(xs)[..], 40, NO_RESUME)
     assert from == 17
     assert m == 12
     // one generated token fewer: not enough, unless resuming near there

@@ -407,7 +407,7 @@ pub fn coopmat_probe(variants: Vec<CoopVariant>, workgroups: u32, local_size: u3
     let results: Vec<CoopResult> = Vec.new()
     for v in variants {
         let code = std.bytes.Bytes.new()
-        std.sys.Fs.read_into(v.spv.clone(), mut code)?
+        std.sys.Fs.read_into(v.spv, mut code)?
         let n = code.len()
         if n == 0 || n % 4 != 0 {
             fail std.Malformed { at: 10_080u64 }
@@ -513,7 +513,7 @@ pub fn coop_results_text(results: Vec<CoopResult>) -> str {
     for r in results {
         let v = r.tflops.clone()
         v.sort_by { a, b => a.cmp(b) }
-        out.push(r.name.clone())
+        out.push(r.name)
         out.push(" subgroup=")
         out.push_u64(r.subgroup_size.to_u64())
         out.push(" subgroups/wg=")

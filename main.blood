@@ -28,7 +28,7 @@ priv fn model_json(
     out.push(",\"active_params_B\":")
     out.push(jf(geom.active_params_B))
     out.push(",\"arch\":")
-    out.push(jstr(geom.arch.clone()))
+    out.push(jstr(geom.arch))
     out.push(",\"block_count\":")
     out.push(ju(geom.block_count))
     out.push(",\"decode_bw_GBps\":")
@@ -102,20 +102,20 @@ priv fn prefix_json(p: PrefixSummary) -> str {
         if !first {
             out.push(",")
         }
-        out.push(jstr(c.hash.clone()))
+        out.push(jstr(c.hash))
         out.push(":{\"engines\":[")
         let efirst = true
         for e in c.engines {
             if !efirst {
                 out.push(",")
             }
-            out.push(jstr(e.clone()))
+            out.push(jstr(e))
             efirst = false
         }
         out.push("],\"files\":")
         out.push(ju(c.files))
         out.push(",\"hash\":")
-        out.push(jstr(c.hash.clone()))
+        out.push(jstr(c.hash))
         out.push("}")
         first = false
     }
@@ -128,13 +128,13 @@ priv fn prefix_json(p: PrefixSummary) -> str {
             out.push(",")
         }
         out.push("{\"engine\":")
-        out.push(jstr(s.engine.clone()))
+        out.push(jstr(s.engine))
         out.push(",\"file\":")
-        out.push(jstr(s.file.clone()))
+        out.push(jstr(s.file))
         out.push(",\"intra_shared_frac\":")
         out.push(jf(s.intra_shared_frac))
         out.push(",\"model\":")
-        out.push(jstr(s.model.clone()))
+        out.push(jstr(s.model))
         out.push(",\"multi_session_shared\":{\"1\":")
         out.push(jf(s.shared1))
         out.push(",\"2\":")
@@ -142,7 +142,7 @@ priv fn prefix_json(p: PrefixSummary) -> str {
         out.push(",\"4\":")
         out.push(jf(s.shared4))
         out.push("},\"prefix_sha256\":")
-        out.push(jstr(s.prefix_sha256.clone()))
+        out.push(jstr(s.prefix_sha256))
         out.push(",\"prompt_tokens\":")
         out.push(ju_list(s.prompt_tokens))
         out.push(",\"recorded_ttft_s\":")
@@ -175,19 +175,19 @@ priv fn op_json(r: OpRow) -> str {
         .None => (),
     }
     out.push(",\"op\":")
-    out.push(jstr(r.op.clone()))
+    out.push(jstr(r.op))
     out.push(",\"params\":")
-    out.push(jstr(r.params.clone()))
+    out.push(jstr(r.params))
     out.push(",\"runs\":")
     out.push(ju(r.runs))
     out.push(",\"shape\":")
-    out.push(jstr(r.shape.clone()))
+    out.push(jstr(r.shape))
     out.push(",\"tflops\":")
     out.push(jf(r.tflops))
     out.push(",\"total_gbps\":")
     out.push(jf(r.total_gbps))
     out.push(",\"type\":")
-    out.push(jstr(r.type_name.clone()))
+    out.push(jstr(r.type_name))
     out.push(",\"us\":")
     out.push(jf(r.us))
     out.push(",\"weight_gbps\":")
@@ -230,7 +230,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let i: u64 = 1
         while i < args.len() {
             for t in read_tensors(args[i].clone())? {
-                prefill_classify(t.name.clone(), t.dims.clone(), frac, mut g)
+                prefill_classify(t.name, t.dims, frac, mut g)
             }
             i += 1
         }
@@ -263,7 +263,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let vocab = arg_u64(args[..], 3, 248320u64)?
         let rows_path = path_join2(args[1].clone(), "rows.f32")
         provide { std.Unsafe, CRt } {
-            write_logit_rows(rows_path.clone(), vocab, rows, 0x10617u64)?
+            write_logit_rows(rows_path, vocab, rows, 0x10617u64)?
         }
         let data = provide { std.Unsafe, CRt } { f32s_from_bytes(std.sys.Fs.read(rows_path)?)? }
         let pens = decisive_penalties(data[..], vocab, 64, 0xBEEFu64)?
@@ -305,7 +305,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
             i += 1
         }
         let out = "{\"arch\":"
-        out.push(jstr(g.arch.clone()))
+        out.push(jstr(g.arch))
         out.push(",\"block_count\":")
         out.push(ju(g.block_count))
         out.push(",\"expert_count\":")
@@ -334,7 +334,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
             if filter.len() > 0 && !t.name.contains(filter) {
                 continue
             }
-            out.push(t.name.clone())
+            out.push(t.name)
             out.push(" type=")
             out.push_u64(t.ggml_type.to_u64())
             out.push(" dims=")
@@ -698,7 +698,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let blocks = arg_u64(args[..], 2, 65536u64)?
         let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
         let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_blood_q8(args[1].clone(), blocks, placement)? }
-        std.sys.Stdio.write_out(text.clone())?
+        std.sys.Stdio.write_out(text)?
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_300u64 }
         }
@@ -709,7 +709,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let side = arg_u64(args[..], 2, 1024u64)?
         let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
         let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_blood_escape8(args[1].clone(), side, placement)? }
-        std.sys.Stdio.write_out(text.clone())?
+        std.sys.Stdio.write_out(text)?
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_200u64 }
         }
@@ -720,7 +720,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let groups = arg_u64(args[..], 2, 131072u64)?
         let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
         let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_blood_simd8(args[1].clone(), groups, placement, args.len() >= 4 && args[3] == "sum")? }
-        std.sys.Stdio.write_out(text.clone())?
+        std.sys.Stdio.write_out(text)?
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_100u64 }
         }
@@ -733,7 +733,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let k = arg_u64(args[..], 4, 64u64)?
         let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
         let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_blood_i8gemm(args[1].clone(), m, n, k, placement)? }
-        std.sys.Stdio.write_out(text.clone())?
+        std.sys.Stdio.write_out(text)?
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_600u64 }
         }
@@ -745,7 +745,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let eps = 0.000001f32
         let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
         let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_blood_rmsnorm(args[1].clone(), rows, eps, placement)? }
-        std.sys.Stdio.write_out(text.clone())?
+        std.sys.Stdio.write_out(text)?
         if text.contains("FAIL") {
             fail std.Malformed { at: 41_200u64 }
         }
@@ -758,7 +758,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let k = arg_u64(args[..], 4, 64u64)?
         let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
         let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_blood_f32gemm(args[1].clone(), m, n, k, placement)? }
-        std.sys.Stdio.write_out(text.clone())?
+        std.sys.Stdio.write_out(text)?
         if text.contains("FAIL") {
             fail std.Malformed { at: 41_000u64 }
         }
@@ -769,7 +769,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let n = arg_u64(args[..], 2, 65537u64)?
         let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
         let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_blood_f32sum(args[1].clone(), n, placement)? }
-        std.sys.Stdio.write_out(text.clone())?
+        std.sys.Stdio.write_out(text)?
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_800u64 }
         }
@@ -780,7 +780,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         let n = arg_u64(args[..], 2, 65537u64)?
         let placement = if (std.sys.Env.var("VEIN_VK_MEM") ?? "") == "host" { MEM_HOST } else { MEM_DEVICE }
         let text = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } { run_blood_blocksum(args[1].clone(), n, placement)? }
-        std.sys.Stdio.write_out(text.clone())?
+        std.sys.Stdio.write_out(text)?
         if text.contains("FAIL") {
             fail std.Malformed { at: 40_400u64 }
         }
@@ -808,9 +808,9 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         text.push(" worst_rel=")
         std.text.push_f64(mut text, r.worst, 5u8)
         text.push(" median_ms=")
-        std.text.push_f64(mut text, median_f64(r.ms.clone()), 3u8)
+        std.text.push_f64(mut text, median_f64(r.ms), 3u8)
         text.push(" median_tflops=")
-        std.text.push_f64(mut text, median_f64(r.tflops.clone()), 2u8)
+        std.text.push_f64(mut text, median_f64(r.tflops), 2u8)
         text.push(if r.failed == 0u64 { " PASS\n" } else { " FAIL\n" })
         std.sys.Stdio.write_out(text)?
         if r.dbg.len() > 0u64 {
@@ -923,10 +923,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
     }
     let exp_dir = args[0].clone()
     let repo_root = arg_str(args[..], 1, "/home/juan/projects/ai-inference-bench")
-    let runs = path_join2(exp_dir.clone(), "runs")
+    let runs = path_join2(exp_dir, "runs")
 
-    let mem_sizes = parse_memcpy_file(path_join2(runs.clone(), "vk_memcpy.log"))?
-    let read_gbps = parse_read_probe_file(path_join2(runs.clone(), "read-probe.log"))?
+    let mem_sizes = parse_memcpy_file(path_join2(runs, "vk_memcpy.log"))?
+    let read_gbps = parse_read_probe_file(path_join2(runs, "read-probe.log"))?
     let ceiling: f64 = 0.0
     let best: f64 = 0.0
     let mem_out = "{"
@@ -966,7 +966,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
     mem_out.push(sizes_body)
     mem_out.push("}")
 
-    let ops = parse_ops_file(path_join2(runs.clone(), "op-probe.log"))
+    let ops = parse_ops_file(path_join2(runs, "op-probe.log"))
     let peak: f64 = 0.0
     for r in ops {
         if r.label is .Some(lbl) && lbl == "coopmat_q8_0_practical" {
@@ -1033,16 +1033,16 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
 
     let traces = "{"
     traces.push("\"Gemma-4-26B-A4B\":")
-    traces.push(trace_json(parse_trace_file(path_join2(runs.clone(), "trace-gemma.log"))?))
+    traces.push(trace_json(parse_trace_file(path_join2(runs, "trace-gemma.log"))?))
     traces.push(",\"Qwen3.6-35B\":")
-    traces.push(trace_json(parse_trace_file(path_join2(runs.clone(), "trace-q36.log"))?))
+    traces.push(trace_json(parse_trace_file(path_join2(runs, "trace-q36.log"))?))
     traces.push(",\"Qwen3.8-27B\":")
-    traces.push(trace_json(parse_trace_file(path_join2(runs.clone(), "trace-q38.log"))?))
+    traces.push(trace_json(parse_trace_file(path_join2(runs, "trace-q38.log"))?))
     traces.push(",\"Qwen4-35B\":")
-    traces.push(trace_json(parse_trace_file(path_join2(runs.clone(), "trace-q4.log"))?))
+    traces.push(trace_json(parse_trace_file(path_join2(runs, "trace-q4.log"))?))
     traces.push("}")
 
-    let prefix = parse_runs(repo_root.clone())
+    let prefix = parse_runs(repo_root)
     let prefix_body = prefix_json(prefix)
 
     let ops_body = "["
@@ -1067,14 +1067,14 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
     ledger.push(traces)
     ledger.push("}\n")
     ledger.push("{\"prefix\":")
-    ledger.push(prefix_body.clone())
+    ledger.push(prefix_body)
     ledger.push("}\n")
     ledger.push("{\"ops\":")
     ledger.push(ops_body)
     ledger.push("}\n")
-    let probe_body = prefix_probe_json(path_join2(runs.clone(), "prefix-concurrency-probe.json"))?
+    let probe_body = prefix_probe_json(path_join2(runs, "prefix-concurrency-probe.json"))?
     ledger.push("{\"prefix_probe\":")
-    ledger.push(probe_body.clone())
+    ledger.push(probe_body)
     ledger.push("}\n")
     // Per-model replications; a missing or empty (aborted) probe file is skipped.
     let extra_keys: Vec<str> = Vec.new()
@@ -1084,16 +1084,16 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
         name.push(tag)
         name.push(".json")
         let pp_path = path_join2(runs, name)
-        if std.sys.Fs.exists(pp_path.clone())? {
-            let text = std.sys.Fs.read_text(pp_path.clone())?
+        if std.sys.Fs.exists(pp_path)? {
+            let text = std.sys.Fs.read_text(pp_path)?
             if text.trim().len() > 0 {
                 let body = prefix_probe_json(pp_path)?
                 let key = "prefix_probe_"
                 key.push(tag)
                 ledger.push("{\"")
-                ledger.push(key.clone())
+                ledger.push(key)
                 ledger.push("\":")
-                ledger.push(body.clone())
+                ledger.push(body)
                 ledger.push("}\n")
                 extra_keys.push(key)
                 extra_bodies.push(body)
@@ -1103,7 +1103,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fa
     ledger.push("{\"practical_coopmat_tflops\":")
     ledger.push(jf(peak))
     ledger.push("}\n")
-    std.sys.write_text(path_join2(exp_dir.clone(), "ledger.jsonl"), ledger)?
+    std.sys.write_text(path_join2(exp_dir, "ledger.jsonl"), ledger)?
 
     let analysis = "{\"memcpy\":"
     analysis.push(mem_out)

@@ -34,7 +34,7 @@ pub struct RoutedReport {
 
 pub fn run_routed_probe(gguf: str, tensor_name: str, tokens: u64, top_k: u64, seed: u64, reps: u64, spv: str, version: u64, bm: u64, placement: u64) -> RoutedReport needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     // ---- locate and read the expert tensor ----
-    let all = read_tensors(gguf.clone())?
+    let all = read_tensors(gguf)?
     let found: Option<u64> = .None
     let idx: u64 = 0
     while idx < all.len() {
@@ -77,7 +77,7 @@ pub fn run_routed_probe(gguf: str, tensor_name: str, tokens: u64, top_k: u64, se
     let tile: u64 = if version == 2 { 16 } else { ROUTE_TILE }
     let routes = make_routes(tokens, experts, top_k, seed ^ 0x5EEDu64, tile)
     let tiles = routes.tile_expert.len()
-    let table: Vec<u32> = if version == 2 { make_groups(routes.tile_expert.clone(), 8) } else { routes.tile_expert.clone() }
+    let table: Vec<u32> = if version == 2 { make_groups(routes.tile_expert, 8) } else { routes.tile_expert.clone() }
     let grid_y: u64 = if version == 2 { table.len() / 3 } else { tiles }
 
     // ---- device buffers ----
@@ -227,7 +227,7 @@ pub fn routed_report_text(r: RoutedReport) -> str {
     out.push(" BM=")
     out.push_u64(r.bm)
     out.push(" ")
-    out.push(r.tensor.clone())
+    out.push(r.tensor)
     out.push(" M=")
     out.push_u64(r.m)
     out.push(" K=")
@@ -255,9 +255,9 @@ pub fn routed_report_text(r: RoutedReport) -> str {
     out.push_u64(r.mem_flags.to_u64())
     out.push(if (r.mem_flags & 1u32) != 0u32 { " (DEVICE_LOCAL: may sit in the 512 MiB carveout; rerun with VEIN_VK_MEM=host)" } else { " (host/GTT, realistic for model weights)" })
     out.push("\nmedian_ms=")
-    std.text.push_f64(mut out, median_f64(r.ms.clone()), 3u8)
+    std.text.push_f64(mut out, median_f64(r.ms), 3u8)
     out.push(" median_tflops=")
-    std.text.push_f64(mut out, median_f64(r.tflops.clone()), 2u8)
+    std.text.push_f64(mut out, median_f64(r.tflops), 2u8)
     out.push(" reps=")
     out.push_u64(r.tflops.len())
     out.push("\ntraffic model (no cache reuse): weights_GB=")
