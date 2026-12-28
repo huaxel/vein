@@ -716,7 +716,8 @@ extra quantization pass, and is bit-exact with Gufo's W8A8 GEMM
 (`bad=0, max_abs=0` over 8.4M outputs on `2048x4096x4096`, 1M on
 `256x4096x8192`, and 8.4M on `2048x4096x512`). Microbench with the pinned
 Gufo library shows ~parity at `2048x4096x4096` and ~3-6% faster at
-`2048x4096x512`; full-model prefill A/B is pending a quiet-memory window
-because the 21 GB model plus 8-slot/other-session allocations currently
-exceed available system memory. In-repo reference/bench:
+`2048x4096x512`. Full-model verification with Blood FFN + dense + W8A8 on
+Qwen4-35B-A3B gave ~1% faster prefill at N=1024 (`315-319 ms` vs `319-320 ms`),
+parity at N=4096 within clock noise, identical decode token IDs, and no kernel
+errors. In-repo reference/bench:
 `blood_gpu/native/run_native OUT/w8a8gemm_wmma.hsaco w8a8wmma 271 77 512`.

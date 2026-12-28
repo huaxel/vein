@@ -1040,8 +1040,8 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   replay of stored generated sequences: `code` max previous match 10 (no
   copy either way); `readme` has a 12-token false trigger (old `copied 0/15`);
   `s300` matches up to 20, accepted 11/30 at 12 tokens. Unit test added in
-  `phase0_tests.blood`. GPU A/B on code/readme/s300 is queued behind the
-  full-model memory guard (`/tmp/ct/model_watch.py`).
+  `phase0_tests.blood`. GPU A/B of the copy gate on code/readme/s300 has not
+  been run; full-model output parity with the Blood kernels is recorded below.
 - Dense RegW `row_group` pairing added (2026-12-28): `k_q8f16reg_wmma` now
   applies Gufo's neighbouring-row-tile pairing when `m % 512 == 0`. Paired
   same-process old-vs-new: `2048x4096x4096` +3.6-5.2% (28.8->29.4-29.7 TF,
@@ -1094,8 +1094,7 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   rows-fastest order within noise on `2048x4096x4096`/`2048x4096x512` and gave
   the same ~5% narrow-shape deficit (Gufo's 64x128 BK=4 path), so the wrapper
   stays simple rows-fastest and narrow shapes stay on fallback. Full-model
-  prefill A/B pending a memory window (concurrent `llama-server` holding
-  21 GB GTT plus active builds left <32 GB available).
+  prefill verification is recorded below.
 
 - Dense-shape audit after row-group pairing (2026-12-28): paired same-process
   Blood `k_q8f16reg_wmma` vs Gufo `DenseF16Gemm` on the remaining Qwen4 dense
@@ -1122,8 +1121,8 @@ that touch a kernel pointer must stay inside the buffer it replaces.
     Gufo there needs a 128x128-tile Blood F16 kernel; the total is ~1.3% of a
     4096-token pass, so it is lower priority than the MoE/combine kernels.
 
-- Real-weight single-layer integration check (2026-12-28, full model still
-  memory-blocked): generated Gufo CPU `layer-ref` fixtures for layer 0 at
+- Real-weight single-layer integration check (2026-12-28): generated Gufo CPU
+  `layer-ref` fixtures for layer 0 at
   1,024 tokens and ran `blood-host layer` with no Blood kernels, Blood FFN,
   Blood dense+W8A8, and all enabled (5 timed reps, 3 rounds each). All runs
   PASS against the scalar reference (median error 0.00076, worst 0.03553,
@@ -1146,9 +1145,6 @@ that touch a kernel pointer must stay inside the buffer it replaces.
     baseline and Blood (15/16 teacher-forced agreement), no GPU errors/resets.
   - Note: idle GPU clock is 600 MHz; short `reps=2` runs can stay below boost
     (observed 2-4x swings). Use reps>=10 at N=1024 for timing.
-  - Earlier watcher skipped remaining DFlash copy-gate A/B because its
-    `busy<=5` check sampled the just-finished run; the full-model verification
-    above was run manually with the same host/kernels.
 
 - [x] Route all shim launches through the active stream (2026-12-28):
   prefill wrappers in `shim.cpp` (dense/quantize/compact/Routed* prefill,
@@ -1163,5 +1159,5 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   router_topk, compact, combine_mixer, combine_moe and causal attention on an
   explicit stream, poisons outputs, replays the graph and compares byte-for-byte
   against eager runs — all 15 checks pass, 0 kernel events. Host builds,
-  32/32 VM tests pass;
-  full-model GPU re-run pending memory window.
+  32/32 VM tests pass and the full-model GPU runs above completed without
+  kernel events.
