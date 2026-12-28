@@ -43,6 +43,10 @@ four loops remain large and similar.
   `alloc_attn_batch` share GDN/attention scratch allocation and staging for
   fixed-width batch-gen and spec. Remaining setup tails and the full shared
   step engine remain.
+- Shared `load_batch_base` now loads the catalog, prompt, blocks, n-gram
+  source, decoder, position/token buffers, and head scratch for batch-gen,
+  batch-spec-gen, and batch-dflash-gen. Remaining setup tails and the full
+  shared step engine remain.
 - Keep the existing benchmark output format stable so recorded numbers remain
   comparable.
 
@@ -199,6 +203,11 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- Batch setup extraction (2026-12-28): `load_batch_base` shares model,
+  n-gram, decoder, position/token, and head-scratch setup across batch-gen,
+  batch-spec-gen, and batch-dflash-gen. Verified with small GPU runs:
+  batch-gen 16/16, batch-spec-gen 16/16, and batch-dflash-gen 16/16
+  teacher-forced agreement.
 - N-gram row lookup allocation (2026-12-28): `ngram_rows` returns a fixed
   `[u64; 16]` instead of allocating a `Vec` per token; hint, row, warm, and
   range callers reuse the value. Verified by the 10-test live server suite and

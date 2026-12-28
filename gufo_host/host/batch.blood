@@ -9,6 +9,33 @@ priv fn alloc_head_scratch() -> (u64, u64) needs { std.Unsafe, CMem, Hip, Model 
     (dev(Model.q8_1_bytes(32i32, HID.to_i32()))?, dev(VOCAB * 4)?)
 }
 
+priv struct BatchBase {
+    cat: Catalog,
+    prompt: Vec<u8>,
+    ws: Vec<Blk>,
+    src: SpecSrc,
+    d: Dec,
+    pos_dev: u64,
+    tok_host: u64,
+    hq: u64,
+    first_logits: u64,
+}
+
+/// Load the model blocks, n-gram source, decoder scratch, and batch I/O buffers
+/// shared by the speculative batch benchmarks.
+priv fn load_batch_base(path0: str, path1: str, tokens_path: str, n: u64, rows: u64) -> BatchBase needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let cat = open_catalog(path0, path1)?
+    let prompt = read_all(tokens_path, n * 4)?
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws = load_blocks(cat)?
+    let src = spec_src(cat)?
+    let d = alloc_dec()?
+    let pos_dev = dev(rows * 8)?
+    let tok_host = host_mem(rows * 4)?
+    let (hq, first_logits) = alloc_head_scratch()?
+    BatchBase { cat, prompt, ws, src, d, pos_dev, tok_host, hq, first_logits }
+}
+
 /// Verify every session's generated tokens against teacher-forced prefill.
 priv fn verify_sessions(buf: Bufs, ws: [Blk], sts: [LState], cat: Catalog, h: Head, hq: u64, first_logits: u64, seqs: [Vec<u8>], lens: [u64], positions: [u64], b: u64, k: u64) -> (u64, u64, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let total_agree: u64 = 0
@@ -238,17 +265,18 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
     if b == 0 || b > SEG || k == 0 || n < 96 + (b - 1) * 16 || n + k > CACHE || (graph != 0 && n + k > 2048) {
         fail std.Malformed { at: 140u64 }
     }
-    let cat = open_catalog(path0, path1)?
-    let prompt = read_all(tokens_path, n * 4)?
-    hip_ok(Model.mmq_init(0i32), 45)?
-    let ws = load_blocks(cat)?
+    let bc = load_batch_base(path0, path1, tokens_path, n, b)?
+    let cat = bc.cat
+    let prompt = bc.prompt
+    let ws = bc.ws
+    let src = bc.src
+    let d = bc.d
+    let pos_dev = bc.pos_dev
+    let tok_host = bc.tok_host
+    let hq = bc.hq
+    let first_logits = bc.first_logits
     let h = load_head(cat)?
-    let src = spec_src(cat)?
-    let d = alloc_dec()?
     d.n = b
-    let pos_dev = dev(b * 8)?
-    let tok_host = host_mem(b * 4)?
-    let (hq, first_logits) = alloc_head_scratch()?
 
     // Allocate `b` independent KV/GDN/PLE state stacks (no rollback snapshots).
     let sts = alloc_states(ws[..], b, false)?
@@ -1037,19 +1065,20 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     if b == 0 || b > SEG || depth == 0 || w > SEG || r > ROWS || k == 0 || n < 96 + (b - 1) * 16 || n + k + w > CACHE {
         fail std.Malformed { at: 141u64 }
     }
-    let cat = open_catalog(path0, path1)?
-    let prompt = read_all(tokens_path, n * 4)?
-    hip_ok(Model.mmq_init(0i32), 45)?
-    let ws = load_blocks(cat)?
+    let bc = load_batch_base(path0, path1, tokens_path, n, r)?
+    let cat = bc.cat
+    let prompt = bc.prompt
+    let ws = bc.ws
+    let src = bc.src
+    let d = bc.d
+    let pos_dev = bc.pos_dev
+    let tok_host = bc.tok_host
+    let hq = bc.hq
+    let first_logits = bc.first_logits
     let h = load_head(cat)?
     let x = load_mtp(cat, h.out)?
-    let src = spec_src(cat)?
-    let d = alloc_dec()?
     d.n = r
     let m = alloc_dec()?
-    let pos_dev = dev(b * 8)?
-    let tok_host = host_mem(r * 4)?
-    let (hq, first_logits) = alloc_head_scratch()?
     let draft_res = dev(b * HC * 4)?
     let draft_ids_host = host_mem(b * 4)?
 
@@ -1471,12 +1500,17 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     if b == 0 || b > SEG || depth == 0 || depth > 7 || max_w > SEG || max_r > ROWS || k == 0 || n < 96 + (b - 1) * 16 || n + k + max_w > CACHE {
         fail std.Malformed { at: 150u64 }
     }
-    let cat = open_catalog(path0, path1)?
-    let prompt = read_all(tokens_path, n * 4)?
-    hip_ok(Model.mmq_init(0i32), 45)?
-    let ws = load_blocks(cat)?
+    let bc = load_batch_base(path0, path1, tokens_path, n, max_r)?
+    let cat = bc.cat
+    let prompt = bc.prompt
+    let ws = bc.ws
+    let src = bc.src
+    let d = bc.d
+    let pos_dev = bc.pos_dev
+    let tok_host = bc.tok_host
+    let hq = bc.hq
+    let first_logits = bc.first_logits
     let il: u64 = 0
-    let src = spec_src(cat)?
     let h_norm = dev_from(fetch(cat, "output_hc_norm.weight", 0u32)?)?
     let h_down = dev_from(fetch(cat, "output_hc_down.weight", 8u32)?)?
     let h_up = dev_from(fetch(cat, "output_hc_up.weight", 8u32)?)?
@@ -1512,12 +1546,8 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
         s_idx += 1
     }
 
-    let d = alloc_dec()?
     d.n = max_r
     d.feats = dev(ROWS * 5 * HID * 2)?
-    let pos_dev = dev(b * 8)?
-    let tok_host = host_mem(ROWS * 4)?
-    let (hq, first_logits) = alloc_head_scratch()?
     let out_toks = host_mem(b * 8 * 4)?
     let out_confs = host_mem(b * 8 * 4)?
     let b_handles = host_mem(b * 8)?
