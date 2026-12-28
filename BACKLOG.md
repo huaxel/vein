@@ -39,8 +39,10 @@ four loops remain large and similar.
   `batch_rates` and `batch_report` compute rates and emit the verified report;
   `stage_lookahead_hints` and `stage_lookahead_rows` share lookahead staging
   across the batch-gen and spec loops (dflash shares hints and keeps inline
-  row staging to overlap with layer 0). Setup tails and the full shared step
-  engine remain.
+  row staging to overlap with layer 0). `alloc_gdn_batch` and
+  `alloc_attn_batch` share GDN/attention scratch allocation and staging for
+  fixed-width batch-gen and spec. Remaining setup tails and the full shared
+  step engine remain.
 - Keep the existing benchmark output format stable so recorded numbers remain
   comparable.
 

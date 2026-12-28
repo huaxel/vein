@@ -210,6 +210,27 @@ priv fn decode_layers_batch(d: Dec, ws: [Blk], sts: [LState], positions: [u64], 
     }
 }
 
+/// Allocate and stage the GatedDeltaNetBatch table for `b` sessions of `w`
+/// rows, returning `(item_bytes, items, fused_state)`.
+priv fn alloc_gdn_batch(ws: [Blk], sts: [LState], d: Dec, b: u64, w: u64, snaps: bool) -> (u64, u64, u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Dk } fails { std.Malformed } {
+    let item_bytes = Dk.gdn_item_bytes()
+    let gdn_items = dev(LAYERS * b * item_bytes)?
+    let gbb = b * Dk.gdn_fused_state_bytes()
+    let gbfs = dev(gbb)?
+    hip_ok(Layer.hipMemset(gbfs, 0i32, gbb), 14)?
+    stage_gdn_batch(ws[..], sts[..], d, gdn_items, b, w, snaps)?
+    (item_bytes, gdn_items, gbfs)
+}
+
+/// Allocate and stage the AttentionBatch row/session tables for `b` sessions
+/// of `w` rows, returning `(rows, sessions)`.
+priv fn alloc_attn_batch(ws: [Blk], sts: [LState], pos_dev: u64, b: u64, w: u64) -> (u64, u64) needs { std.Unsafe, CMem, Hip, Dk } fails { std.Malformed } {
+    let rows = dev(b * w * Dk.attn_batch_row_bytes())?
+    let sess = dev(LAYERS * b * Dk.attn_batch_sess_bytes())?
+    stage_attn_batch(ws[..], sts[..], rows, sess, pos_dev, b, w)?
+    (rows, sess)
+}
+
 /// Multi-stream batched greedy decode of `b` independent sessions (`1 <= b <= 8`),
 /// each prefilled to a distinct length `n - s * 16`, then decoded together for `k`
 /// steps. Verifies every session against teacher-forced prefill.
@@ -261,20 +282,15 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
         s_idx += 1
     }
 
-    let item_bytes = Dk.gdn_item_bytes()
-    let gdn_items = dev(LAYERS * b * item_bytes)?
-    let gbb = b * Dk.gdn_fused_state_bytes()
-    let gbfs = dev(gbb)?
-    hip_ok(Layer.hipMemset(gbfs, 0i32, gbb), 14)?
-    stage_gdn_batch(ws[..], sts[..], d, gdn_items, b, 1u64, false)?
+    let (item_bytes, gdn_items, gbfs) = alloc_gdn_batch(ws[..], sts[..], d, b, 1u64, false)?
 
     let attn_rows_dev: u64 = 0
     let attn_sess_dev: u64 = 0
     let sess_bytes = Dk.attn_batch_sess_bytes()
     if n + k <= 2048 {
-        attn_rows_dev = dev(b * Dk.attn_batch_row_bytes())?
-        attn_sess_dev = dev(LAYERS * b * sess_bytes)?
-        stage_attn_batch(ws[..], sts[..], attn_rows_dev, attn_sess_dev, pos_dev, b, 1u64)?
+        let (rows, sess) = alloc_attn_batch(ws[..], sts[..], pos_dev, b, 1u64)?
+        attn_rows_dev = rows
+        attn_sess_dev = sess
     }
 
     let slot = host_mem(8)?
@@ -1098,16 +1114,9 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     }
 
     // Stage GatedDeltaNetBatch items (with per-session rollback snapshots) and AttentionBatch tables.
-    let item_bytes = Dk.gdn_item_bytes()
-    let gdn_items = dev(LAYERS * b * item_bytes)?
-    let gbb = b * Dk.gdn_fused_state_bytes()
-    let gbfs = dev(gbb)?
-    hip_ok(Layer.hipMemset(gbfs, 0i32, gbb), 14)?
-    stage_gdn_batch(ws[..], sts[..], d, gdn_items, b, w, true)?
+    let (item_bytes, gdn_items, gbfs) = alloc_gdn_batch(ws[..], sts[..], d, b, w, true)?
     let sess_bytes = Dk.attn_batch_sess_bytes()
-    let attn_rows_dev = dev(r * Dk.attn_batch_row_bytes())?
-    let attn_sess_dev = dev(LAYERS * b * sess_bytes)?
-    stage_attn_batch(ws[..], sts[..], attn_rows_dev, attn_sess_dev, pos_dev, b, w)?
+    let (attn_rows_dev, attn_sess_dev) = alloc_attn_batch(ws[..], sts[..], pos_dev, b, w)?
 
     // Static AttentionBatch tables for batched MTP catch-up (b * w rows using pos_dev)
     // and batched MTP drafting (b rows using mtp_pos_dev).
