@@ -170,8 +170,9 @@ prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
 - Live socket-level server protocol tests: `tools/server_protocol_test.py` and
   `just test-server` start the built server and check static endpoints,
   400/404 paths, malformed request lines/header limits/Content-Length,
-  streaming/non-streaming parity, stop trimming, tool calls, and aborted
-  client cleanup.
+  streaming/non-streaming parity, cached long-prompt suffix reuse, a 4-way
+  concurrent fresh-prompt burst, stop trimming, tool calls, and aborted client
+  cleanup.
 - Optional lavapipe probe run: `just test-lavapipe` builds the kernels and CLI
   in a temp directory and runs `blood-q8`, `blood-simd8`, and `blood-escape8`
   on Mesa lavapipe. All three passed with 0 mismatches and `trap_flag=0`.

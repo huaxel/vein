@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 HOST = os.environ.get('VEIN_TEST_HOST')
 SHARD1 = os.environ.get(
@@ -268,6 +269,38 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertEqual(call['function']['name'], 'weather')
         self.assertEqual(json.loads(call['function']['arguments']),
                          {'city': 'Paris'})
+
+    def test_cached_prompt_suffix(self):
+        prefix = 'The quick brown fox jumps over the lazy dog.\n' * 20
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': prefix, 'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200)
+        first = json.loads(body)
+        self.assertGreater(first['timings']['prompt_n'], 96)
+
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': prefix + 'Again', 'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200)
+        second = json.loads(body)
+        self.assertGreater(second['timings']['cache_n'], 96)
+        self.assertEqual(second['timings']['prompt_n'],
+                         second['usage']['prompt_tokens'] - second['timings']['cache_n'])
+        self.assertGreater(second['timings']['prompt_n'], 0)
+
+    def test_concurrent_packed_prompts(self):
+        prompts = [
+            ('alpha ' * 80) + str(i)
+            for i in range(4)
+        ]
+        def ask(prompt):
+            return self.post_json('/v1/completions', {
+                'prompt': prompt, 'max_tokens': 2, 'temperature': 0})
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(ask, prompts))
+        for st, _, body in results:
+            self.assertEqual(st, 200)
+            obj = json.loads(body)
+            self.assertGreater(obj['usage']['completion_tokens'], 0)
 
     def test_aborted_stream_cleans_up(self):
         req = json.dumps({'prompt': 'Write a long paragraph.',
