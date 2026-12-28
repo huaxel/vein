@@ -10,7 +10,7 @@ One user: 256 greedy tokens after each prompt. Several users: B prompts of
 prompt cache off. A Gufo aggregate counts only the window in which every
 request is generating. Runs that shared the GPU are kept but marked foreign.
 """
-import json, os, re, subprocess, sys, threading, time, urllib.error, urllib.request, statistics as st
+import argparse, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.request, statistics as st
 from common import CLR, IMG, MODELS, P, REL, S1, S2, foreign, ids, quiet, vocab
 
 D2GGUF = os.path.join(MODELS, 'gufo-qwen4-dflash2', 'Qwen4-35B-A3B-DFlash2-%s.gguf' % os.environ.get('DFLASH', 'Q4_K_M'))
@@ -144,18 +144,32 @@ def report(out):
 
 
 def main():
-    if sys.argv[1] == '--report': return report(sys.argv[2])
-    out, host = sys.argv[1], sys.argv[2]; rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 3
-    log = open(out + '/runs.jsonl', 'a'); text = vocab()
+    ap = argparse.ArgumentParser(description='Alternate Vein and Gufo runs on the same prompts.')
+    ap.add_argument('outdir', help='directory holding runs.jsonl')
+    ap.add_argument('hostdir', nargs='?', help='directory with the built blood-host')
+    ap.add_argument('rounds', nargs='?', type=int, default=3, help='alternating rounds (default: 3)')
+    ap.add_argument('engines', nargs='?', help="comma list of engines, e.g. 'gufo dflash2,vein dflash'")
+    ap.add_argument('--report', action='store_true', help='print the table for OUTDIR and exit')
+    args = ap.parse_args()
+    if args.report:
+        if args.hostdir is not None:
+            ap.error('--report takes only OUTDIR')
+        return report(args.outdir)
+    if args.hostdir is None:
+        ap.error('HOSTDIR is required unless --report is used')
+    text = vocab()
     order = [('gufo', 'off'), ('vein', 'off'), ('gufo', 'mtp'), ('vein', 'spec'), ('gufo', 'dflash2'), ('vein', 'dflash')]
-    if len(sys.argv) > 4: order = [e for e in order if f'{e[0]} {e[1]}' in sys.argv[4].split(',')]
-    for r in range(rounds):
-        for eng, mode in order if r % 2 == 0 else order[::-1]:
-            def emit(**k):
-                log.write(json.dumps(dict(round=r, engine=f'{eng} {mode}', time=time.time(), **k)) + '\n'); log.flush()
-            quiet(); t0 = int(time.time())
-            gufo(mode, text, emit) if eng == 'gufo' else vein(host, mode, emit)
-            if resets(t0): sys.exit('GPU reset in the kernel log; stopping')
+    if args.engines is not None:
+        wanted = args.engines.split(',')
+        order = [e for e in order if f'{e[0]} {e[1]}' in wanted]
+    with open(args.outdir + '/runs.jsonl', 'a') as log:
+        for r in range(args.rounds):
+            for eng, mode in order if r % 2 == 0 else order[::-1]:
+                def emit(**k):
+                    log.write(json.dumps(dict(round=r, engine=f'{eng} {mode}', time=time.time(), **k)) + '\n'); log.flush()
+                quiet(); t0 = int(time.time())
+                gufo(mode, text, emit) if eng == 'gufo' else vein(args.hostdir, mode, emit)
+                if resets(t0): sys.exit('GPU reset in the kernel log; stopping')
     print('DONE', flush=True)
 
 

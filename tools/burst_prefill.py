@@ -6,7 +6,7 @@
 Sends B simultaneous short prompts of N tokens (default: 8x128, 8x256, 8x512,
 4x1024) with prompt caching off, measuring wall time to all B first tokens.
 """
-import json, os, re, struct, subprocess, sys, threading, time, urllib.error, urllib.request, statistics as st
+import argparse, json, os, re, struct, subprocess, sys, threading, time, urllib.error, urllib.request, statistics as st
 from common import CLR, IMG, MODELS, P, REL, S1, S2, quiet, vocab
 
 PORT, NAME = 18472, 'vein-burst'
@@ -86,8 +86,11 @@ def vein_burst(host, tok_path, reps=3):
 
 
 def main():
-    host = sys.argv[1]
-    tok_path = sys.argv[2] if len(sys.argv) > 2 else f'{P}/readme.i32'
+    ap = argparse.ArgumentParser(description='Compare Gufo and Vein burst prefill.')
+    ap.add_argument('hostdir', help='directory with the built blood-host')
+    ap.add_argument('tokens', nargs='?', default=f'{P}/readme.i32', help='token file (default: $VEIN_GH_DIR/spec/prompts/readme.i32)')
+    args = ap.parse_args()
+    host, tok_path = args.hostdir, args.tokens
     with open(tok_path, 'rb') as f:
         raw = f.read()
     toks = struct.unpack(f'<{len(raw) // 4}i', raw)
