@@ -669,8 +669,8 @@ priv fn ngram_ids(tokens: [u8], t: u64, eos: u64) -> (u64, u64, u64) {
 /// Starts reading the n-gram rows of tokens [from, from + n) into the page
 /// cache; does not wait.
 priv fn ngram_warm(ng: Ngram, tokens: [u8], from: u64, n: u64) needs { CMem, std.sys.Fs } fails { std.sys.IoError } {
-    let table = std.sys.Fs.open(ng.path, std.sys.OpenHow.ReadNonBlock)?
-    defer std.sys.Fs.close_quiet(move table)
+    let table = std.os.from_raw(ng.raw_fd)
+    defer { let _ = std.os.into_raw(move table); }
     let t = from
     while t < from + n {
         let (x0, x1, x2) = ngram_ids(tokens, t, ng.eos)
@@ -689,8 +689,8 @@ priv fn ngram_warm(ng: Ngram, tokens: [u8], from: u64, n: u64) needs { CMem, std
 /// warmed every slot (only half distinct in code prompts) and then hashed
 /// the same rows again.
 priv fn ngram_range(ng: Ngram, tokens: [u8], from: u64, n: u64, out: u64) needs { std.Unsafe, CMem, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let table = std.sys.Fs.open(ng.path, std.sys.OpenHow.ReadNonBlock)?
-    defer std.sys.Fs.close_quiet(move table)
+    let table = std.os.from_raw(ng.raw_fd)
+    defer { let _ = std.os.into_raw(move table); }
     let p = std.ffi.MutPtr<f32>.from_raw(out)
     let book = iq4nl_book()
     let slots = n * 16
@@ -769,6 +769,7 @@ priv fn ngram_range(ng: Ngram, tokens: [u8], from: u64, n: u64, out: u64) needs 
 /// Decoded n-gram rows [tokens][16][128] as F32 bytes in host memory.
 priv fn ngram_embeddings(cat: Catalog, tokens: [u8], n: u64) -> u64 needs { std.Unsafe, CMem, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let ng = ngram_ctx(cat)?
+    defer close_ngram(ng)
     let h = host_mem(n * HID * 4)?
     ngram_range(ng, tokens, 0, n, h)?
     h

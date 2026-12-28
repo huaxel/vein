@@ -1072,6 +1072,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
     }
     let ebase = embed_base(path0)?
     let ng = ngram_ctx(cat)?
+    defer close_ngram(ng)
     let erow = host_mem(HC * 4)?
     let step_ns: Vec<u64> = Vec.new()
     let prep_ns: Vec<u64> = Vec.new()
@@ -1316,7 +1317,7 @@ priv struct Ngram {
     vocab: Vec<u64>,
     eos: u64,
     base: u64,
-    path: str,
+    raw_fd: i32,
 }
 
 priv fn ngram_ctx(cat: Catalog) -> Ngram needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -1331,13 +1332,24 @@ priv fn ngram_ctx(cat: Catalog) -> Ngram needs { std.sys.Fs } fails { std.sys.Io
     if mul.len() != 3 || offs.len() != 16 || meta_ints(head, "qwen4exp.rope.freq_base")?[0] != 0x4B18_9680u64 || meta_ints(head, "qwen4exp.attention.indexer.top_k")?[0] != 2048 {
         fail std.Malformed { at: 44u64 }
     }
+    let table_path = if shard == 0 { cat.path0.clone() } else { cat.path1.clone() }
+    let table = std.sys.Fs.open(table_path, std.sys.OpenHow.ReadNonBlock)?
+    let raw_fd = table.borrow().raw_fd()
+    let _ = std.os.into_raw(move table)
     Ngram {
         mul,
         offs,
         vocab,
         eos,
         base: if shard == 0 { cat.shard0[ti].offset } else { cat.shard1[ti].offset },
-        path: if shard == 0 { cat.path0.clone() } else { cat.path1.clone() },
+        raw_fd,
+    }
+}
+
+priv fn close_ngram(ng: Ngram) needs { std.sys.Fs } {
+    if ng.raw_fd >= 0i32 {
+        let fd = std.os.from_raw(ng.raw_fd)
+        std.sys.Fs.close_quiet(move fd)
     }
 }
 
@@ -1352,8 +1364,8 @@ priv const NGRAM_ROWS: u64 = 160003584
 /// awake: after ~0.2 s with every row cached it enters a power state that
 /// costs the next cold read 9.7 ms, half a token.
 priv fn ngram_hint(ng: Ngram, t0: u64, t1: u64, t2: u64, seed: u64) needs { CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
-    let table = std.sys.Fs.open(ng.path, std.sys.OpenHow.ReadNonBlock)?
-    defer std.sys.Fs.close_quiet(move table)
+    let table = std.os.from_raw(ng.raw_fd)
+    defer { let _ = std.os.into_raw(move table); }
     for r in ngram_rows(t0, t1, t2, ng.mul[..], ng.offs[..], ng.vocab[..]) {
         let _ = CMem.fadvise(table.borrow().raw_fd(), (ng.base + r * 72).to_i64(), 72i64, 3i32)
     }
@@ -1362,8 +1374,8 @@ priv fn ngram_hint(ng: Ngram, t0: u64, t1: u64, t2: u64, seed: u64) needs { CMem
 
 /// Token t's n-gram embedding row (16 x 128 F32) to host memory `out`.
 priv fn ngram_row(ng: Ngram, t0: u64, t1: u64, t2: u64, out: u64) needs { std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
-    let table = std.sys.Fs.open(ng.path, std.sys.OpenHow.ReadNonBlock)?
-    defer std.sys.Fs.close_quiet(move table)
+    let table = std.os.from_raw(ng.raw_fd)
+    defer { let _ = std.os.into_raw(move table); }
     let p = std.ffi.MutPtr<f32>.from_raw(out)
     let book = iq4nl_book()
     let g: u64 = 0

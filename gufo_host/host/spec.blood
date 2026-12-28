@@ -61,9 +61,9 @@ pub struct SpecSrc {
     pub ids: u64,
 }
 
-/// Releases the host staging and device buffers owned by a SpecSrc
-/// (`ng` holds only metadata vectors and needs no explicit free).
-pub fn free_spec_src(src: SpecSrc) needs { std.Unsafe, CMem, Hip } {
+/// Releases the host staging and device buffers owned by a SpecSrc.
+pub fn free_spec_src(src: SpecSrc) needs { std.Unsafe, CMem, Hip, std.sys.Fs } {
+    close_ngram(src.ng)
     if src.hres != 0u64 {
         CMem.free(std.ffi.Ptr<u8>.from_raw(src.hres))
     }

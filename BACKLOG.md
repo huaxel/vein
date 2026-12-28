@@ -199,6 +199,10 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- N-gram table fd reuse (2026-12-28): `Ngram` now keeps one read-only table
+  fd for hint, row, range and warm calls instead of opening and closing the
+  11.5 GB shard on every row; contexts close it at cleanup. Removed the unused
+  stored path field. Verified by the 10-test live server suite and full CI.
 - Blood lint gate (2026-12-28): `just check` now runs `blood lint`; removed
   server-loop `clone_in_loop` copies of model/template/path strings and added
   `blood-lint.json` allowances for the existing advice-only rules. Lint now
