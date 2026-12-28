@@ -377,15 +377,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     sync()?
     let total = std.sys.Clock.now() - t0
     if use_graph {
-        gi = 0
-        while gi <= ROWS {
-            if execs[gi] != 0 {
-                hip_ok(Graph.hipGraphExecDestroy(execs[gi]), 99)?
-            }
-            gi += 1
-        }
-        hip_ok(Graph.hipStreamDestroy(gst), 100)?
-        Dk.set_stream(0u64)
+        destroy_verify_graphs(execs[..], gst, 0u64)?
     }
     D2.close(d2h)
     CMem.free(std.ffi.Ptr<u8>.from_raw(gslot))

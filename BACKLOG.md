@@ -211,6 +211,10 @@ wrapper count keeps growing.
   `gufo_host/host/graphs.blood` shares verify stream creation, pre-warm,
   graph capture, and state reset between `spec-gen` and `dflash-gen`.
   Verified with N=1024 K=8 runs producing the same generated tokens.
+- Verify graph teardown (2026-12-28): `destroy_verify_graphs` shares graph
+  executable and stream teardown between `spec-gen` and `dflash-gen`, and
+  `spec-gen` releases its host `hids` scratch buffer. Verified N=1024 K=8 runs
+  producing the same generated tokens.
 - Prefill error cleanup (2026-12-28): `m_prefill_error` centralizes HTTP
   error reporting, socket close, feature cleanup, and slot reset for failed
   prefill buffer/feature allocations and pass mismatches. Live server suite

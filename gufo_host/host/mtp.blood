@@ -571,20 +571,10 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
     sync()?
     let total = std.sys.Clock.now() - t0
     if use_graph {
-        gi = 0
-        while gi <= ROWS {
-            if execs[gi] != 0 {
-                hip_ok(Graph.hipGraphExecDestroy(execs[gi]), 99)?
-            }
-            gi += 1
-        }
-        if draft_exec != 0 {
-            hip_ok(Graph.hipGraphExecDestroy(draft_exec), 99)?
-        }
-        hip_ok(Graph.hipStreamDestroy(gst), 100)?
-        Dk.set_stream(0u64)
+        destroy_verify_graphs(execs[..], gst, draft_exec)?
     }
     CMem.free(std.ffi.Ptr<u8>.from_raw(gslot))
+    CMem.free(std.ffi.Ptr<u8>.from_raw(hids))
     let made = seq.len() / 4 - n - 1
     let o = "spec-gen N=$n K=$k\ngenerated:"
     let i: u64 = 0

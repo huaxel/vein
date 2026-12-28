@@ -56,3 +56,19 @@ pub fn capture_verify_graphs(mut d: Dec, ws: [Blk], sts: [LState], mut execs: Ve
     sync()?
     gst
 }
+
+/// Destroy captured verify graph executables and their stream.
+pub fn destroy_verify_graphs(execs: [u64], gst: u64, extra: u64) needs { Hip, Graph, Dk } fails { std.Malformed } {
+    let i: u64 = 0
+    while i < execs.len {
+        if execs[i] != 0u64 {
+            hip_ok(Graph.hipGraphExecDestroy(execs[i]), 99)?
+        }
+        i += 1
+    }
+    if extra != 0u64 {
+        hip_ok(Graph.hipGraphExecDestroy(extra), 99)?
+    }
+    hip_ok(Graph.hipStreamDestroy(gst), 100)?
+    Dk.set_stream(0u64)
+}
