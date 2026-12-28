@@ -26,11 +26,11 @@ static hipStream_t g_stream = nullptr;
 extern "C" {
 std::uint64_t gk_q8_bytes(std::uint64_t n, std::uint64_t k) { return q::Q8TiledBytes(n, k); }
 void gk_quantize_q8(const void* x, void* out, std::uint64_t n, std::uint64_t k) {
-  q::QuantizeQ8Tiled(static_cast<const float*>(x), out, n, k, nullptr);
+  q::QuantizeQ8Tiled(static_cast<const float*>(x), out, n, k, g_stream);
 }
 std::int32_t gk_dense_q8(const void* w, const void* xq, void* y, std::uint64_t n, std::uint64_t m,
                          std::uint64_t k) {
-  return q::W8A8Gemm(w, xq, static_cast<float*>(y), n, m, k, nullptr) ? 0 : -1;
+  return q::W8A8Gemm(w, xq, static_cast<float*>(y), n, m, k, g_stream) ? 0 : -1;
 }
 // ---- decode (one to eight tokens): the vec kernels, not the prefill tiles ----
 std::uint64_t gk_q8_1_bytes(std::uint64_t n, std::uint64_t k) {
@@ -57,24 +57,24 @@ void gk_compact(const void* ids, const void* counts, void* bounds, void* cursors
   using I = std::int32_t;
   q::RoutedCompact(static_cast<const I*>(ids), static_cast<const std::uint32_t*>(counts),
                    static_cast<I*>(bounds), static_cast<I*>(cursors), static_cast<I*>(rows_token),
-                   static_cast<I*>(rows_slot), tokens, used, experts, nullptr);
+                   static_cast<I*>(rows_slot), tokens, used, experts, g_stream);
 }
 std::int32_t gk_moe_gated(const void* gate, const void* up, std::uint32_t ggml_type, const void* x,
                           const void* tiles, std::uint32_t n_tiles, const void* bounds,
                           const void* rows_token, const void* rows_slot, void* out, std::uint64_t m,
                           std::uint64_t k) {
   if (blood_moe_gated(gate, up, ggml_type, x, tiles, n_tiles, bounds, rows_token, rows_slot, out, m,
-                      k, nullptr) == 0) {
+                      k, g_stream) == 0) {
     return 0;
   }
   using I = std::int32_t;
-  blood_prof_gufo_begin(nullptr);
+  blood_prof_gufo_begin(g_stream);
   const bool ok = q::RoutedGatedF16Gemm(
       gate, up, static_cast<q::WeightType>(ggml_type), static_cast<const __half*>(x),
       static_cast<const I*>(tiles), n_tiles, static_cast<const I*>(bounds),
       static_cast<const I*>(rows_token), static_cast<const I*>(rows_slot),
-      static_cast<__half*>(out), m, k, nullptr);
-  blood_prof_gufo_end(0, nullptr);
+      static_cast<__half*>(out), m, k, g_stream);
+  blood_prof_gufo_end(0, g_stream);
   return ok ? 0 : -1;
 }
 
@@ -88,7 +88,7 @@ void gk_rms_norm(const F* x, const F* gamma, F* out, std::uint32_t n, F eps) {
   q::RmsNormRows(x, gamma, out, n, kHc, kStreams, eps, g_stream);
 }
 void gk_narrow(const F* x, void* out, std::uint64_t count) {
-  q::NarrowActivations(x, out, false, count, nullptr);
+  q::NarrowActivations(x, out, false, count, g_stream);
 }
 void gk_silu_scale(F* x, F scale, std::uint64_t count) { q::SiluScale(x, scale, count, g_stream); }
 std::uint64_t gk_padded_stride(std::uint64_t n, std::uint64_t m, std::uint64_t k) {
@@ -96,11 +96,11 @@ std::uint64_t gk_padded_stride(std::uint64_t n, std::uint64_t m, std::uint64_t k
 }
 std::int32_t gk_dense_f16(const void* w, const H* x, F* out, std::uint64_t n, std::uint64_t m,
                           std::uint64_t k, std::uint64_t stride) {
-  return q::DenseF16Gemm(w, x, out, n, m, k, nullptr, stride) ? 0 : -1;
+  return q::DenseF16Gemm(w, x, out, n, m, k, g_stream, stride) ? 0 : -1;
 }
 std::int32_t gk_small_f16(const void* w, const H* x, F* out, std::uint64_t n, std::uint64_t m,
                           std::uint64_t k) {
-  return q::UnquantizedF16Gemm(w, x, out, n, m, k, nullptr) ? 0 : -1;
+  return q::UnquantizedF16Gemm(w, x, out, n, m, k, g_stream) ? 0 : -1;
 }
 std::uint32_t gk_inject_parts() { return q::HcInjectPartsVec4(kHidden); }
 void gk_hc_epilogue(const F* xn, const F* gate, const F* inject_w, F* mixed, F* inject,
@@ -110,7 +110,7 @@ void gk_hc_epilogue(const F* xn, const F* gate, const F* inject_w, F* mixed, F* 
 std::int32_t gk_ssm_in(const void* w, const H* x, const F* conv_w, const F* history, F* qkvz,
                        F* convolved, std::uint32_t n) {
   return q::DenseF16SsmGemm(w, x, conv_w, history, qkvz, convolved, n, kSsmRows, kHidden, kChannels,
-                            4, nullptr)
+                            4, g_stream)
              ? 0
              : -1;
 }
@@ -121,7 +121,7 @@ std::int32_t gk_gdn(const F* qkvz, const F* alpha_beta, const F* conv_w, const F
   return q::GatedDeltaNet(qkvz, kSsmRows, qkvz + kChannels, kSsmRows, alpha_beta, conv_w, a, dt,
                           norm_w, conv_state, conv_scratch, nullptr, nullptr, raw, state,
                           reinterpret_cast<F*>(out_half), nullptr, {}, {}, n, 16, 32, 128, 4, true,
-                          true, eps, nullptr, out_half, {}, stride)
+                          true, eps, g_stream, out_half, {}, stride)
              ? 0
              : -1;
 }
@@ -131,7 +131,7 @@ std::int32_t gk_gdn_unconv(const F* qkvz, const F* alpha_beta, const F* conv_w, 
   return q::GatedDeltaNet(qkvz, kSsmRows, qkvz + kChannels, kSsmRows, alpha_beta, conv_w, a, dt,
                           norm_w, conv_state, conv_scratch, nullptr, nullptr, raw, state,
                           reinterpret_cast<F*>(out_half), nullptr, {}, {}, n, 16, 32, 128, 4, true,
-                          false, eps, nullptr, out_half, {}, stride)
+                          false, eps, g_stream, out_half, {}, stride)
              ? 0
              : -1;
 }
@@ -163,8 +163,8 @@ std::int32_t gk_gdn_decode(const F* qkv, const F* z, const F* alpha_beta, const 
   bool ok = hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) == hipSuccess &&
             q::GatedDeltaNetBatch(static_cast<const q::GdnBatchItem*>(dev_item), 1, n, 1,
                                   qkv_stride, z_stride, conv_w, a, dt, norm_w, 16, 32, eps,
-                                  nullptr) &&
-            hipStreamSynchronize(nullptr) == hipSuccess;
+                                  g_stream) &&
+            hipStreamSynchronize(g_stream) == hipSuccess;
   ok = hipFree(dev_item) == hipSuccess && ok;
   return ok ? 0 : -1;
 }
@@ -176,20 +176,20 @@ std::int32_t gk_combine_mixer(F* res, const F* block_out, F* inject, const F* ga
                               void* xn_q8, std::uint32_t n, F eps, F* defer_w, const F* inject_w,
                               const std::uint16_t* res16) {
   return q::HcCombineF16(res, block_out, inject, q::HcInjectPartsVec4(kHidden), gamma, xn, xn_q8, n,
-                         kHidden, kStreams, eps, nullptr, defer_w, inject, inject_w, res16)
+                         kHidden, kStreams, eps, g_stream, defer_w, inject, inject_w, res16)
              ? 0
              : -1;
 }
 void gk_expand_res16(const std::uint16_t* src, F* dst, std::uint64_t count) {
-  q::ExpandRes16(src, dst, count, nullptr);
+  q::ExpandRes16(src, dst, count, g_stream);
 }
 std::int32_t gk_hc_down(const void* w, const void* xn_q8, H* out, std::uint32_t n) {
-  return q::HcDownF16Gemm(w, xn_q8, out, n, kRank, kHc, nullptr) ? 0 : -1;
+  return q::HcDownF16Gemm(w, xn_q8, out, n, kRank, kHc, g_stream) ? 0 : -1;
 }
 std::int32_t gk_hc_mix(const void* up, const H* lo, const H* xn, H* mixed, void* mixed_q8,
                        std::uint32_t n) {
   return q::HcMixF16Gemm(up, lo, xn, nullptr, nullptr, mixed, mixed_q8, nullptr, n, kHidden, kRank,
-                         nullptr)
+                         g_stream)
              ? 0
              : -1;
 }
@@ -199,24 +199,24 @@ void gk_router_topk(const F* logits, std::int32_t* ids, F* weights, std::uint32_
   q::ExpertCounts(ids, counts, n, kExperts, kUsed, g_stream);
 }
 void gk_swiglu_half(const F* gate, const F* up, H* out, std::uint64_t count) {
-  q::SwigluHalf(gate, up, out, count, nullptr);
+  q::SwigluHalf(gate, up, out, count, g_stream);
 }
 std::int32_t gk_moe_down(const void* w, std::uint32_t ggml_type, const H* x,
                          const std::int32_t* tiles, std::uint32_t n_tiles,
                          const std::int32_t* bounds, const std::int32_t* rows_slot, H* out) {
   const std::int32_t brc =
-      blood_moe_down(w, ggml_type, x, tiles, n_tiles, bounds, rows_slot, out, nullptr);
+      blood_moe_down(w, ggml_type, x, tiles, n_tiles, bounds, rows_slot, out, g_stream);
   if (brc == 0) {
     return 0;
   }
   if (brc == -2) {
     return -1;
   }
-  blood_prof_gufo_begin(nullptr);
+  blood_prof_gufo_begin(g_stream);
   const bool ok = q::RoutedF16Gemm(w, static_cast<q::WeightType>(ggml_type), x, tiles, n_tiles, 128,
                                    bounds, rows_slot, rows_slot, nullptr, nullptr, out, kHidden,
-                                   512, nullptr);
-  blood_prof_gufo_end(static_cast<int>(ggml_type), nullptr);
+                                   512, g_stream);
+  blood_prof_gufo_end(static_cast<int>(ggml_type), g_stream);
   return ok ? 0 : -1;
 }
 // Applies the deferred mixer update and the MoE output to res in one pass.
@@ -225,7 +225,7 @@ std::int32_t gk_combine_moe(F* res, const H* down, const F* weights, const F* sh
                             const F* block_out, const F* defer_w) {
   return q::HcCombineMoeF16(res, down, weights, shared, router + kExperts, kExperts + 1, kUsed,
                             inject, q::HcInjectPartsVec4(kHidden), nullptr, nullptr, nullptr, n,
-                            kHidden, kStreams, eps, nullptr, block_out, defer_w)
+                            kHidden, kStreams, eps, g_stream, block_out, defer_w)
              ? 0
              : -1;
 }
@@ -235,17 +235,17 @@ constexpr F kTheta = 1.0e7F;  // qwen4exp.rope.freq_base (checked by the host)
 constexpr std::uint32_t kRotary = 64, kRatio = 4, kBudget = 2048, kIdxHeads = 4, kIdxDim = 128;
 
 void gk_narrow_bf16(const F* x, void* out, std::uint64_t count) {
-  q::NarrowActivations(x, out, true, count, nullptr);
+  q::NarrowActivations(x, out, true, count, g_stream);
 }
 std::int32_t gk_dense_bf16(const void* w, const void* x, F* out, std::uint64_t n, std::uint64_t m,
                            std::uint64_t k) {
-  return q::DenseBf16Gemm(w, x, out, n, m, k, nullptr) ? 0 : -1;
+  return q::DenseBf16Gemm(w, x, out, n, m, k, g_stream) ? 0 : -1;
 }
 // mixed and mixed_q8 may be null; the inject partials come from the combine.
 std::int32_t gk_hc_mix_to(const void* up, const H* lo, const H* xn, F* mixed, H* mixed_half,
                           void* mixed_q8, std::uint32_t n) {
   return q::HcMixF16Gemm(up, lo, xn, nullptr, mixed, mixed_half, mixed_q8, nullptr, n, kHidden,
-                         kRank, nullptr)
+                         kRank, g_stream)
              ? 0
              : -1;
 }
@@ -259,7 +259,7 @@ std::int32_t gk_combine_moe_next(F* res, const H* down, const F* weights, const 
                                  std::int32_t res16_in) {
   return q::HcCombineMoeF16(res, down, weights, shared, router + kExperts, kExperts + 1, kUsed,
                             inject, q::HcInjectPartsVec4(kHidden), gamma, xn, xn_q8, n, kHidden,
-                            kStreams, eps, nullptr, block_out, defer_w, inject, inject_w, res16,
+                            kStreams, eps, g_stream, block_out, defer_w, inject, inject_w, res16,
                             res16_in != 0)
              ? 0
              : -1;
@@ -268,7 +268,7 @@ std::int32_t gk_attn_in(const void* w, const H* x, const F* q_norm, const F* k_n
                         F* gate, H* keys, H* values, std::uint32_t n, const std::uint32_t* pos,
                         F eps) {
   return q::AttentionF16Gemm(w, x, q_norm, k_norm, query, gate, keys, values, n, pos, kTheta, eps,
-                             16, kHidden, nullptr)
+                             16, kHidden, g_stream)
              ? 0
              : -1;
 }
@@ -316,7 +316,7 @@ std::int32_t gk_attn_prepare_prefill(const F* packed, const F* q_norm, const F* 
                                      F* gate, H* keys, H* values, std::uint32_t n_tokens,
                                      const std::uint32_t* start_pos, F eps) {
   return q::PrepareAttention(packed, 9216, q_norm, k_norm, query, gate, keys, values, n_tokens, 16,
-                             2, 256, kRotary, start_pos, kTheta, eps, nullptr, nullptr, true)
+                             2, 256, kRotary, start_pos, kTheta, eps, g_stream, nullptr, true)
              ? 0
              : -1;
 }
@@ -336,22 +336,22 @@ std::int32_t gk_attn_decode(const F* query, const H* keys, const H* values, F* o
 // `pos` (DEVICE): [first token's position, first incomplete block].
 void gk_index_keys(const F* ik, F* ring, const F* k_norm, H* blocks, const std::uint32_t* pos,
                    std::uint32_t n, std::uint32_t capacity, F eps) {
-  q::StoreRows(ik, ring, n, kIdxDim, pos, capacity, nullptr);
+  q::StoreRows(ik, ring, n, kIdxDim, pos, capacity, g_stream);
   q::PoolIndexerBlocks(ring, k_norm, blocks, pos + 1, pos, n, n / kRatio + 1, kRatio, kIdxDim,
-                       kRotary, kTheta, eps, capacity, nullptr);
+                       kRotary, kTheta, eps, capacity, g_stream);
 }
 // Block selection for every query of a pass that starts at `start` (= *pos).
 void gk_index_select(F* iq, const F* q_norm, const H* blocks, std::uint32_t* mask, F* scores,
                      const std::uint32_t* pos, std::uint32_t n, std::uint32_t mask_words, F eps,
                      std::uint32_t start) {
-  q::RmsNormRows(iq, q_norm, iq, n * kIdxHeads, kIdxDim, 1, eps, nullptr);
-  q::Rope(iq, n, kIdxHeads, kIdxDim, kRotary, pos, kTheta, nullptr);
+  q::RmsNormRows(iq, q_norm, iq, n * kIdxHeads, kIdxDim, 1, eps, g_stream);
+  q::Rope(iq, n, kIdxHeads, kIdxDim, kRotary, pos, kTheta, g_stream);
   const std::uint32_t max_blocks = ((start + n + kRatio - 1) / kRatio + 31) / 32 * 32;
   for (std::uint32_t t = 0; t < n; t += 512) {
     const std::uint32_t rows = n - t < 512 ? n - t : 512;
     q::SelectBlocks(iq + std::size_t{t} * kIdxHeads * kIdxDim, blocks,
                     mask + std::size_t{t} * mask_words, scores, rows, pos, t, kIdxHeads, kIdxDim,
-                    kRatio, kBudget / kRatio, mask_words, max_blocks, nullptr, (start + t + rows) / kRatio);
+                    kRatio, kBudget / kRatio, mask_words, max_blocks, g_stream, (start + t + rows) / kRatio);
   }
 }
 std::uint64_t gk_score_extra() { return q::kSelectScoreExtraFloats; }
@@ -366,7 +366,7 @@ std::int32_t gk_attend(const F* query, const F* gate, const H* keys, const H* va
   const auto run = [&](std::uint32_t first, std::uint32_t rows, const std::uint32_t* m) {
     return q::WmmaCausalAttention(query + first * row, gate + first * row, keys, values, m,
                                   mask_words, out + first * row, rows, start + first, 16, 2, 256, kRatio,
-                                  nullptr);
+                                  g_stream);
   };
   if (dense != n && !run(dense, n - dense, mask == nullptr ? nullptr : mask + std::size_t{dense} * mask_words))
     return -1;
@@ -847,9 +847,8 @@ int gk_head_screen(const void* xq, int M, int N, int K) {
 std::uint64_t gk_screen_kept_host() {
   return reinterpret_cast<std::uint64_t>(g_screen_kept_host);
 }
-// Returns 0: `head_q6k`'s failures surface through the following sync, and the
-// Blood extern reads this value (a void C function would leave register
-// garbage there, which hip_ok reports as a failure).
+// Forward the head kernel's return code so launch/argument errors surface
+// immediately instead of turning into silently corrupted logits.
 int gk_head_q6k(const void* w, const void* x, void* out, int M, int N, int K,
                 hipStream_t stream) {
   if (g_head_planar && w == g_head_w)

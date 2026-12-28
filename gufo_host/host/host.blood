@@ -23,8 +23,8 @@ pub extern service Hip {
 }
 
 /// HIP streams and graphs, and Gufo's decode C ABI called directly with an
-/// explicit stream (the gk_* wrappers use the legacy null stream, which a
-/// capture cannot record).
+/// explicit stream (the gk_* wrappers launch on the stream set by
+/// gk_set_stream, so a capture records them).
 pub extern service Graph {
     fn hipStreamCreate(out: u64) -> i32 = "hipStreamCreate";
     fn hipStreamDestroy(s: u64) -> i32 = "hipStreamDestroy";
