@@ -9,6 +9,21 @@ priv fn alloc_head_scratch() -> (u64, u64) needs { std.Unsafe, CMem, Hip, Model 
     (dev(Model.q8_1_bytes(32i32, HID.to_i32()))?, dev(VOCAB * 4)?)
 }
 
+priv struct BatchModel {
+    cat: Catalog,
+    ws: Vec<Blk>,
+    src: SpecSrc,
+}
+
+/// Load the catalog, model blocks, and n-gram source shared by the batch paths.
+priv fn load_batch_model(path0: str, path1: str) -> BatchModel needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let cat = open_catalog(path0, path1)?
+    hip_ok(Model.mmq_init(0i32), 45)?
+    let ws = load_blocks(cat)?
+    let src = spec_src(cat)?
+    BatchModel { cat, ws, src }
+}
+
 priv struct BatchBase {
     cat: Catalog,
     prompt: Vec<u8>,
@@ -24,11 +39,11 @@ priv struct BatchBase {
 /// Load the model blocks, n-gram source, decoder scratch, and batch I/O buffers
 /// shared by the speculative batch benchmarks.
 priv fn load_batch_base(path0: str, path1: str, tokens_path: str, n: u64, rows: u64) -> BatchBase needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
-    let cat = open_catalog(path0, path1)?
     let prompt = read_all(tokens_path, n * 4)?
-    hip_ok(Model.mmq_init(0i32), 45)?
-    let ws = load_blocks(cat)?
-    let src = spec_src(cat)?
+    let bm = load_batch_model(path0, path1)?
+    let cat = bm.cat
+    let ws = bm.ws
+    let src = bm.src
     let d = alloc_dec()?
     let pos_dev = dev(rows * 8)?
     let tok_host = host_mem(rows * 4)?
@@ -692,16 +707,16 @@ pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u
     if b == 0 || b > SEG || n < 96 || n > MAX_TOKENS || total < 96 || reps == 0 {
         fail std.Malformed { at: 146u64 }
     }
-    let cat = open_catalog(path0, path1)?
     let file_bytes = std.sys.Fs.read(tokens_path)?
     let file_toks = file_bytes.len() / 4
     if file_toks < n {
         fail std.Malformed { at: 147u64 }
     }
-    hip_ok(Model.mmq_init(0i32), 45)?
-    let ws = load_blocks(cat)?
+    let bm = load_batch_model(path0, path1)?
+    let cat = bm.cat
+    let ws = bm.ws
+    let src = bm.src
     let h = load_head(cat)?
-    let src = spec_src(cat)?
     let sts = alloc_states(ws[..], b, false)?
     let si: u64 = 0
 
