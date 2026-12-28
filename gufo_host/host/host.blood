@@ -601,11 +601,11 @@ priv fn run_graph(c: Chain, tokens: u64) needs { std.Unsafe, CMem, Hip, Graph, s
 /// ahead (tokens queued back to back), and wall time with a sync per token.
 priv fn run_chain(path: str, tokens: u64, graph: bool) needs { std.Unsafe, CMem, Hip, Gufo, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     hip_ok(Gufo.mmq_init(0i32), 40)?
-    let qkv = dev_from(load(path.clone(), "blk.0.attn_qkv_gate.weight")?)?
-    let out_w = dev_from(load(path.clone(), "blk.0.ssm_out.weight")?)?
-    let gate = dev_from(load(path.clone(), "blk.0.ffn_gate_exps.weight")?)?
-    let up = dev_from(load(path.clone(), "blk.0.ffn_up_exps.weight")?)?
-    let down = dev_from(load(path.clone(), "blk.0.ffn_down_exps.weight")?)?
+    let qkv = dev_from(load(path, "blk.0.attn_qkv_gate.weight")?)?
+    let out_w = dev_from(load(path, "blk.0.ssm_out.weight")?)?
+    let gate = dev_from(load(path, "blk.0.ffn_gate_exps.weight")?)?
+    let up = dev_from(load(path, "blk.0.ffn_up_exps.weight")?)?
+    let down = dev_from(load(path, "blk.0.ffn_down_exps.weight")?)?
     let xb: Vec<u8> = Vec.new()
     let seed = 0x5EEDu64
     let i: u64 = 0
@@ -834,8 +834,8 @@ priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, G
 pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     if args.len() >= 6 && args[0] == "layer" {
-        let count = std.num.parse_u64(args[3].clone()) ?? 0u64
-        let reps = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 20u64 } else { 20u64 }
+        let count = arg_u64(args[..], 3, 0u64)?
+        let reps = arg_u64(args[..], 6, 20u64)?
         provide { std.Unsafe, CMem, Hip, Gufo, Layer } {
             run_layer(args[1].clone(), args[2].clone(), count, args[4].clone(), args[5].clone(), reps)?
         }
@@ -843,10 +843,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
     }
     if args.len() >= 6 && args[0] == "decode-gen" {
         // decode-gen SHARD1 SHARD2 TOKENS N K [graph 0|1] [prefetch 0|1]
-        let count = std.num.parse_u64(args[4].clone()) ?? 1024u64
-        let steps = std.num.parse_u64(args[5].clone()) ?? 32u64
-        let graph = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 0u64 } else { 0u64 }
-        let prefetch = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 1u64 } else { 1u64 }
+        let count = arg_u64(args[..], 4, 1024u64)?
+        let steps = arg_u64(args[..], 5, 32u64)?
+        let graph = arg_u64(args[..], 6, 0u64)?
+        let prefetch = arg_u64(args[..], 7, 1u64)?
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph } {
             run_decode_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, graph, prefetch)?
         }
@@ -854,7 +854,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
     }
     if args.len() >= 5 && args[0] == "decode-check" {
         // decode-check SHARD1 SHARD2 TOKENS N: decode token N vs prefill N+1
-        let count = std.num.parse_u64(args[4].clone()) ?? 1024u64
+        let count = arg_u64(args[..], 4, 1024u64)?
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk } {
             run_decode_check(args[1].clone(), args[2].clone(), args[3].clone(), count)?
         }
@@ -862,19 +862,19 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
     }
     if args.len() >= 3 && args[0] == "serve" {
         // serve SHARD1 SHARD2 [port 8000] [model_id qwen4] [dflash_gguf or -]
-        let port = if args.len() >= 4 { std.num.parse_u16(args[3].clone()) ?? 8000u16 } else { 8000u16 }
-        let mid = if args.len() >= 5 { args[4].clone() } else { "qwen4".clone() }
-        let dpath = if args.len() >= 6 && args[5] != "-" { args[5].clone() } else { "".clone() }
-        let wpath = if args.len() >= 7 && args[6] != "-" { args[6].clone() } else { "".clone() }
+        let port = arg_u16(args[..], 3, 8000u16)?
+        let mid = if args.len() >= 5 { args[4].clone() } else { "qwen4" }
+        let dpath = if args.len() >= 6 && args[5] != "-" { args[5].clone() } else { "" }
+        let wpath = if args.len() >= 7 && args[6] != "-" { args[6].clone() } else { "" }
         provide { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
             run_serve_multi(args[1].clone(), args[2].clone(), port, mid, dpath, wpath)?
         }
         return ()
     }
     if args.len() >= 8 && args[0] == "model" {
-        let count = std.num.parse_u64(args[5].clone()) ?? 0u64
-        let reps = if args.len() >= 9 { std.num.parse_u64(args[8].clone()) ?? 3u64 } else { 3u64 }
-        let stride = if args.len() >= 10 { std.num.parse_u64(args[9].clone()) ?? 64u64 } else { 64u64 }
+        let count = arg_u64(args[..], 5, 0u64)?
+        let reps = arg_u64(args[..], 8, 3u64)?
+        let stride = arg_u64(args[..], 9, 64u64)?
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model } {
             run_model(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, args[6].clone(), args[7].clone(), reps, stride)?
         }
@@ -882,8 +882,8 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
     }
     if args.len() >= 5 && args[0] == "spec-check" {
         // spec-check SHARD1 SHARD2 TOKENS N [reps]
-        let count = std.num.parse_u64(args[4].clone()) ?? 1024u64
-        let reps = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 5u64 } else { 5u64 }
+        let count = arg_u64(args[..], 4, 1024u64)?
+        let reps = arg_u64(args[..], 5, 5u64)?
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk } {
             run_spec_check(args[1].clone(), args[2].clone(), args[3].clone(), count, reps)?
         }
@@ -891,10 +891,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
     }
     if args.len() >= 7 && args[0] == "spec-gen" {
         // spec-gen SHARD1 SHARD2 TOKENS N K DEPTH [min confidence, percent] [copy 0|1]
-        let count = std.num.parse_u64(args[4].clone()) ?? 1024u64
-        let steps = std.num.parse_u64(args[5].clone()) ?? 64u64
-        let depth = std.num.parse_u64(args[6].clone()) ?? 3u64
-        let conf = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 0u64 } else { 0u64 }
+        let count = arg_u64(args[..], 4, 1024u64)?
+        let steps = arg_u64(args[..], 5, 64u64)?
+        let depth = arg_u64(args[..], 6, 3u64)?
+        let conf = arg_u64(args[..], 7, 0u64)?
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, Graph } {
             run_spec_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, depth, conf, args.len() < 9 || args[8] != "0")?
         }
@@ -902,13 +902,13 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
     }
     if args.len() >= 7 && args[0] == "dflash-gen" {
         // dflash-gen SHARD1 SHARD2 DFLASH_GGUF TOKENS N K [depth 7] [copy 1] [trim 1|0] [draft head rows, 98304; 0 = all] [fixed verify drafts, 0 = policy] [calibrated rate policy 1|0]
-        let count = std.num.parse_u64(args[5].clone()) ?? 1024u64
-        let steps = std.num.parse_u64(args[6].clone()) ?? 256u64
-        let depth = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 7u64 } else { 7u64 }
+        let count = arg_u64(args[..], 5, 1024u64)?
+        let steps = arg_u64(args[..], 6, 256u64)?
+        let depth = arg_u64(args[..], 7, 7u64)?
         let copy = args.len() < 9 || args[8] != "0"
         let trim = args.len() < 10 || args[9] != "0"
-        let prefix = if args.len() >= 11 { std.num.parse_u64(args[10].clone()) ?? 98304u64 } else { 98304u64 }
-        let fixed_w = if args.len() >= 12 { std.num.parse_u64(args[11].clone()) ?? 0u64 } else { 0u64 }
+        let prefix = arg_u64(args[..], 10, 98304u64)?
+        let fixed_w = arg_u64(args[..], 11, 0u64)?
         let policy_cal = args.len() < 13 || args[12] != "0"
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph } {
             run_dflash_gen(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, steps, depth, copy, trim, prefix, fixed_w, policy_cal)?
@@ -917,10 +917,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
     }
     if args.len() >= 7 && args[0] == "batch-gen" {
         // batch-gen SHARD1 SHARD2 TOKENS N B K [graph 0|1]
-        let count = std.num.parse_u64(args[4].clone()) ?? 1024u64
-        let b = std.num.parse_u64(args[5].clone()) ?? 4u64
-        let steps = std.num.parse_u64(args[6].clone()) ?? 64u64
-        let graph = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 1u64 } else { 1u64 }
+        let count = arg_u64(args[..], 4, 1024u64)?
+        let b = arg_u64(args[..], 5, 4u64)?
+        let steps = arg_u64(args[..], 6, 64u64)?
+        let graph = arg_u64(args[..], 7, 1u64)?
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph } {
             run_batch_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, b, steps, graph)?
         }
@@ -928,10 +928,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
     }
     if args.len() >= 8 && args[0] == "batch-spec-gen" {
         // batch-spec-gen SHARD1 SHARD2 TOKENS N B K DEPTH
-        let count = std.num.parse_u64(args[4].clone()) ?? 1024u64
-        let b = std.num.parse_u64(args[5].clone()) ?? 4u64
-        let steps = std.num.parse_u64(args[6].clone()) ?? 128u64
-        let depth = std.num.parse_u64(args[7].clone()) ?? 2u64
+        let count = arg_u64(args[..], 4, 1024u64)?
+        let b = arg_u64(args[..], 5, 4u64)?
+        let steps = arg_u64(args[..], 6, 128u64)?
+        let depth = arg_u64(args[..], 7, 2u64)?
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, Graph } {
             run_batch_spec_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, b, steps, depth)?
         }
@@ -939,12 +939,12 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
     }
     if args.len() >= 8 && args[0] == "batch-dflash-gen" {
         // batch-dflash-gen SHARD1 SHARD2 DFLASH_GGUF TOKENS N B K [depth 7] [prefix 98304] [fixed 0] [copy 1]
-        let count = std.num.parse_u64(args[5].clone()) ?? 1024u64
-        let b = std.num.parse_u64(args[6].clone()) ?? 4u64
-        let steps = std.num.parse_u64(args[7].clone()) ?? 128u64
-        let depth = if args.len() >= 9 { std.num.parse_u64(args[8].clone()) ?? 7u64 } else { 7u64 }
-        let prefix = if args.len() >= 10 { std.num.parse_u64(args[9].clone()) ?? 98304u64 } else { 98304u64 }
-        let fixed = if args.len() >= 11 { std.num.parse_u64(args[10].clone()) ?? 0u64 } else { 0u64 }
+        let count = arg_u64(args[..], 5, 1024u64)?
+        let b = arg_u64(args[..], 6, 4u64)?
+        let steps = arg_u64(args[..], 7, 128u64)?
+        let depth = arg_u64(args[..], 8, 7u64)?
+        let prefix = arg_u64(args[..], 9, 98304u64)?
+        let fixed = arg_u64(args[..], 10, 0u64)?
         let copy = args.len() < 12 || args[11] != "0"
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph } {
             run_batch_dflash_gen(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, b, steps, depth, prefix, fixed, copy)?
@@ -953,23 +953,23 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
     }
     if args.len() >= 6 && args[0] == "packed-prefill" {
         // packed-prefill SHARD1 SHARD2 TOKENS N B [reps]
-        let count = std.num.parse_u64(args[4].clone()) ?? 128u64
-        let b = std.num.parse_u64(args[5].clone()) ?? 8u64
-        let reps = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 3u64 } else { 3u64 }
+        let count = arg_u64(args[..], 4, 128u64)?
+        let b = arg_u64(args[..], 5, 8u64)?
+        let reps = arg_u64(args[..], 6, 3u64)?
         provide { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk } {
             run_packed_prefill(args[1].clone(), args[2].clone(), args[3].clone(), count, b, reps)?
         }
         return ()
     }
     if args.len() >= 2 && args[0] == "batch" {
-        let tokens = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 20u64 } else { 20u64 }
+        let tokens = arg_u64(args[..], 2, 20u64)?
         provide { std.Unsafe, CMem, Hip, Gufo, Graph } {
             run_batch(args[1].clone(), tokens)?
         }
         return ()
     }
     if args.len() >= 3 && args[0] == "chain" {
-        let tokens = std.num.parse_u64(args[2].clone()) ?? 50u64
+        let tokens = arg_u64(args[..], 2, 50u64)?
         provide { std.Unsafe, CMem, Hip, Gufo, Graph } {
             run_chain(args[1].clone(), tokens, args.len() >= 4 && args[3] == "graph")?
         }
@@ -978,8 +978,8 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std
     if args.len() < 2 {
         fail std.Malformed { at: 0u64 }
     }
-    let n = if args.len() >= 3 { std.num.parse_u64(args[2].clone()) ?? 2048u64 } else { 2048u64 }
-    let reps = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 50u64 } else { 50u64 }
+    let n = arg_u64(args[..], 2, 2048u64)?
+    let reps = arg_u64(args[..], 3, 50u64)?
     provide { std.Unsafe, CMem, LibM, Hip, Gufo } {
         run_moe(args[0].clone(), "blk.0", n, reps)?
         run_dense(args[1].clone(), "blk.0.attn_qkv_gate.weight", 12288, 2048, n, reps)?
