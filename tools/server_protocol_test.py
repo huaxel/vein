@@ -302,6 +302,54 @@ class ServerProtocolTest(unittest.TestCase):
             obj = json.loads(body)
             self.assertGreater(obj['usage']['completion_tokens'], 0)
 
+    def test_chat_tool_call_streaming(self):
+        req = {
+            'messages': [{'role': 'user', 'content': 'What is the weather in Paris?'}],
+            'tools': [{
+                'type': 'function',
+                'function': {
+                    'name': 'weather',
+                    'description': 'Get the weather',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {'city': {'type': 'string'}},
+                        'required': ['city'],
+                    },
+                },
+            }],
+            'max_tokens': 64, 'temperature': 0, 'stream': True,
+        }
+        st, ctype, body = self.post_json('/v1/chat/completions', req)
+        self.assertEqual(st, 200)
+        self.assertEqual(ctype, 'text/event-stream')
+        calls = []
+        finish = None
+        for frame in body.decode().split('\n\n'):
+            if not frame.startswith('data: '):
+                continue
+            payload = frame[len('data: '):]
+            if payload == '[DONE]':
+                continue
+            obj = json.loads(payload)
+            choice = obj['choices'][0]
+            if choice.get('finish_reason') is not None:
+                finish = choice['finish_reason']
+            elif choice.get('delta', {}).get('tool_calls'):
+                calls.extend(choice['delta']['tool_calls'])
+        self.assertEqual(finish, 'tool_calls')
+        self.assertEqual(calls[0]['function']['name'], 'weather')
+        self.assertEqual(json.loads(calls[0]['function']['arguments']),
+                         {'city': 'Paris'})
+
+    def test_penalties_with_long_repeat_window(self):
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': 'Say hello', 'max_tokens': 4, 'temperature': 0,
+            'repeat_penalty': 1.2, 'repeat_last_n': 128,
+            'frequency_penalty': 0.1, 'presence_penalty': 0.1})
+        self.assertEqual(st, 200)
+        obj = json.loads(body)
+        self.assertGreater(obj['usage']['completion_tokens'], 0)
+
     def test_aborted_stream_cleans_up(self):
         req = json.dumps({'prompt': 'Write a long paragraph.',
                           'max_tokens': 256, 'temperature': 0, 'stream': True}).encode()
