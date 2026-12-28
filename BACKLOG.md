@@ -204,6 +204,12 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- Spec-check width bound (2026-12-28): `spec-check` looped over the full
+  64-row wide budget instead of the documented 1..16 verification widths,
+  causing excessive state allocation and no output. Added
+  `SPEC_CHECK_ROWS = 16`, reused `load_batch_model`, and verified
+  `spec-check N=96 reps=1` passes bit-identical for all 16 widths and
+  rollbacks.
 - Batch setup extraction (2026-12-28): `load_batch_model` shares catalog,
   blocks, and n-gram source across packed-prefill and `load_batch_base`;
   `load_batch_base` shares prompt, decoder, position/token, and head-scratch
