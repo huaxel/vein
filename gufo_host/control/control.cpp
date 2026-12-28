@@ -103,7 +103,7 @@ static void Dense(const char* path, const char* off, const char* name, u64 m, u6
     v = ((h & 0x8000u) << 16) | ((((h >> 10) & 31u) + 112u) << 23) | ((h & 1023u) << 13);
   }
   void *dw = DevFrom(w), *dx = DevFrom(x), *dq = Dev(gk_q8_bytes(n, k)), *dy = Dev(n * m * 4);
-  gk_quantize_q8(dx, dq, n, k);
+  Ok(gk_quantize_q8(dx, dq, n, k) == 0, "quantize q8");
   Sync();
   Measure(name, 2.0 * double(m) * double(k) * double(n), reps, dy, n * m * 4,
           [&] { return gk_dense_q8(dw, dq, dy, n, m, k); });
@@ -133,7 +133,7 @@ static void Moe(char** a, u64 n, u64 reps) {
   void *dg = DevFrom(wg), *du = DevFrom(wu), *dx = DevFrom(x), *di = DevFrom(ids),
        *dc = DevFrom(counts), *dt = DevFrom(tiles), *db = Dev((E + 1) * 4), *dcur = Dev(E * 4),
        *drt = Dev(compact * 4), *drs = Dev(compact * 4), *dy = Dev(slots * m * 2);
-  gk_compact(di, dc, db, dcur, drt, drs, static_cast<u32>(n), U, E);
+  Ok(gk_compact(di, dc, db, dcur, drt, drs, static_cast<u32>(n), U, E) == 0, "compact");
   Sync();
   Measure("blk.0.moe_gate_up_swiglu", 4.0 * double(m * k) * double(slots), reps, dy, slots * m * 2,
           [&] {
@@ -163,7 +163,7 @@ static void Gemv(const char* path, const char* off, const char* name, u64 m, u64
   void* dxt = DevFrom(xt);
   void* dqt = Dev(gk_q8_bytes(128, k));
   void* dpt = Dev(128 * m * 4);
-  gk_quantize_q8(dxt, dqt, 128, k);
+  Ok(gk_quantize_q8(dxt, dqt, 128, k) == 0, "quantize q8");
   Ok(gk_dense_q8(dw, dqt, dpt, 128, m, k), "prefill gemm");
   // decode path: one row, q8_1 layout
   void* dx1 = DevFrom(x);

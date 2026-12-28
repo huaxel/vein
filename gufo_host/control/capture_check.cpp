@@ -12,16 +12,17 @@
 extern "C" {
 void gk_set_stream(void* s);
 uint64_t gk_q8_bytes(uint64_t n, uint64_t k);
-void gk_quantize_q8(const void* x, void* out, uint64_t n, uint64_t k);
+int32_t gk_quantize_q8(const void* x, void* out, uint64_t n, uint64_t k);
 uint64_t gk_q8_1_bytes(uint64_t n, uint64_t k);
 int32_t gk_quantize_q8_1(const void* x, void* out, uint64_t n, uint64_t k);
-void gk_narrow_bf16(const float* x, void* out, uint64_t count);
+int32_t gk_narrow_bf16(const float* x, void* out, uint64_t count);
 int32_t gk_dense_bf16(const void* w, const void* x, float* out, uint64_t n, uint64_t m, uint64_t k);
-void gk_swiglu_half(const float* gate, const float* up, void* out, uint64_t count);
-void gk_expand_res16(const uint16_t* src, float* dst, uint64_t count);
-void gk_router_topk(const float* logits, int32_t* ids, float* weights, uint32_t* counts, uint32_t n);
-void gk_compact(const void* ids, const void* counts, void* bounds, void* cursors, void* rows_token,
-                void* rows_slot, uint32_t tokens, uint32_t used, uint32_t experts);
+int32_t gk_swiglu_half(const float* gate, const float* up, void* out, uint64_t count);
+int32_t gk_expand_res16(const uint16_t* src, float* dst, uint64_t count);
+int32_t gk_router_topk(const float* logits, int32_t* ids, float* weights, uint32_t* counts, uint32_t n);
+int32_t gk_compact(const void* ids, const void* counts, void* bounds, void* cursors,
+                   void* rows_token, void* rows_slot, uint32_t tokens, uint32_t used,
+                   uint32_t experts);
 int32_t gk_combine_mixer(float* res, const float* block_out, float* inject, const float* gamma,
                          void* xn, void* xn_q8, uint32_t n, float eps, float* defer_w,
                          const float* inject_w, const uint16_t* res16);
@@ -100,14 +101,14 @@ int main() {
 
   HCHK(hipMemset(dq8, 0, gk_q8_bytes(n,k)));
   auto run_all = [&]() {
-    gk_quantize_q8(dx, dq8, n, k);
+    if (gk_quantize_q8(dx, dq8, n, k) != 0) { fprintf(stderr,"q8 failed\n"); exit(3); }
     if (gk_quantize_q8_1(dx, dq81, n, k) != 0) { fprintf(stderr,"q8_1 failed\n"); exit(3); }
-    gk_narrow_bf16(dgate, dbf, cnt);
+    if (gk_narrow_bf16(dgate, dbf, cnt) != 0) { fprintf(stderr,"narrow_bf16 failed\n"); exit(3); }
     if (gk_dense_bf16(dwbf, dxbf, doutd, n, 64, 256) != 0) { fprintf(stderr,"dense_bf16 failed\n"); exit(3); }
-    gk_swiglu_half(dgate, dup, dhalf, cnt);
-    gk_expand_res16(dres16, doutf, cnt);
-    gk_router_topk(dlogits, dids, dweights, dcounts, n);
-    gk_compact(dids, dcounts, dbounds, dsig, drows_t, drows_s, n, used, ec);
+    if (gk_swiglu_half(dgate, dup, dhalf, cnt) != 0) { fprintf(stderr,"swiglu_half failed\n"); exit(3); }
+    if (gk_expand_res16(dres16, doutf, cnt) != 0) { fprintf(stderr,"expand_res16 failed\n"); exit(3); }
+    if (gk_router_topk(dlogits, dids, dweights, dcounts, n) != 0) { fprintf(stderr,"router_topk failed\n"); exit(3); }
+    if (gk_compact(dids, dcounts, dbounds, dsig, drows_t, drows_s, n, used, ec) != 0) { fprintf(stderr,"compact failed\n"); exit(3); }
     if (gk_combine_mixer(dres_mix, dblock, dinj_mix, nullptr, nullptr, nullptr, 1, 1e-6f,
                          ddefer, nullptr, nullptr) != 0) { fprintf(stderr,"combine_mixer failed\n"); exit(3); }
     if (gk_combine_moe(dres_moe, ddow, dmoew, dsh, dgate_r, dinj_moe, 1, 1e-6f,

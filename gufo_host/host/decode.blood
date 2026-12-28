@@ -12,7 +12,7 @@ namespace phase0
 /// The n = 1 routes not bound for prefill (shim.cpp, "decode" section).
 pub extern service Dk {
     fn small(w: u64, ty: u32, x: u64, out: u64, n: u32, m: u32, k: u32) -> i32 = "gk_small";
-    fn moe_epilogue(expert_out: u64, weights: u64, shared: u64, router: u64, out: u64, n: u32) = "gk_moe_epilogue";
+    fn moe_epilogue(expert_out: u64, weights: u64, shared: u64, router: u64, out: u64, n: u32) -> i32 = "gk_moe_epilogue";
     fn gdn_item(qkv: u64, z: u64, ab: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, n: u32) -> u64 = "gk_gdn_item";
     fn gdn_item_bytes() -> u64 = "gk_gdn_item_bytes";
     fn gdn_batch_set(dst: u64, idx: u32, qkv: u64, z: u64, ab: u64, conv_state: u64, scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, snap_state: u64, snap_conv: u64, n: u32) -> i32 = "gk_gdn_batch_set";
@@ -32,11 +32,11 @@ pub extern service Dk {
     fn restore_add(state: u64, snap_state: u64, conv: u64, snap_conv: u64, keep: u32) -> i32 = "gk_restore_add";
     fn restore_run(keep: u32) -> i32 = "gk_restore_run";
     fn moe_rows(gt: i32, gate: u64, up: u64, xq: u64, ids: u64, gated: u64, dt: i32, down: u64, out: u64, n: u32) -> i32 = "gk_moe_rows";
-    fn ple_rows(key: u64, query: u64, value: u64, gated: u64, norm: u64, conv_norm: u64, conv_w: u64, history: u64, scratch: u64, conv: u64, res: u64, n: u32, eps: f32, snap: u64) = "gk_ple_rows";
+    fn ple_rows(key: u64, query: u64, value: u64, gated: u64, norm: u64, conv_norm: u64, conv_w: u64, history: u64, scratch: u64, conv: u64, res: u64, n: u32, eps: f32, snap: u64) -> i32 = "gk_ple_rows";
     fn attn_prepare(packed: u64, q_norm: u64, k_norm: u64, query: u64, gate: u64, keys: u64, values: u64, n: u32, start_pos: u64, eps: f32) -> i32 = "gk_attn_prepare";
     fn hc_fused_bytes() -> u64 = "gk_hc_fused_bytes";
-    fn hc_epilogue8(xn: u64, gate: u64, inject_w: u64, mixed: u64, inject: u64, mixed_q8: u64, n: u32) = "gk_hc_epilogue8";
-    fn hc_combine8(res: u64, block_out: u64, inject: u64, n: u32) = "gk_hc_combine8";
+    fn hc_epilogue8(xn: u64, gate: u64, inject_w: u64, mixed: u64, inject: u64, mixed_q8: u64, n: u32) -> i32 = "gk_hc_epilogue8";
+    fn hc_combine8(res: u64, block_out: u64, inject: u64, n: u32) -> i32 = "gk_hc_combine8";
     fn hc_fused(state: u64, down: u64, up: u64, res: u64, block_out: u64, inject: u64, gamma: u64, xn: u64, xn_q8: u64, lo: u64, lo_q8: u64, inject_w: u64, mixed: u64, mixed_q8: u64, inject_out: u64, eps: f32, moe_out: u64, moe_weights: u64, moe_shared: u64, moe_gate: u64, moe_k: u32, next: u64, next_bytes: u64, n: u32) -> i32 = "gk_hc_fused";
     fn router_fused_bytes() -> u64 = "gk_router_fused_bytes";
     fn prefetch_enable(on: i32) = "gk_prefetch_enable";
@@ -57,7 +57,7 @@ pub extern service Dk {
     fn attn_rows_graph(query: u64, gate: u64, keys: u64, values: u64, out: u64, out_q8: u64, partials: u64, n: u32, pos: u64, start: u32, iq: u64, blocks: u64, mask: u64, mask_words: u32, scores: u64, lists: u64, counts: u64) -> i32 = "gk_attn_rows_graph";
     fn set_stream(s: u64) = "gk_set_stream";
     fn curr_stream() -> u64 = "gk_curr_stream";
-    fn d2_capture_feat(mixed: u64, feats: u64, n: u32, slot: u32) = "gk_d2_capture_feat";
+    fn d2_capture_feat(mixed: u64, feats: u64, n: u32, slot: u32) -> i32 = "gk_d2_capture_feat";
 }
 
 pub extern service D2 {
@@ -421,13 +421,13 @@ priv fn mixer(d: Dec, norm: u64, down: u64, up: u64, inject_w: u64) needs { Gufo
     // Executor::HcMix's n = 1 route: HcMixEpilogue (parts = Blocks(hidden) = 8)
     // writes mixed's Q8_1 rows as it stores them, so the projections after
     // the mixer reuse them.
-    Layer.rms_norm(d.res, norm, d.xn, d.n.to_u32(), EPS)
+    hip_ok(Layer.rms_norm(d.res, norm, d.xn, d.n.to_u32(), EPS), 162u64)?
     hip_ok(Gufo.quantize_q8_1(d.xn, d.xqn, d.n, HC), 70)?
     hip_ok(Gufo.dense_q8_vec(down, 0, d.xqn, d.lo, 256, d.n, HC), 71)?
-    Layer.silu_scale(d.lo, 0.25f32, 256 * d.n)
+    hip_ok(Layer.silu_scale(d.lo, 0.25f32, 256 * d.n), 164u64)?
     hip_ok(Gufo.quantize_q8_1(d.lo, d.lq, d.n, 256), 70)?
     hip_ok(Gufo.dense_q8_vec(up, 0, d.lq, d.gate, HC, d.n, 256), 71)?
-    Dk.hc_epilogue8(d.xn, d.gate, inject_w, d.mixed, d.inject, d.xq, d.n.to_u32())
+    hip_ok(Dk.hc_epilogue8(d.xn, d.gate, inject_w, d.mixed, d.inject, d.xq, d.n.to_u32()), 178u64)?
 }
 
 /// HcMixQ8Fused: combine `block_out` into d.res (using d.inject partials),
@@ -469,9 +469,9 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
         }
         hip_ok(Dk.small(w.ple_key, W_BF16, d.ple_emb, d.gate, d.n.to_u32(), HC.to_u32(), HID.to_u32()), 72)?
         hip_ok(Dk.small(w.ple_value, W_BF16, d.ple_emb, d.mixed, d.n.to_u32(), HID.to_u32(), HID.to_u32()), 73)?
-        Layer.rms_norm(d.gate, w.ple_nk, d.gate, d.n.to_u32(), EPS)
-        Layer.rms_norm(d.res, w.ple_nq, d.xn, d.n.to_u32(), EPS)
-        Dk.ple_rows(d.gate, d.xn, d.mixed, d.qkvz, d.gate, w.ple_nc, w.ple_conv, st.ple, d.ple_scratch, d.conv, d.res, d.n.to_u32(), EPS, st.snap_ple)
+        hip_ok(Layer.rms_norm(d.gate, w.ple_nk, d.gate, d.n.to_u32(), EPS), 162u64)?
+        hip_ok(Layer.rms_norm(d.res, w.ple_nq, d.xn, d.n.to_u32(), EPS), 162u64)?
+        hip_ok(Dk.ple_rows(d.gate, d.xn, d.mixed, d.qkvz, d.gate, w.ple_nc, w.ple_conv, st.ple, d.ple_scratch, d.conv, d.res, d.n.to_u32(), EPS, st.snap_ple), 177u64)?
         mixer(d, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
     } else if pending != 0 {
         fused_mix(d, d.block_out, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject, 1, if w.linear { w.ssm_in } else { w.qkv })?
@@ -480,7 +480,7 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
         mixer(d, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
     }
     if d.feats != 0 && d.feat_slot >= 0 {
-        Dk.d2_capture_feat(d.mixed, d.feats, d.n.to_u32(), d.feat_slot.to_u32())
+        hip_ok(Dk.d2_capture_feat(d.mixed, d.feats, d.n.to_u32(), d.feat_slot.to_u32()), 180u64)?
     }
     if w.linear {
         vec_pre(w.ssm_in, d.qkvz, 12288, HID, d)?
@@ -519,8 +519,8 @@ priv fn decode_layer(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u32) ->
     if defer_ok != 0 {
         return 1u32
     }
-    Dk.moe_epilogue(d.mo, d.weights, d.so, d.router, d.block_out, d.n.to_u32())
-    Dk.hc_combine8(d.res, d.block_out, d.inject, d.n.to_u32())
+    hip_ok(Dk.moe_epilogue(d.mo, d.weights, d.so, d.router, d.block_out, d.n.to_u32()), 173u64)?
+    hip_ok(Dk.hc_combine8(d.res, d.block_out, d.inject, d.n.to_u32()), 179u64)?
     0u32
 }
 
@@ -611,9 +611,9 @@ priv fn decode_layer_wide(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u3
             }
             hip_ok(Dk.small(w.ple_key, W_BF16, v.ple_emb, v.gate, cnt.to_u32(), HC.to_u32(), HID.to_u32()), 72)?
             hip_ok(Dk.small(w.ple_value, W_BF16, v.ple_emb, v.mixed, cnt.to_u32(), HID.to_u32(), HID.to_u32()), 73)?
-            Layer.rms_norm(v.gate, w.ple_nk, v.gate, cnt.to_u32(), EPS)
-            Layer.rms_norm(v.res, w.ple_nq, v.xn, cnt.to_u32(), EPS)
-            Dk.ple_rows(v.gate, v.xn, v.mixed, v.qkvz, v.gate, w.ple_nc, w.ple_conv, st.ple, v.ple_scratch, v.conv, v.res, cnt.to_u32(), EPS, sv.snap_ple)
+            hip_ok(Layer.rms_norm(v.gate, w.ple_nk, v.gate, cnt.to_u32(), EPS), 162u64)?
+            hip_ok(Layer.rms_norm(v.res, w.ple_nq, v.xn, cnt.to_u32(), EPS), 162u64)?
+            hip_ok(Dk.ple_rows(v.gate, v.xn, v.mixed, v.qkvz, v.gate, w.ple_nc, w.ple_conv, st.ple, v.ple_scratch, v.conv, v.res, cnt.to_u32(), EPS, sv.snap_ple), 177u64)?
             mixer(v, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
         } else if pending != 0 {
             fused_mix(v, v.block_out, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject, 1, if w.linear { w.ssm_in } else { w.qkv })?
@@ -622,7 +622,7 @@ priv fn decode_layer_wide(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u3
         }
     }
     if d.feats != 0 && d.feat_slot >= 0 {
-        Dk.d2_capture_feat(d.mixed, d.feats, d.n.to_u32(), d.feat_slot.to_u32())
+        hip_ok(Dk.d2_capture_feat(d.mixed, d.feats, d.n.to_u32(), d.feat_slot.to_u32()), 180u64)?
     }
     if w.linear {
         vec_pre(w.ssm_in, d.qkvz, 12288, HID, d)?
@@ -661,8 +661,8 @@ priv fn decode_layer_wide(d: Dec, w: Blk, st: LState, pending: u32, defer_ok: u3
     if defer_ok != 0 {
         return 1u32
     }
-    Dk.moe_epilogue(d.mo, d.weights, d.so, d.router, d.block_out, d.n.to_u32())
-    Dk.hc_combine8(d.res, d.block_out, d.inject, d.n.to_u32())
+    hip_ok(Dk.moe_epilogue(d.mo, d.weights, d.so, d.router, d.block_out, d.n.to_u32()), 173u64)?
+    hip_ok(Dk.hc_combine8(d.res, d.block_out, d.inject, d.n.to_u32()), 179u64)?
     0u32
 }
 
@@ -683,13 +683,13 @@ pub fn decode_head_logits(d: Dec, h: Head) needs { Gufo, Layer, Model, Dk } fail
 /// Shared head input preparation: norm, down/up projection, and the epilogue
 /// that writes the Q8_1 rows the head reads into `d.xq`.
 priv fn head_prep(d: Dec, h: Head) needs { Gufo, Layer, Model, Dk } fails { std.Malformed } {
-    Layer.rms_norm(d.res, h.norm, d.xn, d.n.to_u32(), EPS)
+    hip_ok(Layer.rms_norm(d.res, h.norm, d.xn, d.n.to_u32(), EPS), 162u64)?
     hip_ok(Gufo.quantize_q8_1(d.xn, d.xqn, d.n, HC), 70)?
     hip_ok(Gufo.dense_q8_vec(h.down, 0, d.xqn, d.lo, 256, d.n, HC), 71)?
-    Layer.silu_scale(d.lo, 0.25f32, 256 * d.n)
+    hip_ok(Layer.silu_scale(d.lo, 0.25f32, 256 * d.n), 164u64)?
     hip_ok(Gufo.quantize_q8_1(d.lo, d.lq, d.n, 256), 70)?
     hip_ok(Gufo.dense_q8_vec(h.up, 0, d.lq, d.gate, HC, d.n, 256), 71)?
-    Dk.hc_epilogue8(d.xn, d.gate, 0u64, d.mixed, 0u64, d.xq, d.n.to_u32())
+    hip_ok(Dk.hc_epilogue8(d.xn, d.gate, 0u64, d.mixed, 0u64, d.xq, d.n.to_u32()), 178u64)?
 }
 
 /// Same for only the first `vocab` tokens (rows packed `vocab` apart).
@@ -770,7 +770,7 @@ priv fn prefill_pass(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, tokens: [u
         }
         if keep != 0 {
             if res16_out {
-                Model.expand_res16(s.res16 + row * HC * 2, keep + il * HC * 4, HC)
+                hip_ok(Model.expand_res16(s.res16 + row * HC * 2, keep + il * HC * 4, HC), 166u64)?
             } else {
                 hip_ok(Hip.hipMemcpy(keep + il * HC * 4, s.res + row * HC * 4, HC * 4, 3i32), 82)?
             }

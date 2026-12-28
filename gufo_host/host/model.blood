@@ -10,18 +10,18 @@
 namespace phase0
 
 pub extern service Model {
-    fn narrow_bf16(x: u64, out: u64, count: u64) = "gk_narrow_bf16";
+    fn narrow_bf16(x: u64, out: u64, count: u64) -> i32 = "gk_narrow_bf16";
     fn dense_bf16(w: u64, x: u64, out: u64, n: u64, m: u64, k: u64) -> i32 = "gk_dense_bf16";
     fn hc_mix_to(up: u64, lo: u64, xn: u64, mixed: u64, mixed_half: u64, mixed_q8: u64, n: u32) -> i32 = "gk_hc_mix_to";
     fn combine_moe_next(res: u64, down: u64, weights: u64, shared: u64, router: u64, inject: u64, n: u32, eps: f32, block_out: u64, defer_w: u64, gamma: u64, xn: u64, xn_q8: u64, inject_w: u64, res16: u64, res16_in: i32) -> i32 = "gk_combine_moe_next";
-    fn expand_res16(src: u64, dst: u64, count: u64) = "gk_expand_res16";
+    fn expand_res16(src: u64, dst: u64, count: u64) -> i32 = "gk_expand_res16";
     fn attn_in(w: u64, x: u64, q_norm: u64, k_norm: u64, query: u64, gate: u64, keys: u64, values: u64, n: u32, pos: u64, eps: f32) -> i32 = "gk_attn_in";
     fn attn_prepare_prefill(packed: u64, q_norm: u64, k_norm: u64, query: u64, gate: u64, keys: u64, values: u64, n: u32, pos: u64, eps: f32) -> i32 = "gk_attn_prepare_prefill";
-    fn index_keys(ik: u64, ring: u64, k_norm: u64, blocks: u64, pos: u64, n: u32, capacity: u32, eps: f32) = "gk_index_keys";
-    fn index_select(iq: u64, q_norm: u64, blocks: u64, mask: u64, scores: u64, pos: u64, n: u32, mask_words: u32, eps: f32, start: u32) = "gk_index_select";
+    fn index_keys(ik: u64, ring: u64, k_norm: u64, blocks: u64, pos: u64, n: u32, capacity: u32, eps: f32) -> i32 = "gk_index_keys";
+    fn index_select(iq: u64, q_norm: u64, blocks: u64, mask: u64, scores: u64, pos: u64, n: u32, mask_words: u32, eps: f32, start: u32) -> i32 = "gk_index_select";
     fn score_extra() -> u64 = "gk_score_extra";
     fn attend(query: u64, gate: u64, keys: u64, values: u64, mask: u64, mask_words: u32, out: u64, n: u32, start: u32) -> i32 = "gk_attend";
-    fn ple(key: u64, query: u64, value: u64, gated: u64, norm: u64, conv_norm: u64, conv_w: u64, history: u64, scratch: u64, conv: u64, res: u64, n: u32, eps: f32) = "gk_ple";
+    fn ple(key: u64, query: u64, value: u64, gated: u64, norm: u64, conv_norm: u64, conv_w: u64, history: u64, scratch: u64, conv: u64, res: u64, n: u32, eps: f32) -> i32 = "gk_ple";
     fn mmq_init(device: i32) -> i32 = "qwen4exp_mmq_init";
     fn q8_1_bytes(n: i32, k: i32) -> u64 = "qwen4exp_mmq_q8_1_bytes";
     fn quantize_q8_1(x: u64, out: u64, n: i32, k: i32, stream: u64) -> i32 = "qwen4exp_mmq_quantize_q8_1";
@@ -30,7 +30,7 @@ pub extern service Model {
     fn head_screen_prep(m: i32, k: i32) -> i32 = "gk_head_screen_prep";
     fn head_screen(xq: u64, m: i32, n: i32, k: i32) -> i32 = "gk_head_screen";
     fn screen_kept_host() -> u64 = "gk_screen_kept_host";
-    fn d2_capture_feat16(mixed16: u64, feats: u64, n: u32, slot: u32) = "gk_d2_capture_feat16";
+    fn d2_capture_feat16(mixed16: u64, feats: u64, n: u32, slot: u32) -> i32 = "gk_d2_capture_feat16";
 }
 
 pub extern service LibLog {
@@ -492,29 +492,29 @@ priv fn route_tiles(s: Bufs, n: u64) -> u32 needs { std.Unsafe, Hip } fails { st
 priv fn run_block(s: Bufs, w: Blk, n: u64, normed: bool, next_norm: u64, next_inject: u64, res16_in: bool, res16_out: bool) needs { std.Unsafe, Hip, Gufo, Layer, Model } fails { std.Malformed } {
     let n32 = n.to_u32()
     if w.ple_key != 0 {
-        Model.narrow_bf16(s.ple_emb, s.x_half, n * HID)
+        hip_ok(Model.narrow_bf16(s.ple_emb, s.x_half, n * HID), 169u64)?
         hip_ok(Model.dense_bf16(w.ple_key, s.x_half, s.gate, n, HC, HID), 50)?
         hip_ok(Model.dense_bf16(w.ple_value, s.x_half, s.mixed, n, HID, HID), 51)?
-        Layer.rms_norm(s.gate, w.ple_nk, s.gate, n32, EPS)
-        Layer.rms_norm(s.res, w.ple_nq, s.xn, n32, EPS)
+        hip_ok(Layer.rms_norm(s.gate, w.ple_nk, s.gate, n32, EPS), 162u64)?
+        hip_ok(Layer.rms_norm(s.res, w.ple_nq, s.xn, n32, EPS), 162u64)?
         // gated rows in qkvz, their norm over the key, the convolution in conv
-        Model.ple(s.gate, s.xn, s.mixed, s.qkvz, s.gate, w.ple_nc, w.ple_conv, s.ple_history, s.ple_scratch, s.conv, s.res, n32, EPS)
+        hip_ok(Model.ple(s.gate, s.xn, s.mixed, s.qkvz, s.gate, w.ple_nc, w.ple_conv, s.ple_history, s.ple_scratch, s.conv, s.res, n32, EPS), 172u64)?
     }
     if normed {
         hip_ok(Layer.hc_down(w.attn_down, s.q8, s.gate, n32), 27)?
         hip_ok(Model.hc_mix_to(w.attn_up, s.gate, s.xn_half, if w.linear { 0u64 } else { s.mixed }, s.x_half, 0u64, n32), 28)?
     } else {
-        Layer.rms_norm(s.res, w.attn_norm, s.xn, n32, EPS)
-        Gufo.quantize_q8(s.xn, s.q8, n, HC)
+        hip_ok(Layer.rms_norm(s.res, w.attn_norm, s.xn, n32, EPS), 162u64)?
+        hip_ok(Gufo.quantize_q8(s.xn, s.q8, n, HC), 160u64)?
         hip_ok(Gufo.dense_q8(w.attn_down, s.q8, s.lo, n, 256, HC), 20)?
-        Layer.silu_scale(s.lo, 0.25f32, n * 256)
-        Layer.narrow(s.lo, s.x_half, n * 256)
+        hip_ok(Layer.silu_scale(s.lo, 0.25f32, n * 256), 164u64)?
+        hip_ok(Layer.narrow(s.lo, s.x_half, n * 256), 163u64)?
         hip_ok(Layer.dense_f16(w.attn_up, s.x_half, s.gate, n, HC, 256, 0), 21)?
-        Layer.hc_epilogue(s.xn, s.gate, w.attn_inject, s.mixed, s.inject, n32)
-        Layer.narrow(s.mixed, s.x_half, n * HID)
+        hip_ok(Layer.hc_epilogue(s.xn, s.gate, w.attn_inject, s.mixed, s.inject, n32), 165u64)?
+        hip_ok(Layer.narrow(s.mixed, s.x_half, n * HID), 163u64)?
     }
     if s.d2_feats != 0 && s.d2_slot >= 0 {
-        Model.d2_capture_feat16(s.x_half, s.d2_feats, n32, s.d2_slot.to_u32())
+        hip_ok(Model.d2_capture_feat16(s.x_half, s.d2_feats, n32, s.d2_slot.to_u32()), 181u64)?
     }
 
     if w.linear {
@@ -525,15 +525,15 @@ priv fn run_block(s: Bufs, w: Blk, n: u64, normed: bool, next_norm: u64, next_in
     } else {
         hip_ok(Model.attn_in(w.qkv, s.x_half, w.q_norm, w.k_norm, s.query, s.q_gate, s.keys, s.values, n32, s.pos, EPS), 52)?
         let sparse = s.start + n > 2048
-        Model.narrow_bf16(s.mixed, s.x_half, n * HID)
+        hip_ok(Model.narrow_bf16(s.mixed, s.x_half, n * HID), 169u64)?
         hip_ok(Model.dense_bf16(w.ix_k, s.x_half, s.ik, n, 128, HID), 53)?
-        Model.index_keys(s.ik, s.ring, w.ix_k_norm, s.blocks, s.pos, n32, RING, EPS)
+        hip_ok(Model.index_keys(s.ik, s.ring, w.ix_k_norm, s.blocks, s.pos, n32, RING, EPS), 170u64)?
         if sparse {
             hip_ok(Model.dense_bf16(w.ix_q, s.x_half, s.iq, n, 512, HID), 54)?
-            Model.index_select(s.iq, w.ix_q_norm, s.blocks, s.mask, s.scores, s.pos, n32, MASK_WORDS, EPS, s.start.to_u32())
+            hip_ok(Model.index_select(s.iq, w.ix_q_norm, s.blocks, s.mask, s.scores, s.pos, n32, MASK_WORDS, EPS, s.start.to_u32()), 171u64)?
         }
         hip_ok(Model.attend(s.query, s.q_gate, s.keys, s.values, if sparse { s.mask } else { 0u64 }, MASK_WORDS, s.ctx, n32, s.start.to_u32()), 55)?
-        Gufo.quantize_q8(s.ctx, s.ctx_q8, n, 4096)
+        hip_ok(Gufo.quantize_q8(s.ctx, s.ctx_q8, n, 4096), 160u64)?
         hip_ok(Gufo.dense_q8(w.mix_out, s.ctx_q8, s.block_out, n, HID, 4096), 56)?
     }
 
@@ -542,21 +542,21 @@ priv fn run_block(s: Bufs, w: Blk, n: u64, normed: bool, next_norm: u64, next_in
     hip_ok(Model.hc_mix_to(w.ffn_up, s.gate, s.xn_half, 0u64, s.x_half, s.q8, n32), 28)?
 
     hip_ok(Layer.small_f16(w.router, s.x_half, s.router, n, 257, HID), 29)?
-    Layer.router_topk(s.router, s.ids, s.weights, s.counts, n32)
+    hip_ok(Layer.router_topk(s.router, s.ids, s.weights, s.counts, n32), 167u64)?
     // counts download runs during the shared expert; route_tiles waits for it
     hip_ok(Hip.copy_async(s.counts_h, s.counts, EXPERTS * 4, 2i32), 9)?
     hip_ok(Hip.event_record(), 9)?
     hip_ok(Gufo.dense_q8(w.sh_gate, s.q8, s.sg, n, 512, HID), 30)?
     hip_ok(Gufo.dense_q8(w.sh_up, s.q8, s.su, n, 512, HID), 31)?
-    Layer.swiglu_half(s.sg, s.su, s.sh, n * 512)
+    hip_ok(Layer.swiglu_half(s.sg, s.su, s.sh, n * 512), 168u64)?
     hip_ok(Layer.dense_f16(w.sh_down, s.sh, s.so, n, HID, 512, 0), 32)?
     let n_tiles = route_tiles(s, n)?
-    Gufo.compact(s.ids, s.counts, s.bounds, s.cursors, s.rows_token, s.rows_slot, n32, USED.to_u32(), EXPERTS.to_u32())
+    hip_ok(Gufo.compact(s.ids, s.counts, s.bounds, s.cursors, s.rows_token, s.rows_slot, n32, USED.to_u32(), EXPERTS.to_u32()), 161u64)?
     hip_ok(Gufo.moe_gated(w.ex_gate, w.ex_up, w.gate_type, s.x_half, s.tiles, n_tiles, s.bounds, s.rows_token, s.rows_slot, s.up, 512, HID), 33)?
     hip_ok(Layer.moe_down(w.ex_down, w.down_type, s.up, s.tiles, n_tiles, s.bounds, s.rows_slot, s.down), 34)?
     if next_norm == 0 {
         if res16_in {
-            Model.expand_res16(s.res16, s.res, n * HC)
+            hip_ok(Model.expand_res16(s.res16, s.res, n * HC), 166u64)?
         }
         hip_ok(Layer.combine_moe(s.res, s.down, s.weights, s.so, s.router, s.inject, n32, EPS, s.block_out, s.defer_w), 35)?
     } else {
@@ -596,13 +596,13 @@ priv fn load_head(cat: Catalog) -> Head needs { std.Unsafe, CMem, Hip, Model, st
 /// Logits of `rows` residual rows at `res`, 32 at a time.
 priv fn run_head(s: Bufs, h: Head, res: u64, rows: u64, hq: u64, logits: u64) needs { Gufo, Layer, Model } fails { std.Malformed } {
     let r32 = rows.to_u32()
-    Layer.rms_norm(res, h.norm, s.xn, r32, EPS)
-    Gufo.quantize_q8(s.xn, s.q8, rows, HC)
+    hip_ok(Layer.rms_norm(res, h.norm, s.xn, r32, EPS), 162u64)?
+    hip_ok(Gufo.quantize_q8(s.xn, s.q8, rows, HC), 160u64)?
     hip_ok(Gufo.dense_q8(h.down, s.q8, s.lo, rows, 256, HC), 20)?
-    Layer.silu_scale(s.lo, 0.25f32, rows * 256)
-    Layer.narrow(s.lo, s.x_half, rows * 256)
+    hip_ok(Layer.silu_scale(s.lo, 0.25f32, rows * 256), 164u64)?
+    hip_ok(Layer.narrow(s.lo, s.x_half, rows * 256), 163u64)?
     hip_ok(Layer.dense_f16(h.up, s.x_half, s.gate, rows, HC, 256, 0), 21)?
-    Layer.hc_epilogue(s.xn, s.gate, 0, s.mixed, 0, r32)
+    hip_ok(Layer.hc_epilogue(s.xn, s.gate, 0, s.mixed, 0, r32), 165u64)?
     let r: u64 = 0
     while r < rows {
         let k = if rows - r < 32 { rows - r } else { 32u64 }

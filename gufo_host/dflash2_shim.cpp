@@ -200,18 +200,22 @@ static std::size_t AttnWs(const d2::Shape& sh) {
 
 extern "C" {
 
-void gk_d2_capture_feat(const float* mixed, std::uint16_t* feats, std::uint32_t n,
-                        std::uint32_t slot) {
+std::int32_t gk_d2_capture_feat(const float* mixed, std::uint16_t* feats, std::uint32_t n,
+                                std::uint32_t slot) {
   const std::uint32_t total = n * 2048U;
   const std::uint32_t threads = 256U;
   const std::uint32_t blocks = (total + threads - 1U) / threads;
   hipLaunchKernelGGL(CaptureFeatKernel, dim3(blocks), dim3(threads), 0, gk_curr_hip_stream(), mixed,
                      reinterpret_cast<_Float16*>(feats), n, slot);
+  return hipGetLastError() == hipSuccess ? 0 : -1;
 }
-void gk_d2_capture_feat16(const std::uint16_t* mixed16, std::uint16_t* feats, std::uint32_t n,
-                          std::uint32_t slot) {
-  (void)hipMemcpy2DAsync(feats + static_cast<std::size_t>(slot) * 2048U, 10240U * 2U, mixed16,
-                         2048U * 2U, 2048U * 2U, n, hipMemcpyDeviceToDevice, gk_curr_hip_stream());
+std::int32_t gk_d2_capture_feat16(const std::uint16_t* mixed16, std::uint16_t* feats,
+                                  std::uint32_t n, std::uint32_t slot) {
+  return hipMemcpy2DAsync(feats + static_cast<std::size_t>(slot) * 2048U, 10240U * 2U, mixed16,
+                          2048U * 2U, 2048U * 2U, n, hipMemcpyDeviceToDevice,
+                          gk_curr_hip_stream()) == hipSuccess
+             ? 0
+             : -1;
 }
 
 std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint64_t toktab,

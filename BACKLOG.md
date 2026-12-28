@@ -39,14 +39,13 @@ four loops remain large and similar.
 - Keep the existing benchmark output format stable so recorded numbers remain
   comparable.
 
-### 3. Finish the C shim error-code ABI and remove global mutable state
+### 3. Remove global mutable state from the C shims
 
-`gufo_host/shim_abi.h` now gives the C++ shims and Blood externs one shared
-declaration source, and two real ABI drifts were fixed. Remaining issues:
+`gufo_host/shim_abi.h` gives the C++ shims and Blood externs one shared
+declaration source, and kernel-launching `gk_*` wrappers now return an error
+code checked by the Blood host (host-only helpers, set-stream, best-effort
+prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
 
-- Many `gk_*` wrappers still return `void` and cannot report HIP launch or
-  allocation failure. Make them return an error code and check
-  `hipGetLastError()` at the boundary.
 - `g_stream` in `shim.cpp` is thread-local now, but the handoff/profiling
   globals and module/event state in `blood_ffn.hip.cpp` are still
   process-global and not safe for concurrent threads. Replace them with an
@@ -203,6 +202,11 @@ under stable clocks before quoting them as wins.
   all panel modules on failure or exit. Verified with `capture-check` and
   full-model resident runs using both valid Blood kernels and an invalid
   directory fallback.
+- C shim error codes: all kernel-launching and async-capture `gk_*` wrappers
+  now return `i32` and check `hipGetLastError()` at the C boundary. The Blood
+  host and C++ controls propagate those failures through `hip_ok`/`Ok`.
+  Verified with `capture-check`, host VM tests, and full-model resident hashes
+  (`15180568559663681135` baseline, `14117746463059429240` Blood kernels).
 - Build cleanup: `gufo_host/build.sh` caches Gufo objects, control binaries,
   and the Blood host across runs (warm no-op rebuild 1 s vs 78 s cold, shim
   change 20 s). Shared pins live in `gufo_host/pins.sh`, and

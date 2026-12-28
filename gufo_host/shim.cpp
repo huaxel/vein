@@ -23,10 +23,15 @@ namespace q = gufo::models::qwen4exp::rocm;
 // whole token can be captured into a HIP graph and replayed.
 thread_local hipStream_t g_stream = nullptr;
 
+namespace {
+std::int32_t FinishLaunch() { return hipGetLastError() == hipSuccess ? 0 : -1; }
+}  // namespace
+
 extern "C" {
 std::uint64_t gk_q8_bytes(std::uint64_t n, std::uint64_t k) { return q::Q8TiledBytes(n, k); }
-void gk_quantize_q8(const void* x, void* out, std::uint64_t n, std::uint64_t k) {
+std::int32_t gk_quantize_q8(const void* x, void* out, std::uint64_t n, std::uint64_t k) {
   q::QuantizeQ8Tiled(static_cast<const float*>(x), out, n, k, g_stream);
+  return FinishLaunch();
 }
 std::int32_t gk_dense_q8(const void* w, const void* xq, void* y, std::uint64_t n, std::uint64_t m,
                          std::uint64_t k) {
@@ -55,12 +60,14 @@ std::int32_t gk_dense_q8_vec(const void* w, const void* w_gate, const void* xq, 
 std::uint64_t gk_compact_rows(std::uint64_t slots, std::uint64_t experts) {
   return q::RoutedCompactRows(slots, experts);
 }
-void gk_compact(const void* ids, const void* counts, void* bounds, void* cursors, void* rows_token,
-                void* rows_slot, std::uint32_t tokens, std::uint32_t used, std::uint32_t experts) {
+std::int32_t gk_compact(const void* ids, const void* counts, void* bounds, void* cursors,
+                        void* rows_token, void* rows_slot, std::uint32_t tokens,
+                        std::uint32_t used, std::uint32_t experts) {
   using I = std::int32_t;
   q::RoutedCompact(static_cast<const I*>(ids), static_cast<const std::uint32_t*>(counts),
                    static_cast<I*>(bounds), static_cast<I*>(cursors), static_cast<I*>(rows_token),
                    static_cast<I*>(rows_slot), tokens, used, experts, g_stream);
+  return FinishLaunch();
 }
 std::int32_t gk_moe_gated(const void* gate, const void* up, std::uint32_t ggml_type, const void* x,
                           const void* tiles, std::uint32_t n_tiles, const void* bounds,
@@ -87,13 +94,18 @@ using H = __half;
 constexpr std::uint32_t kHidden = 2048, kStreams = 4, kHc = 8192, kRank = 256, kChannels = 8192,
                         kSsmRows = 12288, kExperts = 256, kUsed = 8;
 
-void gk_rms_norm(const F* x, const F* gamma, F* out, std::uint32_t n, F eps) {
+std::int32_t gk_rms_norm(const F* x, const F* gamma, F* out, std::uint32_t n, F eps) {
   q::RmsNormRows(x, gamma, out, n, kHc, kStreams, eps, g_stream);
+  return FinishLaunch();
 }
-void gk_narrow(const F* x, void* out, std::uint64_t count) {
+std::int32_t gk_narrow(const F* x, void* out, std::uint64_t count) {
   q::NarrowActivations(x, out, false, count, g_stream);
+  return FinishLaunch();
 }
-void gk_silu_scale(F* x, F scale, std::uint64_t count) { q::SiluScale(x, scale, count, g_stream); }
+std::int32_t gk_silu_scale(F* x, F scale, std::uint64_t count) {
+  q::SiluScale(x, scale, count, g_stream);
+  return FinishLaunch();
+}
 std::uint64_t gk_padded_stride(std::uint64_t n, std::uint64_t m, std::uint64_t k) {
   return q::DenseF16PaddedStride(n, m, k);
 }
@@ -113,9 +125,10 @@ std::int32_t gk_small_f16(const void* w, const H* x, F* out, std::uint64_t n, st
   return q::UnquantizedF16Gemm(w, x, out, n, m, k, g_stream) ? 0 : -1;
 }
 std::uint32_t gk_inject_parts() { return q::HcInjectPartsVec4(kHidden); }
-void gk_hc_epilogue(const F* xn, const F* gate, const F* inject_w, F* mixed, F* inject,
-                    std::uint32_t n) {
+std::int32_t gk_hc_epilogue(const F* xn, const F* gate, const F* inject_w, F* mixed, F* inject,
+                            std::uint32_t n) {
   q::HcMixEpilogueVec4(xn, gate, inject_w, mixed, inject, n, kHidden, kStreams, g_stream);
+  return FinishLaunch();
 }
 std::int32_t gk_ssm_in(const void* w, const H* x, const F* conv_w, const F* history, F* qkvz,
                        F* convolved, std::uint32_t n) {
@@ -190,8 +203,9 @@ std::int32_t gk_combine_mixer(F* res, const F* block_out, F* inject, const F* ga
              ? 0
              : -1;
 }
-void gk_expand_res16(const std::uint16_t* src, F* dst, std::uint64_t count) {
+std::int32_t gk_expand_res16(const std::uint16_t* src, F* dst, std::uint64_t count) {
   q::ExpandRes16(src, dst, count, g_stream);
+  return FinishLaunch();
 }
 std::int32_t gk_hc_down(const void* w, const void* xn_q8, H* out, std::uint32_t n) {
   return q::HcDownF16Gemm(w, xn_q8, out, n, kRank, kHc, g_stream) ? 0 : -1;
@@ -203,13 +217,16 @@ std::int32_t gk_hc_mix(const void* up, const H* lo, const H* xn, H* mixed, void*
              ? 0
              : -1;
 }
-void gk_router_topk(const F* logits, std::int32_t* ids, F* weights, std::uint32_t* counts,
-                    std::uint32_t n) {
+std::int32_t gk_router_topk(const F* logits, std::int32_t* ids, F* weights,
+                            std::uint32_t* counts, std::uint32_t n) {
   q::RouterTopK(logits, kExperts + 1, ids, weights, n, kExperts, kUsed, g_stream);
+  if (hipGetLastError() != hipSuccess) return -1;
   q::ExpertCounts(ids, counts, n, kExperts, kUsed, g_stream);
+  return FinishLaunch();
 }
-void gk_swiglu_half(const F* gate, const F* up, H* out, std::uint64_t count) {
+std::int32_t gk_swiglu_half(const F* gate, const F* up, H* out, std::uint64_t count) {
   q::SwigluHalf(gate, up, out, count, g_stream);
+  return FinishLaunch();
 }
 std::int32_t gk_moe_down(const void* w, std::uint32_t ggml_type, const H* x,
                          const std::int32_t* tiles, std::uint32_t n_tiles,
@@ -244,8 +261,9 @@ std::int32_t gk_combine_moe(F* res, const H* down, const F* weights, const F* sh
 constexpr F kTheta = 1.0e7F;  // qwen4exp.rope.freq_base (checked by the host)
 constexpr std::uint32_t kRotary = 64, kRatio = 4, kBudget = 2048, kIdxHeads = 4, kIdxDim = 128;
 
-void gk_narrow_bf16(const F* x, void* out, std::uint64_t count) {
+std::int32_t gk_narrow_bf16(const F* x, void* out, std::uint64_t count) {
   q::NarrowActivations(x, out, true, count, g_stream);
+  return FinishLaunch();
 }
 std::int32_t gk_dense_bf16(const void* w, const void* x, F* out, std::uint64_t n, std::uint64_t m,
                            std::uint64_t k) {
@@ -344,25 +362,33 @@ std::int32_t gk_attn_decode(const F* query, const H* keys, const H* values, F* o
 }
 // Raw keys into the ring, then the pooled keys of the blocks the pass completes.
 // `pos` (DEVICE): [first token's position, first incomplete block].
-void gk_index_keys(const F* ik, F* ring, const F* k_norm, H* blocks, const std::uint32_t* pos,
-                   std::uint32_t n, std::uint32_t capacity, F eps) {
+std::int32_t gk_index_keys(const F* ik, F* ring, const F* k_norm, H* blocks,
+                           const std::uint32_t* pos, std::uint32_t n, std::uint32_t capacity,
+                           F eps) {
   q::StoreRows(ik, ring, n, kIdxDim, pos, capacity, g_stream);
+  if (hipGetLastError() != hipSuccess) return -1;
   q::PoolIndexerBlocks(ring, k_norm, blocks, pos + 1, pos, n, n / kRatio + 1, kRatio, kIdxDim,
                        kRotary, kTheta, eps, capacity, g_stream);
+  return FinishLaunch();
 }
 // Block selection for every query of a pass that starts at `start` (= *pos).
-void gk_index_select(F* iq, const F* q_norm, const H* blocks, std::uint32_t* mask, F* scores,
-                     const std::uint32_t* pos, std::uint32_t n, std::uint32_t mask_words, F eps,
-                     std::uint32_t start) {
+std::int32_t gk_index_select(F* iq, const F* q_norm, const H* blocks, std::uint32_t* mask,
+                             F* scores, const std::uint32_t* pos, std::uint32_t n,
+                             std::uint32_t mask_words, F eps, std::uint32_t start) {
   q::RmsNormRows(iq, q_norm, iq, n * kIdxHeads, kIdxDim, 1, eps, g_stream);
+  if (hipGetLastError() != hipSuccess) return -1;
   q::Rope(iq, n, kIdxHeads, kIdxDim, kRotary, pos, kTheta, g_stream);
+  if (hipGetLastError() != hipSuccess) return -1;
   const std::uint32_t max_blocks = ((start + n + kRatio - 1) / kRatio + 31) / 32 * 32;
   for (std::uint32_t t = 0; t < n; t += 512) {
     const std::uint32_t rows = n - t < 512 ? n - t : 512;
     q::SelectBlocks(iq + std::size_t{t} * kIdxHeads * kIdxDim, blocks,
                     mask + std::size_t{t} * mask_words, scores, rows, pos, t, kIdxHeads, kIdxDim,
-                    kRatio, kBudget / kRatio, mask_words, max_blocks, g_stream, (start + t + rows) / kRatio);
+                    kRatio, kBudget / kRatio, mask_words, max_blocks, g_stream,
+                    (start + t + rows) / kRatio);
+    if (hipGetLastError() != hipSuccess) return -1;
   }
+  return FinishLaunch();
 }
 std::uint64_t gk_score_extra() { return q::kSelectScoreExtraFloats; }
 // Causal attention with the output gate. With a mask, rows from kBudget on
@@ -382,13 +408,17 @@ std::int32_t gk_attend(const F* query, const F* gate, const H* keys, const H* va
     return -1;
   return dense == 0 || run(0, dense, nullptr) ? 0 : -1;
 }
-void gk_ple(const F* key, const F* query, const F* value, F* gated, F* norm, const F* conv_norm,
-            const F* conv_w, F* history, F* history_scratch, F* conv, F* res, std::uint32_t n,
-            F eps) {
+std::int32_t gk_ple(const F* key, const F* query, const F* value, F* gated, F* norm,
+                    const F* conv_norm, const F* conv_w, F* history, F* history_scratch, F* conv,
+                    F* res, std::uint32_t n, F eps) {
   q::PleGate(key, query, value, gated, n, kHidden, kStreams, g_stream);
+  if (hipGetLastError() != hipSuccess) return -1;
   q::RmsNormRows(gated, conv_norm, norm, n, kHc, kStreams, eps, g_stream);
+  if (hipGetLastError() != hipSuccess) return -1;
   q::PleConv(norm, conv_w, history, history_scratch, conv, {}, n, kHc, 4, 3, g_stream);
+  if (hipGetLastError() != hipSuccess) return -1;
   q::PleInject(res, gated, conv, std::size_t{n} * kHc, g_stream);
+  return FinishLaunch();
 }
 
 // ---- decode (n = 1) routes, as Executor takes them for small batches ----
@@ -399,10 +429,11 @@ std::int32_t gk_small(const void* w, std::uint32_t type, const F* x, F* out, std
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 // out = sum_s weights[s] * expert_out[s] + sigmoid(router[256]) * shared.
-void gk_moe_epilogue(const F* expert_out, const F* weights, const F* shared, const F* router,
-                     F* out, std::uint32_t n) {
+std::int32_t gk_moe_epilogue(const F* expert_out, const F* weights, const F* shared,
+                             const F* router, F* out, std::uint32_t n) {
   q::MoeEpilogueVec4(expert_out, weights, shared, router + kExperts, kExperts + 1, out, n, kUsed,
                      kHidden, g_stream);
+  return FinishLaunch();
 }
 // GatedDeltaNetBatch's request record staged once in device memory (its
 // addresses are fixed per layer), so a decode step launches without the
@@ -888,29 +919,37 @@ int gk_head_q6k(const void* w, const void* x, void* out, int M, int N, int K,
   return qwen4exp_mmq_q6_K_head_wmma_preq(w, x, static_cast<float*>(out), M, N, K, stream);
 }
 // Draft block (MTP) glue, as Executor::MtpBody.
-void gk_rms_norm_dim(const F* x, const F* gamma, F* out, std::uint32_t n, std::uint32_t dim,
-                     F eps) {
+std::int32_t gk_rms_norm_dim(const F* x, const F* gamma, F* out, std::uint32_t n,
+                             std::uint32_t dim, F eps) {
   q::RmsNormRows(x, gamma, out, n, dim, 1, eps, g_stream);
+  return FinishLaunch();
 }
-void gk_mtp_add(const F* embedding, F* res, std::uint32_t n) {
+std::int32_t gk_mtp_add(const F* embedding, F* res, std::uint32_t n) {
   q::MtpAddEmbedding(embedding, res, n, kHidden, kStreams, g_stream);
+  return FinishLaunch();
 }
 // Draft row's greedy token and the float bits of its softmax probability;
 // out[0..1], as old Argmax + ArgmaxConfidence together gave.
-void gk_draft_token(const F* logits, void* scratch, std::int32_t* out, std::uint32_t vocab) {
+std::int32_t gk_draft_token(const F* logits, void* scratch, std::int32_t* out,
+                            std::uint32_t vocab) {
   const q::DraftIds ids{vocab, nullptr, 0};
   q::SelectDraftToken(logits, static_cast<q::ArgmaxCandidate*>(scratch), out, vocab, ids,
                       g_stream);
+  return FinishLaunch();
 }
 // gk_ple with the rolling history kept at each proper prefix.
-void gk_ple_rows(const F* key, const F* query, const F* value, F* gated, F* norm,
-                 const F* conv_norm, const F* conv_w, F* history, F* history_scratch, F* conv,
-                 F* res, std::uint32_t n, F eps, F* snap) {
+std::int32_t gk_ple_rows(const F* key, const F* query, const F* value, F* gated, F* norm,
+                         const F* conv_norm, const F* conv_w, F* history, F* history_scratch,
+                         F* conv, F* res, std::uint32_t n, F eps, F* snap) {
   q::PleGate(key, query, value, gated, n, kHidden, kStreams, g_stream);
+  if (hipGetLastError() != hipSuccess) return -1;
   q::RmsNormRows(gated, conv_norm, norm, n, kHc, kStreams, eps, g_stream);
+  if (hipGetLastError() != hipSuccess) return -1;
   q::PleConv(norm, conv_w, history, history_scratch, conv, stride_rows(snap, 9 * kHc), n, kHc, 4,
              3, g_stream);
+  if (hipGetLastError() != hipSuccess) return -1;
   q::PleInject(res, gated, conv, std::size_t{n} * kHc, g_stream);
+  return FinishLaunch();
 }
 // Gufo's single-token fused recurrent step (Executor::LinearAttention's
 // GatedDeltaNet call): conv, recurrence, norm/gate epilogue and the
@@ -938,13 +977,15 @@ std::int32_t gk_gdn_fused(const F* qkv, const F* z, const F* alpha_beta, const F
 std::uint64_t gk_hc_fused_bytes() { return q::HcMixQ8FusedStateBytes(); }
 // The parts HcMixEpilogue (not Vec4) and HcMixQ8Fused write: Blocks(hidden).
 std::uint32_t gk_inject_parts8() { return q::HcInjectParts(kHidden); }
-void gk_hc_epilogue8(const F* xn, const F* gate, const F* inject_w, F* mixed, F* inject,
-                     void* mixed_q8, std::uint32_t n) {
+std::int32_t gk_hc_epilogue8(const F* xn, const F* gate, const F* inject_w, F* mixed, F* inject,
+                             void* mixed_q8, std::uint32_t n) {
   q::HcMixEpilogue(xn, gate, inject_w, mixed, inject, n, kHidden, kStreams, g_stream, mixed_q8);
+  return FinishLaunch();
 }
-void gk_hc_combine8(F* res, const F* block_out, const F* inject, std::uint32_t n) {
+std::int32_t gk_hc_combine8(F* res, const F* block_out, const F* inject, std::uint32_t n) {
   q::HcCombine(res, block_out, inject, q::HcInjectParts(kHidden), nullptr, nullptr, n, kHidden,
                kStreams, 1.0e-6F, g_stream, true);
+  return FinishLaunch();
 }
 // Gufo's Executor::Combine + HcMix fused: combines block_out into res, then
 // runs the mixer (norm, down, SiLU, up, epilogue) writing mixed and mixed_q8.

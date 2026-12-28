@@ -44,10 +44,10 @@ pub extern service Graph {
 
 pub extern service Gufo {
     fn q8_bytes(n: u64, k: u64) -> u64 = "gk_q8_bytes";
-    fn quantize_q8(x: u64, out: u64, n: u64, k: u64) = "gk_quantize_q8";
+    fn quantize_q8(x: u64, out: u64, n: u64, k: u64) -> i32 = "gk_quantize_q8";
     fn dense_q8(w: u64, xq: u64, y: u64, n: u64, m: u64, k: u64) -> i32 = "gk_dense_q8";
     fn compact_rows(slots: u64, experts: u64) -> u64 = "gk_compact_rows";
-    fn compact(ids: u64, counts: u64, bounds: u64, cursors: u64, rows_token: u64, rows_slot: u64, tokens: u32, used: u32, experts: u32) = "gk_compact";
+    fn compact(ids: u64, counts: u64, bounds: u64, cursors: u64, rows_token: u64, rows_slot: u64, tokens: u32, used: u32, experts: u32) -> i32 = "gk_compact";
     fn moe_gated(gate: u64, up: u64, ty: u32, x: u64, tiles: u64, n_tiles: u32, bounds: u64, rows_token: u64, rows_slot: u64, out: u64, m: u64, k: u64) -> i32 = "gk_moe_gated";
     fn q8_1_bytes(n: u64, k: u64) -> u64 = "gk_q8_1_bytes";
     fn quantize_q8_1(x: u64, out: u64, n: u64, k: u64) -> i32 = "gk_quantize_q8_1";
@@ -238,7 +238,7 @@ priv fn run_dense(path: str, name: str, m: u64, k: u64, n: u64, reps: u64) needs
     let dx = dev_from(xb)?
     let dq = dev(Gufo.q8_bytes(n, k))?
     let dy = dev(n * m * 4)?
-    Gufo.quantize_q8(dx, dq, n, k)
+    hip_ok(Gufo.quantize_q8(dx, dq, n, k), 160u64)?
     sync()?
     let one: Vec<u64> = Vec.new()
     let rep: u64 = 0
@@ -389,7 +389,7 @@ priv fn run_moe(path: str, layer: str, n: u64, reps: u64) needs { std.Unsafe, CM
     let drt = dev(compact * 4)?
     let drs = dev(compact * 4)?
     let dy = dev(slots * m * 2)?
-    Gufo.compact(di, dc, db, dcur, drt, drs, n.to_u32(), used.to_u32(), experts.to_u32())
+    hip_ok(Gufo.compact(di, dc, db, dcur, drt, drs, n.to_u32(), used.to_u32(), experts.to_u32()), 161u64)?
     sync()?
     let one: Vec<u64> = Vec.new()
     let rep: u64 = 0

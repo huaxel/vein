@@ -8,9 +8,9 @@
 namespace phase0
 
 pub extern service Mt {
-    fn rms_norm_dim(x: u64, gamma: u64, out: u64, n: u32, dim: u32, eps: f32) = "gk_rms_norm_dim";
-    fn mtp_add(embedding: u64, res: u64, n: u32) = "gk_mtp_add";
-    fn draft_token(logits: u64, scratch: u64, out: u64, vocab: u32) = "gk_draft_token";
+    fn rms_norm_dim(x: u64, gamma: u64, out: u64, n: u32, dim: u32, eps: f32) -> i32 = "gk_rms_norm_dim";
+    fn mtp_add(embedding: u64, res: u64, n: u32) -> i32 = "gk_mtp_add";
+    fn draft_token(logits: u64, scratch: u64, out: u64, vocab: u32) -> i32 = "gk_draft_token";
 }
 
 /// Nearest binary16 of a finite non-negative f32, ties to even.
@@ -222,8 +222,8 @@ priv fn mtp_pass(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, seq: [u8], at: u64, 
     }
     hip_ok(Hip.copy_async(m.pos, mp, ps * 16, 1i32), 123)?
     let n = m.n.to_u32()
-    Mt.rms_norm_dim(m.ple_emb, x.enorm, m.ple_emb, n, HID.to_u32(), EPS)
-    Mt.rms_norm_dim(hidden, x.hnorm, m.xn, n, HC.to_u32(), EPS)
+    hip_ok(Mt.rms_norm_dim(m.ple_emb, x.enorm, m.ple_emb, n, HID.to_u32(), EPS), 174u64)?
+    hip_ok(Mt.rms_norm_dim(hidden, x.hnorm, m.xn, n, HC.to_u32(), EPS), 174u64)?
     vec(x.fc_e, m.ple_emb, m.mixed, HID, HID, m)?
     hip_ok(Gufo.quantize_q8_1(m.xn, x.hq, 4 * m.n, HID), 124)?
     // the vector kernel takes at most 32 rows per call
@@ -233,7 +233,7 @@ priv fn mtp_pass(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, seq: [u8], at: u64, 
         hip_ok(Gufo.dense_q8_vec(x.fc_h, 0, x.hq + Gufo.q8_1_bytes(h0, HID), m.res + h0 * HID * 4, HID, hn, HID), 125)?
         h0 += hn
     }
-    Mt.mtp_add(m.mixed, m.res, n)
+    hip_ok(Mt.mtp_add(m.mixed, m.res, n), 175u64)?
     if m.n == 1 {
         let _ = decode_layer(r, x.w, x.st, 0u32, 0u32)?
     } else {
@@ -266,8 +266,8 @@ priv fn mtp_pass(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, seq: [u8], at: u64, 
         hip_ok(Dk.moe_gated_down(w.gate_type.to_i32(), w.ex_gate, w.ex_up, lf.xq, lf.ids, lf.gated, w.down_type.to_i32(), w.ex_down, lf.mo, lf.mds), 79)?
         vec_gated_pre(w.sh_up, w.sh_gate, lf.sg, 512, HID, lf)?
         vec(w.sh_down, lf.sg, lf.so, HID, 512, lf)?
-        Dk.moe_epilogue(lf.mo, lf.weights, lf.so, lf.router, lf.block_out, 1u32)
-        Dk.hc_combine8(lf.res, lf.block_out, lf.inject, 1u32)
+        hip_ok(Dk.moe_epilogue(lf.mo, lf.weights, lf.so, lf.router, lf.block_out, 1u32), 173u64)?
+        hip_ok(Dk.hc_combine8(lf.res, lf.block_out, lf.inject, 1u32), 179u64)?
     }
 }
 
@@ -288,25 +288,25 @@ priv fn mtp_prompt(s: Bufs, x: Mtp, src: SpecSrc, seq: [u8], at: u64, n: u64) ne
     hip_ok(Hip.upload(src.ids, seq[(at + 1) * 4..(at + 1 + n) * 4], 1i32), 3)?
     hip_ok(Dk.embed_tokens(src.toktab, src.ids, s.block_out, n.to_u32(), 1u32), 134)?
     hip_ok(Hip.upload(s.pos, pos_bytes(at), 1i32), 123)?
-    Mt.rms_norm_dim(s.block_out, x.enorm, s.block_out, n32, HID.to_u32(), EPS)
-    Gufo.quantize_q8(s.block_out, s.q8, n, HID)
+    hip_ok(Mt.rms_norm_dim(s.block_out, x.enorm, s.block_out, n32, HID.to_u32(), EPS), 174u64)?
+    hip_ok(Gufo.quantize_q8(s.block_out, s.q8, n, HID), 160u64)?
     hip_ok(Gufo.dense_q8(x.fc_e, s.q8, s.mixed, n, HID, HID), 124)?
-    Mt.rms_norm_dim(s.res, x.hnorm, s.xn, n32, HC.to_u32(), EPS)
-    Gufo.quantize_q8(s.xn, s.q8, 4 * n, HID)
+    hip_ok(Mt.rms_norm_dim(s.res, x.hnorm, s.xn, n32, HC.to_u32(), EPS), 174u64)?
+    hip_ok(Gufo.quantize_q8(s.xn, s.q8, 4 * n, HID), 160u64)?
     hip_ok(Gufo.dense_q8(x.fc_h, s.q8, s.gate, 4 * n, HID, HID), 125)?
-    Mt.mtp_add(s.mixed, s.gate, n32)
-    Layer.rms_norm(s.gate, w.attn_norm, s.xn, n32, EPS)
-    Gufo.quantize_q8(s.xn, s.q8, n, HC)
+    hip_ok(Mt.mtp_add(s.mixed, s.gate, n32), 175u64)?
+    hip_ok(Layer.rms_norm(s.gate, w.attn_norm, s.xn, n32, EPS), 162u64)?
+    hip_ok(Gufo.quantize_q8(s.xn, s.q8, n, HC), 160u64)?
     hip_ok(Gufo.dense_q8(w.attn_down, s.q8, s.lo, n, 256, HC), 20)?
-    Layer.silu_scale(s.lo, 0.25f32, n * 256)
-    Layer.narrow(s.lo, s.x_half, n * 256)
+    hip_ok(Layer.silu_scale(s.lo, 0.25f32, n * 256), 164u64)?
+    hip_ok(Layer.narrow(s.lo, s.x_half, n * 256), 163u64)?
     hip_ok(Layer.dense_f16(w.attn_up, s.x_half, s.gate, n, HC, 256, 0), 21)?
-    Layer.hc_epilogue(s.xn, s.gate, 0, s.mixed, 0, n32)
-    Layer.narrow(s.mixed, s.x_half, n * HID)
+    hip_ok(Layer.hc_epilogue(s.xn, s.gate, 0, s.mixed, 0, n32), 165u64)?
+    hip_ok(Layer.narrow(s.mixed, s.x_half, n * HID), 163u64)?
     hip_ok(Model.attn_in(w.qkv, s.x_half, w.q_norm, w.k_norm, s.query, s.q_gate, x.st.keys, x.st.values, n32, s.pos, EPS), 52)?
-    Model.narrow_bf16(s.mixed, s.x_half, n * HID)
+    hip_ok(Model.narrow_bf16(s.mixed, s.x_half, n * HID), 169u64)?
     hip_ok(Model.dense_bf16(w.ix_k, s.x_half, s.ik, n, 128, HID), 53)?
-    Model.index_keys(s.ik, x.st.ring, w.ix_k_norm, x.st.blocks, s.pos, n32, RING, EPS)
+    hip_ok(Model.index_keys(s.ik, x.st.ring, w.ix_k_norm, x.st.blocks, s.pos, n32, RING, EPS), 170u64)?
 }
 
 /// The draft from the last row of m.res: (token, its probability).
@@ -322,7 +322,7 @@ priv fn mtp_draft_g(m: Dec, x: Mtp, draft_exec: u64, gst: u64) -> (u32, f32) nee
         last.n = 1
         last.res = m.res + (m.n - 1) * HC * 4
         decode_head_rows(last, x.head, DRAFT_VOCAB)?
-        Mt.draft_token(m.logits, x.scratch, x.ids, DRAFT_VOCAB.to_u32())
+        hip_ok(Mt.draft_token(m.logits, x.scratch, x.ids, DRAFT_VOCAB.to_u32()), 176u64)?
         if gst != 0 {
             hip_ok(Hip.copy_async(x.hbuf, x.ids, 8, 2i32), 126)?
             hip_ok(Graph.hipStreamSynchronize(gst), 98)?
@@ -536,7 +536,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
                 d1.n = 1
                 d1.res = x.draft_in
                 decode_head_rows(d1, x.head, DRAFT_VOCAB)?
-                Mt.draft_token(m.logits, x.scratch, x.ids, DRAFT_VOCAB.to_u32())
+                hip_ok(Mt.draft_token(m.logits, x.scratch, x.ids, DRAFT_VOCAB.to_u32()), 176u64)?
                 hip_ok(Graph.hipStreamEndCapture(gst, gslot), 94)?
                 let g = std.ffi.Ptr<u64>.from_raw(gslot).read()
                 hip_ok(Graph.hipGraphInstantiate(gslot, g, 0u64, 0u64, 0u64), 95)?

@@ -73,13 +73,13 @@ priv fn decode_layer_batch(d: Dec, w: Blk, sts: [LState], il: u64, positions: [u
         }
         hip_ok(Dk.small(w.ple_key, W_BF16, d.ple_emb, d.gate, b.to_u32(), HC.to_u32(), HID.to_u32()), 72)?
         hip_ok(Dk.small(w.ple_value, W_BF16, d.ple_emb, d.mixed, b.to_u32(), HID.to_u32(), HID.to_u32()), 73)?
-        Layer.rms_norm(d.gate, w.ple_nk, d.gate, b.to_u32(), EPS)
-        Layer.rms_norm(d.res, w.ple_nq, d.xn, b.to_u32(), EPS)
+        hip_ok(Layer.rms_norm(d.gate, w.ple_nk, d.gate, b.to_u32(), EPS), 162u64)?
+        hip_ok(Layer.rms_norm(d.res, w.ple_nq, d.xn, b.to_u32(), EPS), 162u64)?
         let s: u64 = 0
         while s < b {
             let v = seg_view(d, s, 1, HID)
             let st = sts[s * LAYERS + il]
-            Dk.ple_rows(v.gate, v.xn, v.mixed, v.qkvz, v.gate, w.ple_nc, w.ple_conv, st.ple, v.ple_scratch, v.conv, v.res, 1u32, EPS, 0u64)
+            hip_ok(Dk.ple_rows(v.gate, v.xn, v.mixed, v.qkvz, v.gate, w.ple_nc, w.ple_conv, st.ple, v.ple_scratch, v.conv, v.res, 1u32, EPS, 0u64), 177u64)?
             s += 1
         }
         mixer(d, w.attn_norm, w.attn_down, w.attn_up, w.attn_inject)?
@@ -133,8 +133,8 @@ priv fn decode_layer_batch(d: Dec, w: Blk, sts: [LState], il: u64, positions: [u
     if defer_ok != 0 {
         return 1u32
     }
-    Dk.moe_epilogue(d.mo, d.weights, d.so, d.router, d.block_out, b.to_u32())
-    Dk.hc_combine8(d.res, d.block_out, d.inject, b.to_u32())
+    hip_ok(Dk.moe_epilogue(d.mo, d.weights, d.so, d.router, d.block_out, b.to_u32()), 173u64)?
+    hip_ok(Dk.hc_combine8(d.res, d.block_out, d.inject, b.to_u32()), 179u64)?
     0u32
 }
 
@@ -388,18 +388,18 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
 priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], lens: [u64], starts: [u64], pos_dev: u64, b: u64, total: u64, normed: bool, next_norm: u64, next_inject: u64, res16_in: bool, res16_out: bool, d2_feats: u64) needs { std.Unsafe, Hip, Gufo, Layer, Model } fails { std.Malformed } {
     let n32 = total.to_u32()
     if w.ple_key != 0 {
-        Model.narrow_bf16(s.ple_emb, s.x_half, total * HID)
+        hip_ok(Model.narrow_bf16(s.ple_emb, s.x_half, total * HID), 169u64)?
         hip_ok(Model.dense_bf16(w.ple_key, s.x_half, s.gate, total, HC, HID), 50)?
         hip_ok(Model.dense_bf16(w.ple_value, s.x_half, s.mixed, total, HID, HID), 51)?
-        Layer.rms_norm(s.gate, w.ple_nk, s.gate, n32, EPS)
-        Layer.rms_norm(s.res, w.ple_nq, s.xn, n32, EPS)
+        hip_ok(Layer.rms_norm(s.gate, w.ple_nk, s.gate, n32, EPS), 162u64)?
+        hip_ok(Layer.rms_norm(s.res, w.ple_nq, s.xn, n32, EPS), 162u64)?
         let si: u64 = 0
         while si < b {
             let len_s = lens[si]
             if len_s > 0 {
                 let off = offs[si]
                 let st = sts[si * LAYERS + il]
-                Model.ple(s.gate + off * HC * 4, s.xn + off * HC * 4, s.mixed + off * HID * 4, s.qkvz + off * HC * 4, s.gate + off * HC * 4, w.ple_nc, w.ple_conv, st.ple, s.ple_scratch, s.conv + off * HC * 4, s.res + off * HC * 4, len_s.to_u32(), EPS)
+                hip_ok(Model.ple(s.gate + off * HC * 4, s.xn + off * HC * 4, s.mixed + off * HID * 4, s.qkvz + off * HC * 4, s.gate + off * HC * 4, w.ple_nc, w.ple_conv, st.ple, s.ple_scratch, s.conv + off * HC * 4, s.res + off * HC * 4, len_s.to_u32(), EPS), 172u64)?
             }
             si += 1
         }
@@ -408,14 +408,14 @@ priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], l
         hip_ok(Layer.hc_down(w.attn_down, s.q8, s.gate, n32), 27)?
         hip_ok(Model.hc_mix_to(w.attn_up, s.gate, s.xn_half, if w.linear { 0u64 } else { s.mixed }, s.x_half, 0u64, n32), 28)?
     } else {
-        Layer.rms_norm(s.res, w.attn_norm, s.xn, n32, EPS)
-        Gufo.quantize_q8(s.xn, s.q8, total, HC)
+        hip_ok(Layer.rms_norm(s.res, w.attn_norm, s.xn, n32, EPS), 162u64)?
+        hip_ok(Gufo.quantize_q8(s.xn, s.q8, total, HC), 160u64)?
         hip_ok(Gufo.dense_q8(w.attn_down, s.q8, s.lo, total, 256, HC), 20)?
-        Layer.silu_scale(s.lo, 0.25f32, total * 256)
-        Layer.narrow(s.lo, s.x_half, total * 256)
+        hip_ok(Layer.silu_scale(s.lo, 0.25f32, total * 256), 164u64)?
+        hip_ok(Layer.narrow(s.lo, s.x_half, total * 256), 163u64)?
         hip_ok(Layer.dense_f16(w.attn_up, s.x_half, s.gate, total, HC, 256, 0), 21)?
-        Layer.hc_epilogue(s.xn, s.gate, w.attn_inject, s.mixed, s.inject, n32)
-        Layer.narrow(s.mixed, s.x_half, total * HID)
+        hip_ok(Layer.hc_epilogue(s.xn, s.gate, w.attn_inject, s.mixed, s.inject, n32), 165u64)?
+        hip_ok(Layer.narrow(s.mixed, s.x_half, total * HID), 163u64)?
     }
     if d2_feats != 0u64 {
         let dsl = d2_slot(il)
@@ -424,7 +424,7 @@ priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], l
             while dsi < b {
                 if lens[dsi] > 0u64 {
                     let doff = offs[dsi]
-                    Model.d2_capture_feat16(s.x_half + doff * HID * 2, d2_feats + doff * 5 * HID * 2, lens[dsi].to_u32(), dsl.to_u32())
+                    hip_ok(Model.d2_capture_feat16(s.x_half + doff * HID * 2, d2_feats + doff * 5 * HID * 2, lens[dsi].to_u32(), dsl.to_u32()), 181u64)?
                 }
                 dsi += 1u64
             }
@@ -448,7 +448,7 @@ priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], l
         hip_ok(Layer.dense_f16(w.mix_out, s.gdn_out, s.block_out, total, HID, 4096, s.stride), 25)?
     } else {
         hip_ok(Layer.dense_f16(w.qkv, s.x_half, s.qkvz, total, 9216, HID, 0), 52)?
-        Model.narrow_bf16(s.mixed, s.x_half, total * HID)
+        hip_ok(Model.narrow_bf16(s.mixed, s.x_half, total * HID), 169u64)?
         hip_ok(Model.dense_bf16(w.ix_k, s.x_half, s.ik, total, 128, HID), 53)?
         let any_sparse = false
         let si: u64 = 0
@@ -470,16 +470,16 @@ priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], l
                 let st = sts[si * LAYERS + il]
                 let pdev = pos_dev + si * 8
                 hip_ok(Model.attn_prepare_prefill(s.qkvz + off * 9216 * 4, w.q_norm, w.k_norm, s.query + off * 4096 * 4, s.q_gate + off * 4096 * 4, st.keys, st.values, len_s.to_u32(), pdev, EPS), 52)?
-                Model.index_keys(s.ik + off * 128 * 4, st.ring, w.ix_k_norm, st.blocks, pdev, len_s.to_u32(), RING, EPS)
+                hip_ok(Model.index_keys(s.ik + off * 128 * 4, st.ring, w.ix_k_norm, st.blocks, pdev, len_s.to_u32(), RING, EPS), 170u64)?
                 let sparse_s = start_s + len_s > 2048
                 if sparse_s {
-                    Model.index_select(s.iq + off * 512 * 4, w.ix_q_norm, st.blocks, s.mask, s.scores, pdev, len_s.to_u32(), MASK_WORDS, EPS, start_s.to_u32())
+                    hip_ok(Model.index_select(s.iq + off * 512 * 4, w.ix_q_norm, st.blocks, s.mask, s.scores, pdev, len_s.to_u32(), MASK_WORDS, EPS, start_s.to_u32()), 171u64)?
                 }
                 hip_ok(Model.attend(s.query + off * 4096 * 4, s.q_gate + off * 4096 * 4, st.keys, st.values, if sparse_s { s.mask } else { 0u64 }, MASK_WORDS, s.ctx + off * 4096 * 4, len_s.to_u32(), start_s.to_u32()), 55)?
             }
             si += 1
         }
-        Gufo.quantize_q8(s.ctx, s.ctx_q8, total, 4096)
+        hip_ok(Gufo.quantize_q8(s.ctx, s.ctx_q8, total, 4096), 160u64)?
         hip_ok(Gufo.dense_q8(w.mix_out, s.ctx_q8, s.block_out, total, HID, 4096), 56)?
     }
 
@@ -488,20 +488,20 @@ priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], l
     hip_ok(Model.hc_mix_to(w.ffn_up, s.gate, s.xn_half, 0u64, s.x_half, s.q8, n32), 28)?
 
     hip_ok(Layer.small_f16(w.router, s.x_half, s.router, total, 257, HID), 29)?
-    Layer.router_topk(s.router, s.ids, s.weights, s.counts, n32)
+    hip_ok(Layer.router_topk(s.router, s.ids, s.weights, s.counts, n32), 167u64)?
     hip_ok(Hip.copy_async(s.counts_h, s.counts, EXPERTS * 4, 2i32), 9)?
     hip_ok(Hip.event_record(), 9)?
     hip_ok(Gufo.dense_q8(w.sh_gate, s.q8, s.sg, total, 512, HID), 30)?
     hip_ok(Gufo.dense_q8(w.sh_up, s.q8, s.su, total, 512, HID), 31)?
-    Layer.swiglu_half(s.sg, s.su, s.sh, total * 512)
+    hip_ok(Layer.swiglu_half(s.sg, s.su, s.sh, total * 512), 168u64)?
     hip_ok(Layer.dense_f16(w.sh_down, s.sh, s.so, total, HID, 512, 0), 32)?
     let n_tiles = route_tiles(s, total)?
-    Gufo.compact(s.ids, s.counts, s.bounds, s.cursors, s.rows_token, s.rows_slot, n32, USED.to_u32(), EXPERTS.to_u32())
+    hip_ok(Gufo.compact(s.ids, s.counts, s.bounds, s.cursors, s.rows_token, s.rows_slot, n32, USED.to_u32(), EXPERTS.to_u32()), 161u64)?
     hip_ok(Gufo.moe_gated(w.ex_gate, w.ex_up, w.gate_type, s.x_half, s.tiles, n_tiles, s.bounds, s.rows_token, s.rows_slot, s.up, 512, HID), 33)?
     hip_ok(Layer.moe_down(w.ex_down, w.down_type, s.up, s.tiles, n_tiles, s.bounds, s.rows_slot, s.down), 34)?
     if next_norm == 0 {
         if res16_in {
-            Model.expand_res16(s.res16, s.res, total * HC)
+            hip_ok(Model.expand_res16(s.res16, s.res, total * HC), 166u64)?
         }
         hip_ok(Layer.combine_moe(s.res, s.down, s.weights, s.so, s.router, s.inject, n32, EPS, s.block_out, s.defer_w), 35)?
     } else {
@@ -725,14 +725,14 @@ priv fn decode_layer_batch_spec(d: Dec, w_blk: Blk, sts: [LState], il: u64, gdn_
         }
         hip_ok(Dk.small(w_blk.ple_key, W_BF16, d.ple_emb, d.gate, r.to_u32(), HC.to_u32(), HID.to_u32()), 72)?
         hip_ok(Dk.small(w_blk.ple_value, W_BF16, d.ple_emb, d.mixed, r.to_u32(), HID.to_u32(), HID.to_u32()), 73)?
-        Layer.rms_norm(d.gate, w_blk.ple_nk, d.gate, r.to_u32(), EPS)
-        Layer.rms_norm(d.res, w_blk.ple_nq, d.xn, r.to_u32(), EPS)
+        hip_ok(Layer.rms_norm(d.gate, w_blk.ple_nk, d.gate, r.to_u32(), EPS), 162u64)?
+        hip_ok(Layer.rms_norm(d.res, w_blk.ple_nq, d.xn, r.to_u32(), EPS), 162u64)?
         let s: u64 = 0
         while s < b {
             let w_s = ws_s[s]
             let v = seg_view(d, offs[s], w_s, HID)
             let st = sts[s * LAYERS + il]
-            Dk.ple_rows(v.gate, v.xn, v.mixed, v.qkvz, v.gate, w_blk.ple_nc, w_blk.ple_conv, st.ple, v.ple_scratch, v.conv, v.res, w_s.to_u32(), EPS, st.snap_ple)
+            hip_ok(Dk.ple_rows(v.gate, v.xn, v.mixed, v.qkvz, v.gate, w_blk.ple_nc, w_blk.ple_conv, st.ple, v.ple_scratch, v.conv, v.res, w_s.to_u32(), EPS, st.snap_ple), 177u64)?
             s += 1
         }
         for (off, cnt) in segs.view_of() {
@@ -751,7 +751,7 @@ priv fn decode_layer_batch_spec(d: Dec, w_blk: Blk, sts: [LState], il: u64, gdn_
 
     let d2s = d2_slot(il)
     if d.feats != 0 && d2s >= 0 {
-        Dk.d2_capture_feat(d.mixed, d.feats, r.to_u32(), d2s.to_u32())
+        hip_ok(Dk.d2_capture_feat(d.mixed, d.feats, r.to_u32(), d2s.to_u32()), 180u64)?
     }
 
     if w_blk.linear {
@@ -812,8 +812,8 @@ priv fn decode_layer_batch_spec(d: Dec, w_blk: Blk, sts: [LState], il: u64, gdn_
     if defer_ok != 0 {
         return 1u32
     }
-    Dk.moe_epilogue(d.mo, d.weights, d.so, d.router, d.block_out, r.to_u32())
-    Dk.hc_combine8(d.res, d.block_out, d.inject, r.to_u32())
+    hip_ok(Dk.moe_epilogue(d.mo, d.weights, d.so, d.router, d.block_out, r.to_u32()), 173u64)?
+    hip_ok(Dk.hc_combine8(d.res, d.block_out, d.inject, r.to_u32()), 179u64)?
     0u32
 }
 
@@ -850,8 +850,8 @@ priv fn mtp_pass_batch(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, b: u64, w: u64
     mb.n = r
     hip_ok(Dk.embed_tokens(src.toktab, src.ids, mb.ple_emb, r.to_u32(), 1u32), 134)?
     let n = r.to_u32()
-    Mt.rms_norm_dim(mb.ple_emb, x.enorm, mb.ple_emb, n, HID.to_u32(), EPS)
-    Mt.rms_norm_dim(hidden, x.hnorm, mb.xn, n, HC.to_u32(), EPS)
+    hip_ok(Mt.rms_norm_dim(mb.ple_emb, x.enorm, mb.ple_emb, n, HID.to_u32(), EPS), 174u64)?
+    hip_ok(Mt.rms_norm_dim(hidden, x.hnorm, mb.xn, n, HC.to_u32(), EPS), 174u64)?
     vec(x.fc_e, mb.ple_emb, mb.mixed, HID, HID, mb)?
     hip_ok(Gufo.quantize_q8_1(mb.xn, x.hq, 4 * r, HID), 124)?
     let h0: u64 = 0
@@ -860,7 +860,7 @@ priv fn mtp_pass_batch(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, b: u64, w: u64
         hip_ok(Gufo.dense_q8_vec(x.fc_h, 0, x.hq + Gufo.q8_1_bytes(h0, HID), mb.res + h0 * HID * 4, HID, hn, HID), 125)?
         h0 += hn
     }
-    Mt.mtp_add(mb.mixed, mb.res, n)
+    hip_ok(Mt.mtp_add(mb.mixed, mb.res, n), 175u64)?
     let w_blk = x.w
     let segs = segments(r)
     for (off, cnt) in segs.view_of() {
@@ -920,8 +920,8 @@ priv fn mtp_pass_batch(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, b: u64, w: u64
     }
     vec_gated_pre(w_blk.sh_up, w_blk.sh_gate, mb.sg, 512, HID, mb)?
     vec(w_blk.sh_down, mb.sg, mb.so, HID, 512, mb)?
-    Dk.moe_epilogue(mb.mo, mb.weights, mb.so, mb.router, mb.block_out, b.to_u32())
-    Dk.hc_combine8(mb.res, mb.block_out, mb.inject, b.to_u32())
+    hip_ok(Dk.moe_epilogue(mb.mo, mb.weights, mb.so, mb.router, mb.block_out, b.to_u32()), 173u64)?
+    hip_ok(Dk.hc_combine8(mb.res, mb.block_out, mb.inject, b.to_u32()), 179u64)?
     hip_ok(Hip.copy_async(draft_res, mb.res, b * HC * 4, 3i32), 126)?
 }
 
