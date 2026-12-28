@@ -30,9 +30,21 @@ spirv-val --target-env vulkan1.3 "$out/saxpy_blood.spv"
 # Linked all-shards module -> reachable-callee closure (rejects host runtime) -> opt always-inline
 # -> __vein_gpu_* device ops lowered to LLVM SPIR-V intrinsics.
 "$LLVM22/llvm-link" "$work"/ir/*.ll -S -o "$work/all.ll"
-COOP_KERNELS=(k_blocksum:blocksum k_blocksum_wave:blocksum_wave k_i8gemm:i8gemm k_f32sum:f32sum k_f32gemm:f32gemm k_rmsnorm:rmsnorm)
-# WMMA matrix-unit kernel is native gfx1151/decode only (LLVM 22 SPIR-V has no coop-matrix intrinsic)
-WMMA_KERNELS=(k_bf16gemm_wmma:bf16gemm_wmma k_i8gemm_wmma:i8gemm_wmma k_q8gemm_wmma:q8gemm_wmma k_q8f16gemm_wmma:q8f16gemm_wmma k_q8f16reg_wmma:q8f16reg_wmma k_q8q8gemm_wmma:q8q8gemm_wmma k_w8a8gemm_wmma:w8a8gemm_wmma k_q4kgemm_wmma:q4kgemm_wmma k_q4kf16gemm_wmma:q4kf16gemm_wmma k_q4kf16gemm_wmma_h:q4kf16gemm_wmma_h k_q4kf16_gate_up_swiglu_h:q4kf16_gate_up_swiglu_h k_q4kf16_moe_wmma:q4kf16_moe_wmma k_q4kf16_moe_wmma_h:q4kf16_moe_wmma_h k_q4kf16_moe_gate_up_swiglu_h:q4kf16_moe_gate_up_swiglu_h k_q4kf16_moe_gate_up_panel_h:q4kf16_moe_gate_up_panel_h k_q5kf16_gate_up_swiglu_h:q5kf16_gate_up_swiglu_h k_q5kf16_moe_gate_up_swiglu_h:q5kf16_moe_gate_up_swiglu_h k_q5kf16_moe_gate_up_panel_h:q5kf16_moe_gate_up_panel_h k_q5kf16gemm_wmma:q5kf16gemm_wmma k_q5kf16gemm_wmma_h:q5kf16gemm_wmma_h k_q5kf16_moe_wmma:q5kf16_moe_wmma k_q5kf16_moe_wmma_h:q5kf16_moe_wmma_h k_q5kf16_moe_panel_h:q5kf16_moe_panel_h k_q6kgemm_wmma:q6kgemm_wmma k_q6kf16gemm_wmma:q6kf16gemm_wmma k_q6kf16gemm_wmma_h:q6kf16gemm_wmma_h k_q6kf16_moe_wmma:q6kf16_moe_wmma k_q6kf16_moe_wmma_h:q6kf16_moe_wmma_h k_q6kf16_moe_panel_h:q6kf16_moe_panel_h k_moe_combine_slots_f32:moe_combine_slots_f32)
+# Kernel list and target split live in kernels.manifest. WMMA kernels are
+# native gfx1151/decode only (LLVM 22 SPIR-V has no coop-matrix intrinsic).
+COOP_KERNELS=(); WMMA_KERNELS=()
+while read -r kind name; do
+  [[ -z "${kind:-}" || "$kind" == \#* ]] && continue
+  outname=${name#k_}
+  case "$kind" in
+    coop) COOP_KERNELS+=("$name:$outname") ;;
+    wmma) WMMA_KERNELS+=("$name:$outname") ;;
+    *) echo "unknown kernel kind '$kind' in kernels.manifest" >&2; exit 1 ;;
+  esac
+done < "$here/kernels.manifest"
+if [ "${#COOP_KERNELS[@]}" -eq 0 ] || [ "${#WMMA_KERNELS[@]}" -eq 0 ]; then
+  echo "kernels.manifest has no coop or wmma entries" >&2; exit 1
+fi
 COOP_NAMES=()
 for k in "${COOP_KERNELS[@]}"; do
   kname=${k%%:*}; outname=${k##*:}

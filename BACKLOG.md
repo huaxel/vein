@@ -67,11 +67,10 @@ prefetch, and close/truncate bookkeeping remain `void`). Remaining issues:
 
 ### 5. Make the build hermetic
 
-- Add a pinned `flake.nix`/devShell (or resolve all `nix build` outputs once
-  per script) and a single manifest for kernel names instead of listing them
-  in several places in `blood_gpu/build.sh`.
-- Remove the `$out/pkg` copy/sync step in `gufo_host/build.sh` in favor of a
-  single package layout or symlink.
+- Remove the `$out/pkg` copy/sync step in `gufo_host/build.sh`. Blood rejects
+  symbolic links for package manifests and source files, so this needs a
+  single package layout for shared modules (or an upstream Blood change)
+  rather than a symlink tree.
 
 ### 6. Test Vulkan kernel optimization level
 
@@ -207,6 +206,9 @@ under stable clocks before quoting them as wins.
   host and C++ controls propagate those failures through `hip_ok`/`Ok`.
   Verified with `capture-check`, host VM tests, and full-model resident hashes
   (`15180568559663681135` baseline, `14117746463059429240` Blood kernels).
+- Build manifest: `blood_gpu/kernels.manifest` is the single list of coop and
+  WMMA kernels consumed by `blood_gpu/build.sh`. The symlink package layout
+  was tested and rejected because Blood requires regular package files.
 - Build cleanup: `gufo_host/build.sh` caches Gufo objects, control binaries,
   and the Blood host across runs (warm no-op rebuild 1 s vs 78 s cold, shim
   change 20 s). Shared pins live in `gufo_host/pins.sh`, and
