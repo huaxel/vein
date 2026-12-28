@@ -102,31 +102,9 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     let ws = bm.ws
     let src = bm.src
     let sts = alloc_states(ws[..], 1u64, true)?
-    // Upload raw Q6_K output.weight and open DFlash2 BEFORE head_planarize
-    // converts output.weight in-place to q6_Kp (HeadToQ2K reads raw Q6_K;
-    // Rescore reads q6_Kp once planarized).
-    let h_norm = dev_from(fetch(cat, "output_hc_norm.weight", 0u32)?)?
-    let h_down = dev_from(fetch(cat, "output_hc_down.weight", 8u32)?)?
-    let h_up = dev_from(fetch(cat, "output_hc_up.weight", 8u32)?)?
-    let h_out = dev_from(fetch(cat, "output.weight", 14u32)?)?
-    let tlayers = host_mem(20)?
-    let d2h = D2.open(std.bytes.of_str(dflash_path)[..], src.toktab, h_out, 1i32, VOCAB.to_i32(), prefix.to_i32(), tlayers)
-    CMem.free(std.ffi.Ptr<u8>.from_raw(tlayers))
-    if d2h == 0u64 {
-        fail std.Malformed { at: 151u64 }
-    }
-    let pl = Model.head_planarize(h_out, VOCAB.to_i32(), HID.to_i32())
-    if pl < 0 {
-        fail std.Malformed { at: 138u64 }
-    }
-    let screened = false
-    if pl == 1 {
-        if Model.head_screen_prep(VOCAB.to_i32(), HID.to_i32()) != 0 {
-            fail std.Malformed { at: 139u64 }
-        }
-        screened = true
-    }
-    let h = Head { norm: h_norm, down: h_down, up: h_up, out: h_out, screened }
+    let dh = load_dflash_head(cat, dflash_path, src.toktab, prefix)?
+    let d2h = dh.d2h
+    let h = dh.h
     let d = alloc_dec()?
     d.feats = dev(ROWS * 5 * HID * 2)?
     let use_graph = n + k + ROWS <= 2048

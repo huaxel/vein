@@ -64,6 +64,38 @@ priv fn load_batch_base(path0: str, path1: str, tokens_path: str, n: u64, rows: 
     BatchBase { cat, prompt, ws, src, d, pos_dev, tok_host, hq, first_logits }
 }
 
+priv struct DflashHead {
+    h: Head,
+    d2h: u64,
+}
+
+/// Open the DFlash2 session on the raw Q6_K output weight, then planarize the
+/// head. Must run before any code rewrites output.weight in place.
+priv fn load_dflash_head(cat: Catalog, dflash_path: str, toktab: u64, prefix: u64) -> DflashHead needs { std.Unsafe, CMem, Hip, Gufo, Model, D2, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let h_norm = dev_from(fetch(cat, "output_hc_norm.weight", 0u32)?)?
+    let h_down = dev_from(fetch(cat, "output_hc_down.weight", 8u32)?)?
+    let h_up = dev_from(fetch(cat, "output_hc_up.weight", 8u32)?)?
+    let h_out = dev_from(fetch(cat, "output.weight", 14u32)?)?
+    let tlayers = host_mem(20)?
+    let d2h = D2.open(std.bytes.of_str(dflash_path)[..], toktab, h_out, 1i32, VOCAB.to_i32(), prefix.to_i32(), tlayers)
+    CMem.free(std.ffi.Ptr<u8>.from_raw(tlayers))
+    if d2h == 0u64 {
+        fail std.Malformed { at: 151u64 }
+    }
+    let pl = Model.head_planarize(h_out, VOCAB.to_i32(), HID.to_i32())
+    if pl < 0 {
+        fail std.Malformed { at: 138u64 }
+    }
+    let screened = false
+    if pl == 1 {
+        if Model.head_screen_prep(VOCAB.to_i32(), HID.to_i32()) != 0 {
+            fail std.Malformed { at: 139u64 }
+        }
+        screened = true
+    }
+    DflashHead { h: Head { norm: h_norm, down: h_down, up: h_up, out: h_out, screened }, d2h }
+}
+
 /// Verify every session's generated tokens against teacher-forced prefill.
 priv fn verify_sessions(buf: Bufs, ws: [Blk], sts: [LState], cat: Catalog, h: Head, hq: u64, first_logits: u64, seqs: [Vec<u8>], lens: [u64], positions: [u64], b: u64, k: u64) -> (u64, u64, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let total_agree: u64 = 0
@@ -1539,28 +1571,9 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     let hq = bc.hq
     let first_logits = bc.first_logits
     let il: u64 = 0
-    let h_norm = dev_from(fetch(cat, "output_hc_norm.weight", 0u32)?)?
-    let h_down = dev_from(fetch(cat, "output_hc_down.weight", 8u32)?)?
-    let h_up = dev_from(fetch(cat, "output_hc_up.weight", 8u32)?)?
-    let h_out = dev_from(fetch(cat, "output.weight", 14u32)?)?
-    let tlayers = host_mem(20)?
-    let d2h0 = D2.open(std.bytes.of_str(dflash_path)[..], src.toktab, h_out, 1i32, VOCAB.to_i32(), prefix.to_i32(), tlayers)
-    CMem.free(std.ffi.Ptr<u8>.from_raw(tlayers))
-    if d2h0 == 0u64 {
-        fail std.Malformed { at: 151u64 }
-    }
-    let pl = Model.head_planarize(h_out, VOCAB.to_i32(), HID.to_i32())
-    if pl < 0 {
-        fail std.Malformed { at: 138u64 }
-    }
-    let screened = false
-    if pl == 1 {
-        if Model.head_screen_prep(VOCAB.to_i32(), HID.to_i32()) != 0 {
-            fail std.Malformed { at: 139u64 }
-        }
-        screened = true
-    }
-    let h = Head { norm: h_norm, down: h_down, up: h_up, out: h_out, screened }
+    let dh = load_dflash_head(cat, dflash_path, src.toktab, prefix)?
+    let d2h0 = dh.d2h
+    let h = dh.h
 
     let d2hs: Vec<u64> = Vec.new()
     d2hs.push(d2h0)

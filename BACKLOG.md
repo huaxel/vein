@@ -48,8 +48,9 @@ four loops remain large and similar.
   the n-gram source for packed-prefill, the HTTP server, single-user
   `spec-gen`/`dflash-gen`, and `load_batch_base`, which adds prompt, decoder,
   position/token buffers, and head scratch for batch-gen, batch-spec-gen, and
-  batch-dflash-gen. Remaining setup tails and the full shared step engine
-  remain.
+  batch-dflash-gen. `load_dflash_head` shares the raw-head/DFlash2 setup
+  between single and batch DFlash. Remaining setup tails and the full shared
+  step engine remain.
 - Keep the existing benchmark output format stable so recorded numbers remain
   comparable.
 
@@ -206,6 +207,11 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- DFlash head setup (2026-12-28): `load_dflash_head` shares the raw Q6_K
+  output-weight upload, DFlash2 open, head planarization/screen setup between
+  `dflash-gen` and `batch-dflash-gen`. Verified with small GPU runs: single
+  dflash-gen matched the expected greedy output; batch-dflash-gen 16/16
+  teacher-forced agreement.
 - Decode model-block loader (2026-12-28): `decode-check` and `decode-gen` now
   use `load_model_blocks` and `alloc_states` instead of repeating the catalog,
   mmq init, block load, and state setup loop. Verified with `decode-check
