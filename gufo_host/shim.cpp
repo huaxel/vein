@@ -568,9 +568,9 @@ std::int32_t gk_attn_batch_dense(const F* packed, const F* q_norm, const F* k_no
 // ranges on a side stream so the following kernels hit the cache. Best
 // effort: a fork event orders it after the work already queued on g_stream;
 // nothing waits for it. Off during graph capture.
-static hipStream_t g_pf = nullptr;
-static hipEvent_t g_pf_fork = nullptr;
-static bool g_pf_on = true;
+thread_local hipStream_t g_pf = nullptr;
+thread_local hipEvent_t g_pf_fork = nullptr;
+thread_local bool g_pf_on = true;
 void gk_prefetch_enable(int on) { g_pf_on = on != 0; }
 static bool pf_ready() {
   if (g_pf != nullptr) return true;
@@ -634,7 +634,7 @@ std::uint64_t gk_snap_state_floats() {
 }
 // Cut every recurrent layer back to the state after the first `keep` rows of
 // the last pass: gk_restore_add per layer, then one gk_restore_run.
-static q::GdnRestoreLayers g_restore;
+thread_local q::GdnRestoreLayers g_restore;
 void gk_restore_reset() { g_restore = {}; }
 std::int32_t gk_restore_add(F* state, F* snap_state, F* conv, F* snap_conv, std::uint32_t keep) {
   if (g_restore.count >= q::GdnRestoreLayers::kMax || keep == 0 || keep > 7) return -1;
@@ -676,7 +676,7 @@ std::int32_t gk_moe_rows_grouped(int gt, const void* gate, const void* up, const
   if (rc != 0) return rc;
   // RouterFused wrote the slot masks at the start of `groups`; the down
   // kernel's Q8_1 scratch is separate (576 bytes per slot, 64 slots max).
-  static void* grouped_scratch = nullptr;
+  static thread_local void* grouped_scratch = nullptr;
   if (grouped_scratch == nullptr) {
     if (hipMalloc(&grouped_scratch, std::size_t{64} * 576 + 256) != hipSuccess)
       return -3;
@@ -773,7 +773,7 @@ std::int32_t gk_attn_rows_graph(const F* query, const F* gate, const H* keys,
 // length and is checked against the table's size.
 // Asynchronous host transfers for the prefill layer loop (Gufo overlaps its
 // expert-count download with the shared expert). Host buffers must be pinned.
-static hipEvent_t g_copy_event = nullptr;
+thread_local hipEvent_t g_copy_event = nullptr;
 std::uint64_t gk_pinned(std::uint64_t bytes) {
   void* p = nullptr;
   if (hipHostMalloc(&p, bytes, hipHostMallocDefault) != hipSuccess) return 0;
@@ -838,16 +838,16 @@ std::int32_t gk_embed_tokens(std::uint64_t table, const std::uint32_t* ids, F* r
 // (q6_Kp_*), which the screened head reads. All full-head calls keep the same
 // logits bit for bit through qwen4exp_mmq_q6_Kp_head_preq; q6_Kp with an M
 // prefix that is a multiple of 8 serves the draft head's 98,304 rows.
-static const void* g_head_w = nullptr;
-static void* g_head_sketch = nullptr;
-static bool g_head_planar = false;
+thread_local const void* g_head_w = nullptr;
+thread_local void* g_head_sketch = nullptr;
+thread_local bool g_head_planar = false;
 static constexpr int kScreenRows = 8;
-static void* g_screen_scratch = nullptr;
-static float* g_screen_bounds = nullptr;
-static qwen4exp_mmq_screen_selection* g_screen_selections = nullptr;
-static unsigned* g_screen_masks = nullptr;
-static qwen4exp_mmq_screen_entry* g_screen_kept_host = nullptr;
-static qwen4exp_mmq_screen_entry* g_screen_kept_dev = nullptr;
+thread_local void* g_screen_scratch = nullptr;
+thread_local float* g_screen_bounds = nullptr;
+thread_local qwen4exp_mmq_screen_selection* g_screen_selections = nullptr;
+thread_local unsigned* g_screen_masks = nullptr;
+thread_local qwen4exp_mmq_screen_entry* g_screen_kept_host = nullptr;
+thread_local qwen4exp_mmq_screen_entry* g_screen_kept_dev = nullptr;
 int gk_head_planarize(const void* w, int M, int K) {
   if (w == nullptr || qwen4exp_mmq_q6_Kp_convertible(w, M, K) != 1) return 0;
   if (qwen4exp_mmq_q6_Kp_convert(const_cast<void*>(w), M, K, g_stream) != 0) return -1;

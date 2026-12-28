@@ -49,8 +49,10 @@ declaration source, and kernel-launching `gk_*` wrappers return an error code
 checked by the Blood host. `g_stream` is thread-local, and the Blood FFN
 module, event, handoff, and profiling state now lives in an explicit context
 owned by `Catalog`/`Blk` and passed to every `gk_moe_gated`/`gk_moe_down`
-call. Remaining follow-up: generate the repetitive forwarding wrappers from
-the Gufo headers with libclang if the wrapper count keeps growing.
+call. Remaining shim scratch, prefetch, restore, copy-event, and head/screen
+state in `shim.cpp` is thread-local. Remaining follow-up: generate the
+repetitive forwarding wrappers from the Gufo headers with libclang if the
+wrapper count keeps growing.
 
 ### 4. Adopt Blood stdlib where semantics match
 
@@ -156,7 +158,9 @@ the Gufo headers with libclang if the wrapper count keeps growing.
 - Explicit Blood FFN context: `blood_ffn.hip.cpp` no longer uses a global
   module/event/handoff/profiling object. Each `Catalog` owns a context passed
   through `Blk` to `gk_moe_gated`/`gk_moe_down`; profiling cleanup is registered
-  per context and prints on exit. Verified with `capture-check`, full-model
+  per context and prints on exit. The shim scratch, prefetch, restore,
+  copy-event, and head/screen state are thread-local. Verified with
+  `capture-check`, full-model
   `model resident N=1024` with Blood kernels (`logits_hash` matches the
   documented `14117746463059429240` when built from HEAD kernels), profiling
   output, and the 10-test live server suite.
