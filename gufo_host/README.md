@@ -715,8 +715,12 @@ baseline (only `s300` differs at a near-tie where Gufo's own prefill and decode
 already disagree: baseline `decode-gen` 14/16 vs Blood 15/16 prefill
 agreement). Resident prefill: N=1024 317-323 ms vs Gufo 322-332 ms (~1-2%
 faster); N=4096 1094-1147 ms vs Gufo 1089-1135 ms (parity within noise).
-Per-stage profile at N=4096: gate 4.32 ms/call vs Gufo 4.51 (faster), Q5_K
-down 3.17 vs 2.62 (slower), Q6_K down 3.37 vs 3.40 (parity).
+A warmed 6-round interleaved N=4096 re-measurement (reps=5) had baseline
+median 1164.1 ms vs Blood median 1105.4 ms (~5.3% faster), top1 321 in both;
+last-sample hashes were `1048292927492939066` and
+`12908493355752779822`. Per-stage profile at N=4096: gate 4.32 ms/call vs
+Gufo 4.51 (faster), Q5_K down 3.17 vs 2.62 (slower), Q6_K down 3.37 vs 3.40
+(parity).
 
 Interleaved chunked prefill (2026-12-27): `/v1/chat/completions` requests are
 now queued into a per-slot prefill state instead of holding the accept loop

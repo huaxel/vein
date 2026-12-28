@@ -1234,6 +1234,12 @@ that touch a kernel pointer must stay inside the buffer it replaces.
     (~1% faster; rounding hash differs as expected).
   - `model resident long.i32 N=4096` (reps=3): baseline 1100-1132 ms vs
     Blood 1094-1178 ms (parity within clock noise), top1 321 in both.
+    Re-measured 2026-12-28 with a warmed GPU and 6 interleaved rounds
+    (reps=5): baseline median 1164.1 ms (1128.4-1374.9 ms) vs Blood median
+    1105.4 ms (1081.3-1182.7 ms), about 5.3% faster; top1 321 in both.
+    Last-sample hashes: baseline `1048292927492939066`, Blood
+    `12908493355752779822`; resident hashes: `11820386551618938433` and
+    `10411345115650449594`.
   - `decode-gen code.i32 N=1024 K=16`: generated token IDs identical between
     baseline and Blood (15/16 teacher-forced agreement), no GPU errors/resets.
   - Note: idle GPU clock is 600 MHz; short `reps=2` runs can stay below boost

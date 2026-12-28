@@ -158,9 +158,10 @@ across single-user and `users4`/`users8` (see item 12).
 
 The GPU idles at 600 MHz and only boosts after sustained load. Short
 `model resident` runs (`reps=2`) swing by 2-4×; use `reps >= 10` at N=1024
-and longer warmed runs at N=4096. DFlash timing likewise needs a boosted
-clock. Re-measure the N=4096 prefill comparison and DFlash copy-gate speed
-under stable clocks before quoting them as wins.
+and longer warmed runs at N=4096. The N=4096 prefill comparison was
+re-measured after warmup (6 interleaved rounds, reps=5): baseline median
+1164.1 ms vs Blood 1105.4 ms (~5.3% faster). DFlash timing still needs a
+boosted-clock measurement before quoting its copy-gate speed as a win.
 
 ## Already addressed in the cleanup batches
 
