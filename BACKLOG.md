@@ -103,10 +103,16 @@ wrapper count keeps growing.
 
 ### 12. Long-context and serving gaps
 
-- **Sparse multi-user graph replay:** `batch-spec-gen` now captures sparse
-  verify graphs through fixed-max-blocks `gk_attn_rows_graph` when every
-  session is past 2,048 tokens. `batch-dflash-gen` still runs eager sparse
-  attention and still needs the same graph-safe path.
+- **Sparse multi-user graph replay:** `batch-spec-gen` captures sparse verify
+  graphs through fixed-max-blocks `gk_attn_rows_graph` when every session is
+  past 2,048 tokens. `batch-dflash-gen` was prototyped with per-width HIP
+  graphs keyed by the adaptive width vector; outputs and teacher-forced hashes
+  were preserved, but it was not a win: adaptive widths changed almost every
+  pass (`B=4`: 1 hit / 6 captures; `B=8`: 0 hits / 7 captures), the graph-safe
+  sparse kernel launches the wider full-mask grid, and the final sparse-only
+  long `B=2` run measured graph 32.1/37.7 ms vs eager 28.0/28.7/27.8 ms. The
+  prototype was reverted. Revisit only with a cheaper graph-safe sparse grid
+  or fixed-width capture where the cache can hit.
 - **Overlap prefill with active decode:** packed prefill batches concurrent
   prompts when admitted, but admission still runs on the active stream and
   pauses decoding slots. Add overlap or non-blocking admission if late-arrival
