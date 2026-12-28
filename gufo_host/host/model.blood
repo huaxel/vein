@@ -647,13 +647,13 @@ priv fn meta_ints(buf: [u8], want: str) -> Vec<u64> fails { std.Malformed } {
 /// Table rows a token gathers: 8 heads over its bigram, then 8 over its
 /// trigram. An EOS (or the start) hides every older token.
 @overflow(wrap)
-priv fn ngram_rows(t0: u64, t1: u64, t2: u64, mul: [u64], offs: [u64], vocab: [u64]) -> Vec<u64> {
+priv fn ngram_rows(t0: u64, t1: u64, t2: u64, mul: [u64], offs: [u64], vocab: [u64]) -> [u64; 16] {
     let two = (t0 * mul[0]) ^ (t1 * mul[1])
     let three = two ^ (t2 * mul[2])
-    let out: Vec<u64> = Vec.new()
+    let out: [u64; 16] = [0u64; 16]
     let h: u64 = 0
     while h < 16 {
-        out.push((if h < 8 { two } else { three }) % vocab[h] + offs[h])
+        out[h] = (if h < 8 { two } else { three }) % vocab[h] + offs[h]
         h += 1
     }
     out
@@ -674,7 +674,8 @@ priv fn ngram_warm(ng: Ngram, tokens: [u8], from: u64, n: u64) needs { CMem, std
     let t = from
     while t < from + n {
         let (x0, x1, x2) = ngram_ids(tokens, t, ng.eos)
-        for r in ngram_rows(x0, x1, x2, ng.mul[..], ng.offs[..], ng.vocab[..]) {
+        let rows = ngram_rows(x0, x1, x2, ng.mul[..], ng.offs[..], ng.vocab[..])
+        for r in rows {
             let _ = CMem.fadvise(table.borrow().raw_fd(), (ng.base + r * 72).to_i64(), 72i64, 3i32)
         }
         t += 1
@@ -712,7 +713,8 @@ priv fn ngram_range(ng: Ngram, tokens: [u8], from: u64, n: u64, out: u64) needs 
     while t < n {
         let (x0, x1, x2) = ngram_ids(tokens, from + t, ng.eos)
         let g: u64 = 0
-        for r in ngram_rows(x0, x1, x2, ng.mul[..], ng.offs[..], ng.vocab[..]) {
+        let rows = ngram_rows(x0, x1, x2, ng.mul[..], ng.offs[..], ng.vocab[..])
+        for r in rows {
             let slot = t * 16 + g
             rows_by_slot.push(r)
             let tag = (r + 1) << 32

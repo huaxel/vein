@@ -199,6 +199,10 @@ wrapper count keeps growing.
   (`vein detokenize`) through a temp token file instead of parsing GGUF
   tokenizer metadata in Python. `tools/test_tools.py` mocks the CLI boundary
   and verifies the arguments and little-endian token IDs.
+- N-gram row lookup allocation (2026-12-28): `ngram_rows` returns a fixed
+  `[u64; 16]` instead of allocating a `Vec` per token; hint, row, warm, and
+  range callers reuse the value. Verified by the 10-test live server suite and
+  full CI.
 - Measurement helper cleanup (2026-12-28): `tools/common.py` caches the
   imported `gpuclients` module by path instead of re-reading and executing it
   on every quiet-window/watch sample, and drops the unused `CLR` constant.

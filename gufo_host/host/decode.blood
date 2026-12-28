@@ -1366,7 +1366,8 @@ priv const NGRAM_ROWS: u64 = 160003584
 priv fn ngram_hint(ng: Ngram, t0: u64, t1: u64, t2: u64, seed: u64) needs { CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let table = std.os.from_raw(ng.raw_fd)
     defer { let _ = std.os.into_raw(move table); }
-    for r in ngram_rows(t0, t1, t2, ng.mul[..], ng.offs[..], ng.vocab[..]) {
+    let rows = ngram_rows(t0, t1, t2, ng.mul[..], ng.offs[..], ng.vocab[..])
+    for r in rows {
         let _ = CMem.fadvise(table.borrow().raw_fd(), (ng.base + r * 72).to_i64(), 72i64, 3i32)
     }
     let _ = CMem.fadvise(table.borrow().raw_fd(), (ng.base + seed / 1000 % NGRAM_ROWS * 72).to_i64(), 72i64, 3i32)
@@ -1379,7 +1380,8 @@ priv fn ngram_row(ng: Ngram, t0: u64, t1: u64, t2: u64, out: u64) needs { std.Un
     let p = std.ffi.MutPtr<f32>.from_raw(out)
     let book = iq4nl_book()
     let g: u64 = 0
-    for r in ngram_rows(t0, t1, t2, ng.mul[..], ng.offs[..], ng.vocab[..]) {
+    let rows = ngram_rows(t0, t1, t2, ng.mul[..], ng.offs[..], ng.vocab[..])
+    for r in rows {
         iq4nl_row(std.sys.Fs.read_exact_at(table, ng.base + r * 72, 72)?, book, p, g * 128)?
         g += 1
     }
