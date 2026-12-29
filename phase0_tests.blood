@@ -1371,7 +1371,7 @@ test "templates preserve JSON special characters and Unicode fields" {
     body.push("}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"tool\",\"description\":")
     body.push(jstr(special_desc.clone()))
     body.push(",\"parameters\":{\"type\":\"object\",\"properties\":{\"arg\":{\"type\":\"string\",\"description\":")
-    body.push(jstr(special_arg.clone()))
+    body.push(jstr(special_arg))
     body.push("}}}}}]}")
     let qp = chat_qwen4_json(std.bytes.of_str(body)[..])?
     assert qp.contains(special_sys) && qp.contains(special_user)
@@ -1444,7 +1444,7 @@ test "Gemma4 template renders multiple tool declarations, calls, and responses" 
 test "Gemma4 formatter and parser round-trip sorted nested Unicode arguments" {
     let special_a = "café \"q\" \\ \n\t"
     let call_body = "{\"function\":{\"name\":\"fn\",\"arguments\":{\"a\":"
-    call_body.push(jstr(special_a.clone()))
+    call_body.push(jstr(special_a))
     call_body.push(",\"z\":{\"a\":[true,null,1.5,\"日本\"],\"b\":{\"x\":-2}}}}}")
     let call_root = std.json.Value.parse_bytes(std.bytes.of_str(call_body)[..])?
     let text = g4_fmt_tool_call(call_root.clone())
@@ -1864,6 +1864,18 @@ test "malformed_message maps every code and range boundary" {
     assert malformed_message(9_005_000u64) == "u16 argument out of range at position 0"
     assert malformed_message(9_005_999u64) == "u16 argument out of range at position 999"
     assert malformed_message(9_006_000u64) == "malformed input (code 9006000)"
+    assert malformed_message(9_100_006u64) == "command is not available on this platform"
+}
+
+test "shared CLI helpers classify help version lines and files" {
+    let empty: [str] = []
+    assert cli_help_requested(["--help"][..]) && cli_help_requested(["-h"][..])
+    assert !cli_help_requested(empty[..]) && !cli_help_requested(["--help", "x"][..])
+    assert !cli_help_requested(["--version"][..])
+    assert cli_version_requested(["--version"][..]) && cli_version_requested(["-V"][..])
+    assert !cli_version_requested(["-v"][..]) && !cli_version_requested(empty[..])
+    assert cli_usage_line("vein", "SUBCOMMAND ...") == "usage: vein SUBCOMMAND ...\n"
+    assert cli_version_line("blood-host", "0.1.0") == "blood-host 0.1.0\n"
 }
 
 priv fn t6_arg_u64_code(args: [str], idx: u64) -> u64 {

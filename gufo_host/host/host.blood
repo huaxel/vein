@@ -4,6 +4,53 @@
 /// workspace `shared/` package.
 namespace phase0
 
+pub const HOST_CLI_VERSION: str = "0.1.0"
+
+pub fn host_usage() -> str {
+    let out = "usage: blood-host COMMAND ...\n"
+    out.push("       blood-host SHARD1 SHARD2 [N] [REPS]\n\n")
+    out.push("Commands:\n")
+    out.push("  serve SHARD1 SHARD2 [PORT=8000] [MODEL_ID=qwen4] [DFLASH|-] [WEBUI|-]\n")
+    out.push("  layer SHARD TOKENS N REF REF2 [REPS=20]\n")
+    out.push("  decode-gen SHARD1 SHARD2 TOKENS N K [GRAPH=0] [PREFETCH=1]\n")
+    out.push("  decode-check SHARD1 SHARD2 TOKENS N\n")
+    out.push("  model MODE SHARD1 SHARD2 TOKENS N F32_REF DEC_REF [REPS=3] [STRIDE=64]\n")
+    out.push("  spec-check SHARD1 SHARD2 TOKENS N [REPS=5]\n")
+    out.push("  spec-gen SHARD1 SHARD2 TOKENS N K DEPTH [CONF=0] [COPY=1]\n")
+    out.push("  dflash-gen SHARD1 SHARD2 DFLASH TOKENS N K [DEPTH=7] [COPY=1] [TRIM=1] [PREFIX=98304] [FIXED=0] [POLICY=1]\n")
+    out.push("  batch-gen SHARD1 SHARD2 TOKENS N B K [GRAPH=1]\n")
+    out.push("  batch-spec-gen SHARD1 SHARD2 TOKENS N B K [DEPTH=2]\n")
+    out.push("  batch-dflash-gen SHARD1 SHARD2 DFLASH TOKENS N B K [DEPTH=7] [PREFIX=98304] [FIXED=0] [COPY=1]\n")
+    out.push("  packed-prefill SHARD1 SHARD2 TOKENS N B [REPS=3]\n")
+    out.push("  batch SHARD [TOKENS=20] | chain SHARD N [graph]\n")
+    out.push("\nUse --help or -h for this summary and --version or -V for the version.\n")
+    out
+}
+
+priv fn host_file_ok(path: str, label: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let st = cli_file_status(path.clone())
+    if st == 0u8 {
+        return true
+    }
+    let msg = "blood-host: "
+    if st == 1u8 {
+        msg.push("missing ")
+    } else {
+        msg.push("not a regular file: ")
+    }
+    msg.push(label)
+    msg.push(": ")
+    msg.push(path)
+    msg.push("\n")
+    let _ = try {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(msg)[..])?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    false
+}
+
 pub extern service Hip {
     fn hipMalloc(out: u64, bytes: u64) -> i32 = "hipMalloc";
     fn hipFree(p: u64) -> i32 = "hipFree";
@@ -863,9 +910,24 @@ priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, G
 
 pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Mt, Graph, Sock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     try {
+    if cli_help_requested(args[..]) {
+        std.sys.Stdio.write_out(host_usage())?
+        return 0u8
+    }
+    if cli_version_requested(args[..]) {
+        std.sys.Stdio.write_out(cli_version_line("blood-host", HOST_CLI_VERSION))?
+        return 0u8
+    }
+    if args.len() < 2 {
+        let msg = "blood-host: missing command\n"
+        msg.push(cli_usage_line("blood-host", "COMMAND ..."))
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(msg)[..])?
+        return 2u8
+    }
     if args.len() >= 6 && args[0] == "layer" {
         let count = arg_u64(args[..], 3, 0u64)?
         let reps = arg_u64(args[..], 6, 20u64)?
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "token file") { return 1u8 }
         run_layer(args[1].clone(), args[2].clone(), count, args[4].clone(), args[5].clone(), reps)?
         return 0u8
     }
@@ -875,12 +937,14 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         let steps = arg_u64(args[..], 5, 32u64)?
         let graph = arg_u64(args[..], 6, 0u64)?
         let prefetch = arg_u64(args[..], 7, 1u64)?
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "token file") { return 1u8 }
         run_decode_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, graph, prefetch)?
         return 0u8
     }
     if args.len() >= 5 && args[0] == "decode-check" {
         // decode-check SHARD1 SHARD2 TOKENS N: decode token N vs prefill N+1
         let count = arg_u64(args[..], 4, 1024u64)?
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "token file") { return 1u8 }
         run_decode_check(args[1].clone(), args[2].clone(), args[3].clone(), count)?
         return 0u8
     }
@@ -890,6 +954,8 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         let mid = if args.len() >= 5 { args[4].clone() } else { "qwen4" }
         let dpath = if args.len() >= 6 && args[5] != "-" { args[5].clone() } else { "" }
         let wpath = if args.len() >= 7 && args[6] != "-" { args[6].clone() } else { "" }
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") { return 1u8 }
+        if dpath.len() > 0u64 && !host_file_ok(dpath.clone(), "dflash model") { return 1u8 }
         run_serve_multi(args[1].clone(), args[2].clone(), port, mid, dpath, wpath)?
         return 0u8
     }
@@ -897,6 +963,7 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         let count = arg_u64(args[..], 5, 0u64)?
         let reps = arg_u64(args[..], 8, 3u64)?
         let stride = arg_u64(args[..], 9, 64u64)?
+        if !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "model shard") || !host_file_ok(args[4].clone(), "token file") { return 1u8 }
         run_model(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, args[6].clone(), args[7].clone(), reps, stride)?
         return 0u8
     }
@@ -904,6 +971,7 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         // spec-check SHARD1 SHARD2 TOKENS N [reps]
         let count = arg_u64(args[..], 4, 1024u64)?
         let reps = arg_u64(args[..], 5, 5u64)?
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "token file") { return 1u8 }
         run_spec_check(args[1].clone(), args[2].clone(), args[3].clone(), count, reps)?
         return 0u8
     }
@@ -913,6 +981,7 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         let steps = arg_u64(args[..], 5, 64u64)?
         let depth = arg_u64(args[..], 6, 3u64)?
         let conf = arg_u64(args[..], 7, 0u64)?
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "token file") { return 1u8 }
         run_spec_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, depth, conf, args.len() < 9 || args[8] != "0")?
         return 0u8
     }
@@ -926,6 +995,7 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         let prefix = arg_u64(args[..], 10, 98304u64)?
         let fixed_w = arg_u64(args[..], 11, 0u64)?
         let policy_cal = args.len() < 13 || args[12] != "0"
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "dflash model") || !host_file_ok(args[4].clone(), "token file") { return 1u8 }
         run_dflash_gen(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, steps, depth, copy, trim, prefix, fixed_w, policy_cal)?
         return 0u8
     }
@@ -935,6 +1005,7 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         let b = arg_u64(args[..], 5, 4u64)?
         let steps = arg_u64(args[..], 6, 64u64)?
         let graph = arg_u64(args[..], 7, 1u64)?
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "token file") { return 1u8 }
         run_batch_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, b, steps, graph)?
         return 0u8
     }
@@ -944,6 +1015,7 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         let b = arg_u64(args[..], 5, 4u64)?
         let steps = arg_u64(args[..], 6, 128u64)?
         let depth = arg_u64(args[..], 7, 2u64)?
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "token file") { return 1u8 }
         run_batch_spec_gen(args[1].clone(), args[2].clone(), args[3].clone(), count, b, steps, depth)?
         return 0u8
     }
@@ -956,6 +1028,7 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         let prefix = arg_u64(args[..], 9, 98304u64)?
         let fixed = arg_u64(args[..], 10, 0u64)?
         let copy = args.len() < 12 || args[11] != "0"
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "dflash model") || !host_file_ok(args[4].clone(), "token file") { return 1u8 }
         run_batch_dflash_gen(args[1].clone(), args[2].clone(), args[3].clone(), args[4].clone(), count, b, steps, depth, prefix, fixed, copy)?
         return 0u8
     }
@@ -964,24 +1037,34 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         let count = arg_u64(args[..], 4, 128u64)?
         let b = arg_u64(args[..], 5, 8u64)?
         let reps = arg_u64(args[..], 6, 3u64)?
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "token file") { return 1u8 }
         run_packed_prefill(args[1].clone(), args[2].clone(), args[3].clone(), count, b, reps)?
         return 0u8
     }
     if args.len() >= 2 && args[0] == "batch" {
         let tokens = arg_u64(args[..], 2, 20u64)?
+        if !host_file_ok(args[1].clone(), "model shard") { return 1u8 }
         run_batch(args[1].clone(), tokens)?
         return 0u8
     }
     if args.len() >= 3 && args[0] == "chain" {
         let tokens = arg_u64(args[..], 2, 50u64)?
+        if !host_file_ok(args[1].clone(), "model shard") { return 1u8 }
         run_chain(args[1].clone(), tokens, args.len() >= 4 && args[3] == "graph")?
         return 0u8
     }
-    if args.len() < 2 {
-        fail std.Malformed { at: 0u64 }
+    let path_like = args[0].contains("/") || args[0].contains(".") || args[0] == "." || args[0] == ".."
+    if !path_like && cli_file_status(args[0].clone()) != 0u8 {
+        let msg = "blood-host: unknown command '"
+        msg.push(args[0].clone())
+        msg.push("'\n")
+        msg.push(cli_usage_line("blood-host", "COMMAND ..."))
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(msg)[..])?
+        return 2u8
     }
     let n = arg_u64(args[..], 2, 2048u64)?
     let reps = arg_u64(args[..], 3, 50u64)?
+    if !host_file_ok(args[0].clone(), "model shard") || !host_file_ok(args[1].clone(), "model shard") { return 1u8 }
     run_moe(args[0].clone(), "blk.0", n, reps)?
     run_dense(args[1].clone(), "blk.0.attn_qkv_gate.weight", 12288, 2048, n, reps)?
     run_dense(args[1].clone(), "blk.0.ssm_out.weight", 2048, 4096, n, reps)?

@@ -3,6 +3,9 @@
 Tests Blood as an engine host with the GPU code held constant: a Blood host and
 a C++ control make the same calls into the same shared library.
 
+The complete CLI command table, defaults, numeric ranges, and error rules are
+in [`docs/cli.md`](../docs/cli.md). `blood-host --help` prints a summary.
+
 - `build.sh OUT` compiles Gufo's qwen kernel sources (pinned at `b2825c1c`,
   using a temporary detached worktree at that commit when the local checkout
   has moved on), plus `shim.cpp`, `blood_ffn.hip.cpp` and `dflash2_shim.cpp`,

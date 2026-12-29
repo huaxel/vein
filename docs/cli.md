@@ -1,0 +1,125 @@
+# CLI reference
+
+Two binaries share one argument policy. Numeric arguments use `arg_u64` or
+`arg_u16` from `shared/args.blood`: absent optional arguments use the listed
+default, invalid text reports `invalid u64/u16 argument at position N`, and
+out-of-range values report `u64/u16 argument out of range at position N`.
+u64 accepts `0..18446744073709551615`; u16 accepts `0..65535`. Errors always go
+to stderr with the binary prefix (`vein:` or `blood-host:`) and exit non-zero.
+
+Both CLIs accept `--help` / `-h` (usage, exit 0) and `--version` / `-V`
+(version, exit 0). The version constants are checked against `package.blood`
+and `gufo_host/host/package.blood` by `tools/check_cli_docs.py`.
+
+## `vein` (root package, version 0.1.0)
+
+`vein` with no arguments prints `usage: vein SUBCOMMAND ...` and exits 0. `vein EXP_DIR [REPO_ROOT]`
+rebuilds the ledger; `REPO_ROOT` defaults to
+`/home/juan/projects/ai-inference-bench`. Unknown non-path commands print a
+usage line and exit 2. Paths beginning with `/`, `.`, `..`, or containing `/`
+are treated as ledger paths.
+
+| Command | Arguments and defaults | Notes |
+|---|---|---|
+| `prefix-probe` | `[PORT=8925] [MODEL=.../Qwen3.5-2B-abliterated.Q6_K.gguf]` | PORT is u16. |
+| `prefill-geom` | `SHARD...` | Requires at least one shard. |
+| `gen-logits` | `DIR [ROWS=64] [VOCAB=248320]` | Writes logits under DIR. |
+| `topk-bench` | `DIR [VOCAB=248320] [REPS=15]` | |
+| `sampler-bench` | `DIR [VOCAB=248320] [REPS=15]` | |
+| `geom` | `SHARD...` | |
+| `tensors` | `SHARD...` | |
+| `detokenize` | `MODEL ID...` | IDs are raw u32 tokens read from the file. |
+| `chat-format` | `REQUEST.json` | Renders the Qwen4 chat template. |
+| `tokenize` | `MODEL TEXT...` | |
+| `q4k-check` | `TENSOR...` | |
+| `gemma4` | `COMMAND ...` | macOS only; see table below. |
+| `qwen` | `COMMAND ...` | macOS only; see table below. |
+| `metal-probe` | `COMMAND ...` | macOS only; see table below. |
+| `blood-saxpy` | `SPV [N=1048576]` | Linux/Vulkan. |
+| `blood-q8` | `SPV [BLOCKS=65536]` | Linux/Vulkan. |
+| `blood-escape8` | `SPV [SIDE=1024]` | Linux/Vulkan. |
+| `blood-simd8` | `SPV [GROUPS=131072] [sum]` | Optional trailing `sum` mode. |
+| `blood-i8gemm` | `SPV [M=64] [N=64] [K=64]` | |
+| `blood-rmsnorm` | `SPV [ROWS=64]` | Epsilon fixed at 1e-6. |
+| `blood-f32gemm` | `SPV [M=64] [N=64] [K=64]` | |
+| `blood-f32sum` | `SPV [N=65537]` | |
+| `blood-blocksum` | `SPV [N=65537]` | |
+| `dense-probe` | `[M=256] [K=2048] [N=16] [REPS=5] [SPV=shaders/dense_q8_0.spv]` | Linux/Vulkan. |
+| `read-bw` | `[REPS=5] [SPV=shaders/read_bw.spv]` | Linux/Vulkan. |
+| `routed-probe` | `GGUF [TENSOR=blk.0.ffn_gate_exps.weight] [TOKENS=4096] [TOP_K=8] [REPS=5] [VERSION=2] [BM=256 if VERSION=2 else 64] [SPV]` | Linux/Vulkan. |
+| `isa-stats` | `DUMP...` | |
+| `vk-compile` | `SPV N_BINDINGS=5 PUSH_BYTES=16` | Linux/Vulkan. |
+| `coop-probe` | `[WORKGROUPS=2560] [LOCAL_SIZE=256] [ITERS=2048] [SUBGROUP=0] [REPS=5] [SPV_DIR=shaders]` | Linux/Vulkan. |
+| `vk-probe` | `[SIZE_MIB=512] [REPS=12]` | Linux/Vulkan. |
+
+### `vein gemma4 COMMAND ...` (macOS)
+
+| Command | Arguments and defaults |
+|---|---|
+| `logits` | `MODEL TOKENIZER TOKENS [SHADER=shaders/mac/gemma4.metal] [MAX_CTX=512]` |
+| `gemm-tensor` | `MODEL TENSOR [N_TOKENS=32] [REPS=5] [SHADER=...]` |
+| `gemm-test` | `MODEL [N_TOKENS=64] [REPS=20] [SHADER=...]` |
+| `bench-kernels` | `MODEL [REPS=100] [SHADER=...]` |
+| `profile` | `MODEL [SHADER=...]` |
+| `bench` | `MODEL [REPS=32] [SHADER=...]` |
+| `prefill` | `MODEL TOKENIZER TOKENS FILE [SHADER=...] [MAX_CTX=512] [MAX_LAYERS=0]` |
+| `prefill-bench` | `MODEL TOKENIZER FILE [SHADER=...] [MAX_LAYERS=0] [REPS=10]` |
+| `prefill-profile` | `MODEL TOKENIZER FILE [SHADER=...] [MAX_LAYERS=0]` |
+| `prefill-debug` | `MODEL TOKENIZER TOKENS FILE [SHADER=...] [MAX_LAYERS=0]` |
+| `gen` | `MODEL TOKENIZER N_GEN=16 [SHADER=...]` |
+| `spec` | `MODEL TOKENIZER DRAFT N_GEN=16 [N_DRAFT=3] [SHADER=...] [DSHADER=shaders/mac/dflash.metal]` |
+| `text` | `MODEL TOKENIZER N_GEN=128 [SHADER=...] [CTX=512]` |
+| `chat` | `MODEL TOKENIZER N_GEN=128 [SHADER=...] [CTX=512]` |
+| `spec-text` | `MODEL TOKENIZER DRAFT PROMPT_FILE N_GEN=128 [N_DRAFT=3] [SHADER=...] [DSHADER=...]` |
+| `spec-chat` | `MODEL TOKENIZER PROMPT_FILE N_GEN=128 [N_DRAFT=3] [SHADER=...] [DSHADER=...]` |
+| `format` | `MODEL REQUEST_FILE` |
+| `serve` | `MODEL [PORT=8080] [CTX=1024] [SHADER=...] [DRAFT=""] [DSHADER=...] [N_DRAFT=3]` |
+
+### `vein qwen COMMAND ...` (macOS)
+
+| Command | Arguments and defaults |
+|---|---|
+| `logits` | `MODEL TOKENIZER TOKENS [SHADER=shaders/mac/qwen.metal] [CTX=512]` |
+| `gen` | `MODEL TOKENIZER N_GEN=16 [SHADER=...] [CTX=512]` |
+| `chat` | `MODEL TOKENIZER N_GEN=256 [SHADER=...] [CTX=512]` |
+| `text` | `MODEL TOKENIZER N_GEN=256 [SHADER=...] [CTX=512]` |
+| `serve` | `MODEL [PORT=8080] [CTX=1024] [SHADER=...]` |
+| `bench` | `MODEL [REPS=32] [SHADER=...] [CTX=512]` |
+| `prefill-bench` | `MODEL TOKENIZER FILE [REPS=4] [SHADER=...] [CTX=512]` |
+| `prefill-profile` | `MODEL TOKENIZER FILE [SHADER=...] [CTX=512]` |
+| `profile` | `MODEL [SHADER=...] [CTX=512]` |
+| `debug` | `MODEL TOKENIZER TOKENS LAYER [SHADER=...] [CTX=512]` |
+
+### `vein metal-probe COMMAND ...` (macOS)
+
+| Command | Arguments and defaults |
+|---|---|
+| `info` | no arguments |
+| `gemv` | `MODEL TENSOR [REPS=50] [SHADER=shaders/mac/gemv.metal] [VARIANT=""]` |
+| `gemv-repacked` | `MODEL TENSOR [REPS=1000] [SHADER=shaders/mac/gemv.metal]` |
+
+## `blood-host` (host package, version 0.1.0)
+
+`blood-host` with no arguments or one argument prints `usage: blood-host COMMAND ...`
+to stderr and exits 2. Unknown non-path commands do the same. Model shard, token, and
+dflash paths are checked before kernels load; missing paths and non-regular
+files exit 1 with `blood-host: missing ...` or `blood-host: not a regular
+file: ...`.
+
+| Command | Arguments and defaults |
+|---|---|
+| `serve` | `SHARD1 SHARD2 [PORT=8000] [MODEL_ID=qwen4] [DFLASH=-] [WEBUI=-]`; PORT is u16. |
+| `layer` | `SHARD TOKENS N REF REF2 [REPS=20]` |
+| `decode-gen` | `SHARD1 SHARD2 TOKENS N K [GRAPH=0] [PREFETCH=1]` |
+| `decode-check` | `SHARD1 SHARD2 TOKENS N` |
+| `model` | `MODE SHARD1 SHARD2 TOKENS N F32_REF DEC_REF [REPS=3] [STRIDE=64]` |
+| `spec-check` | `SHARD1 SHARD2 TOKENS N [REPS=5]` |
+| `spec-gen` | `SHARD1 SHARD2 TOKENS N K DEPTH [CONF=0] [COPY=1]` |
+| `dflash-gen` | `SHARD1 SHARD2 DFLASH TOKENS N K [DEPTH=7] [COPY=1] [TRIM=1] [PREFIX=98304] [FIXED=0] [POLICY=1]` |
+| `batch-gen` | `SHARD1 SHARD2 TOKENS N B K [GRAPH=1]` |
+| `batch-spec-gen` | `SHARD1 SHARD2 TOKENS N B K [DEPTH=2]` |
+| `batch-dflash-gen` | `SHARD1 SHARD2 DFLASH TOKENS N B K [DEPTH=7] [PREFIX=98304] [FIXED=0] [COPY=1]` |
+| `packed-prefill` | `SHARD1 SHARD2 TOKENS N B [REPS=3]` |
+| `batch` | `SHARD [TOKENS=20]` |
+| `chain` | `SHARD N [graph]` |
+| `SHARD1 SHARD2 [N] [REPS]` | legacy fallback: `SHARD1 SHARD2 [N=2048] [REPS=50]` |

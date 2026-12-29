@@ -57,6 +57,8 @@ pub fn malformed_message(at: u64) -> str {
         msg.push("q4k-check tensor is not Q4_K")
     } else if at == 20_300u64 {
         msg.push("detokenize input size is not a multiple of 4")
+    } else if at == 9_100_006u64 {
+        msg.push("command is not available on this platform")
     } else if at == 9001u64 {
         msg.push("no usable op-probe peak in the input logs")
     } else if at == 0u64 {
@@ -67,4 +69,48 @@ pub fn malformed_message(at: u64) -> str {
         msg.push(")")
     }
     msg
+}
+
+/// True when the CLI was invoked with only `--help` or `-h`.
+pub fn cli_help_requested(args: [str]) -> bool {
+    args.len() == 1u64 && (args[0] == "--help" || args[0] == "-h")
+}
+
+/// True when the CLI was invoked with only `--version` or `-V`.
+pub fn cli_version_requested(args: [str]) -> bool {
+    args.len() == 1u64 && (args[0] == "--version" || args[0] == "-V")
+}
+
+/// One-line usage prefix shared by root and host CLIs.
+pub fn cli_usage_line(prog: str, usage: str) -> str {
+    let out = "usage: "
+    out.push(prog)
+    out.push(" ")
+    out.push(usage)
+    out.push("\n")
+    out
+}
+
+/// `prog version` line shared by root and host CLIs.
+pub fn cli_version_line(prog: str, version: str) -> str {
+    let out = prog.clone()
+    out.push(" ")
+    out.push(version)
+    out.push("\n")
+    out
+}
+
+/// Classify a CLI path: 0 regular file, 1 missing/unreadable, 2 exists but is
+/// not a regular file (for example a directory).
+pub fn cli_file_status(path: str) -> u8 needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path.clone())?
+        if st.kind is .File {
+            0u8
+        } else {
+            2u8
+        }
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
 }
