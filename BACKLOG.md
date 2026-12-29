@@ -6,19 +6,6 @@ measure before claiming a win and keep the GPU-free `just ci` gate green.
 
 ## Open items
 
-### 1. Evaluate moving gfx1151 WMMA tile shims from checked-in IR to `.hip`
-
-The LLVM IR retargeting backend was moved from regex/text editing to the
-LLVM 22 C++ helper (`blood_gpu/retarget_llvm.cpp`); see Already addressed.
-`kern.blood`'s gfx1151-only WMMA kernels (`k_q8f16*`, `k_q4kf16*`,
-`k_q5kf16*`, `k_q6kf16*`, `k_w8a8*`) are still 10-19 line stubs forwarding to
-`GpuDev.<quant>_tile`, and their hand-written bodies are checked-in LLVM IR
-under `blood_gpu/shims/`. Evaluate moving those bodies to `.hip` sources
-compiled by `hipcc --offload-arch=gfx1151` (the host already builds such
-kernels) until Blood has native WMMA intrinsics, keeping the C++ helper only
-for kernels actually written in Blood. This is a performance/ABI refactor,
-not a required correctness fix.
-
 ### 2. Refactor the monolithic benchmark loops in `gufo_host/host/batch.blood`
 
 `run_batch_gen`, `run_packed_prefill`, `run_batch_spec_gen`, and
@@ -142,6 +129,16 @@ Open items from the Mac engine work; measurements and architecture are in
   further server work.
 
 ## Already addressed in the cleanup batches
+
+- gfx1151 WMMA shims stay as checked-in LLVM IR (2026-12-29): evaluated
+  moving the 23 `blood_gpu/shims/__vein_gpu_*.ll` WMMA/W8A8 tile shims
+  (61,717 lines, 3.4 MB) to `.hip` sources compiled by `hipcc`. Not pursued
+  now: the shims are static checked-in IR with no regex/generation maintenance
+  cost after the C++ retargetter move, the host loaders depend on their exact
+  `.hsaco` symbols/ABI, and a HIP port would require reimplementing and
+  re-validating every quant-layout/WMMA output path on gfx1151. Revisit when
+  the pinned Blood toolchain lands native WMMA intrinsics (local upstream PR 8
+  work exists in `~/worktrees/blood/feat-cli-cpu-flag`).
 
 - LLVM C++ GPU IR retargetter (2026-12-29): replaced the regex/text backend in
   `blood_gpu/retarget.py` with `blood_gpu/retarget_llvm.cpp`, which parses with
