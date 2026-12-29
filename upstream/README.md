@@ -56,3 +56,6 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
   kernels build for gfx1151 with strict 0-spill/0-private gate; `verify_pure.sh` 45 PASS
   / `fails=0`; 6 cooperative SPIR-V kernels 12/12 `bad=0` on Mesa lavapipe and RADV;
   `just test-server` 27/27 protocol tests pass.
+- AMDGCN Dev/Test builds now keep ThinLTO at O3 so local-memory helpers inline into kernels;
+  verified a `--dev` `k_blocksum_kernel` has direct LDS/barrier code (0 traps/calls) and passes
+  on gfx1151 (`bad=0` at n=1000 and n=65537).
