@@ -262,7 +262,8 @@ priv const S_EOS: u64 = 480
 priv const S_ADD_BOS: u64 = 488
 priv const S_ADD_EOS: u64 = 496
 priv const S_SPEC_START: u64 = 504
-priv const S_SIZE: u64 = 512
+priv const S_MODE: u64 = 512
+priv const S_SIZE: u64 = 520
 
 /// Ensure the buffer at `ptr_slot` (capacity at `cap_slot`) holds `bytes`.
 priv fn ensure(st: u64, ptr_slot: u64, cap_slot: u64, bytes: u64) needs { CAlloc, std.Unsafe } fails { std.Malformed } {
@@ -947,18 +948,42 @@ priv fn bpe_word(st: u64, wlen: u64, out: u64, n: u64, cap: u64) -> u64 needs { 
                 }
                 mut_n += 1
             } else {
-                // byte fallback: each byte as a one-byte string
-                let b: u64 = 0
-                while b < len {
-                    let bt = word + woff + b
-                    let tt = find_token(st, bt, 1u64)
-                    if tt >= 0i64 {
-                        if mut_n < cap {
-                            set_u32(out, mut_n, tt.to_u32())
+                // byte fallback: one-byte string (GPT-2 byte map) or <0xXX> (Gemma4)
+                if st_gemma(st) {
+                    let tmp = alloc(8u64)?
+                    defer CAlloc.free(tmp)
+                    let hex: [u8] = "0123456789ABCDEF"
+                    let b: u64 = 0
+                    while b < len {
+                        let bt = byte_at(word, woff + b)
+                        set_byte(tmp, 0u64, 60u8)
+                        set_byte(tmp, 1u64, 48u8)
+                        set_byte(tmp, 2u64, 120u8)
+                        set_byte(tmp, 3u64, hex[(bt >> 4).to_u64()])
+                        set_byte(tmp, 4u64, hex[(bt & 15u8).to_u64()])
+                        set_byte(tmp, 5u64, 62u8)
+                        let tt = find_token(st, tmp, 6u64)
+                        if tt >= 0i64 {
+                            if mut_n < cap {
+                                set_u32(out, mut_n, tt.to_u32())
+                            }
+                            mut_n += 1
                         }
-                        mut_n += 1
+                        b += 1
                     }
-                    b += 1
+                } else {
+                    let b: u64 = 0
+                    while b < len {
+                        let bt = word + woff + b
+                        let tt = find_token(st, bt, 1u64)
+                        if tt >= 0i64 {
+                            if mut_n < cap {
+                                set_u32(out, mut_n, tt.to_u32())
+                            }
+                            mut_n += 1
+                        }
+                        b += 1
+                    }
                 }
             }
         }
@@ -1047,6 +1072,66 @@ pub fn destroy(st: u64) needs { CAlloc, std.Unsafe } {
     CAlloc.free(st)
 }
 
+priv fn st_gemma(st: u64) -> bool needs { std.Unsafe } { get_u64(st, S_MODE) == 1u64 }
+
+/// Select Gemma4 SPM-style BPE: space -> U+2581, split only into newline runs,
+/// BPE whole chunks, and <0xXX> byte fallback.
+pub fn set_gemma(st: u64) needs { std.Unsafe } {
+    set_u64(st, S_MODE, 1u64)
+}
+
+priv fn gemma_tokenize(st: u64, text: u64, len: u64, out: u64, cap: u64) -> u64 needs { CAlloc, std.Unsafe } fails { std.Malformed } {
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < len {
+        let is_nl = byte_at(text, pos) == 10u8
+        let end = pos + 1u64
+        let more = true
+        while end < len && more {
+            if (byte_at(text, end) == 10u8) == is_nl {
+                end += 1u64
+            } else {
+                more = false
+            }
+        }
+        ensure(st, S_WORDBUF, S_WORDBUF_CAP, (end - pos) * 3u64 + 8u64)?
+        let wb = get_u64(st, S_WORDBUF)
+        let wl: u64 = 0
+        let i = pos
+        if is_nl {
+            while i < end {
+                set_byte(wb, wl, byte_at(text, i))
+                wl += 1u64
+                i += 1u64
+            }
+            let t = find_token(st, wb, wl)
+            if t >= 0i64 {
+                if count < cap { set_u32(out, count, t.to_u32()) }
+                count += 1u64
+            } else {
+                count = bpe_word(st, wl, out, count, cap)?
+            }
+        } else {
+            while i < end {
+                let b = byte_at(text, i)
+                if b == 32u8 {
+                    set_byte(wb, wl, 0xE2u8)
+                    set_byte(wb, wl + 1u64, 0x96u8)
+                    set_byte(wb, wl + 2u64, 0x81u8)
+                    wl += 3u64
+                } else {
+                    set_byte(wb, wl, b)
+                    wl += 1u64
+                }
+                i += 1u64
+            }
+            count = bpe_word(st, wl, out, count, cap)?
+        }
+        pos = end
+    }
+    count
+}
+
 /// Tokenize `text[0..len]` into `out[0..cap]`; returns the token count, or
 /// -(needed) when cap is too small.
 pub fn impl_lbt_tokenize(st: u64, text: u64, len: u64, out: u64, cap: u64) -> i64 needs { std.Unsafe, CAlloc } {
@@ -1056,6 +1141,11 @@ pub fn impl_lbt_tokenize(st: u64, text: u64, len: u64, out: u64, cap: u64) -> i6
                 return 0i64
             }
             set_u64(st, S_TEXT, text)
+            if st_gemma(st) {
+                let gcount = gemma_tokenize(st, text, len, out, cap)?
+                if gcount > cap { return -(gcount.to_i64()) }
+                return gcount.to_i64()
+            }
             let n = decode_cpts(st, text, len)?
             let nw = split_words(st, n)?
             let ws = get_u64(st, S_WSTART)
@@ -1492,6 +1582,13 @@ priv fn byte_from_cpt(cpt: u32) -> u8 {
     0u8
 }
 
+priv fn hex_nib(b: u8) -> u64 needs { std.Unsafe } {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_u64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_u64() }
+    16u64
+}
+
 /// Append the raw bytes a token stands for to `out`. Normal tokens are
 /// byte-decoded from GPT-2's byte map (when byte_encode is on); special tokens
 /// keep their literal text and are skipped when `skip_special`.
@@ -1506,6 +1603,35 @@ pub fn token_piece(st: u64, id: u32, mut out: Vec<u8>, skip_special: bool) needs
     let off = u64_at(get_u64(st, S_TOK_OFF), id.to_u64())
     let len = u32_at(get_u64(st, S_TOK_LEN), id.to_u64()).to_u64()
     let kb = get_u64(st, S_KEYBUF)
+    if st_gemma(st) {
+        if special {
+            let i: u64 = 0
+            while i < len {
+                out.push(byte_at(kb, off + i))
+                i += 1
+            }
+            return ()
+        }
+        if len == 6u64 && byte_at(kb, off) == 60u8 && byte_at(kb, off + 1u64) == 48u8 && byte_at(kb, off + 2u64) == 120u8 && byte_at(kb, off + 5u64) == 62u8 {
+            let hi = hex_nib(byte_at(kb, off + 3u64))
+            let lo = hex_nib(byte_at(kb, off + 4u64))
+            if hi < 16u64 && lo < 16u64 {
+                out.push((hi * 16u64 + lo).to_u8())
+                return ()
+            }
+        }
+        let i: u64 = 0
+        while i < len {
+            if i + 2u64 < len && byte_at(kb, off + i) == 0xE2u8 && byte_at(kb, off + i + 1u64) == 0x96u8 && byte_at(kb, off + i + 2u64) == 0x81u8 {
+                out.push(32u8)
+                i += 3u64
+            } else {
+                out.push(byte_at(kb, off + i))
+                i += 1
+            }
+        }
+        return ()
+    }
     if special || !st_byte_encode(st) {
         let i: u64 = 0
         while i < len {

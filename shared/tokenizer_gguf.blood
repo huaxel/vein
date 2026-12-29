@@ -6,18 +6,21 @@ namespace phase0
 /// Handle to the tokenizer built from `prefix`, or 0 when the file is not a
 /// supported `gpt2` vocab with `tokenizer.ggml.pre` = "qwen4" / "qwen35".
 pub fn tokenizer_open(prefix: [u8]) -> u64 needs { std.Unsafe, lbt.CAlloc } fails { std.Malformed } {
+    let mut_model = ""
     if meta_get_str(prefix, "tokenizer.ggml.model")? is .Some(model) {
-        if model != "gpt2" {
-            return 0u64
-        }
+        mut_model = model
     } else {
+        return 0u64
+    }
+    let is_gemma = mut_model == "gemma4"
+    if mut_model != "gpt2" && !is_gemma {
         return 0u64
     }
     let pre = ""
     if meta_get_str(prefix, "tokenizer.ggml.pre")? is .Some(p) {
         pre = p
     }
-    if pre != "qwen4" && pre != "qwen35" {
+    if !is_gemma && pre != "qwen4" && pre != "qwen35" {
         return 0u64
     }
     let tokens: Vec<str> = Vec.new()
@@ -55,8 +58,14 @@ pub fn tokenizer_open(prefix: [u8]) -> u64 needs { std.Unsafe, lbt.CAlloc } fail
     if meta_get_bool(prefix, "tokenizer.ggml.add_eos_token")? is .Some(v) {
         add_eos = v
     }
-    let ignore_merges = pre == "qwen4"
-    lbt.create(tokens[..], merges[..], types[..], ignore_merges, true, bos, eos, add_bos, add_eos)?
+    if is_gemma {
+        let st = lbt.create(tokens[..], merges[..], types[..], false, false, bos, eos, add_bos, add_eos)?
+        lbt.set_gemma(st)
+        st
+    } else {
+        let ignore_merges = pre == "qwen4"
+        lbt.create(tokens[..], merges[..], types[..], ignore_merges, true, bos, eos, add_bos, add_eos)?
+    }
 }
 
 /// Same as `tokenizer_open`, reading the first shard's metadata from disk.

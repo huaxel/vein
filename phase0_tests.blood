@@ -907,3 +907,41 @@ test "arg helpers report position and malformed_message formats it" {
     assert malformed_message(0u64) == "missing command"
     assert malformed_message(1234u64) == "malformed input (code 1234)"
 }
+
+@tag("native")
+test "native tokenizer gemma4 spm split, byte fallback and detok" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["a", "b", "ab", "▁", "<0x0A>"]
+        let mrg = ["a b"]
+        let ty = [1i64, 1i64, 1i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, false, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        lbt.set_gemma(st)
+
+        let ab = lbt.tokenize_text(st, std.bytes.of_str("ab")[..], false, false)?
+        assert ab.len() == 1u64 && ab[0] == 2u32
+
+        let spaced = lbt.tokenize_text(st, std.bytes.of_str("ab ab")[..], false, false)?
+        assert spaced.len() == 3u64
+        assert spaced[0] == 2u32 && spaced[1] == 3u32 && spaced[2] == 2u32
+
+        let nl = lbt.tokenize_text(st, std.bytes.of_str("ab\nab")[..], false, false)?
+        assert nl.len() == 3u64
+        assert nl[0] == 2u32 && nl[1] == 4u32 && nl[2] == 2u32
+        let raw = lbt.detokenize(st, nl[..], false)
+        assert std.bytes.to_str(raw[..])? == "ab\nab"
+
+        let out: Vec<u8> = Vec.new()
+        lbt.token_piece(st, 3u32, mut out, false)
+        assert std.bytes.to_str(out[..])? == " "
+
+        let toks2 = ["<s>", "a", "▁"]
+        let ty2 = [3i64, 1i64, 1i64]
+        let mrg2: Vec<str> = Vec.new()
+        let st2 = lbt.create(toks2[..], mrg2[..], ty2[..], false, false, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st2)
+        lbt.set_gemma(st2)
+        let sp = lbt.tokenize_text(st2, std.bytes.of_str("<s>a")[..], false, true)?
+        assert sp.len() == 2u64 && sp[0] == 0u32 && sp[1] == 1u32
+    }
+}
