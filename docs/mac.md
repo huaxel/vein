@@ -358,8 +358,10 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   500; unknown paths return 404, and known paths called with the wrong method
   return 405 with an `Allow` header. Streaming requests are validated before
   SSE headers are sent, and a failure after headers emits an SSE error event
-  followed by `[DONE]`. The Gemma4 `serve` server (with or without a DFlash
-  draft) follows the same error contract. Both servers enforce loopback
+  followed by `[DONE]`. Gemma4 chat SSE also holds back stop-sequence bytes and
+  trims at the earliest match on both the normal and DFlash servers. The Gemma4
+  `serve` server (with or without a DFlash draft) follows the same error
+  contract. Both servers enforce loopback
   `Host` (`127.0.0.1`/`localhost`/`[::1]`), reject non-loopback browser
   `Origin`s, require an exact `Content-Type: application/json` media type on
   POSTs, and answer loopback CORS/preflight requests. The exact rules are

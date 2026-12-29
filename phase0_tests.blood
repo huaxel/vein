@@ -2250,3 +2250,18 @@ test "sse headers and finish frames agree across Linux and Mac" {
         assert h.contains("Connection: close")
     }
 }
+
+
+test "g4_stream_new computes stop holdback" {
+    let stops: Vec<str> = Vec.new()
+    stops.push("STOP")
+    stops.push("XY")
+    let s = g4_stream_new(stops[..])
+    assert s.hold == 4u64
+    assert s.stops.len() == 2u64
+    let long: Vec<str> = Vec.new()
+    long.push("LONGSTOP")
+    let s2 = g4_stream_new(long[..])
+    assert s2.hold == 8u64
+    assert s2.from == 0u64 && !s2.stopped && s2.generated == 0u64
+}

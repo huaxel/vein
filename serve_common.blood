@@ -413,6 +413,82 @@ pub fn sse_emit_pending(fd: std.os.Fd, model: str, pending: Vec<u8>) needs { std
     }
 }
 
+/// Emit one OpenAI chat SSE content delta using the Mac server frame id.
+pub fn sse_emit_text(fd: std.os.Fd, model: str, txt: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    if txt.len() == 0u64 { return () }
+    let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
+    ev.push(jstr(model))
+    ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+    ev.push(jstr(txt))
+    ev.push("},\"finish_reason\":null}]}")
+    sse_send(fd, ev)?
+}
+
+/// Stop-aware OpenAI SSE state for the Mac Gemma4 servers.
+pub struct G4StreamSink {
+    pub pending: Vec<u8>,
+    pub bytes: Vec<u8>,
+    pub from: u64,
+    pub stops: Vec<str>,
+    pub stopped: bool,
+    pub hold: u64,
+    pub generated: u64,
+}
+
+pub fn g4_stream_new(stops: [str]) -> G4StreamSink {
+    let copy: Vec<str> = Vec.new()
+    let hold: u64 = 4u64
+    let i: u64 = 0u64
+    while i < stops.len() {
+        copy.push(stops[i].clone())
+        let n = std.bytes.of_str(stops[i]).len()
+        if n > hold { hold = n }
+        i += 1u64
+    }
+    G4StreamSink {
+        pending: Vec.new(), bytes: Vec.new(), from: 0u64, stops: copy,
+        stopped: false, hold: hold, generated: 0u64,
+    }
+}
+
+pub fn g4_stream_emit(
+    st: u64, tok: u32, fd: std.os.Fd, model: str, mut sink: G4StreamSink
+) -> () needs { std.Unsafe, std.sys.Net, lbt.CAlloc } fails { std.sys.IoError } {
+    if sink.stopped { return () }
+    lbt.token_piece(st, tok, mut sink.pending, false)
+    let i: u64 = 0u64
+    while i < sink.pending.len() {
+        sink.bytes.push(sink.pending[i])
+        i += 1u64
+    }
+    sink.pending.clear()
+    if sink.stops.len() > 0u64 {
+        let pos = sr_stop_at(sink.bytes[..], sink.stops[..])
+        if pos >= 0i64 {
+            sink.bytes.truncate(pos.to_u64())
+            sink.stopped = true
+        }
+    }
+    let hold = if sink.stopped { 0u64 } else { sink.hold }
+    let safe = sr_safe_stream_len(sink.bytes[..], hold)
+    if safe > sink.from {
+        let txt = std.text.from_utf8_lossy(sink.bytes[sink.from..safe])
+        sse_emit_text(fd, model, txt)?
+        sink.from = safe
+    }
+    sink.generated += 1u64
+}
+
+pub fn g4_stream_finish(
+    fd: std.os.Fd, model: str, mut sink: G4StreamSink
+) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    if sink.bytes.len() > sink.from {
+        let txt = std.text.from_utf8_lossy(sink.bytes[sink.from..])
+        sse_emit_text(fd, model, txt)?
+    }
+    sse_finish(fd, model)?
+}
+
 /// llama.cpp-compatible /props payload for Mac single-slot servers.
 pub fn q_props(model_id: str, chat_tmpl: str, total_slots: u64, n_ctx: u64) -> str {
     let b = "{\"default_generation_settings\":{\"id\":0,\"id_task\":0,\"n_ctx\":"
