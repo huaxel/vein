@@ -549,7 +549,9 @@ curl -s http://127.0.0.1:8000/props
 #  "chat_template":"...","chat_template_caps":{"reasoning_effort_levels":["low","high","xhigh"]},...}
 
 curl -s http://127.0.0.1:8000/slots
-# []
+# [] when idle; active slots report id, state (processing/queued),
+# is_processing, n_ctx, n_past, n_prompt_tokens, n_decoded, cache_n, stream,
+# anthropic, and request_id when supplied
 
 curl -s -X POST http://127.0.0.1:8000/tokenize \
   -H 'Content-Type: application/json' \

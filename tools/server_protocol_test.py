@@ -923,6 +923,46 @@ class ServerProtocolTest(unittest.TestCase):
             self.assertIn(b'Access-Control-Max-Age: 600', raw)
             self.assertIn(b'Content-Length: 0', raw)
 
+    def test_linux_slots_reports_active_request(self):
+        req = json.dumps({'prompt': 'Write a long paragraph.',
+                          'max_tokens': 256, 'temperature': 0,
+                          'stream': True}).encode()
+        with socket.create_connection(('127.0.0.1', self.port), timeout=30) as s:
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: ' +
+                      self.host_header() +
+                      b'\r\nContent-Type: application/json\r\n'
+                      b'X-Request-Id: slots-1\r\n'
+                      b'Content-Length: ' + str(len(req)).encode() +
+                      b'\r\n\r\n' + req)
+            s.settimeout(30)
+            first = b''
+            while b'data: ' not in first:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                first += chunk
+            self.assertTrue(first.startswith(b'HTTP/1.1 200'), first[:80])
+            st, ctype, body = self.request('GET', '/slots', timeout=10)
+            self.assertEqual(st, 200)
+            self.assertEqual(ctype, 'application/json')
+            slots = json.loads(body)
+            self.assertGreaterEqual(len(slots), 1)
+            active = [x for x in slots if x.get('request_id') == 'slots-1']
+            self.assertEqual(len(active), 1, slots)
+            slot = active[0]
+            self.assertEqual(slot['state'], 'processing')
+            self.assertTrue(slot['is_processing'])
+            self.assertTrue(slot['stream'])
+            self.assertGreater(slot['n_prompt_tokens'], 0)
+            self.assertGreaterEqual(slot['n_past'], slot['n_prompt_tokens'])
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            st, _, body = self.request('GET', '/slots', timeout=5)
+            if st == 200 and json.loads(body) == []:
+                break
+            time.sleep(0.1)
+        self.assertEqual(json.loads(body), [])
+
     def test_shared_prefix_donor_reuse(self):
         prefix = ('shared-donor-' + str(time.time_ns()) + ' ' +
                   'The quick brown fox jumps over the lazy dog.\n' * 24)

@@ -317,6 +317,52 @@ priv fn wide_states(base: [LState], wide: [WideSnap]) -> Vec<LState> {
 }
 
 /// Rebuild the per-slot cached token bytes from its full token sequence.
+/// Prompt snapshots stay valid only while the indexer ring still holds the
+/// prompt entries (before generated tokens wrap it).
+priv fn m_prompt_cache_valid(n_prompt: u64, produced: u64) -> bool {
+    n_prompt + produced <= RING.to_u64()
+}
+
+priv fn m_slots_body(slots: Vec<MSlot>) -> str {
+    let b = "["
+    let first = true
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        let s = slots[i]
+        if s.active || s.prefilling || s.pending {
+            if !first { b.push(",") }
+            first = false
+            b.push("{\"id\":")
+            b.push_u64(i)
+            let st = if s.active || s.prefilling { "processing" } else { "queued" }
+            b.push(",\"state\":")
+            b.push(sr_json_str(st))
+            b.push(",\"n_ctx\":32768,\"is_processing\":")
+            b.push(if s.active || s.prefilling { "true" } else { "false" })
+            b.push(",\"n_past\":")
+            b.push_u64(s.n_prompt + s.produced)
+            b.push(",\"n_prompt_tokens\":")
+            b.push_u64(s.n_prompt)
+            b.push(",\"n_decoded\":")
+            b.push_u64(s.produced)
+            b.push(",\"cache_n\":")
+            b.push_u64(s.base)
+            b.push(",\"stream\":")
+            b.push(if s.stream { "true" } else { "false" })
+            b.push(",\"anthropic\":")
+            b.push(if s.anthropic { "true" } else { "false" })
+            if s.request_id.len() > 0u64 {
+                b.push(",\"request_id\":")
+                b.push(sr_json_str(s.request_id))
+            }
+            b.push("}")
+        }
+        i += 1u64
+    }
+    b.push("]")
+    b
+}
+
 priv fn m_snapshot_cache(mut slots: Vec<MSlot>, si: u64) {
     let snapshot = slots[si].seq.clone()
     slots[si].cache = snapshot
@@ -336,7 +382,7 @@ priv fn m_finish_slot(mut slots: Vec<MSlot>, si: u64, model_id: str, decode_ns: 
     // The prompt snapshot stores recurrent state and logits, not the indexer
     // ring/block buffers. Once generation pushes the slot past RING tokens,
     // the ring has overwritten prompt entries needed to resume that snapshot.
-    if slots[si].produced > 0u64 && slots[si].n_prompt + slots[si].produced > RING.to_u64() {
+    if slots[si].produced > 0u64 && !m_prompt_cache_valid(slots[si].n_prompt, slots[si].produced) {
         slots[si].pcache_valid = false
     }
     slots[si].active = false
@@ -479,6 +525,9 @@ priv fn m_emit_token(tok: u64, si: u64, id: u32, think_end_id: u64, model_id: st
     push_u32(mut slots[si].seq, id)
     sr_append_piece(tok, id, think_end_id, slots[si].thinking_open, mut slots[si].out_bytes)
     slots[si].produced += 1u64
+    if slots[si].pcache_valid && !m_prompt_cache_valid(slots[si].n_prompt, slots[si].produced) {
+        slots[si].pcache_valid = false
+    }
     if slots[si].realtime {
         if slots[si].anthropic {
             let ast = slots[si].anth
@@ -597,7 +646,7 @@ priv fn m_handle_request(
         return false
     }
     if (req.method == "GET" || req.method == "HEAD") && req.path == "/slots" {
-        let body = "[]"
+        let body = m_slots_body(slots)
         let _ = if req.method == "HEAD" {
             sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
         } else {
@@ -2346,4 +2395,48 @@ test "m_pack_eligible enforces fresh, length, and pass-budget bounds" {
     assert m_pack_eligible(0u64, MAX_TOKENS, 0u64)
     assert !m_pack_eligible(0u64, 2048u64, 2049u64)
     assert m_pack_eligible(0u64, 2048u64, 2048u64)
+}
+
+
+test "m_prompt_cache_valid keeps snapshots inside the indexer ring" {
+    assert m_prompt_cache_valid(100u64, 0u64)
+    assert m_prompt_cache_valid(100u64, RING.to_u64() - 100u64)
+    assert !m_prompt_cache_valid(100u64, RING.to_u64() - 99u64)
+    assert !m_prompt_cache_valid(RING.to_u64() + 1u64, 0u64)
+}
+
+test "m_slots_body lists active slots and omits idle slots" {
+    let slots: Vec<MSlot> = Vec.new()
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        slots.push(m_slot_new())
+        i += 1u64
+    }
+    assert m_slots_body(slots) == "[]"
+    slots[1].active = true
+    slots[1].n_prompt = 12u64
+    slots[1].produced = 3u64
+    slots[1].base = 12u64
+    slots[1].stream = true
+    slots[1].request_id = "req-1"
+    slots[2].pending = true
+    slots[2].n_prompt = 7u64
+    let body = m_slots_body(slots)
+    let parsed = std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?
+    match parsed {
+        .List { items } => assert std.buf.len(items) == 2u64,
+        _ => assert false,
+    }
+    assert body.contains("\"id\":1")
+    assert body.contains("\"state\":\"processing\"")
+    assert body.contains("\"n_past\":15")
+    assert body.contains("\"n_prompt_tokens\":12")
+    assert body.contains("\"n_decoded\":3")
+    assert body.contains("\"cache_n\":12")
+    assert body.contains("\"stream\":true")
+    assert body.contains("\"request_id\":\"req-1\"")
+    assert body.contains("\"id\":2")
+    assert body.contains("\"state\":\"queued\"")
+    assert body.contains("\"is_processing\":false")
+    assert !body.contains("\"id\":0")
 }
