@@ -552,10 +552,15 @@ priv fn m_disk_tmp_path(path: str, stamp: u64) -> str {
     t
 }
 
-priv fn m_disk_prune(dir: str, max_bytes: u64) needs { std.sys.Fs } {
+priv fn m_disk_stale_tmp(now_ns: i64, modified_ns: i64) -> bool {
+    now_ns - modified_ns > 3_600_000_000_000i64
+}
+
+priv fn m_disk_prune(dir: str, max_bytes: u64) needs { std.sys.Fs, std.sys.Clock } {
     let entries = std.sys.Fs.list(dir.clone()) ?? Vec.new()
     let files: Vec<MDiskFile> = Vec.new()
     let total: u64 = 0u64
+    let now_ns = std.sys.Clock.wall().ns
     let i: u64 = 0u64
     while i < entries.len() {
         let e = entries[i]
@@ -571,6 +576,24 @@ priv fn m_disk_prune(dir: str, max_bytes: u64) needs { std.sys.Fs } {
             }
             files.push(MDiskFile { modified: st.modified.ns, size: st.len, path: path })
             total += st.len
+        } else if e.kind == std.sys.FileKind.File && e.name.contains(".tmp") {
+            let path = std.path.join(dir, e.name.clone())
+            let st = try {
+                std.sys.Fs.stat(path.clone())?
+            } catch {
+                std.sys.IoError { .. } => {
+                    i += 1u64
+                    continue
+                },
+            }
+            if m_disk_stale_tmp(now_ns, st.modified.ns) {
+                let _ = try {
+                    std.sys.Fs.remove(path.clone())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
         }
         i += 1u64
     }
@@ -3132,4 +3155,11 @@ test "m_model_key_from_parts separates models and shard sizes" {
     assert a != b
     assert a != c
     assert a == m_model_key_from_parts("/a.gguf", "/b.gguf", "qwen4", 10u64, 20u64)
+}
+
+
+test "m_disk_stale_tmp expires old temp files only" {
+    let hour = 3_600_000_000_000i64
+    assert m_disk_stale_tmp(10u64.to_i64() * hour, 8u64.to_i64() * hour)
+    assert !m_disk_stale_tmp(10u64.to_i64() * hour, 10u64.to_i64() * hour - 1000i64)
 }

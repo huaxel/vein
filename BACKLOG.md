@@ -124,8 +124,9 @@ wrapper count keeps growing.
   and reloads the longest matching prefix after a restart; corrupt files fall
   back to normal prefill.
   Saves use temp-file rename, an FNV-1a payload checksum trailer, remove corrupt
-  snapshots on load failure, touch loaded snapshots, and prune oldest snapshots
-  above `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk saves).
+  snapshots on load failure, touch loaded snapshots, remove stale `.tmp` files,
+  and prune oldest snapshots above `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0`
+  disables disk saves).
   Still open: full shared-prefix multi-agent branching at a shorter shared
   system prefix (needs per-block prefix snapshots).
 ### 13. macOS Metal engine follow-ups

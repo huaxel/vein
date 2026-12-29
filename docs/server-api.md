@@ -74,7 +74,8 @@ Snapshots are stored under `<dir>/m<hash>`, keyed by model id, shard paths, and
 shard sizes, so a shared directory cannot load state for a different model. Saves
 rename a temporary file into place and prune oldest snapshots above
 `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk saves); loaded
-snapshots are touched to keep recently used entries. A trailing
+snapshots are touched to keep recently used entries, and stale `.tmp` files
+older than an hour are removed. A trailing
 FNV-1a checksum is verified before a snapshot is loaded; invalid files are
 removed so they cannot shadow valid snapshots.
 
