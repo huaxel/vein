@@ -1474,12 +1474,13 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
         let rtp = g4_params([N.to_u32(), (hd / 2u64).to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, pos0.to_u32(), 0u32, 0u32, 0u32])
         g4_dispatch(mut e, e.p_rope_table_batch, [e.wbuf.h, rope_cos.h, rope_sin.h],
             [e.rope_freqs, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rtp[..])?
-        let skip_q = if N <= 1024u64 { 1u32 } else { 0u32 }
+        let use_tensor_attn = N <= 1024u64 && pos0 == 0u64 && ((N + 31u64) / 32u64) * 32u64 <= e.max_ctx && (!L.is_swa || N <= cfg.n_swa)
+        let skip_q = if use_tensor_attn { 1u32 } else { 0u32 }
         let qpp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos0.to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, e.max_ctx.to_u32(), cfg.eps.to_bits(), skip_q])
         g4_dispatch(mut e, e.p_qkv_post_batch, [q.h, k.h, v.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.kv_k[il].h, e.kv_v[il].h, q_h.h, rope_cos.h, rope_sin.h],
             [0u64, 0u64, 0u64, L.q_norm, L.k_norm, e.rope_freqs, 0u64, 0u64, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 1024u32, 1u32, 1u32, qpp[..])?
         // attention: TensorOps QK -> softmax -> PV (fallback to tiled for N > 1024)
-        if N <= 1024u64 {
+        if use_tensor_attn {
             let qkp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), N.to_u32(), e.max_ctx.to_u32(), N_pad.to_u32()])
             g4_dispatch(mut e, e.p_attn_qk, [q_h.h, e.kv_k[il].h, attn_s.h], [0u64, 0u64, 0u64], n_head.to_u32(), ((N + 31u64) / 32u64).to_u32(), ((N + 31u64) / 32u64).to_u32(), 128u32, 1u32, 1u32, qkp[..])?
             let smp = g4_params([N.to_u32(), std.f32.to_bits(1.0f32), N_pad.to_u32(), 0u32])
@@ -1739,11 +1740,12 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
         let rtp = g4_params([N.to_u32(), (hd / 2u64).to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, pos0.to_u32(), 0u32, 0u32, 0u32])
         g4_dispatch(mut e, e.p_rope_table_batch, [e.wbuf.h, rope_cos.h, rope_sin.h],
             [e.rope_freqs, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rtp[..])?
-        let skip_q = if pos0 == 0u64 && N <= 1024u64 { 1u32 } else { 0u32 }
+        let use_tensor_attn = pos0 == 0u64 && N <= 1024u64 && ((N + 31u64) / 32u64) * 32u64 <= e.max_ctx && (!L.is_swa || N <= cfg.n_swa)
+        let skip_q = if use_tensor_attn { 1u32 } else { 0u32 }
         let qpp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos0.to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, e.max_ctx.to_u32(), cfg.eps.to_bits(), skip_q])
         g4_dispatch(mut e, e.p_qkv_post_batch, [q.h, k.h, v.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.kv_k[il].h, e.kv_v[il].h, q_h.h, rope_cos.h, rope_sin.h],
             [0u64, 0u64, 0u64, L.q_norm, L.k_norm, e.rope_freqs, 0u64, 0u64, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 1024u32, 1u32, 1u32, qpp[..])?
-        if pos0 == 0u64 && N <= 1024u64 {
+        if use_tensor_attn {
             let qkp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), N.to_u32(), e.max_ctx.to_u32(), N_pad.to_u32()])
             g4_dispatch(mut e, e.p_attn_qk, [q_h.h, e.kv_k[il].h, attn_s.h], [0u64, 0u64, 0u64], n_head.to_u32(), ((N + 31u64) / 32u64).to_u32(), ((N + 31u64) / 32u64).to_u32(), 128u32, 1u32, 1u32, qkp[..])?
             let smp = g4_params([N.to_u32(), std.f32.to_bits(1.0f32), N_pad.to_u32(), 0u32])
@@ -1975,7 +1977,8 @@ pub fn gemma4_gemm_tensor(model_path: str, tensor_name: str, shader_path: str, n
 /// Debug: run prefill for N tokens and dump x after layer 0 (and after all layers).
 pub fn gemma4_prefill_bench(model_path: str, ids_path: str, shader_path: str, max_layers: u64, reps: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = g4_read_ids(ids_path)?
-    let ctx = if ids.len() + 1u64 > 512u64 { ids.len() + 1u64 } else { 512u64 }
+    let need = ids.len() + 1u64
+    let ctx = if need > 512u64 { ((need + 31u64) / 32u64) * 32u64 } else { 512u64 }
     let e = g4_load(model_path, shader_path, ctx)?
     // warm up the GPU clock
     let w: u64 = 0
@@ -2012,7 +2015,8 @@ pub fn gemma4_prefill_bench(model_path: str, ids_path: str, shader_path: str, ma
 
 pub fn gemma4_prefill_profile(model_path: str, ids_path: str, shader_path: str, max_layers: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = g4_read_ids(ids_path)?
-    let ctx = if ids.len() + 1u64 > 512u64 { ids.len() + 1u64 } else { 512u64 }
+    let need = ids.len() + 1u64
+    let ctx = if need > 512u64 { ((need + 31u64) / 32u64) * 32u64 } else { 512u64 }
     let e = g4_load(model_path, shader_path, ctx)?
     // warm up the GPU clock before profiling
     let w: u64 = 0
@@ -2067,7 +2071,8 @@ pub fn gemma4_prefill_profile(model_path: str, ids_path: str, shader_path: str, 
 
 pub fn gemma4_prefill_debug(model_path: str, ids_path: str, outdir: str, shader_path: str, max_layers: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = g4_read_ids(ids_path)?
-    let ctx = if ids.len() + 1u64 > 512u64 { ids.len() + 1u64 } else { 512u64 }
+    let need = ids.len() + 1u64
+    let ctx = if need > 512u64 { ((need + 31u64) / 32u64) * 32u64 } else { 512u64 }
     let e = g4_load(model_path, shader_path, ctx)?
     let N = ids.len()
     let cfg = e.cfg

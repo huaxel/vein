@@ -45,5 +45,34 @@ Baseline references:
 
 | Round | Hypothesis and change | Before -> after | Noise | Guardrails | Verdict |
 |---|---|---|---|---|---|
+| 1 | Aligned 32-bit Q4 block loads + shift extraction in dense n64 instead of 8 ushort loads | paired 4 pairs tps median 967.6 -> 932.6 (-3.6%); logs slow | host spread ~7.5% | logits N=512 maxdiff 0 | REVERT (slower) |
+| 2 | Dense TensorOps tile 64 -> 128 tokens (descriptor (128,64,32)) halves weight reads per token | ABBA 6 pairs tps median 908.7 -> 921.1 (+1.36%); profile dense 167.9 -> 160.0 ms, total 469.7 -> 461.7 ms | host spread ~7.5%; profile consistent 3/3 | logits N=32/100/128/512/1025 maxdiff 0; chat match; decode tests same path; check 0, VM 56/56, native 7/7, check-metal ok | KEEP |
+| 3 | Dense TensorOps tile 128 -> 256 tokens (descriptor (256,64,32), 4 simdgroups) | profile dense 160 -> ~548 ms; 3/3 pairs much slower (register spill) | profile variance small vs effect | logits N=512 maxdiff 0 | REVERT (slower) |
+| 4 | Grouped MoE 32-token tile feature M=64 -> 128 (all 128 threads stage rows; halves X reads/barriers) | profile MoE 234.2 -> 245.7 ms, total 471.9 -> 487.0 ms (3/3 slower) | profile consistent | logits N=512 maxdiff 0 | REVERT (slower) |
+| 5 | Dense tile 128 features x 128 tokens, execution_simdgroups<8> | profile dense 164.0 -> 177.8 ms, total 481.5 -> 493.4 ms (3/3 slower) | profile consistent | logits N=512/N=100 maxdiff 0 | REVERT (slower) |
 
-No rounds yet.
+## Result
+
+Best kept: **Round 2** (dense TensorOps tile 128 tokens x 64 features, descriptor `(128,64,32)`, kernel `gemm_tensor_q4_0_n64` retained name).
+
+- Initial baseline median (5 runs): 913.0 tps (range 894.7–963.5, spread 7.5%).
+- Final vs baseline ABBA (6 runs each, reps=5): baseline median **908.7 tps** (564.1 ms), final median **921.1 tps** (556.0 ms), **+1.36%** tps.
+- Profile (3 paired runs): dense 167.9 -> 160.0 ms (-4.7%), total 469.7 -> 461.7 ms (-1.7%).
+- Target >=3% over baseline: **not met** (budget of 5 rounds exhausted); absolute >=1000 in this run window not achieved (noisy host; clean window earlier ~1105 tps).
+- Final guardrails: logits N=32/100/128/512/1025 maxdiff 0 vs baseline; `gemma4 chat` and DFlash `spec-chat` outputs match baseline; `blood check` ok; VM 56/56; native 7/7; check-metal ok. Final `just check` fails only in `blood lint` on concurrent uncommitted `shared/chat_template.blood` needless_clone advice (not touched by this climb). Decode paired GPU ms similar (23.2 vs 22.9, host load noisy).
+- Note: concurrent commit b88552a landed mid-climb and already contains the blood-side grid change; the final working diff from HEAD only corrects the dense n128 descriptor orientation `(64,128,32)` -> `(128,64,32)`, comment, docs, and this log. Keep only this climb's diff; leave other concurrent work untouched.
+
+## Continuation after concurrent commit b88552a
+
+- Found the TensorOps attention guard `max_ctx % 32 == 0` forced the slow
+  tiled fallback in `prefill-bench`/`prefill-profile` (auto context was
+  `N + 1 = 513`). Aligned the auto context to 32 in the three prefill
+  harness functions and changed the guard to `ceil32(N) <= max_ctx` so any
+  context covering the padded KV length uses TensorOps attention. Verified
+  N=512 max_ctx=513 logits maxdiff 0.0 vs reference; N=100 max_ctx=128
+  maxdiff 0.0 (tensor); N=100 max_ctx=101 falls back safely.
+- Trial: BK=64 for the 16-token grouped MoE kernels (half the barriers).
+  Logits N=512/N=100 maxdiff 0.0; profile-neutral (g16 ~58 ms, d16 ~27 ms
+  unchanged, 3 pairs). Reverted (no gain above noise).
+- Host remained contended by concurrent agents (nano-glimmer, m5_pair),
+  causing large absolute swings; correctness checks above are unaffected.
