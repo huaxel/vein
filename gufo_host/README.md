@@ -788,12 +788,16 @@ Cross-slot donor prompt reuse (2026-12-29): when a new prompt extends the
 cached prompt of another slot (the donor may still be decoding), the server
 copies the donor's prompt snapshot — recurrent state, full-attention
 KV/ring/block buffers, and the saved prompt logits for exact matches — into
-the free slot and prefills only the suffix. This avoids re-prefilling a
-shared prompt when a second request arrives while the first slot is active.
-Verified live on Qwen4-35B-A3B (`test_shared_prefix_donor_reuse`): the
-extending prompt reported `cache_n > 100` with `prompt_n < prompt_tokens`, an
-exact prompt match reported `prompt_n: 0` with `cache_n == prompt_tokens`, and
-the server remained healthy afterward.
+the free slot and prefills only the suffix. Only the cached prefix rows and
+complete indexer blocks are copied (`m_prefix_copy_bytes`), not the full 32K
+KV/ring buffers. This avoids re-prefilling a shared prompt when a second
+request arrives while the first slot is active. Verified live on
+Qwen4-35B-A3B (`test_shared_prefix_donor_reuse`): the extending prompt
+reported `cache_n > 100` with `prompt_n < prompt_tokens`, an exact prompt
+match reported `prompt_n: 0` with `cache_n == prompt_tokens`, and the server
+remained healthy afterward. A separate cold-vs-warm check on a 288-token
+prompt produced identical greedy text (`cache_n=287`, `prompt_n=1` warm vs
+`prompt_n=288` cold).
 
 To keep a shared prefix available across many requests, warm it with
 `"pin_prefix": true` and `max_tokens: 1`. The serving slot keeps its prompt
@@ -805,15 +809,18 @@ the same system message and thinking settings then share it. Unpin with
 ring-size and busy-slot limits. Branching at an arbitrary shorter prefix that
 was not pinned still needs per-block prefix snapshots.
 
-Shared-prefix benchmark (2026-12-29): `tools/shared_prefix_bench.py` warms a
-pinned system prompt and measures sequential vs concurrent decode on a fresh
-server per mode. On Qwen4-35B-A3B Q4_K_XL + DFlash2 (Strix Halo gfx1151,
-4-slot build, guard paused) with a 601-603 token pinned prefix and three
-agents, every measured request reported `cache_n == prefix_n` and only 20-22
-prompt tokens evaluated. Observed aggregate decode was 86-106 tok/s
-concurrent vs 66-86 tok/s sequential (1.15-1.82x wall-time speedup across
-runs); run-to-run variance was significant, so treat this as a sanity check
-of shared-prefix reuse rather than a fixed performance claim.
+Shared-prefix benchmark (2026-12-29): `tools/shared_prefix_bench.py` has a
+`cold` baseline mode (distinct leading system words so nothing can reuse a
+cached prefix) plus `seq` and `conc` modes that warm a pinned system prompt.
+For `seq`/`conc` it now rejects a run unless every measured request reports
+`cache_n == prefix_n` and a strictly smaller `prompt_n`. On Qwen4-35B-A3B
+Q4_K_XL + DFlash2 (Strix Halo gfx1151, 4-slot build, guard paused) with a
+603-token pinned prefix and three agents, `cold` evaluated 625-626 prompt
+tokens at ~237 ms prefill per request, while `seq` and `conc` evaluated 20-22
+suffix tokens with `cache_n=603` every time. Aggregate decode was 86 tok/s
+sequential and 104 tok/s concurrent vs 58 tok/s cold; wall time dropped from
+1.53 s cold to 1.03 s sequential and 0.88 s concurrent. Run-to-run variance is
+still significant, so use the JSON fields as measurements, not a fixed claim.
 
 Blood GPU MoE FFN prefill (2026-12-27): setting `VEIN_BLOOD_FFN_DIR=<dir>`
 routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written

@@ -54,9 +54,10 @@ return `404`. Linux returns `404` for unknown paths and wrong methods.
 A request with `"pin_prefix": true` and `max_tokens: 1` keeps its prompt
 snapshot in the serving slot after it finishes. The slot is then reserved as a
 read-only donor and is not assigned to new requests. Prompts that extend the
-pinned prefix copy its recurrent state, full-attention KV/ring/blocks, and
-suffix-prefill only the remaining tokens. This allows several agent requests to
-share a system prefix without re-prefilling it.
+pinned prefix copy its recurrent state and the cached prefix rows/blocks of the
+full-attention KV/ring buffers, then suffix-prefill only the remaining tokens.
+This allows several agent requests to share a system prefix without
+re-prefilling it.
 
 For a chat system prompt, warm the prefix with a system-only request and
 `add_generation_prompt: false`; normal agent requests with the same system

@@ -459,12 +459,32 @@ priv fn m_restore_prompt_state(
     }
 }
 
+/// Byte sizes needed to copy the first `n` cached prompt positions into a
+/// recipient slot: full-attention KV rows, indexer ring rows, and complete
+/// indexer blocks (four positions per block).
+priv struct PrefixCopyBytes {
+    kv: u64,
+    ring: u64,
+    blocks: u64,
+}
+
+priv fn m_prefix_copy_bytes(n: u64) -> PrefixCopyBytes {
+    PrefixCopyBytes {
+        kv: n * 512u64 * 2u64,
+        ring: n * 128u64 * 4u64,
+        blocks: (n / 4u64) * 128u64 * 2u64,
+    }
+}
+
 /// Copy a donor slot's prompt snapshot (recurrent state and full-attention
 /// KV/ring/blocks) into recipient slot `si`. Used when a new prompt extends a
 /// prompt cached by another slot, so the shared prefix is not prefilled again.
+/// Only the cached prefix rows/blocks are copied; the rest is overwritten by
+/// the suffix prefill.
 priv fn m_copy_prompt_state(
-    si: u64, donor: u64, sts_all: [LState], slots: [MSlot]
+    si: u64, donor: u64, cached_n: u64, sts_all: [LState], slots: [MSlot]
 ) -> () needs { std.Unsafe, Hip } fails { std.Malformed } {
+    let sz = m_prefix_copy_bytes(cached_n)
     let l: u64 = 0
     let base_s = si * LAYERS
     let base_d = donor * LAYERS
@@ -480,17 +500,17 @@ priv fn m_copy_prompt_state(
         if slots[donor].snap_ple[l] != 0u64 && st_s.ple != 0u64 {
             hip_ok(Hip.hipMemcpy(st_s.ple, slots[donor].snap_ple[l], 9 * HC * 4, 3i32), 170)?
         }
-        if st_s.keys != 0u64 && st_d.keys != 0u64 {
-            hip_ok(Hip.hipMemcpy(st_s.keys, st_d.keys, CACHE * 512 * 2, 3i32), 171)?
+        if st_s.keys != 0u64 && st_d.keys != 0u64 && sz.kv > 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.keys, st_d.keys, sz.kv, 3i32), 171)?
         }
-        if st_s.values != 0u64 && st_d.values != 0u64 {
-            hip_ok(Hip.hipMemcpy(st_s.values, st_d.values, CACHE * 512 * 2, 3i32), 172)?
+        if st_s.values != 0u64 && st_d.values != 0u64 && sz.kv > 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.values, st_d.values, sz.kv, 3i32), 172)?
         }
-        if st_s.ring != 0u64 && st_d.ring != 0u64 {
-            hip_ok(Hip.hipMemcpy(st_s.ring, st_d.ring, RING.to_u64() * 128 * 4, 3i32), 173)?
+        if st_s.ring != 0u64 && st_d.ring != 0u64 && sz.ring > 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.ring, st_d.ring, sz.ring, 3i32), 173)?
         }
-        if st_s.blocks != 0u64 && st_d.blocks != 0u64 {
-            hip_ok(Hip.hipMemcpy(st_s.blocks, st_d.blocks, CACHE / 4 * 128 * 2, 3i32), 174)?
+        if st_s.blocks != 0u64 && st_d.blocks != 0u64 && sz.blocks > 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.blocks, st_d.blocks, sz.blocks, 3i32), 174)?
         }
         l += 1u64
     }
@@ -959,7 +979,7 @@ priv fn m_handle_request(
     let st_lo = si * LAYERS
     let st_slice = sts_all[st_lo..st_lo + LAYERS]
     if best_mode == 3u64 {
-        m_copy_prompt_state(si, donor_slot, sts_all[..], slots)?
+        m_copy_prompt_state(si, donor_slot, cached_n, sts_all[..], slots)?
         if cached_n == n_prompt {
             hip_ok(Hip.hipMemcpy(slots[si].snap_logits, slots[donor_slot].snap_logits, VOCAB * 4, 3i32), 175)?
         }
@@ -2471,6 +2491,18 @@ test "m_prompt_cache_valid keeps snapshots inside the indexer ring" {
     assert m_prompt_cache_valid(100u64, RING.to_u64() - 100u64)
     assert !m_prompt_cache_valid(100u64, RING.to_u64() - 99u64)
     assert !m_prompt_cache_valid(RING.to_u64() + 1u64, 0u64)
+}
+
+test "m_prefix_copy_bytes scales with cached prefix positions" {
+    let z = m_prefix_copy_bytes(0u64)
+    assert z.kv == 0u64 && z.ring == 0u64 && z.blocks == 0u64
+    let p = m_prefix_copy_bytes(600u64)
+    assert p.kv == 600u64 * 512u64 * 2u64
+    assert p.ring == 600u64 * 128u64 * 4u64
+    assert p.blocks == 150u64 * 128u64 * 2u64
+    let q = m_prefix_copy_bytes(603u64)
+    assert q.blocks == 150u64 * 128u64 * 2u64
+    assert q.kv == 603u64 * 512u64 * 2u64
 }
 
 test "m_slots_body lists active slots and omits idle slots" {
