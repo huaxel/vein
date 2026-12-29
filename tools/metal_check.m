@@ -172,6 +172,88 @@ static int check_moe(id<MTLLibrary> lib, id<MTLCommandQueue> q, char *err, size_
     return 0;
 }
 
+struct SoftcapParams { float cap; uint32_t n; };
+
+static int check_softcap(id<MTLLibrary> lib, id<MTLCommandQueue> q, char *err, size_t errlen) {
+    id<MTLComputePipelineState> ps = make_pipe(lib, @"softcap_rows", err, errlen);
+    if (!ps) return 1;
+    const uint32_t n = 1000;
+    id<MTLBuffer> out = buf((size_t)n * 4);
+    if (!out) { snprintf(err, errlen, "allocation failed"); return 1; }
+    float *v = out.contents;
+    for (uint32_t i = 0; i < n; ++i) v[i] = (float)((int)i - 500);
+    struct SoftcapParams p = { 30.0f, n };
+    dispatch(q, ps, @[out], &p, sizeof(p), (n + 255) / 256, 1, 256, err, errlen);
+    if (err[0]) return 1;
+    int bad = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const double x = (double)i - 500.0;
+        const double ref = tanh(x / 30.0) * 30.0;
+        if (!(fabs((double)v[i] - ref) < 0.01)) bad++;
+    }
+    if (bad) {
+        snprintf(err, errlen, "softcap_rows: %d wrong outputs", bad);
+        return 1;
+    }
+    return 0;
+}
+
+
+struct AttnParams { uint32_t n_heads, n_kv_heads, head_dim, n_kv, window, max_ctx; float scale; uint32_t pad; };
+struct D4AttnParams { uint32_t n_head, n_kv, hd, N, pos0, window, max_ctx; float scale; };
+
+static int check_long_attention(id<MTLLibrary> g4, id<MTLLibrary> df, id<MTLCommandQueue> q, char *err, size_t errlen) {
+    const uint32_t hd = 256, n_kv = 2500, max_ctx = 2600;
+    id<MTLComputePipelineState> p_attn = make_pipe(g4, @"attention_decode", err, errlen);
+    id<MTLComputePipelineState> p_d4 = make_pipe(df, @"d4_attn", err, errlen);
+    if (!p_attn || !p_d4) return 1;
+    const size_t kv_n = (size_t)max_ctx * hd;
+    id<MTLBuffer> qb = buf((size_t)hd * 4), kb = buf(kv_n * 2), vb = buf(kv_n * 2);
+    id<MTLBuffer> ob = buf((size_t)hd * 4), od = buf((size_t)hd * 2);
+    if (!qb || !kb || !vb || !ob || !od) { snprintf(err, errlen, "allocation failed"); return 1; }
+    float *qp = qb.contents;
+    __fp16 *kp = kb.contents, *vp = vb.contents;
+    for (uint32_t d = 0; d < hd; ++d) qp[d] = (float)((int)d - 128) / 64.0f;
+    for (uint32_t t = 0; t < n_kv; ++t) {
+        for (uint32_t d = 0; d < hd; ++d) {
+            kp[(size_t)t * hd + d] = (__fp16)((((int)(t * 7 + d * 3) % 200) - 100) / 200.0f);
+            vp[(size_t)t * hd + d] = (__fp16)((((int)(t * 5 + d * 11) % 160) - 80) / 80.0f);
+        }
+    }
+    const float scale = 1.0f / sqrtf((float)hd);
+    struct AttnParams ap = { 1, 1, hd, n_kv, 0, max_ctx, scale, 0 };
+    dispatch(q, p_attn, @[qb, kb, vb, ob], &ap, sizeof(ap), 1, 1, 256, err, errlen);
+    if (err[0]) return 1;
+    struct D4AttnParams dp = { 1, 1, hd, 1, n_kv - 1, 0, max_ctx, scale };
+    dispatch(q, p_d4, @[qb, kb, vb, od], &dp, sizeof(dp), 1, 1, 256, err, errlen);
+    if (err[0]) return 1;
+    double mx = -1e30, sum = 0.0;
+    double *w = (double *)malloc(n_kv * sizeof(double));
+    if (!w) { snprintf(err, errlen, "allocation failed"); return 1; }
+    for (uint32_t t = 0; t < n_kv; ++t) {
+        double dot = 0.0;
+        for (uint32_t d = 0; d < hd; ++d) dot += (double)qp[d] * (double)kp[(size_t)t * hd + d];
+        w[t] = dot * (double)scale;
+        if (w[t] > mx) mx = w[t];
+    }
+    for (uint32_t t = 0; t < n_kv; ++t) { w[t] = exp(w[t] - mx); sum += w[t]; }
+    int bad = 0;
+    const float *og = ob.contents;
+    const __fp16 *odh = od.contents;
+    for (uint32_t d = 0; d < hd; ++d) {
+        double ref = 0.0;
+        for (uint32_t t = 0; t < n_kv; ++t) ref += w[t] / sum * (double)vp[(size_t)t * hd + d];
+        double e1 = fabs((double)og[d] - ref), e2 = fabs((double)odh[d] - ref);
+        if (e1 > 2e-3 || e2 > 4e-3) bad++;
+    }
+    free(w);
+    if (bad) {
+        snprintf(err, errlen, "long attention: %d wrong outputs", bad);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         g_dev = MTLCreateSystemDefaultDevice();
@@ -180,7 +262,7 @@ int main(int argc, char **argv) {
         NSString *dir = argc > 1 ? [NSString stringWithUTF8String:argv[1]] : @"shaders/mac";
         char err[2048] = {0};
         const char *names[] = { "gemma4.metal", "qwen.metal", "dflash.metal", "gemv.metal" };
-        id<MTLLibrary> g4 = nil;
+        id<MTLLibrary> g4 = nil, df = nil;
         for (int i = 0; i < 4; ++i) {
             NSString *p = [dir stringByAppendingPathComponent:[NSString stringWithUTF8String:names[i]]];
             err[0] = 0;
@@ -188,6 +270,7 @@ int main(int argc, char **argv) {
             if (!lib) { fprintf(stderr, "metal-check: %s\n", err); return 1; }
             printf("ok: compiled %s\n", names[i]);
             if (i == 0) g4 = lib;
+            if (i == 2) df = lib;
         }
         err[0] = 0;
         if (check_moe(g4, q, err, sizeof(err)) != 0) {
@@ -195,6 +278,18 @@ int main(int argc, char **argv) {
             return 1;
         }
         printf("ok: grouped MoE kernels match the CPU reference\n");
+        err[0] = 0;
+        if (check_softcap(g4, q, err, sizeof(err)) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        printf("ok: softcap_rows matches the CPU reference\n");
+        err[0] = 0;
+        if (check_long_attention(g4, df, q, err, sizeof(err)) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        printf("ok: long-context attention kernels match the CPU reference\n");
         return 0;
     }
 }
