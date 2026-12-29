@@ -2589,6 +2589,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         let mt = q_json_u64(root, "max_tokens", 128u64)
         let mt2 = q_json_u64(root, "n_predict", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
+        let stops = q_stops(root.clone())
         let sp = q_gen_sample(root)
         if q_json_bool(root, "stream") {
             let ids = lbt.tokenize_text(st, text[..], false, true)?
@@ -2603,8 +2604,9 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
             return ()
         }
         let r = if sp.temperature > 0.0f32 { gemma4_generate_text_sampled(mut e, st, text, n_gen, false, sp)? } else { gemma4_generate_text(mut e, st, text, n_gen, false)? }
+        let (trimmed, _) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-        resp.push(jstr(r.text))
+        resp.push(jstr(trimmed))
         resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
@@ -2621,10 +2623,12 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         let mt = q_json_u64(root, "n_predict", 128u64)
         let mt2 = q_json_u64(root, "max_tokens", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
+        let stops = q_stops(root.clone())
         let sp = q_gen_sample(root)
         let r = if sp.temperature > 0.0f32 { gemma4_generate_text_sampled(mut e, st, prompt, n_gen, true, sp)? } else { gemma4_generate_text(mut e, st, prompt, n_gen, true)? }
+        let (trimmed, _) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
-        resp.push(jstr(r.text))
+        resp.push(jstr(trimmed))
         resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
@@ -2774,6 +2778,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         let mt = q_json_u64(root, "max_tokens", 128u64)
         let mt2 = q_json_u64(root, "n_predict", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
+        let stops = q_stops(root.clone())
         let sp = q_gen_sample(root)
         let streaming = q_json_bool(root, "stream")
         if sp.temperature > 0.0f32 {
@@ -2791,8 +2796,9 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             }
             let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, false, fd, "")?
             if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
+            let (trimmed, _) = q_apply_stops(r.text, stops[..])
             let resp = "{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-            resp.push(jstr(r.text))
+            resp.push(jstr(trimmed))
             resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
             resp.push_u64(r.prompt_tokens)
             resp.push(",\"completion_tokens\":")
@@ -2816,8 +2822,9 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             return ()
         }
         let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, false, fd, "")?
+        let (trimmed, _) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-        resp.push(jstr(r.text))
+        resp.push(jstr(trimmed))
         resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
@@ -2834,6 +2841,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         let mt = q_json_u64(root, "n_predict", 128u64)
         let mt2 = q_json_u64(root, "max_tokens", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
+        let stops = q_stops(root.clone())
         let sp = q_gen_sample(root)
         if sp.temperature > 0.0f32 {
             let ids = lbt.tokenize_text(st, prompt[..], true, true)?
@@ -2841,8 +2849,9 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_515u64 } }
             let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, false, fd, "")?
             if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
+            let (trimmed, _) = q_apply_stops(r.text, stops[..])
             let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
-            resp.push(jstr(r.text))
+            resp.push(jstr(trimmed))
             resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
             resp.push_u64(r.prompt_tokens)
             resp.push(",\"completion_tokens\":")
@@ -2857,8 +2866,9 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         if ids.len() == 0u64 { fail std.Malformed { at: 40_516u64 } }
         if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_517u64 } }
         let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, false, fd, "")?
+        let (trimmed, _) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
-        resp.push(jstr(r.text))
+        resp.push(jstr(trimmed))
         resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
