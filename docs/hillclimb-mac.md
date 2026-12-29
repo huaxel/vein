@@ -76,3 +76,14 @@ Best kept: **Round 2** (dense TensorOps tile 128 tokens x 64 features, descripto
   unchanged, 3 pairs). Reverted (no gain above noise).
 - Host remained contended by concurrent agents (nano-glimmer, m5_pair),
   causing large absolute swings; correctness checks above are unaffected.
+- Trials on quiet GPU after convergence check:
+  - 128-feature tile for 16-token MoE (all 128 threads stage): logits
+    N=512 maxdiff 0.0; g16/d16 neutral within noise (4 paired profiles,
+    median total ~481.6 -> ~470.9 ms but g16 median 41.4 -> 42.2 ms);
+    reverted.
+  - 16-token MoE staging split across 128 threads by lowering-nibble /
+    ushort halves: logits maxdiff 0.0; neutral/slightly slower
+    (g16 48.1 -> 47.9, d16 23.3 -> 23.6 median); reverted.
+  - Dense tile screen (standalone, quiet M5): current 64-feature x 128-token
+    4-simdgroup kernel remains fastest (~10.5-11.2 TFLOPS across Q/O/FFN
+    shapes) vs 128x64, 128x128-8sg, 192/256-feature shapes.
