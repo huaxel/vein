@@ -10,16 +10,23 @@ out=$(realpath -m "$1"); mkdir -p "$out"
 mapfile -t nix_outs < <(nix build --no-link --print-out-paths \
   "nixpkgs#llvmPackages_22.llvm^out" \
   "nixpkgs#spirv-tools^out" \
-  "nixpkgs#rocmPackages.rocm-toolchain^out")
-if [ "${#nix_outs[@]}" -ne 3 ]; then
-  echo "expected 3 Nix outputs, got ${#nix_outs[@]}" >&2; exit 1
+  "nixpkgs#rocmPackages.rocm-toolchain^out" \
+  "nixpkgs#llvmPackages_22.llvm^dev" \
+  "nixpkgs#llvmPackages_22.llvm^lib")
+if [ "${#nix_outs[@]}" -ne 5 ]; then
+  echo "expected 5 Nix outputs, got ${#nix_outs[@]}" >&2; exit 1
 fi
 LLVM22=${nix_outs[0]}/bin
 SPIRV_TOOLS=${nix_outs[1]}/bin
 ROCM=${BLOOD_GPU_ROCM:-${nix_outs[2]}/bin}
+LLVM22_DEV=${nix_outs[3]}
+LLVM22_LIB=${nix_outs[4]}
 export PATH="$HOME/.blood/bin:$SPIRV_TOOLS:$PATH" BLOOD_CC=$ROCM/clang
 work=$(mktemp -d -t blood-gpu.XXXXXX)
 trap 'rm -rf -- "$work"' EXIT
+RETARGET="$work/retarget_llvm"
+"$ROCM/clang++" -std=c++17 -O0 -I"$LLVM22_DEV/include" "$here/retarget_llvm.cpp" \
+  -L"$LLVM22_LIB/lib" -lLLVM-22 -Wl,-rpath,"$LLVM22_LIB/lib" -o "$RETARGET"
 cp "$here/kern/package.blood" "$here/kern/kern.blood" "$work/"
 (cd "$work" && blood check >/dev/null && blood build kern.main --release --emit ir -o ir >/dev/null)
 shard=$(grep -l 'kern_kern\.k_saxpy\$' "$work"/ir/*.ll | sed -n '1p')
@@ -106,14 +113,14 @@ wait_jobs() {
 }
 
 build_saxpy_vk() {
-  python3 -I "$here/retarget.py" vulkan "$shard" "$out/saxpy_vk.ll"
+  "$RETARGET" vulkan "$shard" "$here/shims" "$out/saxpy_vk.ll"
   "$LLVM22/llc" -O2 -filetype=obj "$out/saxpy_vk.ll" -o "$out/saxpy_blood.spv"
   spirv-val --target-env vulkan1.3 "$out/saxpy_blood.spv"
 }
 
 build_coop_vk() {
   local kname=$1 outname=$2
-  BLOOD_GPU_OPT="$LLVM22/opt" python3 -I "$here/retarget.py" vulkan-kernel "$work/all.ll" "$kname" "$out/${outname}_vk.ll"
+  "$RETARGET" vulkan-kernel "$work/all.ll" "$kname" "$here/shims" "$out/${outname}_vk.ll"
   "$LLVM22/llc" -O2 -filetype=obj "$out/${outname}_vk.ll" -o "$out/${outname}.raw.spv"
   spirv-dis "$out/${outname}.raw.spv" -o "$out/${outname}.raw.spvasm"
   python3 -I "$here/exact_spv.py" "$out/${outname}.raw.spvasm" "$out/${outname}.spvasm"
@@ -123,7 +130,7 @@ build_coop_vk() {
 
 build_amd_kernel() {
   local kname=$1 outname=$2
-  BLOOD_GPU_OPT="$LLVM22/opt" python3 -I "$here/retarget.py" amdgcn-kernel "$work/all.ll" "$kname" "$dl" "$out/${outname}_amd.ll"
+  "$RETARGET" amdgcn-kernel "$work/all.ll" "$kname" "$dl" "$here/shims" "$out/${outname}_amd.ll"
   "$ROCM/opt" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 "$out/${outname}_amd.ll" -o "$out/${outname}_amd.bc"
   "$ROCM/llc" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$out/${outname}_amd.bc" -o "$out/${outname}.o"
   "$ROCM/ld.lld" -shared "$out/${outname}.o" -o "$out/${outname}.hsaco"
@@ -132,11 +139,11 @@ build_amd_kernel() {
 
 build_launchers() {
   # Generate typed Blood Vulkan launchers directly from kernel IR and verify repo copy stays in sync
-  BLOOD_GPU_OPT="$LLVM22/opt" python3 -I "$here/retarget.py" emit-launchers "$work/all.ll" "$out/blood_kernels_gen.blood" "${COOP_NAMES[@]}"
+  "$RETARGET" emit-launchers "$work/all.ll" "$out/blood_kernels_gen.blood" "${COOP_NAMES[@]}"
 }
 
 build_blood_amd() {
-  python3 -I "$here/retarget.py" amdgcn "$shard" "$dl" "$out/blood_amdgcn.ll"
+  "$RETARGET" amdgcn "$shard" "$dl" "$here/shims" "$out/blood_amdgcn.ll"
   "$ROCM/opt" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 "$out/blood_amdgcn.ll" -o "$out/blood_amdgcn.bc"
   "$ROCM/llc" -O3 -mtriple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$out/blood_amdgcn.bc" -o "$out/blood.o"
   "$ROCM/ld.lld" -shared "$out/blood.o" -o "$out/blood.hsaco"

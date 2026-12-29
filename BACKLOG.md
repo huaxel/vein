@@ -6,41 +6,18 @@ measure before claiming a win and keep the GPU-free `just ci` gate green.
 
 ## Open items
 
-### 1. Replace the regex/string-template LLVM IR backend in `blood_gpu/retarget.py`
+### 1. Evaluate moving gfx1151 WMMA tile shims from checked-in IR to `.hip`
 
-`retarget.py` still parses LLVM IR with line/regex matching, rewrites SSA names
-with regexes, and relies on `exact_spv.py` to patch SPIR-V assembly after
-LLVM 22 emits wrong `NoContraction`, barrier memory semantics, and merge
-placement.
-
-The 23 gfx1151 WMMA/W8A8 tile shim bodies, the Vulkan `GpuDev`
-binding/dispatch wrappers (`_vulkan_defs_3.ll`, `_vulkan_defs_4.ll`), the
-legacy scalar shims (`_legacy_vulkan.ll`, `_legacy_amdgcn.ll`), and the
-kernel entry wrappers (`_vulkan_entry.ll`, `_amdgcn_entry.ll`) are checked-in
-LLVM IR under `blood_gpu/shims/`; `amdgcn_defs_for` loads only the shims
-reachable from each kernel closure. `retarget.py` shrank from 4,896 to 583
-lines and generated `.ll`/`.o`/`.hsaco`/`.spv` outputs stayed byte-identical
-to the previous build.
-`kern.blood`'s gfx1151-only WMMA kernels
-(`k_q8f16*`, `k_q4kf16*`, `k_q5kf16*`, `k_q6kf16*`, `k_w8a8*`) are still
-10-19 line stubs forwarding to `GpuDev.<quant>_tile`, while `gufo_host/build.sh`
-already compiles gfx1151 HIP/C++20 kernels with `hipcc --offload-arch=gfx1151`.
-Per-kernel shim filtering and the parallel build are also done (generated
-AMDGPU IR dropped from 120 MB to 4.1 MB, `just kernels` 14.3 s -> ~2 s).
-
-Partial cleanup is done (`parse_module`, shared attribute/helper functions,
-`strip_site_prof`, `move_allocas_private`). The remaining work is:
-
-- Move IR parsing/rewriting to an LLVM C++ pass plugin or `llvm::parseIR` +
-  `IRBuilder` tool. Validate generated modules with `llvm-as`/`opt`.
-- Migrate one kernel family at a time; keep `exact_spv.py` until the SPIR-V
-  backend or an IR pass fixes the exactness issues.
-- Evaluate moving the gfx1151-only WMMA tile kernels (now checked-in `.ll` IR
-  shims) to `.hip` sources compiled by `hipcc` until Blood has native WMMA
-  intrinsics, keeping `retarget.py` only for kernels actually written in Blood.
-  All hand-written GPU IR bodies now live in checked-in files under
-  `blood_gpu/shims/`; Python only composes module headers and ABI-derived
-  parameter lines.
+The LLVM IR retargeting backend was moved from regex/text editing to the
+LLVM 22 C++ helper (`blood_gpu/retarget_llvm.cpp`); see Already addressed.
+`kern.blood`'s gfx1151-only WMMA kernels (`k_q8f16*`, `k_q4kf16*`,
+`k_q5kf16*`, `k_q6kf16*`, `k_w8a8*`) are still 10-19 line stubs forwarding to
+`GpuDev.<quant>_tile`, and their hand-written bodies are checked-in LLVM IR
+under `blood_gpu/shims/`. Evaluate moving those bodies to `.hip` sources
+compiled by `hipcc --offload-arch=gfx1151` (the host already builds such
+kernels) until Blood has native WMMA intrinsics, keeping the C++ helper only
+for kernels actually written in Blood. This is a performance/ABI refactor,
+not a required correctness fix.
 
 ### 2. Refactor the monolithic benchmark loops in `gufo_host/host/batch.blood`
 
@@ -92,7 +69,7 @@ wrapper count keeps growing.
   and staging tails tracked in item 2.
 - Track the upstream Blood work in [`upstream/README.md`](upstream/README.md)
   (GPU targets, SPIR-V lowering, `std.gpu`, WMMA, `--cpu`). Until those land,
-  `retarget.py` remains the practical GPU backend.
+  `retarget_llvm.cpp` remains the practical GPU backend.
 
 ### 11. Close the remaining prefill kernel gaps
 
@@ -166,6 +143,16 @@ Open items from the Mac engine work; measurements and architecture are in
 
 ## Already addressed in the cleanup batches
 
+- LLVM C++ GPU IR retargetter (2026-12-29): replaced the regex/text backend in
+  `blood_gpu/retarget.py` with `blood_gpu/retarget_llvm.cpp`, which parses with
+  `llvm::parseIRFile`, computes the call closure, strips host attributes/site
+  metadata, moves AMDGPU allocas to addrspace(5), runs the inlining/cleanup
+  pipeline in-process with the target machine registered, and composes the
+  final modules from checked-in shim/entry templates. `build.sh` compiles the
+  helper against the Nix LLVM 22 dev/lib outputs; `emit-launchers` output and
+  all 19 SPIR-V and 39 gfx1151 `.o`/`.hsaco` artifacts match the previous
+  build byte-for-byte. Remaining `.hip` migration is tracked as open item 1.
+
 - Blood stdlib evaluation (2026-12-29): checked the remaining stdlib ideas
   against the pinned Blood 0.0.25 toolchain. `std.cli` does not exist
   (`blood show std.cli` reports not found), and both CLIs already parse numeric
@@ -192,14 +179,15 @@ Open items from the Mac engine work; measurements and architecture are in
   `just ci` stays green.
 
 - Per-kernel AMDGPU shim filtering and parallel kernel build (2026-12-29):
-  `blood_gpu/retarget.py` now emits only the `@__vein_gpu_*` definitions
+  `blood_gpu/retarget_llvm.cpp` emits only the `@__vein_gpu_*` definitions
   transitively called by each kernel closure (`amdgcn_defs_for`), and
   `blood_gpu/build.sh` runs the independent Vulkan/AMDGPU kernel and SIMD
   probe pipelines in parallel (bounded by `BLOOD_GPU_JOBS`, default `nproc`).
   Generated `*_amd.ll` size dropped from ~120 MB to 4.1 MB; `just kernels`
-  dropped from 14.3 s to 2.0 s on 32 cores; all 248 final `.spv`/`.hsaco`/
-  `.o`/`blood_kernels_gen.blood` outputs are byte-identical to the baseline
-  and the spill gate stays clean.
+  dropped from 14.3 s to 2.0 s on 32 cores (about 5 s including the LLVM C++
+  helper compile); all 248 final `.spv`/`.hsaco`/`.o`/
+  `blood_kernels_gen.blood` outputs are byte-identical to the baseline and the
+  spill gate stays clean.
 - CI awareness for C++/HIP and workspace lint (2026-12-29): `just check` now
   runs `blood lint shared` and `blood lint gufo_host/host` (0 findings each),
   and `just ci` includes a `check-cpp` recipe (`gufo_host/check-cpp.sh`) that
@@ -420,6 +408,6 @@ Open items from the Mac engine work; measurements and architecture are in
 
 ## Pending from the 2026-12-28 Blood 0.0.25 and server pass
 
-- `blood_gpu/retarget.py` tile shim dedup is done (shared prologue, activation
+- `blood_gpu/retarget_llvm.cpp` tile shim dedup is done (shared prologue, activation
   fetch, Q4_K scale decode, and epilogue helpers; generated kernels are
   byte-identical). The remaining rewrite is item 1 above.

@@ -37,7 +37,7 @@ and kill criteria stay in `ai-inference-bench`. Open work is tracked in
 | `gufo_host/host/` | Host binary (`hostentry.main`): `model`, `decode-gen`, `batch-gen`, `batch-spec-gen`, `batch-dflash-gen`, `spec-gen`, `dflash-gen`, `packed-prefill`, `serve`, and related checks |
 | `gufo_host/build.sh` | Builds pinned Gufo kernels, C++ shim/controls, and the Blood host with cached native objects |
 | `blood_gpu/build.sh` | Builds SPIR-V and gfx1151 kernels from `blood_gpu/kernels.manifest` with validation and spill gate |
-| `blood_gpu/retarget.py` | LLVM IR/SPIR-V retargeting helpers for the Blood GPU kernels |
+| `blood_gpu/retarget_llvm.cpp` | LLVM 22 C++ IR/SPIR-V retargeting helper for the Blood GPU kernels |
 | `phase0_tests.blood` | Root unit tests for parsers, JSON helpers, sampler, arguments, and prefix arithmetic |
 | `tools/` | Python helpers and unit tests, llama.cpp reference/dump C++ tools |
 | `controls/` | Gufo Rust sampler control bench (`gufo-sampler-bench`) |

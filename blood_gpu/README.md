@@ -9,9 +9,11 @@ GPU kernels without hand-editing the Blood code:
 1. `kern/kern.blood`: the Blood source (`k_saxpy`: `a * x + y`; `k_dot`: a
    bounds-checked loop over two slices).
 2. `blood build kern.main --release --emit ir`: host LLVM IR.
-3. `retarget.py`: copies the `blood$kern_kern.k_*` bodies verbatim, strips
-   x86-only function attributes, and appends the only hand-written code, a
-   launch shim (thread id and buffer bindings in, Blood function call).
+3. `retarget_llvm.cpp`: an LLVM 22 C++ tool that parses the emitted IR with
+   `llvm::parseIRFile`, follows the kernel closure, strips x86-only attributes
+   and site metadata, runs the inlining/cleanup pass pipeline in-process, and
+   appends the launch shim (thread id and buffer bindings in, Blood function
+   call).
    - amdgcn: Blood's `alloca`s move to addrspace(5); `__blood_trap_bounds`
      becomes `llvm.trap`; the trap's host site record becomes null.
    - vulkan: scalar functions only (see limits).
@@ -19,7 +21,7 @@ GPU kernels without hand-editing the Blood code:
      the 23 gfx1151 WMMA/W8A8 tile shims (`<symbol>.ll`), `_base.ll`,
      `_globals.ll`, `_decls.ll`, `_vulkan_defs_{3,4}.ll`,
      `_legacy_{vulkan,amdgcn}.ll`, and `_vulkan_entry.ll`/`_amdgcn_entry.ll`;
-     `retarget.py` loads only the shims a kernel closure calls.
+     `retarget_llvm.cpp` loads only the shims a kernel closure calls.
 4. `build.sh OUT`: LLVM 22 SPIR-V backend -> `saxpy_blood.spv` (validated
    with `spirv-val --target-env vulkan1.3`); ROCm LLVM 22 amdgcn ->
    `blood.hsaco` for gfx1151 plus its disassembly.
@@ -511,14 +513,17 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   double-precision dequant reference with full-range ql/qh bits and signed
   scales (max relative error ~5e-8, tolerance 1e-4*mag + 1e-5).
 
-`retarget.py` builds both targets from the linked `blood build --emit ir`
-module (`vulkan-kernel` / `amdgcn-kernel`):
+`retarget_llvm.cpp` builds both targets from the linked `blood build --emit ir`
+module (`vulkan-kernel` / `amdgcn-kernel`). `build.sh` compiles the helper
+against the Nix LLVM 22 dev/lib outputs before the kernel jobs start:
 
 1. Follow the kernel's call graph and drop everything else; fail the build if
    the kernel reaches any host symbol (allocator, runtime, another effect).
-2. Strip host attributes and `inlinehint` -> `alwaysinline`, then run LLVM 22
-   `opt -passes='always-inline,function(sroa,instcombine<no-verify-fixpoint>,simplifycfg)'`
-   so wrappers disappear and directive arguments become constants.
+2. Strip host attributes and `inlinehint` -> `alwaysinline`, then run the
+   `always-inline,function(sroa,instcombine<no-verify-fixpoint>,simplifycfg)`
+   pass pipeline in-process through LLVM's `PassBuilder` (with the target
+   machine registered for the module triple) so wrappers disappear and
+   directive arguments become constants.
 3. Remove `launch_bounds(a, b)` and take the workgroup size from its constant
    argument (non-constant or missing -> build error).
 4. Lower the `__vein_gpu_*` symbols:
@@ -547,7 +552,7 @@ module (`vulkan-kernel` / `amdgcn-kernel`):
      parameters come from one params binding at index N (u32 array, bitcast for
      `f32`), and `launch_bounds` sets the workgroup size. amdgcn passes them as
      ordinary kernel arguments.
-   - `retarget.py emit-launchers` generates typed Blood Vulkan launchers in
+   - `retarget_llvm.cpp emit-launchers` generates typed Blood Vulkan launchers in
      `blood_kernels_gen.blood` (`launch_k_*`); `build.sh` verifies the repo copy
      stays in sync with `kern.blood` (refresh with `UPDATE_LAUNCHERS=1`).
 5. `exact_spv.py` marks float ALU ops `NoContraction`, fixes LLVM's `OpControlBarrier`

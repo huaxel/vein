@@ -9,7 +9,7 @@ with `unrecognized target`; `dev` (`fed349c15`) still has only `LlvmTarget`'s 18
 
 For `vein` (Strix Halo `gfx1151`, Vulkan/RADV), Vulkan is the baseline backend. Today
 `vein/blood_gpu` compiles Blood with `--emit ir` for the host, extracts internal bodies with
-`retarget.py`, adds a hand-written LLVM SPIR-V entry shim (descriptor bindings via
+`retarget_llvm.cpp`, adds a hand-written LLVM SPIR-V entry shim (descriptor bindings via
 `llvm.spv.resource.handlefrombinding`, thread id via `llvm.spv.thread.id`), then runs `llc` with
 the LLVM 22 SPIR-V backend. It works on lavapipe and RADV for scalar kernels, but depends on
 private IR naming and a Python post-processor.
