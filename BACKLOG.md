@@ -466,5 +466,5 @@ Open items from the Mac engine work; measurements and architecture are in
   metadata and verified digests. `kernel-builder upload --repo-id huaxel/vein-gdn-rocm`
   is rejected: HF Kernel Hub requires publishing approval via a discussion on
   `kernels-community/README` (draft text in `docs/hf-kernel-hub.md`); source commits
-  are local only (branch ahead 4) so push before posting the request. Nothing uploaded
+  are local only (branch ahead of origin) so push before posting the request. Nothing uploaded
   yet.

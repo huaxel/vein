@@ -7,7 +7,7 @@ publish to the Hub as kernel repos so `transformers` users can load them with
 
 This note records what vein has worth sharing, what the Hub layout requires, and the
 prepared Hub source repos. The kernel work is committed locally on
-`feat/pure-blood-kernels` (4 commits ahead of `origin`), all 14 ROCm variants are
+`feat/pure-blood-kernels` (ahead of `origin`), all 14 ROCm variants are
 built and packaged, and the first upload attempt was rejected pending Hugging Face
 Kernel Hub publishing approval for `huaxel`; nothing has been pushed or uploaded
 yet, and this Linux box cannot build Metal kernels (needs macOS 26+, Xcode 26, Metal
@@ -163,7 +163,7 @@ attempt (`kernel-builder upload --repo-id huaxel/vein-gdn-rocm`) was rejected:
 > https://huggingface.co/spaces/kernels-community/README/discussions/new
 
 Nothing has been published yet. Before posting the kernels-community
-publishing-access request (draft below), push the local commits (ahead 4) to
+publishing-access request (draft below), push the local commits to
 `origin/feat/pure-blood-kernels` so the source URI resolves on GitHub; currently
 `hub/vein-gdn-rocm/` on that branch returns 404. Posting the discussion was not
 attempted automatically because it posts publicly from the user's account.
