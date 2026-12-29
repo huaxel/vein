@@ -381,7 +381,8 @@ conflicting thinking settings).
 ## Tests
 
 ```sh
-just ci                    # GPU-free gate: checks, VM + native tests, syntax, whitespace
+just ci                    # GPU-free gate: checks, VM + native tests, syntax, whitespace, Metal shader check on macOS
+just check-metal           # macOS: compile every Metal shader and check grouped MoE kernels vs CPU reference
 just test-native           # native tokenizer and sampler tests (CAlloc + host linker)
 just test-lavapipe         # optional Blood SPIR-V probes on Mesa lavapipe
 just test-server           # optional live HTTP/SSE server tests with Blood FFN kernels

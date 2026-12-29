@@ -539,4 +539,6 @@ blood build phase0.main -o vein
 ./vein metal-probe gemv-repacked MODEL.gguf blk.0.attn_q.weight 1000
 ```
 
-`blood test --engine vm`, `blood check`, `blood lint` are the project gate.
+`blood test --engine vm`, `blood check`, `blood lint` are the project gate;
+`just check-metal` (also run by `just ci` on macOS) compiles every Metal shader
+and checks the grouped MoE kernels against a CPU reference on synthetic weights.
