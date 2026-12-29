@@ -467,7 +467,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
-                return ()
+                return 0u8
             }
             if what == "gemm-tensor" && args.len() >= 4 {
                 let n_tokens = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 32u64 } else { 32u64 }
@@ -484,7 +484,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
-                return ()
+                return 0u8
             }
             if what == "gemm-test" && args.len() >= 3 {
                 let n_tokens = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 64u64 } else { 64u64 }
@@ -501,7 +501,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
-                return ()
+                return 0u8
             }
             if what == "bench-kernels" && args.len() >= 3 {
                 let reps = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 100u64 } else { 100u64 }
@@ -517,7 +517,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
-                return ()
+                return 0u8
             }
             if what == "profile" && args.len() >= 3 {
                 let shader = if args.len() >= 4 { args[3].clone() } else { "shaders/mac/gemma4.metal".clone() }
@@ -532,7 +532,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
-                return ()
+                return 0u8
             }
             if what == "bench" && args.len() >= 3 {
                 let reps = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 32u64 } else { 32u64 }
@@ -548,7 +548,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
-                return ()
+                return 0u8
             }
             if what == "prefill" && args.len() >= 5 {
                 let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal".clone() }
@@ -565,7 +565,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
-                return ()
+                return 0u8
             }
             if what == "prefill-bench" && args.len() >= 4 {
                 let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal".clone() }
@@ -582,7 +582,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
-                return ()
+                return 0u8
             }
             if what == "prefill-profile" && args.len() >= 4 {
                 let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal".clone() }
@@ -598,7 +598,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
-                return ()
+                return 0u8
             }
             if what == "prefill-debug" && args.len() >= 5 {
                 let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal".clone() }
@@ -614,7 +614,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
-                return ()
+                return 0u8
             }
             if what == "gen" && args.len() >= 5 {
                 let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal".clone() }
@@ -632,7 +632,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
-                return ()
+                return 0u8
             }
             fail std.Malformed { at: 35_900u64 }
         }
@@ -643,7 +643,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             let text = provide { MetalSys } { metal_probe_info()? }
             std.sys.Stdio.write_out(text)?
             std.sys.Stdio.write_out("\n")?
-            return ()
+            return 0u8
         }
         if what == "gemv" && args.len() >= 4 {
             let reps = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 50u64 } else { 50u64 }
@@ -662,7 +662,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 _ => ?,
             }
             std.sys.Stdio.write_out(res)?
-            return ()
+            return 0u8
         }
         if what == "gemv-repacked" && args.len() >= 4 {
             let reps = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 1000u64 } else { 1000u64 }
@@ -680,7 +680,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 _ => ?,
             }
             std.sys.Stdio.write_out(res)?
-            return ()
+            return 0u8
         }
         fail std.Malformed { at: 30_900u64 }
         }
