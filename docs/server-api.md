@@ -44,7 +44,7 @@ return `404`. Linux returns `404` for unknown paths and wrong methods.
 | Anthropic tools (`tool_use`) | JSON and real-time SSE | JSON and real-time SSE | JSON and buffered SSE |
 | Anthropic thinking blocks | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` |
 | Stop sequences | `stop` and `stop_sequences` | `stop` and `stop_sequences` | `stop` and `stop_sequences` |
-| Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt; `pin_prefix` warmup keeps a shared prefix slot | per-request reset | per-request reset |
+| Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt; `pin_prefix` warmup keeps a shared prefix slot; `cache_prompt: false` forces a cold request | per-request reset | per-request reset |
 | `HEAD` for health/models/props/slots | health/models/props/slots | health/models/props | health/models/props |
 | `Cache-Control: no-store` | JSON and SSE responses; static files remain `no-cache` | JSON and SSE responses | JSON and SSE responses |
 | `X-Request-Id` echo | JSON, SSE, preflight headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes |
@@ -65,7 +65,9 @@ message and thinking options then extend that prefix. The prompt must leave at
 least one token of indexer-ring room (`n_prompt + 1 <= 8192`), and
 `max_tokens` must be `1`. Use `POST /slots/unpin` with `{}` to unpin all slots
 or `{"id": N}` to unpin one; the server also clears pins on restart. When every
-slot is pinned or busy, requests return `503`.
+slot is pinned or busy, requests return `503`. `pin_prefix` requires
+`cache_prompt` to remain enabled; a request with `"cache_prompt": false` skips
+both cache reads and snapshot writes, so it can be used as a cold baseline.
 
 ## Error shapes
 

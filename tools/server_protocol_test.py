@@ -1010,6 +1010,38 @@ class ServerProtocolTest(unittest.TestCase):
         st, _, body = self.request('GET', '/slots', timeout=5)
         self.assertEqual(json.loads(body), [])
 
+    def test_cache_prompt_false_matches_warm_extension(self):
+        marker = 'cold-warm-' + str(time.time_ns())
+        prefix = marker + ' ' + ('The quick brown fox jumps over the lazy dog.\n' * 24)
+        prompt = prefix + ' Again'
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': prompt, 'max_tokens': 8, 'temperature': 0,
+            'cache_prompt': False})
+        self.assertEqual(st, 200, body[:300])
+        cold = json.loads(body)
+        self.assertEqual(cold['timings']['cache_n'], 0)
+        self.assertEqual(cold['timings']['prompt_n'],
+                         cold['usage']['prompt_tokens'])
+        cold_text = cold['choices'][0]['text']
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': prefix, 'max_tokens': 1, 'pin_prefix': True,
+            'cache_prompt': False})
+        self.assertEqual(st, 400)
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': prefix, 'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:300])
+        prefix_n = json.loads(body)['usage']['prompt_tokens']
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': prompt, 'max_tokens': 8, 'temperature': 0})
+        self.assertEqual(st, 200, body[:300])
+        warm = json.loads(body)
+        self.assertEqual(warm['timings']['cache_n'], prefix_n)
+        self.assertEqual(warm['timings']['prompt_n'],
+                         warm['usage']['prompt_tokens'] - prefix_n)
+        self.assertLess(warm['timings']['prompt_n'],
+                        warm['usage']['prompt_tokens'])
+        self.assertEqual(warm['choices'][0]['text'], cold_text)
+
     def test_shared_prefix_donor_reuse(self):
         prefix = ('shared-donor-' + str(time.time_ns()) + ' ' +
                   'The quick brown fox jumps over the lazy dog.\n' * 24)

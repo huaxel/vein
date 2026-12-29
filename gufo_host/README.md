@@ -516,7 +516,7 @@ an explicit HIP stream with prefetch disabled during capture:
   [`docs/server-api.md`](../docs/server-api.md#loopback-and-cors-policy)
 - request fields: `max_tokens`/`n_predict`, `temperature`, `top_k`, `top_p`,
   `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`,
-  `repeat_last_n`/`penalty_last_n`, `seed`, `stop` (string or list), `ignore_eos`, `stream` (SSE:
+  `repeat_last_n`/`penalty_last_n`, `seed`, `stop` (string or list), `ignore_eos`, `cache_prompt` (default `true`; `false` bypasses prompt-cache reuse and skips snapshot capture for the request), `stream` (SSE:
   chunks are sent as tokens are produced, with a small holdback so stop
   sequences and split UTF-8 codepoints are never streamed ahead of the
   final decision)
@@ -795,9 +795,12 @@ request arrives while the first slot is active. Verified live on
 Qwen4-35B-A3B (`test_shared_prefix_donor_reuse`): the extending prompt
 reported `cache_n > 100` with `prompt_n < prompt_tokens`, an exact prompt
 match reported `prompt_n: 0` with `cache_n == prompt_tokens`, and the server
-remained healthy afterward. A separate cold-vs-warm check on a 288-token
-prompt produced identical greedy text (`cache_n=287`, `prompt_n=1` warm vs
-`prompt_n=288` cold).
+remained healthy afterward. A same-prompt cold-vs-warm check on a 290-token
+prompt matched greedy text for 8 generated tokens (`cache_prompt: false`
+cold: `cache_n=0`, `prompt_n=290`; donor warm: `cache_n=289`, `prompt_n=1`).
+Longer generations can differ in token count because the suffix decode path
+and full-prefill path differ by kernel rounding, so reuse is not guaranteed
+bitwise identical for near-tie greedy choices.
 
 To keep a shared prefix available across many requests, warm it with
 `"pin_prefix": true` and `max_tokens: 1`. The serving slot keeps its prompt
@@ -810,17 +813,19 @@ ring-size and busy-slot limits. Branching at an arbitrary shorter prefix that
 was not pinned still needs per-block prefix snapshots.
 
 Shared-prefix benchmark (2026-12-29): `tools/shared_prefix_bench.py` has a
-`cold` baseline mode (distinct leading system words so nothing can reuse a
-cached prefix) plus `seq` and `conc` modes that warm a pinned system prompt.
-For `seq`/`conc` it now rejects a run unless every measured request reports
-`cache_n == prefix_n` and a strictly smaller `prompt_n`. On Qwen4-35B-A3B
+`cold` baseline mode using the same prompts with `cache_prompt: false` and no
+warmup, plus `seq` and `conc` modes that warm a pinned system prompt. It
+rejects a run unless `cold` requests report `cache_n=0` and
+`prompt_n == prompt_tokens`, and `seq`/`conc` requests report
+`cache_n == prefix_n` with a strictly smaller `prompt_n`. On Qwen4-35B-A3B
 Q4_K_XL + DFlash2 (Strix Halo gfx1151, 4-slot build, guard paused) with a
-603-token pinned prefix and three agents, `cold` evaluated 625-626 prompt
-tokens at ~237 ms prefill per request, while `seq` and `conc` evaluated 20-22
-suffix tokens with `cache_n=603` every time. Aggregate decode was 86 tok/s
-sequential and 104 tok/s concurrent vs 58 tok/s cold; wall time dropped from
-1.53 s cold to 1.03 s sequential and 0.88 s concurrent. Run-to-run variance is
-still significant, so use the JSON fields as measurements, not a fixed claim.
+583-token pinned prefix and three agents, `cold` evaluated 603-605 prompt
+tokens while `seq` and `conc` evaluated 20-22 suffix tokens with `cache_n=583`
+every time. In one same-marker run aggregate decode was 35 tok/s cold
+(the first cold request includes warm-up), 84 tok/s sequential, and 105 tok/s
+concurrent; wall time was 2.41 s cold vs 1.09 s sequential and 0.86 s
+concurrent. Run-to-run variance is still significant, so use the JSON fields
+as measurements, not a fixed claim.
 
 Blood GPU MoE FFN prefill (2026-12-27): setting `VEIN_BLOOD_FFN_DIR=<dir>`
 routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written

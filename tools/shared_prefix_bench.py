@@ -8,11 +8,12 @@ one mode against a fresh server per run:
   shared_prefix_bench.py --port 8000 --mode seq --agents 3 --max-tokens 64
   shared_prefix_bench.py --port 8000 --mode conc --agents 3 --max-tokens 64
 
-`cold` measures full-prefix prefill using distinct leading system words so no
-request can reuse another request's prefix. `seq` and `conc` warm a system-only
+`cold` measures full-prefix prefill with `cache_prompt: false` and no warmup,
+using the same prompts as the warm modes. `seq` and `conc` warm a system-only
 chat prefix with `pin_prefix: true`, then verify every measured request reports
-`cache_n` equal to the warmed prefix and a strictly shorter `prompt_n`, and
-print one JSON summary line.
+`cache_n` equal to the warmed prefix and a strictly shorter `prompt_n`. The
+script rejects runs that violate the expected cache behavior and prints one
+JSON summary line.
 """
 import argparse
 import http.client
@@ -32,9 +33,6 @@ TOPICS = (
     'why snow is white',
 )
 MODES = ('seq', 'conc', 'cold')
-COLD_WORDS = (
-    'alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel',
-)
 
 
 def make_system_prompt(marker, reps):
@@ -43,17 +41,7 @@ def make_system_prompt(marker, reps):
     return marker + ' ' + ('Follow this shared system instruction carefully. ' * reps)
 
 
-def make_cold_system_prompt(marker, reps, index):
-    if reps <= 0:
-        raise ValueError(f'prefix reps must be > 0, got {reps}')
-    if index < 0 or index > len(COLD_WORDS):
-        raise ValueError(f'cold prompt index out of range: {index}')
-    lead = COLD_WORDS[index] if index < len(COLD_WORDS) else 'warmup'
-    return lead + ' ' + marker + ' ' + (
-        'Follow this shared system instruction carefully. ' * reps)
-
-
-def build_request(system, user, max_tokens, temperature=0.0):
+def build_request(system, user, max_tokens, temperature=0.0, cache_prompt=True):
     if max_tokens <= 0:
         raise ValueError(f'max_tokens must be > 0, got {max_tokens}')
     return {
@@ -64,30 +52,32 @@ def build_request(system, user, max_tokens, temperature=0.0):
         'enable_thinking': False,
         'max_tokens': max_tokens,
         'temperature': temperature,
+        'cache_prompt': cache_prompt,
     }
 
 
 def check_reuse(mode, prefix_n, results):
     if mode not in MODES:
         raise ValueError(f'unknown mode {mode!r}')
-    if mode == 'cold':
-        bad = [r['timings'].get('cache_n') for r in results
-               if r['timings'].get('cache_n') != 0]
-        if bad:
-            raise RuntimeError(f'cold baseline reused cached prefix: cache_n={bad}')
-        return
     bad = []
     for i, r in enumerate(results):
         t = r['timings']
         cache_n = t.get('cache_n')
         prompt_n = t.get('prompt_n')
         prompt_tokens = r['usage']['prompt_tokens']
-        if cache_n != prefix_n or prompt_n is None or prompt_n >= prompt_tokens:
+        if mode == 'cold':
+            wrong = cache_n != 0 or prompt_n is None or prompt_n != prompt_tokens
+        else:
+            wrong = (cache_n != prefix_n or prompt_n is None
+                     or prompt_n >= prompt_tokens)
+        if wrong:
             bad.append({
                 'index': i, 'cache_n': cache_n, 'prefix_n': prefix_n,
                 'prompt_n': prompt_n, 'prompt_tokens': prompt_tokens,
             })
     if bad:
+        if mode == 'cold':
+            raise RuntimeError(f'cold baseline reused cache or skipped prefill: {bad}')
         raise RuntimeError(f'shared-prefix reuse check failed: {bad}')
 
 
@@ -164,11 +154,11 @@ def run(port, mode, agents, max_tokens, prefix_reps, temperature=0.0,
         }, timeout=timeout)
         prefix_n = warm['usage']['prompt_tokens']
 
-    def ask(topic, sys_prompt):
+    def ask(topic, cache_prompt):
         t0 = time.perf_counter()
         body = request(port, 'POST', '/v1/chat/completions',
-                       build_request(sys_prompt, f'Explain {topic} in one short sentence.',
-                                     max_tokens, temperature),
+                       build_request(system, f'Explain {topic} in one short sentence.',
+                                     max_tokens, temperature, cache_prompt),
                        timeout=timeout)
         elapsed = time.perf_counter() - t0
         return {
@@ -179,25 +169,17 @@ def run(port, mode, agents, max_tokens, prefix_reps, temperature=0.0,
         }
 
     # Compile/warm decode kernels before timing measured requests. In cold
-    # mode use a distinct leading word so this request cannot seed a measured
-    # prompt's cache.
-    if mode == 'cold':
-        warm_system = make_cold_system_prompt(marker, prefix_reps, len(COLD_WORDS))
-    else:
-        warm_system = system
-    ask('the warm-up path', warm_system)
+    # mode disable prompt-cache reads and writes so the measured prompts are
+    # identical to warm modes but must prefill in full.
+    use_cache = mode != 'cold'
+    ask('the warm-up path', use_cache)
     topics = TOPICS[:agents]
-    pairs = [
-        (topic, make_cold_system_prompt(marker, prefix_reps, i)
-         if mode == 'cold' else system)
-        for i, topic in enumerate(topics)
-    ]
     t0 = time.perf_counter()
     if mode == 'conc':
         with ThreadPoolExecutor(max_workers=agents) as pool:
-            results = list(pool.map(lambda pair: ask(pair[0], pair[1]), pairs))
+            results = list(pool.map(lambda topic: ask(topic, use_cache), topics))
     else:
-        results = [ask(topic, sys_prompt) for topic, sys_prompt in pairs]
+        results = [ask(topic, use_cache) for topic in topics]
     wall_s = time.perf_counter() - t0
     check_reuse(mode, prefix_n, results)
     return summarize(mode, prefix_n, agents, max_tokens, wall_s, results)

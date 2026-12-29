@@ -388,6 +388,10 @@ class SharedPrefixBenchTests(unittest.TestCase):
         self.assertEqual(req['max_tokens'], 64)
         self.assertEqual(req['temperature'], 0.25)
         self.assertFalse(req['enable_thinking'])
+        self.assertTrue(req['cache_prompt'])
+        cold_req = shared_prefix_bench.build_request(
+            system, 'Explain why ice floats.', 64, 0.25, cache_prompt=False)
+        self.assertFalse(cold_req['cache_prompt'])
         with self.assertRaises(ValueError):
             shared_prefix_bench.make_system_prompt('m', 0)
         with self.assertRaises(ValueError):
@@ -419,23 +423,6 @@ class SharedPrefixBenchTests(unittest.TestCase):
             shared_prefix_bench.summarize('seq', 0, 1, 1, 1.0, results)
 
     def test_cold_prompts_and_reuse_checks(self):
-        marker = 'm'
-        warm = shared_prefix_bench.make_system_prompt(marker, 2)
-        cold0 = shared_prefix_bench.make_cold_system_prompt(marker, 2, 0)
-        cold1 = shared_prefix_bench.make_cold_system_prompt(marker, 2, 1)
-        warmup = shared_prefix_bench.make_cold_system_prompt(
-            marker, 2, len(shared_prefix_bench.COLD_WORDS))
-        self.assertNotEqual(cold0.split()[0], cold1.split()[0])
-        self.assertNotEqual(warm.split()[0], cold0.split()[0])
-        self.assertNotEqual(warmup.split()[0], cold0.split()[0])
-        self.assertEqual(cold0.split()[2:], warm.split()[1:])
-        with self.assertRaises(ValueError):
-            shared_prefix_bench.make_cold_system_prompt(marker, 0, 0)
-        with self.assertRaises(ValueError):
-            shared_prefix_bench.make_cold_system_prompt(marker, 1, -1)
-        with self.assertRaises(ValueError):
-            shared_prefix_bench.make_cold_system_prompt(
-                marker, 1, len(shared_prefix_bench.COLD_WORDS) + 1)
         good = [
             {'wall_s': 0.5, 'completion_tokens': 20,
              'timings': {'cache_n': 601, 'prompt_n': 21},
@@ -461,6 +448,11 @@ class SharedPrefixBenchTests(unittest.TestCase):
                  'usage': {'prompt_tokens': 622}}])
         with self.assertRaises(RuntimeError):
             shared_prefix_bench.check_reuse('cold', 0, good)
+        with self.assertRaises(RuntimeError):
+            shared_prefix_bench.check_reuse('cold', 0, [
+                {'wall_s': 0.5, 'completion_tokens': 20,
+                 'timings': {'cache_n': 0, 'prompt_n': 600},
+                 'usage': {'prompt_tokens': 622}}])
         with self.assertRaises(ValueError):
             shared_prefix_bench.check_reuse('bad', 0, [])
 
