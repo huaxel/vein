@@ -110,7 +110,7 @@ wrapper count keeps growing.
   4,096 tokens still take the chunked per-slot path.
 - **Serving parity landed (2026-12-29):** Anthropic `/v1/messages` and
   `/v1/messages/count_tokens` (thinking/tool translation, real-time SSE on
-  Linux and Mac Qwen, buffered SSE on Mac Gemma4, Anthropic error envelopes),
+  Linux, Mac Qwen, and Mac Gemma4, Anthropic error envelopes),
   loopback `Host`/`Origin`/`Content-Type` hardening and CORS/preflight on Linux
   and Mac, OpenAI tool streaming, stop-sequence trimming, and
   llama.cpp-compatible `/props`, `/slots`, `/tokenize` on Linux and Mac. The
@@ -119,9 +119,11 @@ wrapper count keeps growing.
   landed (2026-12-29): a new prompt extending another slot's cached prompt
   copies the donor's recurrent/KV/ring/logit snapshot and prefills only the
   suffix, even while the donor is active (live `test_shared_prefix_donor_reuse`).
+  `VEIN_PROMPT_CACHE_DIR` persists pinned-prefix snapshots (recurrent state,
+  prefix KV/ring/block rows, and prompt logits) to disk and reloads the longest
+  matching prefix after a restart; corrupt files fall back to normal prefill.
   Still open: full shared-prefix multi-agent branching at a shorter shared
-  system prefix (needs per-block prefix snapshots), disk-persisted KV/prompt cache,
-  and Linux cross-request reuse remains in-memory GPU state only.
+  system prefix (needs per-block prefix snapshots).
 ### 13. macOS Metal engine follow-ups
 
 Open items from the Mac engine work; measurements and architecture are in

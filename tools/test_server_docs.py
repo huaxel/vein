@@ -49,7 +49,7 @@ class ServerDocsTests(unittest.TestCase):
         backlog = read('BACKLOG.md')
         self.assertIn('Serving parity landed', backlog)
         self.assertIn('shared-prefix', backlog)
-        self.assertIn('disk-persisted KV/prompt cache', backlog)
+        self.assertIn('VEIN_PROMPT_CACHE_DIR', backlog)
         plans = read('plans/README.md')
         self.assertNotIn('Planning-time working-tree note', plans)
         self.assertIn('DONE (Batch 10/10)', plans)

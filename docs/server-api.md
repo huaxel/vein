@@ -68,6 +68,8 @@ or `{"id": N}` to unpin one; the server also clears pins on restart. When every
 slot is pinned or busy, requests return `503`. `pin_prefix` requires
 `cache_prompt` to remain enabled; a request with `"cache_prompt": false` skips
 both cache reads and snapshot writes, so it can be used as a cold baseline.
+Set `VEIN_PROMPT_CACHE_DIR=<dir>` on the Linux server to persist pinned-prefix
+snapshots to disk and reload the longest matching prefix after a restart.
 
 ## Error shapes
 

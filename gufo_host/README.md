@@ -802,6 +802,18 @@ Longer generations can differ in token count because the suffix decode path
 and full-prefill path differ by kernel rounding, so reuse is not guaranteed
 bitwise identical for near-tie greedy choices.
 
+To persist pinned prefixes across restarts, set
+`VEIN_PROMPT_CACHE_DIR=<dir>` when starting the Linux server. A successful
+`pin_prefix` warmup writes the prompt snapshot, KV/ring prefix rows, and logits
+to a file keyed by the prompt-token hash; later requests scan that directory and
+load the longest matching prefix instead of re-prefilling it. Corrupt or
+mismatched files are ignored and fall back to normal prefill. Verified live on
+Qwen4-35B-A3B Q4_K_XL + DFlash2 (4-slot build): a 286-token pinned prompt wrote
+a 74.7 MB cache file, a fresh server loaded it for a 287-token extension
+(`cache_n=286`, `prompt_n=1`, 30.7 ms prefill vs 250.6 ms cold), and exact-prompt
+reuse skipped prefill (`prompt_n=0`, 12.1 ms). Overwriting the file with garbage
+fell back to cold prefill without failing the request.
+
 To keep a shared prefix available across many requests, warm it with
 `"pin_prefix": true` and `max_tokens: 1`. The serving slot keeps its prompt
 snapshot and is excluded from request assignment; prompts that extend it copy

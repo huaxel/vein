@@ -66,6 +66,8 @@ pub extern service Hip {
     fn unpinned(p: u64) -> i32 = "gk_unpinned";
     /// hipMemcpyAsync on the active stream.
     fn copy_async(dst: u64, src: u64, bytes: u64, kind: i32) -> i32 = "gk_copy_async";
+    /// Write a header plus device-memory segments to a file.
+    fn write_device_segments(path: [u8], header: [u8], ptrs: [u64], sizes: [u64]) -> i32 = "gk_write_device_segments";
     fn event_record() -> i32 = "gk_event_record";
     fn event_wait() -> i32 = "gk_event_wait";
 }
@@ -908,7 +910,7 @@ priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, G
     }
 }
 
-pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Mt, Graph, Sock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Mt, Graph, Sock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     try {
     if cli_help_requested(args[..]) {
         std.sys.Stdio.write_out(host_usage())?

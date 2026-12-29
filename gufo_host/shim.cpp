@@ -5,7 +5,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <vector>
@@ -804,6 +807,40 @@ std::int32_t gk_copy_async(std::uint64_t dst, std::uint64_t src, std::uint64_t b
                         static_cast<hipMemcpyKind>(kind), g_stream) == hipSuccess
              ? 0
              : -1;
+}
+std::int32_t gk_write_device_segments(const char* path, std::uint64_t path_len,
+                                      const std::uint8_t* header, std::uint64_t header_len,
+                                      const std::uint64_t* ptrs, std::uint64_t nptrs,
+                                      const std::uint64_t* sizes, std::uint64_t nsizes) {
+  if (nptrs != nsizes) return -1;
+  std::string path_str(path, static_cast<std::size_t>(path_len));
+  FILE* f = std::fopen(path_str.c_str(), "wb");
+  if (!f) return -1;
+  bool ok = true;
+  if (header_len > 0U &&
+      std::fwrite(header, 1U, static_cast<std::size_t>(header_len), f) != header_len) {
+    ok = false;
+  }
+  const std::size_t chunk = 4U * 1024U * 1024U;
+  std::uint8_t* host = ok ? static_cast<std::uint8_t*>(std::malloc(chunk)) : nullptr;
+  if (ok && !host) ok = false;
+  for (std::uint64_t i = 0; ok && i < nptrs; ++i) {
+    std::uint64_t off = 0;
+    while (ok && off < sizes[i]) {
+      const std::uint64_t left = sizes[i] - off;
+      const std::size_t n = left < chunk ? static_cast<std::size_t>(left) : chunk;
+      if (hipMemcpy(host, reinterpret_cast<const void*>(ptrs[i] + off), n,
+                    hipMemcpyDeviceToHost) != hipSuccess ||
+          std::fwrite(host, 1U, n, f) != n) {
+        ok = false;
+        break;
+      }
+      off += n;
+    }
+  }
+  if (host) std::free(host);
+  if (std::fclose(f) != 0) ok = false;
+  return ok ? 0 : -1;
 }
 std::int32_t gk_event_record() {
   if (g_copy_event == nullptr &&

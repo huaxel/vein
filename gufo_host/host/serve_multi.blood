@@ -44,6 +44,8 @@ struct MSlot {
     cache_valid: bool,
     /// Request allowed prompt-cache reuse and snapshot capture.
     cache_prompt: bool,
+    /// Optional directory for disk-persisted pinned prompt snapshots.
+    disk_dir: str,
     /// Prompt tokens whose recurrent state and raw logits are saved in snap_*.
     pcache: Vec<u8>,
     pcache_valid: bool,
@@ -90,7 +92,7 @@ priv fn m_slot_new() -> MSlot {
         out_bytes: Vec.new(), sent_bytes: 0u64, in_think: false, hold: 0u64,
         produced: 0u64, finish: "length", stop_seq: "", alive: true,
         prompt_ns: 0u64, decode_start_ns: 0u64, rng: 0u64,
-        cache: Vec.new(), cache_valid: false, cache_prompt: true, pcache: Vec.new(), pcache_valid: false,
+        cache: Vec.new(), cache_valid: false, cache_prompt: true, disk_dir: "", pcache: Vec.new(), pcache_valid: false,
         pin_requested: false, pinned_prefix: false,
         snap_conv: Vec.new(), snap_state: Vec.new(), snap_ple: Vec.new(), snap_logits: 0u64,
         full_logits: false, d2_ready: false, d2_avail: false,
@@ -478,6 +480,261 @@ priv fn m_prefix_copy_bytes(n: u64) -> PrefixCopyBytes {
     }
 }
 
+priv fn m_push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32(mut out, (v & 4294967295u64).to_u32())
+    push_u32(mut out, (v >> 32u64).to_u32())
+}
+
+priv fn m_prompt_hash(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        h = std.u64.wrapping_mul(h ^ bytes[i].to_u64(), 1099511628211u64)
+        i += 1u64
+    }
+    h
+}
+
+priv fn m_disk_path(dir: str, hash: u64) -> str {
+    let p = dir.clone()
+    p.push("/p")
+    p.push_u64(hash)
+    p.push(".bin")
+    p
+}
+
+priv fn m_disk_header(prompt_bytes: [u8], n_prompt: u64) -> Vec<u8> {
+    let h: Vec<u8> = Vec.new()
+    let magic = std.bytes.of_str("VEINPC01")
+    let i: u64 = 0u64
+    while i < 8u64 {
+        h.push(magic[i])
+        i += 1u64
+    }
+    m_push_u64_le(mut h, n_prompt)
+    m_push_u64_le(mut h, LAYERS)
+    m_push_u64_le(mut h, HC)
+    m_push_u64_le(mut h, VOCAB)
+    m_push_u64_le(mut h, CACHE)
+    m_push_u64_le(mut h, RING.to_u64())
+    let j: u64 = 0u64
+    while j < prompt_bytes.len {
+        h.push(prompt_bytes[j])
+        j += 1u64
+    }
+    h
+}
+
+priv fn m_disk_geometry_ok(head: [u8]) -> bool {
+    let magic = std.bytes.of_str("VEINPC01")
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if head[i] != magic[i] { return false }
+        i += 1u64
+    }
+    return std.bytes.load_u64_le(head, 16u64) == LAYERS &&
+        std.bytes.load_u64_le(head, 24u64) == HC &&
+        std.bytes.load_u64_le(head, 32u64) == VOCAB &&
+        std.bytes.load_u64_le(head, 40u64) == CACHE &&
+        std.bytes.load_u64_le(head, 48u64) == RING.to_u64()
+}
+
+priv fn m_disk_probe(path: str, pids: [u32]) -> u64 needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return 0u64
+        },
+    }
+    if st.len < 56u64 {
+        std.sys.Fs.close_quiet(move fd)
+        return 0u64
+    }
+    let head = try {
+        std.sys.Fs.read_exact_at(fd, 0u64, 56u64)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return 0u64
+        },
+    }
+    if !m_disk_geometry_ok(head[..]) {
+        std.sys.Fs.close_quiet(move fd)
+        return 0u64
+    }
+    let n = std.bytes.load_u64_le(head[..], 8u64)
+    if n == 0u64 || n > RING.to_u64() || st.len < 56u64 + n * 4u64 {
+        std.sys.Fs.close_quiet(move fd)
+        return 0u64
+    }
+    let toks = try {
+        std.sys.Fs.read_exact_at(fd, 56u64, n * 4u64)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return 0u64
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    sr_cache_prefix(toks[..], pids[..])
+}
+
+priv fn m_disk_find(dir: str, pids: [u32]) -> (u64, str) needs { std.sys.Fs } {
+    if dir.len() == 0u64 { return (0u64, "") }
+    let entries = std.sys.Fs.list(dir) ?? Vec.new()
+    let best_cp: u64 = 0u64
+    let best_path = ""
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(".bin") {
+            let path = std.path.join(dir, e.name.clone())
+            let cp = m_disk_probe(path.clone(), pids[..])
+            if cp > best_cp {
+                best_cp = cp
+                best_path = path
+            }
+        }
+        i += 1u64
+    }
+    (best_cp, best_path)
+}
+
+priv fn m_disk_save(si: u64, sts_all: [LState], slots: Vec<MSlot>) needs { std.Unsafe, Hip, std.sys.Fs } {
+    let dir = slots[si].disk_dir.clone()
+    if dir.len() == 0u64 { return () }
+    let n = slots[si].n_prompt
+    if n == 0u64 || slots[si].pcache.len() != n * 4u64 { return () }
+    let header = m_disk_header(slots[si].pcache[..], n)
+    let ptrs: Vec<u64> = Vec.new()
+    let sizes: Vec<u64> = Vec.new()
+    let base = si * LAYERS
+    let l: u64 = 0u64
+    while l < LAYERS {
+        let st = sts_all[base + l]
+        if st.conv != 0u64 {
+            ptrs.push(st.conv)
+            sizes.push(3u64 * HC * 4u64)
+        }
+        if st.state != 0u64 {
+            ptrs.push(st.state)
+            sizes.push(32u64 * 128u64 * 128u64 * 4u64)
+        }
+        if st.ple != 0u64 {
+            ptrs.push(st.ple)
+            sizes.push(9u64 * HC * 4u64)
+        }
+        if st.keys != 0u64 {
+            ptrs.push(st.keys)
+            sizes.push(n * 512u64 * 2u64)
+        }
+        if st.values != 0u64 {
+            ptrs.push(st.values)
+            sizes.push(n * 512u64 * 2u64)
+        }
+        if st.ring != 0u64 {
+            ptrs.push(st.ring)
+            sizes.push(n * 128u64 * 4u64)
+        }
+        if st.blocks != 0u64 {
+            ptrs.push(st.blocks)
+            sizes.push((n / 4u64) * 128u64 * 2u64)
+        }
+        l += 1u64
+    }
+    ptrs.push(slots[si].snap_logits)
+    sizes.push(VOCAB * 4u64)
+    let path = m_disk_path(dir, m_prompt_hash(slots[si].pcache[..]))
+    let pb = std.bytes.of_str(path)
+    let rc = Hip.write_device_segments(pb[..], header[..], ptrs[..], sizes[..])
+    let _ = rc
+}
+
+priv fn m_disk_load(
+    path: str, si: u64, cached_n: u64, pids: [u32], sts_all: [LState], slots: Vec<MSlot>
+) -> bool needs { std.Unsafe, Hip, std.sys.Fs } {
+    let data = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if data.len() < 56u64 { return false }
+    let head = data[0..56u64]
+    if !m_disk_geometry_ok(head) { return false }
+    let n = std.bytes.load_u64_le(head, 8u64)
+    if n != cached_n || n == 0u64 || n > RING.to_u64() { return false }
+    let toks_off = 56u64
+    let toks_end = toks_off + n * 4u64
+    if data.len() < toks_end { return false }
+    if sr_cache_prefix(data[toks_off..toks_end], pids[..]) != n { return false }
+    let base = si * LAYERS
+    let expected = toks_end
+    let l: u64 = 0u64
+    while l < LAYERS {
+        let st = sts_all[base + l]
+        if st.conv != 0u64 { expected += 3u64 * HC * 4u64 }
+        if st.state != 0u64 { expected += 32u64 * 128u64 * 128u64 * 4u64 }
+        if st.ple != 0u64 { expected += 9u64 * HC * 4u64 }
+        if st.keys != 0u64 { expected += n * 512u64 * 2u64 }
+        if st.values != 0u64 { expected += n * 512u64 * 2u64 }
+        if st.ring != 0u64 { expected += n * 128u64 * 4u64 }
+        if st.blocks != 0u64 { expected += (n / 4u64) * 128u64 * 2u64 }
+        l += 1u64
+    }
+    expected += VOCAB * 4u64
+    if data.len() != expected { return false }
+    let off = toks_end
+    l = 0u64
+    while l < LAYERS {
+        let st = sts_all[base + l]
+        if st.conv != 0u64 {
+            let sz = 3u64 * HC * 4u64
+            if Hip.upload(st.conv, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.state != 0u64 {
+            let sz = 32u64 * 128u64 * 128u64 * 4u64
+            if Hip.upload(st.state, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.ple != 0u64 {
+            let sz = 9u64 * HC * 4u64
+            if Hip.upload(st.ple, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.keys != 0u64 {
+            let sz = n * 512u64 * 2u64
+            if Hip.upload(st.keys, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.values != 0u64 {
+            let sz = n * 512u64 * 2u64
+            if Hip.upload(st.values, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.ring != 0u64 {
+            let sz = n * 128u64 * 4u64
+            if Hip.upload(st.ring, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.blocks != 0u64 {
+            let sz = (n / 4u64) * 128u64 * 2u64
+            if Hip.upload(st.blocks, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        l += 1u64
+    }
+    if Hip.upload(slots[si].snap_logits, data[off..off + VOCAB * 4u64], 1i32) != 0i32 { return false }
+    true
+}
+
 /// Copy a donor slot's prompt snapshot (recurrent state and full-attention
 /// KV/ring/blocks) into recipient slot `si`. Used when a new prompt extends a
 /// prompt cached by another slot, so the shared prefix is not prefilled again.
@@ -643,7 +900,7 @@ priv fn m_prompt_text(parsed: std.json.Value, is_chat: bool) -> (str, bool) fail
 /// Handle one parsed request; static endpoints are answered directly.
 priv fn m_handle_request(
     req: ServeRequest, raw: i32, tok: u64, eos: u64, think_end_id: u64, model_id: str,
-    chat_tmpl: str, webui_path: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
+    chat_tmpl: str, webui_path: str, cache_dir: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work
@@ -963,6 +1220,15 @@ priv fn m_handle_request(
         best_cached = donor_cp
         best_mode = 3u64
     }
+    let (disk_cp, disk_path) = if cache_prompt && cache_dir.len() > 0u64 {
+        m_disk_find(cache_dir.clone(), pids[..])
+    } else {
+        (0u64, "")
+    }
+    if disk_cp > best_cached {
+        best_cached = disk_cp
+        best_mode = 4u64
+    }
     let d2_here = if si < d2_slots.len() { d2_slots[si] } else { 0u64 }
     let use_d2_prompt = d2_here != 0u64
     let realtime = stream && mt > 0u64 && n_prompt > 0u64
@@ -977,13 +1243,13 @@ priv fn m_handle_request(
         }
     }
     let cached_n = best_cached
-    let pbase = if best_mode == 2u64 || best_mode == 3u64 { cached_n } else if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
+    let pbase = if best_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64 { cached_n } else if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
     // Resume even when the uncached suffix is under 96 tokens: that tail runs
     // through the 8-row decode path from the cached state instead of
     // re-prefilling the whole conversation (the cached and fresh paths differ
     // only by decode vs prefill kernel rounding).
     let base = pbase
-    let pf_exact = (best_mode == 2u64 || best_mode == 3u64) && cached_n == n_prompt
+    let pf_exact = (best_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64) && cached_n == n_prompt
     let st_lo = si * LAYERS
     let st_slice = sts_all[st_lo..st_lo + LAYERS]
     if best_mode == 3u64 {
@@ -998,6 +1264,17 @@ priv fn m_handle_request(
         m_restore_prompt_state(si, sts_all[..], slots)?
         if d2_here != 0u64 {
             D2.truncate(d2_here, cached_n)
+        }
+    } else if best_mode == 4u64 {
+        let ok = m_disk_load(disk_path.clone(), si, cached_n, pids[..], sts_all[..], slots)
+        if ok {
+            if d2_here != 0u64 {
+                D2.truncate(d2_here, cached_n)
+            }
+        } else {
+            base = 0u64
+            pf_exact = false
+            sr_reset_states(st_slice)?
         }
     } else if base == 0u64 {
         sr_reset_states(st_slice)?
@@ -1061,6 +1338,7 @@ priv fn m_handle_request(
     slots[si].cache_valid = false
     slots[si].pcache_valid = false
     slots[si].cache_prompt = cache_prompt
+    slots[si].disk_dir = cache_dir.clone()
     slots[si].pin_requested = pin_prefix
     slots[si].pinned_prefix = false
     slots[si].d2_ready = use_d2_prompt
@@ -1086,12 +1364,15 @@ priv fn m_handle_request(
 priv fn m_prefill_finalize(
     tok: u64, si: u64, eos: u64, think_end_id: u64, model_id: str, logits_host: u64,
     sts_all: [LState], mut slots: Vec<MSlot>, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>, mut sw: lbs.Work
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Fs, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let ub = slots[si].seq.clone()
     if slots[si].cache_prompt {
         m_capture_prompt_state(si, sts_all, mut slots, logits_host)?
         slots[si].pcache = ub.clone()
         slots[si].pcache_valid = true
+        if slots[si].pin_requested {
+            m_disk_save(si, sts_all, slots)
+        }
     } else {
         slots[si].pcache.clear()
         slots[si].pcache_valid = false
@@ -1379,7 +1660,7 @@ priv fn m_admit_pending(
 priv fn m_step_conns(
     listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<SrConn>,
     tok: u64, eos: u64, think_end_id: u64, model_id: str,
-    chat_tmpl: str, webui_path: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
+    chat_tmpl: str, webui_path: str, cache_dir: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work
@@ -1453,7 +1734,7 @@ priv fn m_step_conns(
                     std.sys.IoError { .. } => false,
                 }
                 sr_prepare_write(c.raw)
-                let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
+                let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, cache_dir, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
                 did = true
             },
             .Bad => {
@@ -1620,7 +1901,16 @@ priv fn m_prefill_step(
     (next_rr, true)
 }
 
-pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+    let prompt_cache_dir = std.sys.Env.var("VEIN_PROMPT_CACHE_DIR") ?? ""
+    if prompt_cache_dir.len() > 0u64 {
+        let _ = try {
+            std.sys.Fs.make_dir_all(prompt_cache_dir.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
     let sw = lbs.work_new()
     defer lbs.work_free(move sw)
     let bm = load_batch_model(path0, path1)?
@@ -1862,7 +2152,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         }
         let ne = std.sys.Poll.wait(mut poller, mut evs, timeout)?
         let did_conn = if ne > 0u64 || conns.len() > 0u64 {
-            m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+            m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
         } else {
             false
         }
@@ -1893,7 +2183,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                         let rem = deadline - now
                         let ne2 = std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?
                         if ne2 > 0u64 || conns.len() > 0u64 {
-                            let _ = m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+                            let _ = m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
                         }
                     }
                 }
@@ -2505,6 +2795,22 @@ test "m_prompt_cache_valid keeps snapshots inside the indexer ring" {
     assert m_prompt_cache_valid(100u64, RING.to_u64() - 100u64)
     assert !m_prompt_cache_valid(100u64, RING.to_u64() - 99u64)
     assert !m_prompt_cache_valid(RING.to_u64() + 1u64, 0u64)
+}
+
+test "m_disk_header round trips geometry and prompt tokens" {
+    let prompt: Vec<u8> = Vec.new()
+    push_u32(mut prompt, 11u32)
+    push_u32(mut prompt, 22u32)
+    let h = m_disk_header(prompt[..], 2u64)
+    assert h.len() == 56u64 + 8u64
+    assert m_disk_geometry_ok(h[..])
+    assert std.bytes.load_u64_le(h[..], 8u64) == 2u64
+    assert std.bytes.load_u64_le(h[..], 16u64) == LAYERS
+    assert m_prompt_hash(prompt[..]) == m_prompt_hash(prompt[..])
+    let p1: Vec<u8> = Vec.new()
+    push_u32(mut p1, 11u32)
+    assert m_prompt_hash(prompt[..]) != m_prompt_hash(p1[..])
+    assert m_disk_path("/tmp/cache", 42u64) == "/tmp/cache/p42.bin"
 }
 
 test "m_prefix_copy_bytes scales with cached prefix positions" {
