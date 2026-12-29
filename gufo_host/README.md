@@ -26,7 +26,10 @@ LD_LIBRARY_PATH=... /tmp/gh/blood-host MOE_SHARD DENSE_SHARD 2048 300
 ```
 
 Checks (4,096 samples per kernel, on real Qwen4 weights): MoE gate+up+SwiGLU
-against the Q4_K reference; dense Q8_0 against the exact int8 codes Gufo wrote,
+against the Q4_K reference (this standalone check uses a Gufo-only FFN context;
+when `VEIN_BLOOD_FFN_DIR` is set, the Blood FFN panel path is verified by
+`blood_gpu/native/moe_group_bench.cpp` and the model/server suites); dense Q8_0
+against the exact int8 codes Gufo wrote,
 within 1e-5 of sum|wx|, with each code at most half a step from its input. A
 wrong-row reference must be rejected. Output hashes must match the control.
 
@@ -703,9 +706,10 @@ In-place expert-order panel variant (2026-12-27): when `q4kf16_moe_gate_up_panel
 arithmetic in Gufo's in-place panel layout: paired gate + up + SwiGLU writes
 64-column panels into compact bucket rows, and Q5_K/Q6_K down reads those
 panels directly (no `rows_in` map) before scattering F16 output to slots.
-Outputs are bit-identical to the slot-mapped path (`model resident N=4096`
-logits hash `12908493355752779822`; `moe_group_bench OLD panelab SHARD 4096 20
-NEW` reports `bad=0` over 67M outputs for every gate/down weight combination,
+Outputs are bit-identical to the slot-mapped path (pre-lane-remap `model
+resident N=4096` logits hash `12908493355752779822`, now
+`15196733038750128831`; `moe_group_bench OLD panelab SHARD 4096 20 NEW`
+reports `bad=0` over 67M outputs for every gate/down weight combination,
 uniform and skewed routing). Interleaved kernel A/B (`panelab`) shows the
 panel gate ~1-2% faster and panel down ~0.5-1% faster at uniform 4096-token
 routing (larger apparent gains under skew were within contention noise), with
@@ -725,9 +729,18 @@ faster); N=4096 1094-1147 ms vs Gufo 1089-1135 ms (parity within noise).
 A warmed 6-round interleaved N=4096 re-measurement (reps=5) had baseline
 median 1164.1 ms vs Blood median 1105.4 ms (~5.3% faster), top1 321 in both;
 last-sample hashes were `1048292927492939066` and
-`12908493355752779822`. Per-stage profile at N=4096: gate 4.32 ms/call vs
-Gufo 4.51 (faster), Q5_K down 3.17 vs 2.62 (slower), Q6_K down 3.37 vs 3.40
-(parity).
+`12908493355752779822` (pre-lane-remap). Per-stage profile at N=4096
+(2026-12-27, pre-lane-remap): gate 4.32 ms/call vs Gufo 4.51 (faster), Q5_K
+down 3.17 vs 2.62 (slower), Q6_K down 3.37 vs 3.40 (parity).
+
+MoE down lane remap (2026-12-28): Q5_K/Q6_K down now uses Gufo's
+`f_c = half_id ^ (sub_lane & 1)` mapping and Q6_K zero-bias FMA, matching Gufo
+`RoutedDownF16Kernel` bit-for-bit on real weights/routing at 4096 tokens
+(67,108,864 outputs each, uniform+skew). Full-model checks on `long.i32`:
+top1 matched Gufo baseline at N=1024 (748) and N=4096 (321);
+`decode-gen N=1024 K=16` produced identical 16 token IDs (Blood 16/16
+teacher-forced agreement, baseline 15/16). Current N=4096 last-sample hash is
+`17511036006614925126` (full logits `15196733038750128831`).
 
 Interleaved chunked prefill (2026-12-27): `/v1/chat/completions` requests are
 now queued into a per-slot prefill state instead of holding the accept loop
@@ -758,7 +771,7 @@ fresh, output identical).
 
 Packed concurrent prompt prefill (2026-12-27): `/v1/completions` and
 `/v1/chat/completions` requests are parsed into pending slots instead of
-prefilling inside `m_handle_conn`. When completion requests arrive together
+prefilling inline in the connection handler. When completion requests arrive together
 on an idle server, `run_serve_multi` waits up to 10 ms to collect the burst,
 then packs fresh prompts of 96..4096 tokens into shared `prefill_packed`
 passes (up to 4096 total tokens per pass) so weight-heavy projections run

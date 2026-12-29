@@ -32,8 +32,8 @@ Nothing here has been filed, opened, or committed yet. PR 1 (`--cpu` flag), PR 2
 | 3 | `@gpu_kernel` + `std.gpu` device primitives on AMDGCN | 2 | syntax attrs, `compiler/check`, `compiler/ir`, `compiler/llvm`, `std/gpu.blood` |
 | 4 | SPIR-V target row + SPIR-V scalar/shared-memory kernel output | 1/3 | target profiles, `compiler/llvm`, emit |
 | 5 | SPIR-V slice + checked-arith lowering | 4 | `compiler/llvm` |
-| 6 | SPIR-V IEEE exactness (`NoContraction`, exact div/sqrt) | 4 | `compiler/llvm` |
-| 7 | `simd<T, N>` GPU-lane lowering | 2/4 | `compiler/codegen/simd_target.blood`, `compiler/llvm/simd/`, `std/simd.blood` |
-| 8 | WMMA + wave ops | 3/4 | `std.gpu`, `compiler/llvm` target intrinsics |
+| 6 | SPIR-V IEEE exactness (`NoContraction`, exact div/sqrt) — implemented locally | 4 | `compiler/llvm` |
+| 7 | `simd<T, N>` GPU-lane lowering — implemented locally | 2/4 | `compiler/llvm/gpu_simd.blood`, `compiler/llvm/ir.blood`, `compiler/drive/qv2/artifacts.blood` |
+| 8 | WMMA + wave ops | 4/4 | `std.gpu`, `compiler/llvm` target intrinsics |
 
 Each issue draft ends with the likely PR scope and acceptance test. See [prs/README.md](prs/README.md) for the per-PR test plan.

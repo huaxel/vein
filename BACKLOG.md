@@ -9,9 +9,24 @@ measure before claiming a win and keep the GPU-free `just ci` gate green.
 ### 1. Replace the regex/string-template LLVM IR backend in `blood_gpu/retarget.py`
 
 `retarget.py` still parses LLVM IR with line/regex matching, rewrites SSA names
-with regexes, and holds ~20 GPU kernels as triple-quoted LLVM IR strings. It
-also relies on `exact_spv.py` to patch SPIR-V assembly after LLVM 22 emits
-wrong `NoContraction`, barrier memory semantics, and merge placement.
+with regexes, and relies on `exact_spv.py` to patch SPIR-V assembly after
+LLVM 22 emits wrong `NoContraction`, barrier memory semantics, and merge
+placement.
+
+The 23 gfx1151 WMMA/W8A8 tile shim bodies, the Vulkan `GpuDev`
+binding/dispatch wrappers (`_vulkan_defs_3.ll`, `_vulkan_defs_4.ll`), the
+legacy scalar shims (`_legacy_vulkan.ll`, `_legacy_amdgcn.ll`), and the
+kernel entry wrappers (`_vulkan_entry.ll`, `_amdgcn_entry.ll`) are checked-in
+LLVM IR under `blood_gpu/shims/`; `amdgcn_defs_for` loads only the shims
+reachable from each kernel closure. `retarget.py` shrank from 4,896 to 583
+lines and generated `.ll`/`.o`/`.hsaco`/`.spv` outputs stayed byte-identical
+to the previous build.
+`kern.blood`'s gfx1151-only WMMA kernels
+(`k_q8f16*`, `k_q4kf16*`, `k_q5kf16*`, `k_q6kf16*`, `k_w8a8*`) are still
+10-19 line stubs forwarding to `GpuDev.<quant>_tile`, while `gufo_host/build.sh`
+already compiles gfx1151 HIP/C++20 kernels with `hipcc --offload-arch=gfx1151`.
+Per-kernel shim filtering and the parallel build are also done (generated
+AMDGPU IR dropped from 120 MB to 4.1 MB, `just kernels` 14.3 s -> ~2 s).
 
 Partial cleanup is done (`parse_module`, shared attribute/helper functions,
 `strip_site_prof`, `move_allocas_private`). The remaining work is:
@@ -20,8 +35,12 @@ Partial cleanup is done (`parse_module`, shared attribute/helper functions,
   `IRBuilder` tool. Validate generated modules with `llvm-as`/`opt`.
 - Migrate one kernel family at a time; keep `exact_spv.py` until the SPIR-V
   backend or an IR pass fixes the exactness issues.
-- Move kernel templates to checked-in `.ll` files or parameterized C++
-  builders instead of Python string literals.
+- Evaluate moving the gfx1151-only WMMA tile kernels (now checked-in `.ll` IR
+  shims) to `.hip` sources compiled by `hipcc` until Blood has native WMMA
+  intrinsics, keeping `retarget.py` only for kernels actually written in Blood.
+  All hand-written GPU IR bodies now live in checked-in files under
+  `blood_gpu/shims/`; Python only composes module headers and ABI-derived
+  parameter lines.
 
 ### 2. Refactor the monolithic benchmark loops in `gufo_host/host/batch.blood`
 
@@ -65,18 +84,6 @@ call. Remaining shim scratch, prefetch, restore, copy-event, and head/screen
 state in `shim.cpp` is thread-local. Remaining follow-up: generate the
 repetitive forwarding wrappers from the Gufo headers with libclang if the
 wrapper count keeps growing.
-
-### 4. Adopt Blood stdlib where semantics match
-
-- `tokenizer.blood` still hand-rolls open-addressing hash tables, heaps, and
-  UTF-8 helpers. Evaluate `std.Map`/`std.text` for the non-hot paths and keep
-  llama.cpp-specific mark/category flags where the stdlib differs. Benchmark
-  the hot tokenizer path before swapping containers.
-- `main.blood` and `gufo_host/host/host.blood` still parse arguments with
-  hand-written helpers. Evaluate `std.cli` for the non-performance-critical
-  commands and keep structured errors.
-- Use `std.json` consistently where JSON is built manually, unless
-  determinism requires the current byte layout.
 
 ### 9. Smaller follow-ups
 
@@ -123,11 +130,20 @@ wrapper count keeps growing.
   long `B=2` run measured graph 32.1/37.7 ms vs eager 28.0/28.7/27.8 ms. The
   prototype was reverted. Revisit only with a cheaper graph-safe sparse grid
   or fixed-width capture where the cache can hit.
-- **Overlap prefill with active decode:** packed prefill batches concurrent
-  prompts when admitted, but admission still runs on the active stream and
-  pauses decoding slots. Add overlap or non-blocking admission if late-arrival
-  prompts matter.
-
+- **Overlap prefill with active decode:** busy-server fresh prompts now use
+  the layer-incremental packed path too when no chunked slot prefill is running
+  (`allow_pack = prefilling == 0`, minimum group 1 while `active > 0`), so one
+  packed layer advances per loop tick and active decode runs every tick; idle
+  servers still require a group of two. Added the live regression
+  `test_busy_packed_prefill_overlaps_active_decode` (prefilled buffers warmed so
+  the assertion measures overlap rather than `alloc_bufs`). Admission policy
+  is now `m_pack_policy` / `m_pack_eligible` with VM tests (`m_pack_policy
+  requires a pair when idle and allows one busy prompt`, `m_pack_eligible
+  enforces fresh, length, and pass-budget bounds`). The busy path ran and returned correct
+  output before the warm-up was added; the final live run was blocked by a
+  persistent external `llama-server` holding ~26 GB of GTT memory, leaving too
+  little RAM for the 35 GB Qwen4 server. Full `just ci` passes. Cached/`<96`-token busy prompts and prompts above
+  4,096 tokens still take the chunked per-slot path.
 ### 13. macOS Metal engine follow-ups
 
 Open items from the Mac engine work; measurements and architecture are in
@@ -149,6 +165,56 @@ Open items from the Mac engine work; measurements and architecture are in
   further server work.
 
 ## Already addressed in the cleanup batches
+
+- Blood stdlib evaluation (2026-12-29): checked the remaining stdlib ideas
+  against the pinned Blood 0.0.25 toolchain. `std.cli` does not exist
+  (`blood show std.cli` reports not found), and both CLIs already parse numeric
+  arguments through `shared/args.blood` -> `std.num.parse_u64/u16` with
+  structured error sites. `shared/chat_template.blood::j_tojson` must keep
+  minja/Python `json.dumps` separators (`", "`, `": "`); `std.json.Value.encode`
+  is compact RFC 8259. The tokenizer's arena/open-addressing tables remain
+  custom for raw-byte keys, llama.cpp mark/category flags, and the hot BPE path
+  (`std.Map` copies keys), so no swap is justified without a tokenizer benchmark
+  showing a win.
+- Prompt-cache invalidation (2026-12-29): a slot now clears `pcache_valid`
+  as soon as a new request starts mutating its attention/indexer/state buffers
+  (`serve_multi.blood`), and `m_finish_slot` invalidates the prompt snapshot
+  when generated tokens push the slot past the 8,192-token indexer ring. Added
+  two live regressions (`test_aborted_prefill_invalidates_prompt_cache`,
+  `test_long_generation_invalidates_prompt_cache`); live suite 16/16, and the
+  aborted-prefill test fails on the pre-fix binary (`cache_n=243 != 0`).
+
+- Standalone MoE gate check with Blood FFN configured (2026-12-29): added a
+  Gufo-only FFN context (`gk_ffn_ctx_new_gufo`) for `run_moe`, whose single-call
+  gate+up+SwiGLU check reads the gated output rather than the Blood panel
+  handoff. Verified with `blood-host SHARD SHARD 128 2` both with and without
+  `VEIN_BLOOD_FFN_DIR`: all three legacy checks pass and their hashes match;
+  `just ci` stays green.
+
+- Per-kernel AMDGPU shim filtering and parallel kernel build (2026-12-29):
+  `blood_gpu/retarget.py` now emits only the `@__vein_gpu_*` definitions
+  transitively called by each kernel closure (`amdgcn_defs_for`), and
+  `blood_gpu/build.sh` runs the independent Vulkan/AMDGPU kernel and SIMD
+  probe pipelines in parallel (bounded by `BLOOD_GPU_JOBS`, default `nproc`).
+  Generated `*_amd.ll` size dropped from ~120 MB to 4.1 MB; `just kernels`
+  dropped from 14.3 s to 2.0 s on 32 cores; all 248 final `.spv`/`.hsaco`/
+  `.o`/`blood_kernels_gen.blood` outputs are byte-identical to the baseline
+  and the spill gate stays clean.
+- CI awareness for C++/HIP and workspace lint (2026-12-29): `just check` now
+  runs `blood lint shared` and `blood lint gufo_host/host` (0 findings each),
+  and `just ci` includes a `check-cpp` recipe (`gufo_host/check-cpp.sh`) that
+  runs `hipcc -fsyntax-only` (`-nogpulib`, `-DENGINE_ENABLE_HIP=1`) in parallel
+  over the standalone `blood_dense.hip.cpp`, `blood_ffn.hip.cpp`,
+  `capture_check.cpp`, `run_native.cpp`, and `moe_group_bench.cpp`, plus the
+  Gufo-dependent shims against the pinned `GUFO_PIN` worktree when a Gufo
+  checkout is available.
+- Shared `.hsaco` kernarg scanner (2026-12-29): extracted
+  `gufo_host/blood_hsaco_util.h::ReadKernargSize` from the duplicated copies in
+  `blood_dense.hip.cpp` and `blood_ffn.hip.cpp`, reading the whole `.hsaco`
+  instead of truncating at 64 KiB, and included the new header in the
+  `gufo_host/build.sh` incremental rebuild check. Verified with a synthetic file
+  placing the metadata past 64 KiB, real `.hsaco` values (36/68/76), a native
+  host rebuild/link, and `just ci`.
 
 - Tokenizer allocation cleanup (`defer` in `tokenize_text`, `destroy`,
   partial-state cleanup on create failure).

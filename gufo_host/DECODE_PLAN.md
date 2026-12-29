@@ -1059,7 +1059,8 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       compact bucket rows) and `k_q5/q6kf16_moe_panel_h` (read panels directly
       without a `rows_in` map, scatter F16 output to slots), selected
       automatically by `gufo_host/blood_ffn.hip.cpp` when present. Bit-identical
-      to the slot path: full-model N=4096 logits hash `12908493355752779822`;
+      to the slot path (pre-lane-remap): full-model N=4096 logits hash
+      `12908493355752779822`;
       `moe_group_bench OLD panelab SHARD 4096 REPS NEW` reports `bad=0` over
       67,108,864 outputs for all four gate/down weight combos, uniform and skew,
       at 1024/4096 tokens. Interleaved kernel A/B (`panelab`) at 4096 uniform:
@@ -1068,12 +1069,18 @@ that touch a kernel pointer must stay inside the buffer it replaces.
       removing the per-j `sched.barrier` (bit-identical, timing neutral),
       scalar uniform base + opaque 32-bit weight offsets (v_add_co 74->64,
       outputs identical, timing neutral), and LLVM loop-unroll metadata
-      (metadata not preserved by the shim extractor). Remaining down gap vs
-      Gufo (~4% Q6_K, ~13% Q5_K in alternating full-model profiles) is inside
-      the stage loop, not activation layout: Gufo SASS/resource use is close
-      (Q5_K 160 VGPR/42 SGPR vs Blood 161/34; Q6_K 167/42 vs 166/31) but Gufo
-      unrolls two stages per loop iteration while Blood keeps a runtime
-      `stage & 3` loop.
+      (metadata not preserved by the shim extractor). The remaining down gap was
+      closed on 2026-12-28 by porting Gufo's lane mapping
+      (`f_c = half_id ^ (sub_lane & 1)`), fixed K32 B quarters and Q6_K
+      zero-bias FMA: Q5_K/Q6_K down are bit-identical to Gufo's
+      `RoutedDownF16Kernel` on real weights/routing (67,108,864 outputs each at
+      4096 tokens) and equal/faster in interleaved timing; VGPR 160/166, 0
+      spills. A ping-pong loop rewrite was slower (2.507 vs 2.285 ms Q5_K; 177
+      VGPR) and was reverted. Full-model checks: baseline and Blood top1 match
+      at N=1024 (748) and N=4096 (321); `decode-gen N=1024 K=16` gives identical
+      16 tokens (Blood 16/16 teacher-forced, baseline 15/16). New N=4096
+      last-sample hash `17511036006614925126` (full logits
+      `15196733038750128831`); prior hashes predate the lane remap.
 - [x] Packed concurrent prompt prefill in the multi-slot HTTP server
       (2026-12-27): completion connections now parse into pending slots; when
       idle, `run_serve_multi` collects a burst for up to 10 ms and `m_admit_pending`
@@ -1259,9 +1266,11 @@ that touch a kernel pointer must stay inside the buffer it replaces.
     Re-measured 2026-12-28 with a warmed GPU and 6 interleaved rounds
     (reps=5): baseline median 1164.1 ms (1128.4-1374.9 ms) vs Blood median
     1105.4 ms (1081.3-1182.7 ms), about 5.3% faster; top1 321 in both.
-    Last-sample hashes: baseline `1048292927492939066`, Blood
+    Pre-lane-remap last-sample hashes: baseline `1048292927492939066`, Blood
     `12908493355752779822`; resident hashes: `11820386551618938433` and
-    `10411345115650449594`.
+    `10411345115650449594`. After the 2026-12-28 lane remap, Blood's N=4096
+    last-sample hash is `17511036006614925126` (full logits
+    `15196733038750128831`); top1 remains 321.
   - `decode-gen code.i32 N=1024 K=16`: generated token IDs identical between
     baseline and Blood (15/16 teacher-forced agreement), no GPU errors/resets.
   - Note: idle GPU clock is 600 MHz; short `reps=2` runs can stay below boost
