@@ -11,6 +11,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -197,6 +198,42 @@ class ServerProtocolTest(unittest.TestCase):
                                headers + b'\r\n')
         self.assertTrue(raw.startswith(b'HTTP/1.1 400'), raw[:80])
 
+    def test_partial_request_does_not_block_health(self):
+        with socket.create_connection(('127.0.0.1', self.port), timeout=5) as slow:
+            slow.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n')
+            time.sleep(0.05)
+            t0 = time.time()
+            st, _, body = self.request('GET', '/health', timeout=2)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(body), {'status': 'ok'})
+            self.assertLess(time.time() - t0, 1.0)
+
+    def test_oversized_request_is_rejected_without_blocking_health(self):
+        huge_len = 5 * 1024 * 1024
+        with socket.create_connection(('127.0.0.1', self.port), timeout=5) as s:
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n'
+                      b'Content-Type: application/json\r\n'
+                      b'Content-Length: ' + str(huge_len).encode() + b'\r\n\r\n')
+            s.settimeout(5)
+            try:
+                resp = s.recv(4096)
+            except (ConnectionResetError, socket.timeout):
+                resp = b''
+            self.assertTrue(resp.startswith(b'HTTP/1.1 400') or resp == b'',
+                            resp[:80])
+        t0 = time.time()
+        st, _, body = self.request('GET', '/health', timeout=2)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), {'status': 'ok'})
+        self.assertLess(time.time() - t0, 1.0)
+
+    def test_oversized_prompt_is_rejected(self):
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': 'x' * (2 * 1024 * 1024 + 1024),
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 400)
+        self.assertIn('prompt too large', json.loads(body)['error']['message'])
+
     def test_streaming_and_non_streaming_parity(self):
         req = {'prompt': 'Say hello', 'max_tokens': 4, 'temperature': 0}
         st, _, body = self.post_json('/v1/completions', req)
@@ -270,6 +307,43 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertEqual(json.loads(call['function']['arguments']),
                          {'city': 'Paris'})
 
+    def test_aborted_prefill_invalidates_prompt_cache(self):
+        prefix = ('cache-invalidate-' + str(time.time_ns()) + ' ' +
+                  'The quick brown fox jumps over the lazy dog.\n' * 20)
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': prefix, 'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200)
+
+        # Send a mismatched request that resets the slot state, then half-close
+        # so the server aborts at its first prefilling tick without replying.
+        req = json.dumps({'prompt': 'zebra ' * 200, 'max_tokens': 2,
+                          'temperature': 0}).encode()
+        with socket.create_connection(('127.0.0.1', self.port), timeout=10) as s:
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n'
+                      b'Content-Type: application/json\r\n'
+                      b'Content-Length: ' + str(len(req)).encode() +
+                      b'\r\n\r\n' + req)
+            s.shutdown(socket.SHUT_WR)
+            s.settimeout(10)
+            chunks = []
+            while True:
+                try:
+                    b = s.recv(4096)
+                except (socket.timeout, ConnectionResetError):
+                    break
+                if not b:
+                    break
+                chunks.append(b)
+        self.assertEqual(b''.join(chunks), b'',
+                         'aborted prefill should close without a response')
+
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': prefix + 'Again', 'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200)
+        second = json.loads(body)
+        self.assertEqual(second['timings']['cache_n'], 0,
+                         'aborted prefill must not leave a usable prompt cache')
+
     def test_cached_prompt_suffix(self):
         prefix = 'The quick brown fox jumps over the lazy dog.\n' * 20
         st, _, body = self.post_json('/v1/completions', {
@@ -287,6 +361,24 @@ class ServerProtocolTest(unittest.TestCase):
                          second['usage']['prompt_tokens'] - second['timings']['cache_n'])
         self.assertGreater(second['timings']['prompt_n'], 0)
 
+    def test_long_generation_invalidates_prompt_cache(self):
+        prefix = (f'ring-wrap-{time.time_ns()} ' +
+                  'The quick brown fox jumps over the lazy dog.\n' * 800)
+        st, _, body = self.post_json('/tokenize', {'content': prefix})
+        self.assertEqual(st, 200)
+        self.assertGreater(len(json.loads(body)['tokens']), 8192)
+
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': prefix, 'max_tokens': 4, 'temperature': 0})
+        self.assertEqual(st, 200)
+
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': prefix + 'Again', 'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200)
+        second = json.loads(body)
+        self.assertEqual(second['timings']['cache_n'], 0,
+                         'generation past RING must not leave a usable prompt cache')
+
     def test_concurrent_packed_prompts(self):
         prompts = [
             ('alpha ' * 80) + str(i)
@@ -301,6 +393,110 @@ class ServerProtocolTest(unittest.TestCase):
             self.assertEqual(st, 200)
             obj = json.loads(body)
             self.assertGreater(obj['usage']['completion_tokens'], 0)
+
+    def test_packed_prefill_keeps_health_responsive(self):
+        prompt = ('alpha ' * 900) + 'x'
+        req_obj = {'prompt': prompt, 'max_tokens': 2, 'temperature': 0}
+        st, _, single_body = self.post_json('/v1/completions', req_obj)
+        self.assertEqual(st, 200)
+        single_text = json.loads(single_body)['choices'][0]['text']
+        body = json.dumps(req_obj).encode()
+        req = (b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n'
+               b'Content-Type: application/json\r\n'
+               b'Content-Length: ' + str(len(body)).encode() +
+               b'\r\nConnection: close\r\n\r\n' + body)
+        socks = [socket.create_connection(('127.0.0.1', self.port), timeout=5)
+                 for _ in range(2)]
+        results = []
+
+        def read_resp(sock):
+            chunks = []
+            sock.settimeout(30)
+            while True:
+                try:
+                    b = sock.recv(65536)
+                except socket.timeout:
+                    break
+                if not b:
+                    break
+                chunks.append(b)
+            results.append(b''.join(chunks))
+
+        try:
+            # Both complete requests are already queued on the server before
+            # it wakes, so they enter the same packed-prefill burst.
+            for sock in socks:
+                sock.sendall(req)
+            threads = [threading.Thread(target=read_resp, args=(sock,))
+                       for sock in socks]
+            for th in threads:
+                th.start()
+            time.sleep(0.005)
+            latencies = []
+            while any(th.is_alive() for th in threads):
+                t0 = time.time()
+                st, _, health = self.request('GET', '/health', timeout=5)
+                dt = time.time() - t0
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(health), {'status': 'ok'})
+                latencies.append(dt)
+                time.sleep(0.01)
+            for th in threads:
+                th.join()
+        finally:
+            for sock in socks:
+                sock.close()
+        self.assertEqual(len(results), 2)
+        for raw in results:
+            self.assertTrue(raw.startswith(b'HTTP/1.1 200'), raw[:80])
+            packed = json.loads(raw.split(b'\r\n\r\n', 1)[1])
+            self.assertEqual(packed['choices'][0]['text'], single_text)
+        self.assertTrue(latencies)
+        self.assertLess(max(latencies), 0.5)
+
+    def test_busy_packed_prefill_overlaps_active_decode(self):
+        prompt = ('omega ' * 1900) + 'x'
+        st, _, _ = self.post_json('/v1/completions', {
+            'prompt': prompt, 'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200)
+
+        active_req = json.dumps({'prompt': 'Count slowly.', 'max_tokens': 1024,
+                                 'temperature': 0, 'stream': True}).encode()
+        s = socket.create_connection(('127.0.0.1', self.port), timeout=10)
+        try:
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n'
+                      b'Content-Type: application/json\r\n'
+                      b'Content-Length: ' + str(len(active_req)).encode() +
+                      b'\r\n\r\n' + active_req)
+            s.settimeout(10)
+            buf = b''
+            deadline = time.time() + 10
+            while b'data:' not in buf and time.time() < deadline:
+                chunk = s.recv(4096)
+                self.assertTrue(chunk, 'active stream closed before first token')
+                buf += chunk
+            self.assertIn(b'data:', buf)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(self.post_json, '/v1/completions', {
+                    'prompt': prompt, 'max_tokens': 1, 'temperature': 0})
+                latencies = []
+                while not fut.done():
+                    t0 = time.time()
+                    st, _, health = self.request('GET', '/health', timeout=5)
+                    dt = time.time() - t0
+                    self.assertEqual(st, 200)
+                    self.assertEqual(json.loads(health), {'status': 'ok'})
+                    latencies.append(dt)
+                    time.sleep(0.01)
+                st, _, body = fut.result(timeout=60)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(body)['usage']['completion_tokens'], 1)
+            self.assertTrue(latencies)
+            self.assertLess(max(latencies), 0.35,
+                            'busy packed prefill must not stall active decode/health')
+        finally:
+            s.close()
 
     def test_chat_tool_call_streaming(self):
         req = {

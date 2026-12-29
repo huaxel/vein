@@ -297,6 +297,12 @@ priv fn m_finish_slot(mut slots: Vec<MSlot>, si: u64, model_id: str, decode_ns: 
         slots[si].cache.clear()
         slots[si].cache_valid = false
     }
+    // The prompt snapshot stores recurrent state and logits, not the indexer
+    // ring/block buffers. Once generation pushes the slot past RING tokens,
+    // the ring has overwritten prompt entries needed to resume that snapshot.
+    if slots[si].produced > 0u64 && slots[si].n_prompt + slots[si].produced > RING.to_u64() {
+        slots[si].pcache_valid = false
+    }
     slots[si].active = false
     slots[si].raw = -1i32
 }
@@ -473,34 +479,14 @@ priv fn m_prompt_text(parsed: std.json.Value, is_chat: bool) -> (str, bool) fail
     }
 }
 
-/// Take one accepted connection; static endpoints are answered directly.
-priv fn m_handle_conn(
-    move conn: std.os.Fd, tok: u64, eos: u64, think_end_id: u64, model_id: str,
+/// Handle one parsed request; static endpoints are answered directly.
+priv fn m_handle_request(
+    req: ServeRequest, raw: i32, tok: u64, eos: u64, think_end_id: u64, model_id: str,
     chat_tmpl: str, webui_path: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work
 ) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
-    let bad_request = false
-    let req = try {
-        sr_read_request(conn)?
-    } catch {
-        std.Malformed { .. } => {
-            bad_request = true
-            ServeRequest { method: "GET", path: "/bad", body: Vec.new() }
-        },
-        std.sys.IoError { .. } => {
-            bad_request = true
-            ServeRequest { method: "GET", path: "/bad", body: Vec.new() }
-        },
-    }
-    let raw = sr_raw_fd(conn)
-    let _ = std.os.into_raw(move conn)
-    if bad_request {
-        let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_body("malformed request"))
-        m_close_raw(raw)
-        return false
-    }
     if req.path == "/health" {
         let _ = sr_http_raw(raw, 200u64, "application/json", "{\"status\":\"ok\"}")
         m_close_raw(raw)
@@ -607,6 +593,11 @@ priv fn m_handle_conn(
     let prompt_text = pt.0
     let thinking_open = pt.1
     let pb = std.bytes.of_str(prompt_text)
+    if pb.len() > SR_MAX_PROMPT_BYTES {
+        let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_body("prompt too large"))
+        m_close_raw(raw)
+        return false
+    }
     let pids = try {
         lbt.tokenize_text(tok, pb[..], true, true)?
     } catch {
@@ -771,7 +762,10 @@ priv fn m_handle_conn(
     slots[si].finish = "length"
     slots[si].alive = true
     slots[si].rng = 0u64
+    // Serving this request mutates the slot's attention/indexer/state buffers;
+    // invalidate both cached-token claims until this request owns the slot.
     slots[si].cache_valid = false
+    slots[si].pcache_valid = false
     slots[si].d2_ready = use_d2_prompt
     slots[si].d2_avail = use_d2_prompt
     if use_d2_prompt {
@@ -858,18 +852,107 @@ priv fn m_slot_counts(slots: Vec<MSlot>) -> MSlotCounts {
     MSlotCounts { active, prefilling, pending }
 }
 
+/// State of an in-progress packed prefill, stepped one layer per event-loop
+/// tick so connections (including `/health`) stay responsive during a pass.
+priv struct PackRun {
+    active: bool,
+    group: Vec<u64>,
+    flat: Vec<u8>,
+    seq_offs: Vec<u64>,
+    lens: Vec<u64>,
+    psts: Vec<LState>,
+    feat_offs: Vec<u64>,
+    any_d2: bool,
+    feats: u64,
+    p: PackedPrefill,
+}
+
+priv fn m_pack_new() -> PackRun {
+    PackRun {
+        active: false,
+        group: Vec.new(),
+        flat: Vec.new(),
+        seq_offs: Vec.new(),
+        lens: Vec.new(),
+        psts: Vec.new(),
+        feat_offs: Vec.new(),
+        any_d2: false,
+        feats: 0u64,
+        p: PackedPrefill { offs: Vec.new(), starts: Vec.new(), total: 0u64, il: 0u64, ng_done: false },
+    }
+}
+
+/// Run one layer of the active packed prefill. On the final layer, finish the
+/// head/finalize work and return true; otherwise return false.
+priv fn m_pack_step(
+    tok: u64, eos: u64, think_end_id: u64, model_id: str,
+    ws: [Blk], sts_all: Vec<LState>, h: Head, src: SpecSrc,
+    hq: u64, logits_host: u64, mut pbuf: Bufs,
+    pack_logits_dev: u64, pack_res_dev: u64, pack_pos_dev: u64,
+    mut slots: Vec<MSlot>, d2_slots: [u64],
+    mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>,
+    mut sw: lbs.Work, mut pack: PackRun
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+    let done = prefill_packed_step(pbuf, ws[..], pack.psts[..], src, pack.flat[..], pack.seq_offs[..], pack.lens[..], pack.group.len(), pack_pos_dev, pack_res_dev, pack.feats, mut pack.p)?
+    if !done {
+        return false
+    }
+    sync()?
+    let gi: u64 = 0
+    while gi < pack.group.len() {
+        let s0 = pack.group[gi]
+        if pack.any_d2 && slots[s0].d2_ready && s0 < d2_slots.len() && d2_slots[s0] != 0u64 {
+            let d2h_s = d2_slots[s0]
+            hip_ok(D2.inject(d2h_s, pack.feats + pack.feat_offs[gi] * 5 * HID * 2, 0u64, slots[s0].n_prompt.to_u32()), 152)?
+        }
+        gi += 1u64
+    }
+    run_head(pbuf, h, pack_res_dev, pack.group.len(), hq, pack_logits_dev)?
+    sync()?
+    gi = 0
+    while gi < pack.group.len() {
+        let s0 = pack.group[gi]
+        hip_ok(Hip.hipMemcpy(logits_host + s0 * VOCAB * 4, pack_logits_dev + gi * VOCAB * 4, VOCAB * 4, 2i32), 85)?
+        gi += 1u64
+    }
+    if pack.feats != 0u64 {
+        hip_ok(Hip.hipFree(pack.feats), 88)?
+        pack.feats = 0u64
+    }
+    gi = 0
+    while gi < pack.group.len() {
+        let s0 = pack.group[gi]
+        slots[s0].pending = false
+        let _ = m_prefill_finalize(tok, s0, eos, think_end_id, model_id, logits_host + s0 * VOCAB * 4, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?
+        gi += 1u64
+    }
+    pack.active = false
+    true
+}
+
+/// Packed-prefill admission policy: never pack while the chunked path owns
+/// `pbuf`; require a pair when idle, but allow a single fresh prompt while
+/// decode is active so busy servers can overlap prefill with decode.
+priv fn m_pack_policy(active: u64, prefilling: u64) -> (bool, u64) {
+    let allow = prefilling == 0u64
+    let min_group = if active > 0u64 { 1u64 } else { 2u64 }
+    (allow, min_group)
+}
+
+/// A fresh prompt fits a packed pass if it is within the 96..MAX_TOKENS
+/// eligibility window and the group still fits one MAX_TOKENS pass.
+priv fn m_pack_eligible(base: u64, n_prompt: u64, total: u64) -> bool {
+    base == 0u64 && n_prompt >= 96u64 && n_prompt <= MAX_TOKENS && total + n_prompt <= MAX_TOKENS
+}
+
 /// Prefill pending completions. When the server is idle, fresh prompts of
 /// 96..4096 tokens are packed into shared prefill passes (weights read once
 /// across requests) until the 4096-token pass budget. Cached, short, long, or
 /// busy-server pending slots are promoted to the chunked per-slot prefill path.
 priv fn m_admit_pending(
-    tok: u64, eos: u64, think_end_id: u64, model_id: str,
-    ws: [Blk], sts_all: Vec<LState>, h: Head, src: SpecSrc,
-    hq: u64, logits_host: u64, mut pbuf: Bufs, mut pbuf_rows: u64,
-    mut slots: Vec<MSlot>, d2_slots: [u64],
-    pack_logits_dev: u64, pack_res_dev: u64, pack_pos_dev: u64,
-    mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>,
-    mut sw: lbs.Work, allow_pack: bool
+    sts_all: Vec<LState>, src: SpecSrc, mut pbuf: Bufs, mut pbuf_rows: u64,
+    mut slots: Vec<MSlot>, d2_slots: [u64], pack_pos_dev: u64,
+    mut pack: PackRun, allow_pack: bool, min_group: u64
 ) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     if allow_pack {
         let si0: u64 = 0
@@ -878,21 +961,20 @@ priv fn m_admit_pending(
                 si0 += 1u64
                 continue
             }
-            let eligible = slots[si0].base == 0u64 && slots[si0].n_prompt >= 96u64 && slots[si0].n_prompt <= MAX_TOKENS
-            if eligible {
+            if m_pack_eligible(slots[si0].base, slots[si0].n_prompt, 0u64) {
                 let group: Vec<u64> = Vec.new()
                 let lens: Vec<u64> = Vec.new()
                 let total: u64 = 0
                 let j = si0
                 while j < MSLOTS {
-                    if slots[j].pending && slots[j].base == 0u64 && slots[j].n_prompt >= 96u64 && slots[j].n_prompt <= MAX_TOKENS && total + slots[j].n_prompt <= MAX_TOKENS {
+                    if slots[j].pending && m_pack_eligible(slots[j].base, slots[j].n_prompt, total) {
                         group.push(j)
                         lens.push(slots[j].n_prompt)
                         total += slots[j].n_prompt
                     }
                     j += 1u64
                 }
-                if group.len() >= 2u64 {
+                if group.len() >= min_group {
                     if total > pbuf_rows {
                         let nb = try {
                             alloc_bufs(total)?
@@ -960,37 +1042,18 @@ priv fn m_admit_pending(
                         si0 += 1u64
                         continue
                     }
-                    prefill_packed(pbuf, ws[..], psts[..], src, flat[..], seq_offs[..], lens[..], group.len(), pack_pos_dev, pack_res_dev, feats)?
-                    sync()?
-                    gi = 0
-                    while gi < group.len() {
-                        let s0 = group[gi]
-                        if any_d2 && slots[s0].d2_ready && s0 < d2_slots.len() && d2_slots[s0] != 0u64 {
-                            let d2h_s = d2_slots[s0]
-                            hip_ok(D2.inject(d2h_s, feats + feat_offs[gi] * 5 * HID * 2, 0u64, slots[s0].n_prompt.to_u32()), 152)?
-                        }
-                        gi += 1u64
-                    }
-                    run_head(pbuf, h, pack_res_dev, group.len(), hq, pack_logits_dev)?
-                    sync()?
-                    gi = 0
-                    while gi < group.len() {
-                        let s0 = group[gi]
-                        hip_ok(Hip.hipMemcpy(logits_host + s0 * VOCAB * 4, pack_logits_dev + gi * VOCAB * 4, VOCAB * 4, 2i32), 85)?
-                        gi += 1u64
-                    }
-                    if feats != 0u64 {
-                        hip_ok(Hip.hipFree(feats), 88)?
-                    }
-                    gi = 0
-                    while gi < group.len() {
-                        let s0 = group[gi]
-                        slots[s0].pending = false
-                        let _ = m_prefill_finalize(tok, s0, eos, think_end_id, model_id, logits_host + s0 * VOCAB * 4, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?
-                        gi += 1u64
-                    }
-                    si0 += 1u64
-                    continue
+                    let pp = prefill_packed_start(pbuf, src, flat[..], seq_offs[..], lens[..], group.len(), pack_pos_dev)?
+                    pack.group = group
+                    pack.flat = flat
+                    pack.seq_offs = seq_offs
+                    pack.lens = lens
+                    pack.psts = psts
+                    pack.feat_offs = feat_offs
+                    pack.any_d2 = any_d2
+                    pack.feats = feats
+                    pack.p = pp
+                    pack.active = true
+                    return ()
                 }
             }
             si0 += 1u64
@@ -1006,16 +1069,18 @@ priv fn m_admit_pending(
     }
 }
 
-/// Accept every connection currently ready on the nonblocking listener.
-/// Completion requests are only parsed and queued as pending slots here.
-priv fn m_accept_ready(
-    listener: std.os.Fd, tok: u64, eos: u64, think_end_id: u64, model_id: str,
+/// Accept ready connections and advance every partial request without
+/// blocking; a whole request is handed to the synchronous request handler
+/// with its socket switched back to blocked writes under a send timeout.
+priv fn m_step_conns(
+    listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<SrConn>,
+    tok: u64, eos: u64, think_end_id: u64, model_id: str,
     chat_tmpl: str, webui_path: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
-    let any = false
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, Sock } fails { std.Malformed, std.sys.IoError } {
+    let did = false
     let accepting = true
     while accepting {
         let conn = try {
@@ -1026,16 +1091,86 @@ priv fn m_accept_ready(
                 continue
             },
         }
-        let _ = try {
-            std.sys.Net.set_nonblocking(conn, false)?
+        let raw = sr_raw_fd(conn)
+        let _ = std.os.into_raw(move conn)
+        if conns.len() >= SR_MAX_CONNS || !sr_set_nonblocking_raw(raw, true) {
+            m_close_raw(raw)
+            did = true
+            continue
+        }
+        let registered = try {
+            std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: raw.to_u64() + 2u64 }, std.sys.Interest.of(.Readable))?
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
-        let _ = m_handle_conn(conn, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
-        any = true
+        if !registered {
+            m_close_raw(raw)
+            did = true
+            continue
+        }
+        conns.push(SrConn { raw: raw, rx: std.bytes.Bytes.new(), last_scan: 0u64, deadline: std.sys.Clock.now() + SR_READ_TIMEOUT_NS })
+        did = true
     }
-    any
+    let take = conns.len()
+    let kept: Vec<SrConn> = Vec.new()
+    let i: u64 = 0
+    while i < take {
+        let c = try {
+            conns.swap_remove(0u64)?
+        } catch {
+            std.NotFound { .. } => {
+                break
+            },
+        }
+        let last0 = c.last_scan
+        let step_res = sr_conn_step(c.raw, mut c.rx, last0)
+        c.last_scan = step_res.0
+        match step_res.1 {
+            .More => {
+                if std.sys.Clock.now() >= c.deadline {
+                    let _ = try {
+                        std.sys.Poll.deregister(mut poller, c.raw)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    m_close_raw(c.raw)
+                    did = true
+                } else {
+                    kept.push(c)
+                }
+            },
+            .Whole { req } => {
+                let _ = try {
+                    std.sys.Poll.deregister(mut poller, c.raw)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                sr_prepare_write(c.raw)
+                let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
+                did = true
+            },
+            .Bad => {
+                let _ = try {
+                    std.sys.Poll.deregister(mut poller, c.raw)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                sr_prepare_write(c.raw)
+                let _ = sr_http_raw(c.raw, 400u64, "application/json", sr_err_body("malformed request"))
+                m_close_raw(c.raw)
+                did = true
+            },
+        }
+        i += 1u64
+    }
+    for c in move kept {
+        conns.push(c)
+    }
+    did
 }
 
 /// Report a failed prefill to the client, close its socket, and return the
@@ -1180,7 +1315,7 @@ priv fn m_prefill_step(
     (next_rr, true)
 }
 
-pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let sw = lbs.work_new()
     defer lbs.work_free(move sw)
     let bm = load_batch_model(path0, path1)?
@@ -1395,14 +1530,52 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     let poller = std.sys.Poll.open()?
     std.sys.Poll.register(mut poller, sr_raw_fd(listener), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
     let evs: Vec<std.sys.PollEvent> = Vec.new()
+    let conns: Vec<SrConn> = Vec.new()
+    let pack = m_pack_new()
     std.sys.Stdio.write_out("vein serve: listening on 127.0.0.1:$port ($MSLOTS slots)\n")?
     while true {
         let counts0 = m_slot_counts(slots)
         let b_act = counts0.active
-        let timeout: Option<u64> = if counts0.active == 0u64 && counts0.prefilling == 0u64 && counts0.pending == 0u64 { .None } else { .Some(0u64) }
+        let timeout: Option<u64> = if counts0.active == 0u64 && counts0.prefilling == 0u64 && counts0.pending == 0u64 && !pack.active {
+            if conns.len() > 0u64 {
+                let now0 = std.sys.Clock.now()
+                let wait0 = SR_READ_TIMEOUT_NS
+                let ci0: u64 = 0
+                while ci0 < conns.len() {
+                    let rem0 = if conns[ci0].deadline > now0 { conns[ci0].deadline - now0 } else { 0u64 }
+                    if rem0 < wait0 {
+                        wait0 = rem0
+                    }
+                    ci0 += 1u64
+                }
+                .Some(wait0)
+            } else {
+                .None
+            }
+        } else {
+            .Some(0u64)
+        }
         let ne = std.sys.Poll.wait(mut poller, mut evs, timeout)?
-        if ne > 0u64 {
-            let _ = m_accept_ready(listener, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+        let did_conn = if ne > 0u64 || conns.len() > 0u64 {
+            m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+        } else {
+            false
+        }
+        let woke = did_conn
+        let pack_layer = false
+        if pack.active {
+            let pack_done = m_pack_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, hq, logits_host, mut pbuf, pack_logits_dev, pack_res_dev, pack_pos_dev, mut slots, d2_slots[..], mut pen_counts, mut pen_touched, mut sw, mut pack)?
+            if !pack_done {
+                if counts0.active == 0u64 {
+                    continue
+                }
+                // Advance one packed layer per tick, then decode active slots.
+                pack_layer = true
+            } else {
+                woke = true
+            }
+        }
+        if !pack.active && (ne > 0u64 || woke) {
             let after_accept = m_slot_counts(slots)
             if after_accept.pending > 0u64 && after_accept.active == 0u64 && after_accept.prefilling == 0u64 {
                 let deadline = std.sys.Clock.now() + 10_000_000u64
@@ -1414,22 +1587,28 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                     } else {
                         let rem = deadline - now
                         let ne2 = std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?
-                        if ne2 > 0u64 {
-                            let _ = m_accept_ready(listener, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+                        if ne2 > 0u64 || conns.len() > 0u64 {
+                            let _ = m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
                         }
                     }
                 }
             }
             let ready = m_slot_counts(slots)
             if ready.pending > 0u64 {
-                let allow_pack = ready.active == 0u64 && ready.prefilling == 0u64
-                m_admit_pending(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, hq, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], pack_logits_dev, pack_res_dev, pack_pos_dev, mut pen_counts, mut pen_touched, mut sw, allow_pack)?
+                // Pack fresh concurrent prompts on an idle or busy server, but
+                // never while a chunked per-slot prefill is already active.
+                let (allow_pack, min_group) = m_pack_policy(ready.active, ready.prefilling)
+                m_admit_pending(sts_all, src, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], pack_pos_dev, mut pack, allow_pack, min_group)?
             }
             continue
         }
         // Advance one prefilling slot by one chunk, then decode active slots.
-        let (next_rr, _did) = m_prefill_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, mut pen_counts, mut pen_touched, mut sw, pf_rr)?
-        pf_rr = next_rr
+        // A packed prefill advances one layer above; skip the chunked path so
+        // both cannot share `pbuf` in the same tick.
+        if !pack_layer {
+            let (next_rr, _did) = m_prefill_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, mut pen_counts, mut pen_touched, mut sw, pf_rr)?
+            pf_rr = next_rr
+        }
         b_act = m_slot_counts(slots).active
         if b_act == 0u64 {
             continue
@@ -1993,4 +2172,24 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             jj2 += 1u64
         }
     }
+}
+
+test "m_pack_policy requires a pair when idle and allows one busy prompt" {
+    let (a0, g0) = m_pack_policy(0u64, 0u64)
+    assert a0 && g0 == 2u64
+    let (a1, g1) = m_pack_policy(1u64, 0u64)
+    assert a1 && g1 == 1u64
+    let (a2, _) = m_pack_policy(1u64, 1u64)
+    assert !a2
+    let (a3, _) = m_pack_policy(0u64, 1u64)
+    assert !a3
+}
+
+test "m_pack_eligible enforces fresh, length, and pass-budget bounds" {
+    assert m_pack_eligible(0u64, 96u64, 0u64)
+    assert !m_pack_eligible(0u64, 95u64, 0u64)
+    assert !m_pack_eligible(1u64, 200u64, 0u64)
+    assert m_pack_eligible(0u64, MAX_TOKENS, 0u64)
+    assert !m_pack_eligible(0u64, 2048u64, 2049u64)
+    assert m_pack_eligible(0u64, 2048u64, 2048u64)
 }
