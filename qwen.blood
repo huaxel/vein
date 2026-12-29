@@ -328,21 +328,21 @@ pub struct QEngine {
     pub dump_layer: u64,
 }
 
-priv fn q_i64(v: Vec<i64>, i: u64) -> i64 fails { std.Malformed } {
+priv fn q_i64(v: Vec<i64>, i: u64) -> i64 fails { std.Malformed, EngineFail } {
     if i >= v.len() { fail std.Malformed { at: 52_001u64 } }
     v[i]
 }
 
-priv fn q_ints(prefix: [u8], key: str) -> Vec<i64> fails { std.Malformed } {
+priv fn q_ints(prefix: [u8], key: str) -> Vec<i64> fails { std.Malformed, EngineFail } {
     if meta_get_ints(prefix, key)? is .Some(v) { return v }
     fail std.Malformed { at: 52_002u64 }
 }
 
-priv fn q_int(prefix: [u8], key: str) -> u64 fails { std.Malformed } {
+priv fn q_int(prefix: [u8], key: str) -> u64 fails { std.Malformed, EngineFail } {
     q_i64(q_ints(prefix, key)?, 0u64)?.to_u64()
 }
 
-priv fn q_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
+priv fn q_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed, EngineFail } {
     if meta_find(prefix, key) is .Some((ty, at)) {
         if ty == 6u32 { return std.f32.from_bits(std.bytes.load_u32_le(prefix, at)) }
         if ty == 12u32 { return std.f64.from_bits(std.bytes.load_u64_le(prefix, at)).to_f32() }
@@ -351,7 +351,7 @@ priv fn q_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
     fail std.Malformed { at: 52_003u64 }
 }
 
-priv fn q_strs(prefix: [u8], key: str) -> Vec<str> fails { std.Malformed } {
+priv fn q_strs(prefix: [u8], key: str) -> Vec<str> fails { std.Malformed, EngineFail } {
     if meta_get_strs(prefix, key)? is .Some(v) { return v }
     fail std.Malformed { at: 52_004u64 }
 }
@@ -370,13 +370,13 @@ priv fn q_dispatch(
     gx: u32, gy: u32, gz: u32,
     tx: u32, ty: u32, tz: u32,
     params: [u8],
-) -> () needs { MetalSys } fails { std.Malformed } {
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let rc = MetalSys.vm_cmd_dispatch(e.ctx.h, pipe, bufs, offs, gx, gy, gz, tx, ty, tz, params)
-    if rc != 0i32 { fail std.Malformed { at: 52_010u64 } }
+    if rc != 0i32 { fail EngineFail { at: 52_010u64 } }
     if e.profile {
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcw != 0i32 { fail std.Malformed { at: 52_011u64 } }
+        if rcw != 0i32 { fail EngineFail { at: 52_011u64 } }
         let ms = MetalSys.vm_cmd_gpu_ms(e.ctx.h)
         let prev = e.prof.lookup(pipe) ?? 0.0
         e.prof.insert(pipe, prev + ms)
@@ -384,11 +384,11 @@ priv fn q_dispatch(
     }
 }
 
-priv fn q_tensor(tensors: Map<str, TensorInfo>, name: str) -> TensorInfo fails { std.Malformed } {
+priv fn q_tensor(tensors: Map<str, TensorInfo>, name: str) -> TensorInfo fails { std.Malformed, EngineFail } {
     tensors.get(name) ?? fail std.Malformed { at: 52_005u64 }
 }
 
-priv fn q_row_stride(ty: u64, k: u64) -> u64 fails { std.Malformed } {
+priv fn q_row_stride(ty: u64, k: u64) -> u64 fails { std.Malformed, EngineFail } {
     if ty == 8u64 { return (k / 32u64) * 34u64 }
     if ty == 0u64 { return k * 4u64 }
     if ty == 11u64 { return (k / 256u64) * 110u64 }
@@ -413,7 +413,7 @@ priv fn q_gemv(
     expert_bytes: u64,
     n_slots: u64,
     x_stride: u64,
-) -> () needs { MetalSys } fails { std.Malformed } {
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = q_params([m.to_u32(), k.to_u32(), row_stride.to_u32(), expert_bytes.to_u32(), n_slots.to_u32(), x_stride.to_u32()])
     let gx = ((m + 3u64) / 4u64).to_u32()
     q_dispatch(mut e, pipe, [e.wbuf.h, x.h, y.h, ids.h], [w, x_off, y_off, 0u64], gx, n_slots.to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
@@ -425,13 +425,13 @@ priv fn q_gemv_d4(
     x: MetalBuf, x_off: u64,
     y: MetalBuf, y_off: u64,
     m: u64, k: u64,
-) -> () needs { MetalSys } fails { std.Malformed } {
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let rs = (k / 32u64) * 18u64
     let p = q_params([m.to_u32(), k.to_u32(), rs.to_u32(), 0u32, 1u32, 0u32])
     q_dispatch(mut e, e.p_q4, [e.dense_q4.h, x.h, y.h, e.dummy_ids.h], [w, x_off, y_off, 0u64], ((m + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, p[..])?
 }
 
-priv fn q_rmsnorm(mut e: QEngine, src: MetalBuf, w: u64, dst: MetalBuf, n: u64) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn q_rmsnorm(mut e: QEngine, src: MetalBuf, w: u64, dst: MetalBuf, n: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = q_params([n.to_u32(), e.cfg.eps.to_bits(), 0u32])
     q_dispatch(mut e, e.p_norm, [src.h, e.wbuf.h, dst.h], [0u64, w, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
 }
@@ -442,7 +442,7 @@ priv fn q_moe_pipe(e: QEngine, q: u64) -> u64 {
     e.p_q6k
 }
 
-pub fn q_load_config(model_path: str) -> QConfig needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+pub fn q_load_config(model_path: str) -> QConfig needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, EngineFail } {
     let prefix = read_prefix(model_path)?
     let block_count = q_int(prefix[..], "qwen35moe.block_count")?
     let nextn = if meta_get_ints(prefix[..], "qwen35moe.nextn_predict_layers")? is .Some(_) { q_int(prefix[..], "qwen35moe.nextn_predict_layers")? } else { 1u64 }
@@ -471,7 +471,7 @@ pub fn q_load_config(model_path: str) -> QConfig needs { std.sys.Fs, std.sys.Env
         n_expert, n_expert_used, n_ff_exp, n_ff_shexp, ssm_state, ssm_inner, ssm_k_heads, ssm_v_heads, ssm_conv, full_interval, q4_mask, head_q4, nextn }
 }
 
-pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let cfg = q_load_config(model_path)?
     let tensors: Map<str, TensorInfo> = Map.new()
     for t in read_tensors(model_path)? {
@@ -961,7 +961,7 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     q_dispatch(mut e, e.p_q6k_to_q4, [e.wbuf.h, e.head_q4.h], [e.output_w, 0u64], ((nhb + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cvt4[..])?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail std.Malformed { at: 52_020u64 } }
+    if rc != 0i32 { fail EngineFail { at: 52_020u64 } }
     e
 }
 
@@ -1051,20 +1051,20 @@ priv fn q_dump(mut e: QEngine, name: str, buf: MetalBuf, off: u64, nbytes: u64) 
     std.sys.Fs.write(path, data)?
 }
 
-priv fn q_dump_active(mut e: QEngine, name: str, buf: MetalBuf, off: u64, nbytes: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+priv fn q_dump_active(mut e: QEngine, name: str, buf: MetalBuf, off: u64, nbytes: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     q_sync(mut e)?
     q_dump(mut e, name, buf, off, nbytes)?
     MetalSys.vm_cmd_begin(e.ctx.h)
 }
 
-pub fn q_argmax(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed } {
+pub fn q_argmax(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let n = e.cfg.n_vocab
     let p = q_params([n.to_u32(), 256u32, 0u32, 0u32])
     q_dispatch(mut e, e.p_argmax_partial, [e.logits.h, e.am_vals.h, e.am_idxs.h], [0u64, 0u64, 0u64], 256u32, 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
     q_dispatch(mut e, e.p_argmax_final, [e.am_vals.h, e.am_idxs.h, e.am_out.h], [0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 32u32, 1u32, 1u32, p[..])?
 }
 
-pub fn q_forward(mut e: QEngine, token: u32, pos: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+pub fn q_forward(mut e: QEngine, token: u32, pos: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     if pos >= e.max_ctx { fail std.Malformed { at: 52_462u64 } }
     let cfg = e.cfg
     let n_embd = cfg.n_embd
@@ -1242,22 +1242,22 @@ pub fn q_forward(mut e: QEngine, token: u32, pos: u64) -> () needs { MetalSys, s
     }
 }
 
-priv fn q_rmsnorm_b(mut e: QEngine, src: MetalBuf, src_off: u64, w: u64, dst: MetalBuf, dst_off: u64, n: u64, t: u64) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn q_rmsnorm_b(mut e: QEngine, src: MetalBuf, src_off: u64, w: u64, dst: MetalBuf, dst_off: u64, n: u64, t: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = q_params([n.to_u32(), e.cfg.eps.to_bits(), 0u32])
     q_dispatch(mut e, e.p_norm, [src.h, e.wbuf.h, dst.h], [src_off, w, dst_off], t.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
 }
 
-priv fn q_to_half_b(mut e: QEngine, src: MetalBuf, dst: MetalBuf, total: u64) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn q_to_half_b(mut e: QEngine, src: MetalBuf, dst: MetalBuf, total: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = q_params([total.to_u32(), 0u32])
     q_dispatch(mut e, e.p_to_half, [src.h, dst.h], [0u64, 0u64], ((total + 1023u64) / 1024u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
 }
 
-priv fn q_to_half_off_b(mut e: QEngine, src: MetalBuf, src_off: u64, dst: MetalBuf, dst_off: u64, total: u64) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn q_to_half_off_b(mut e: QEngine, src: MetalBuf, src_off: u64, dst: MetalBuf, dst_off: u64, total: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = q_params([total.to_u32(), 0u32])
     q_dispatch(mut e, e.p_to_half, [src.h, dst.h], [src_off, dst_off], ((total + 1023u64) / 1024u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
 }
 
-priv fn q_gemm_q4_b(mut e: QEngine, w: u64, xh: MetalBuf, y: MetalBuf, m: u64, t: u64, k: u64) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn q_gemm_q4_b(mut e: QEngine, w: u64, xh: MetalBuf, y: MetalBuf, m: u64, t: u64, k: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let rs = (k / 32u64) * 18u64
     let p = q_params([m.to_u32(), t.to_u32(), k.to_u32(), rs.to_u32()])
     if t <= 16u64 {
@@ -1267,7 +1267,7 @@ priv fn q_gemm_q4_b(mut e: QEngine, w: u64, xh: MetalBuf, y: MetalBuf, m: u64, t
     }
 }
 
-priv fn q_gemm_half_b(mut e: QEngine, w: u64, xh: MetalBuf, y: MetalBuf, m: u64, t: u64, k: u64) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn q_gemm_half_b(mut e: QEngine, w: u64, xh: MetalBuf, y: MetalBuf, m: u64, t: u64, k: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = q_params([m.to_u32(), t.to_u32(), k.to_u32(), 0u32])
     if t <= 16u64 {
         q_dispatch(mut e, e.p_gemm_half_16, [e.router_h.h, xh.h, y.h], [w, 0u64, 0u64], ((m + 63u64) / 64u64).to_u32(), ((t + 7u64) / 8u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
@@ -1276,12 +1276,12 @@ priv fn q_gemm_half_b(mut e: QEngine, w: u64, xh: MetalBuf, y: MetalBuf, m: u64,
     }
 }
 
-priv fn q_gemm_f32_b(mut e: QEngine, w: u64, x: MetalBuf, y: MetalBuf, m: u64, k: u64, t: u64) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn q_gemm_f32_b(mut e: QEngine, w: u64, x: MetalBuf, y: MetalBuf, m: u64, k: u64, t: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = q_params([m.to_u32(), k.to_u32(), t.to_u32(), 0u32])
     q_dispatch(mut e, e.p_gemm_f32, [e.wbuf.h, x.h, y.h], [w, 0u64, 0u64], ((m + 3u64) / 4u64).to_u32(), ((t + 31u64) / 32u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
 }
 
-priv fn q_add_b(mut e: QEngine, a: MetalBuf, b: MetalBuf, total: u64) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn q_add_b(mut e: QEngine, a: MetalBuf, b: MetalBuf, total: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = q_params([total.to_u32(), 0u32])
     q_dispatch(mut e, e.p_add, [a.h, b.h], [0u64, 0u64], ((total + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
 }
@@ -1295,7 +1295,7 @@ priv fn q_moe_grouped_b(
     m: u64, k: u64,
     row_stride: u64, expert_bytes: u64,
     n_slots: u64, total_slots: u64, x_stride: u64,
-) -> () needs { MetalSys } fails { std.Malformed } {
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = q_params([m.to_u32(), k.to_u32(), row_stride.to_u32(), expert_bytes.to_u32(), n_slots.to_u32(), x_stride.to_u32(), 256u32, total_slots.to_u32()])
     q_dispatch(mut e, pipe,
         [e.wbuf.h, x.h, y.h, e.pre_task_expert.h, e.pre_task_start.h, e.pre_task_count.h, e.pre_sorted_q.h, e.pre_task_n.h],
@@ -1334,7 +1334,7 @@ priv fn q_moe_t_b(
     m: u64, k: u64,
     row_stride: u64, expert_bytes: u64,
     which: u64,
-) -> () needs { MetalSys } fails { std.Malformed } {
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = q_params([m.to_u32(), k.to_u32(), row_stride.to_u32(), expert_bytes.to_u32(), 256u32, which.to_u32(), 0u32, 0u32])
     q_dispatch(mut e, pipe,
         [e.wbuf.h, x.h, y.h, e.pre_task_expert.h, e.pre_task_start.h, e.pre_task_count.h, e.pre_task_n.h],
@@ -1351,7 +1351,7 @@ priv fn q_moe_t_split_b(
     m: u64, k: u64,
     row_stride: u64, expert_bytes: u64,
     t: u64,
-) -> () needs { MetalSys } fails { std.Malformed } {
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     if t <= 8u64 {
         q_moe_t_b(mut e, q_moe_t_pipe(e, q, 8u64), w, x, y, m, k, row_stride, expert_bytes, 0u64)?
         return ()
@@ -1367,7 +1367,7 @@ priv fn q_moe_t_split_b(
 /// Batched prefill for `ids` starting at `base_pos`. Runs all tokens through
 /// the chunked batched path (512-token chunks) and leaves the last token's
 /// logits in e.logits. Requires an active command buffer.
-pub fn q_prefill(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+pub fn q_prefill(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let n = ids.len()
     if base_pos + n > e.max_ctx { fail std.Malformed { at: 52_460u64 } }
     if n == 0u64 { return () }
@@ -1395,7 +1395,7 @@ pub fn q_prefill(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalS
     }
 }
 
-priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, want_all: bool) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, want_all: bool) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     if base_pos + t > e.max_ctx { fail std.Malformed { at: 52_461u64 } }
     let cfg = e.cfg
     let n_embd = cfg.n_embd
@@ -1605,7 +1605,7 @@ priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, wan
     }
 }
 
-pub fn q_mtp_kv_fill(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+pub fn q_mtp_kv_fill(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
     let n = ids.len()
     if base_pos + n > e.max_ctx { fail std.Malformed { at: 52_463u64 } }
     if n == 0u64 { return () }
@@ -1668,7 +1668,7 @@ pub fn q_mtp_kv_fill(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { Me
     }
 }
 
-pub fn q_mtp_draft_step(mut e: QEngine, token: u32, pos: u64, use_target_h: bool) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+pub fn q_mtp_draft_step(mut e: QEngine, token: u32, pos: u64, use_target_h: bool) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
     if pos >= e.max_ctx { fail std.Malformed { at: 52_465u64 } }
     let cfg = e.cfg
     let n_embd = cfg.n_embd
@@ -1744,7 +1744,7 @@ pub fn q_mtp_draft_step(mut e: QEngine, token: u32, pos: u64, use_target_h: bool
 }
 
 
-pub fn q_mtp_draft_token(mut e: QEngine, token: u32, pos: u64, use_target_h: bool) -> u32 needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+pub fn q_mtp_draft_token(mut e: QEngine, token: u32, pos: u64, use_target_h: bool) -> u32 needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
     let cfg = e.cfg
     let n_embd = cfg.n_embd
     let n_head = cfg.n_head
@@ -1820,7 +1820,7 @@ pub fn q_mtp_draft_token(mut e: QEngine, token: u32, pos: u64, use_target_h: boo
     metal_read_u32(e.am_out, 0u64)
 }
 
-pub fn q_mtp_draft_chain(mut e: QEngine, sampled: u32, base_pos: u64, k: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+pub fn q_mtp_draft_chain(mut e: QEngine, sampled: u32, base_pos: u64, k: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
     if base_pos + k > e.max_ctx { fail std.Malformed { at: 52_473u64 } }
     let cfg = e.cfg
     let n_embd = cfg.n_embd
@@ -1897,7 +1897,7 @@ pub fn q_mtp_draft_chain(mut e: QEngine, sampled: u32, base_pos: u64, k: u64) ->
     q_sync(mut e)?
 }
 
-pub fn q_verify_batch(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+pub fn q_verify_batch(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let t = ids.len()
     if base_pos + t > e.max_ctx { fail std.Malformed { at: 52_464u64 } }
     let i: u64 = 0
@@ -1916,7 +1916,7 @@ pub fn q_verify_batch(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { M
     }
 }
 
-pub fn q_verify_restore(mut e: QEngine, snap_idx: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+pub fn q_verify_restore(mut e: QEngine, snap_idx: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
     let cfg = e.cfg
     let gfl = cfg.n_layer * cfg.ssm_v_heads * cfg.ssm_state * cfg.ssm_state
     let cfl = cfg.n_layer * 3u64 * (cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner)
@@ -2004,7 +2004,7 @@ priv fn q_pipe_name(e: QEngine, pipe: u64) -> str {
     "unknown"
 }
 
-pub fn qwen_profile(model_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_profile(model_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let e = q_load(model_path, shader_path, max_ctx)?
     let w: u64 = 0
     while w < 8u64 {
@@ -2062,13 +2062,13 @@ priv fn q_read_ids(path: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.I
     out
 }
 
-priv fn q_sync(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn q_sync(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail std.Malformed { at: 52_030u64 } }
+    if rc != 0i32 { fail EngineFail { at: 52_030u64 } }
 }
 
-pub fn qwen_logits(model_path: str, ids_path: str, out_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_logits(model_path: str, ids_path: str, out_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = q_read_ids(ids_path)?
     let mut_e = q_load(model_path, shader_path, max_ctx)?
     let e = mut_e
@@ -2128,7 +2128,7 @@ pub fn qwen_logits(model_path: str, ids_path: str, out_path: str, shader_path: s
     out
 }
 
-pub fn qwen_debug(model_path: str, ids_path: str, outdir: str, shader_path: str, max_ctx: u64, dump_layer: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_debug(model_path: str, ids_path: str, outdir: str, shader_path: str, max_ctx: u64, dump_layer: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = q_read_ids(ids_path)?
     let mut_e = q_load(model_path, shader_path, max_ctx)?
     let e = mut_e
@@ -2154,7 +2154,7 @@ pub fn qwen_debug(model_path: str, ids_path: str, outdir: str, shader_path: str,
 }
 
 /// Reset per-sequence GDN and conv state so an engine can serve a new request.
-pub fn q_reset(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed } {
+pub fn q_reset(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     MetalSys.vm_cmd_begin(e.ctx.h)
     let stride = 4096u64 * 256u64
     let ns = e.gstate.len / 4u64
@@ -2169,12 +2169,13 @@ pub fn q_reset(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed } 
 pub struct QGenResult {
     pub tokens: Vec<u32>,
     pub stats: str,
+    pub finish: str,
 }
 
 /// Generate `n_gen` tokens (including the first) from `ids` at position 0,
 /// using MTP speculation when enabled. Stops after `stop_id` when `stop_at_eos`
 /// is set. The caller owns/frees `e`.
-pub fn qwen_generate(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, stop_id: u32) -> QGenResult needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_generate(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, stop_id: u32) -> QGenResult needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     if ids.len() == 0u64 { fail std.Malformed { at: 52_466u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_467u64 } }
     let out_ids: Vec<u32> = Vec.new()
@@ -2209,7 +2210,7 @@ pub fn qwen_generate(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, 
         q_sync(mut e)?
         st_fill_ns += std.sys.Clock.now() - ft0
     }
-    while generated < n_gen && !stop_hit {
+    while generated < n_gen && !stop_hit && pos + 1u64 < e.max_ctx {
         let remaining = n_gen - generated
         let base_ok = use_mtp && remaining >= 2u64 && (pos + 1u64 + n_draft) < e.max_ctx
         if base_ok {
@@ -2313,10 +2314,10 @@ pub fn qwen_generate(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, 
         stats.push_u64(st_first)
         stats.push("\n")
     }
-    QGenResult { tokens: out_ids, stats: stats }
+    QGenResult { tokens: out_ids, stats: stats, finish: if stop_hit { "stop" } else { "length" } }
 }
 
-pub fn qwen_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = q_read_ids(ids_path)?
     let mut_e = q_load(model_path, shader_path, max_ctx)?
     let e = mut_e
@@ -2335,7 +2336,7 @@ pub fn qwen_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str, ma
 
 /// Tokenize `text` with an open tokenizer, run generation on an engine, and
 /// detokenize the generated tokens (stopping at EOS, excluding EOS).
-pub fn qwen_generate_text(mut e: QEngine, st: u64, text: str, n_gen: u64) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_generate_text(mut e: QEngine, st: u64, text: str, n_gen: u64) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
     let ids = lbt.tokenize_text(st, text[..], false, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 52_101u64 } }
@@ -2349,12 +2350,12 @@ pub fn qwen_generate_text(mut e: QEngine, st: u64, text: str, n_gen: u64) -> QGe
         }
     }
     let out = std.text.from_utf8_lossy(mut_bytes[..])
-    QGenText { text: out, prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats }
+    QGenText { text: out, prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats, finish: r.finish }
 }
 
 /// Tokenize `text`, generate up to `n_gen` tokens up to EOS (greedy), and
 /// detokenize the generated tokens (excluding EOS) into UTF-8 text.
-pub fn qwen_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 52_100u64 } }
@@ -2370,20 +2371,20 @@ pub fn qwen_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, m
 
 /// Render an OpenAI-style request JSON with the Qwen4 chat template, then
 /// tokenize and generate greedy text (up to EOS or `n_gen` tokens).
-pub fn qwen_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let body = std.sys.Fs.read(request_path)?
     let text = chat_qwen4_json(body[..])?
     qwen_text_gen(model_path, text, n_gen, shader_path, max_ctx)?
 }
 
 /// Tokenize a raw prompt file and generate greedy text (up to EOS or `n_gen`).
-pub fn qwen_text(model_path: str, prompt_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_text(model_path: str, prompt_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let raw = std.sys.Fs.read(prompt_path)?
     let text = std.text.from_utf8_lossy(raw[..])
     qwen_text_gen(model_path, text, n_gen, shader_path, max_ctx)?
 }
 
-pub fn qwen_bench(model_path: str, reps: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_bench(model_path: str, reps: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let mut_e = q_load(model_path, shader_path, max_ctx)?
     let e = mut_e
     // warm up
@@ -2420,7 +2421,7 @@ pub fn qwen_bench(model_path: str, reps: u64, shader_path: str, max_ctx: u64) ->
     out
 }
 
-pub fn qwen_prefill_bench(model_path: str, ids_path: str, reps: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_prefill_bench(model_path: str, ids_path: str, reps: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = q_read_ids(ids_path)?
     let e = q_load(model_path, shader_path, max_ctx)?
     let w: u64 = 0
@@ -2458,7 +2459,7 @@ pub fn qwen_prefill_bench(model_path: str, ids_path: str, reps: u64, shader_path
     out
 }
 
-pub fn qwen_prefill_profile(model_path: str, ids_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_prefill_profile(model_path: str, ids_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = q_read_ids(ids_path)?
     let e = q_load(model_path, shader_path, max_ctx)?
     let w: u64 = 0
@@ -2507,7 +2508,7 @@ pub fn qwen_prefill_profile(model_path: str, ids_path: str, shader_path: str, ma
 }
 
 /// Sampled generation with probabilistic MTP speculative decoding.
-pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, stop_id: u32, sp: GenSample) -> QGenResult needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, stop_id: u32, sp: GenSample) -> QGenResult needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail } {
     if ids.len() == 0u64 { fail std.Malformed { at: 52_468u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_469u64 } }
     let out_ids: Vec<u32> = Vec.new()
@@ -2538,7 +2539,7 @@ pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos
         q_mtp_kv_fill(mut e, ids[..], 0u64)?
         q_sync(mut e)?
     }
-    while generated < n_gen && !stop_hit {
+    while generated < n_gen && !stop_hit && pos + 1u64 < e.max_ctx {
         let remaining = n_gen - generated
         let base_ok = use_mtp && remaining >= 2u64 && (pos + 1u64 + n_draft) < e.max_ctx
         if base_ok {
@@ -2548,7 +2549,7 @@ pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos
             let qall = lbs.CAlloc.malloc(k * n * 4u64)
             let pcur = lbs.CAlloc.malloc(n * 4u64)
             if qall == 0u64 || pcur == 0u64 {
-                fail std.Malformed { at: 52_450u64 }
+                fail EngineFail { at: 52_450u64 }
             }
             let drafts: Vec<u32> = Vec.new()
             let cur = mut_id
@@ -2663,11 +2664,11 @@ pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos
         stats.push_u64(st_ver_ns)
         stats.push("\n")
     }
-    QGenResult { tokens: out_ids, stats: stats }
+    QGenResult { tokens: out_ids, stats: stats, finish: if stop_hit { "stop" } else { "length" } }
 }
 
 /// Plain greedy-decode path with temperature/top-k/top-p/min-p sampling.
-pub fn qwen_generate_text_sampled(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_generate_text_sampled(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
     let stop_id = eos.to_u32()
     let ids = lbt.tokenize_text(st, text[..], false, true)?
@@ -2681,11 +2682,11 @@ pub fn qwen_generate_text_sampled(mut e: QEngine, st: u64, text: str, n_gen: u64
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
-    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats }
+    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats, finish: r.finish }
 }
 
 /// Streaming MTP/decode: emits one SSE content event per generated token delta.
-pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample, fd: std.os.Fd, model: str) -> (u64, u64) needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample, fd: std.os.Fd, model: str) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
     let stop_id = eos.to_u32()
     let ids = lbt.tokenize_text(st, text[..], false, true)?
@@ -2715,7 +2716,7 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
             q_mtp_kv_fill(mut e, ids[..], 0u64)?
             q_sync(mut e)?
         }
-        while generated < n_gen && !stop_hit {
+        while generated < n_gen && !stop_hit && pos + 1u64 < e.max_ctx {
             let remaining = n_gen - generated
             let base_ok = use_mtp && remaining >= 2u64 && (pos + 1u64 + n_draft) < e.max_ctx
             if base_ok {
@@ -2725,7 +2726,7 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
                 let qall = lbs.CAlloc.malloc(k * n * 4u64)
                 let pcur = lbs.CAlloc.malloc(n * 4u64)
                 if qall == 0u64 || pcur == 0u64 {
-                    fail std.Malformed { at: 52_451u64 }
+                    fail EngineFail { at: 52_451u64 }
                 }
                 let drafts: Vec<u32> = Vec.new()
                 let cur = mut_id
@@ -2818,7 +2819,7 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
             }
         }
         sse_emit_pending(fd, model, pending)?
-        return (ids.len(), generated)
+        return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" } }
     }
     MetalSys.vm_cmd_begin(e.ctx.h)
     q_argmax(mut e)?
@@ -2836,11 +2837,11 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
         q_mtp_kv_fill(mut e, ids[..], 0u64)?
         q_sync(mut e)?
     }
-    while generated < n_gen && !stop_hit {
+    while generated < n_gen && !stop_hit && pos + 1u64 < e.max_ctx {
         let remaining = n_gen - generated
         let base_ok = use_mtp && remaining >= 2u64 && (pos + 1u64 + n_draft) < e.max_ctx
         if base_ok {
-            let k = if n_draft < remaining - 1u64 { n_draft } else { remaining - 2u64 + 1u64 }
+            let k = if n_draft < remaining - 1u64 { n_draft } else { remaining - 1u64 }
             let base_pos = pos + 1u64
             q_mtp_draft_chain(mut e, mut_id, base_pos, k)?
             let drafts: Vec<u32> = Vec.new()
@@ -2911,10 +2912,10 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
         }
     }
     sse_emit_pending(fd, model, pending)?
-    (ids.len(), generated)
+    QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" } }
 }
 
-pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 52_200u64 } }
@@ -2935,6 +2936,7 @@ pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) ->
         } catch {
             std.sys.IoError { .. } => true,
             std.Malformed { .. } => true,
+            EngineFail { .. } => true,
         }
         let _ = ok
         std.sys.Net.close_quiet(move fd)
@@ -2942,7 +2944,7 @@ pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) ->
     q_free(mut e)
 }
 
-priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let req_opt: Option<HttpRequest> = try {
         .Some(http_read_request(fd)?)
     } catch {
@@ -2980,11 +2982,27 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64) -> ()
             }
             true
         },
+        EngineFail { at } => {
+            let msg = "qwen engine failed at "
+            msg.push_u64(at)
+            std.sys.Stdio.eprintln(msg)
+            let _ = try {
+                if !hs.headers_sent {
+                    http_send_error(fd, "500", "engine failed")?
+                } else {
+                    sse_error(fd, "engine failed")?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            true
+        },
         std.sys.IoError { .. } => true,
     }
 }
 
-priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let m_str = req.method
     let p_str = req.path
     let body = req.body[..]
@@ -2999,27 +3017,35 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, req: HttpReques
     if m_str == "POST" && (p_str == "/v1/chat/completions" || p_str == "/chat/completions") {
         let text = chat_qwen4_json(body)?
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
-        let mt = q_json_u64(root, "max_tokens", 128u64)
-        let mt2 = q_json_u64(root, "n_predict", mt)
-        let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
+        let n_gen = q_gen_limit(root)
         let sp = q_gen_sample(root)
+        let stops = q_gen_stops(root)
         if q_json_bool(root, "stream") {
             let ids = lbt.tokenize_text(st, text[..], false, true)?
             if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 52_203u64 } }
             sse_headers(fd)?
             hs.headers_sent = true
             sse_role(fd, "qwen3.6-35b-a3b")?
-            let (p_tok, g_tok) = qwen_stream_generate(mut e, st, text, n_gen, sp, fd, "qwen3.6-35b-a3b")?
-            let _ = p_tok
-            let _ = g_tok
-            sse_finish(fd, "qwen3.6-35b-a3b")?
+            if stops.len() > 0u64 {
+                // Stop sequences need the full text before it can be trimmed, so
+                // deliver the stopped response as one SSE content delta.
+                let r0 = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, text, n_gen, sp)? } else { qwen_generate_text(mut e, st, text, n_gen)? }
+                let (shown, hit) = q_trim_stops(r0.text, stops[..])
+                sse_content(fd, "qwen3.6-35b-a3b", shown)?
+                sse_finish(fd, "qwen3.6-35b-a3b", if hit { "stop" } else { r0.finish })?
+                return ()
+            }
+            let r = qwen_stream_generate(mut e, st, text, n_gen, sp, fd, "qwen3.6-35b-a3b")?
+            sse_finish(fd, "qwen3.6-35b-a3b", r.finish)?
             return ()
         }
         let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, text, n_gen, sp)? } else { qwen_generate_text(mut e, st, text, n_gen)? }
         if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
+        let (shown, hit) = q_trim_stops(r.text, stops[..])
+        let finish = if hit { "stop" } else { r.finish }
         let resp = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion\",\"model\":\"qwen3.6-35b-a3b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-        resp.push(jstr(r.text))
-        resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+        resp.push(jstr(shown))
+        resp.push("},\"finish_reason\":"); resp.push(jstr(finish)); resp.push("}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
         resp.push_u64(r.generated_tokens)
@@ -3032,15 +3058,16 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, req: HttpReques
     if m_str == "POST" && (p_str == "/completion" || p_str == "/v1/completion" || p_str == "/v1/completions") {
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
         let prompt = q_json_str(root, "prompt")
-        let mt = q_json_u64(root, "n_predict", 128u64)
-        let mt2 = q_json_u64(root, "max_tokens", mt)
-        let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
+        let n_gen = q_gen_limit(root)
         let sp = q_gen_sample(root)
+        let stops = q_gen_stops(root)
         let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)? } else { qwen_generate_text(mut e, st, prompt, n_gen)? }
         if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
+        let (shown, hit) = q_trim_stops(r.text, stops[..])
+        let finish = if hit { "stop" } else { r.finish }
         let resp = "{\"id\":\"cmpl-vein\",\"object\":\"text_completion\",\"model\":\"qwen3.6-35b-a3b\",\"choices\":[{\"index\":0,\"text\":"
-        resp.push(jstr(r.text))
-        resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+        resp.push(jstr(shown))
+        resp.push(",\"finish_reason\":"); resp.push(jstr(finish)); resp.push("}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
         resp.push_u64(r.generated_tokens)

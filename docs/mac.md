@@ -334,8 +334,10 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   loopback HTTP: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`
   (and `/chat/completions`), and `POST /completion` / `/v1/completions` /
   `/v1/completion`. Chat requests render the Qwen4 template (OpenAI `messages`
-  with `add_generation_prompt` defaulting to true), use `max_tokens` or
-  `n_predict` capped at 512, run greedy MTP/decode, and return JSON with usage
+  with `add_generation_prompt` defaulting to true), use `n_predict`,
+  `max_tokens`, or `max_completion_tokens` capped at 512, honor `stop`
+  sequences, report `finish_reason` (`stop` or `length`), run greedy
+  MTP/decode, and return JSON with usage
   token counts. `stream: true` switches chat completions to SSE
   (`text/event-stream`, role delta, per-token content deltas, finish chunk,
   `[DONE]`); delta bytes are buffered until valid UTF-8, and concatenated
@@ -349,8 +351,10 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   non-streaming) and completion routes. Per-request GDN/conv state is reset before
   prompt prefill; KV entries are overwritten by the new prompt. Handles one
   connection at a time. Malformed HTTP/JSON, empty prompts, and prompts over
-  `max_ctx` return HTTP 400 with `{"error": ...}`; generation failures return
-  500; unknown paths return 404. Streaming requests are validated before SSE
+  `max_ctx` return HTTP 400 with `{"error": ...}`; engine/GPU failures return
+  500 with the failing step logged; unknown paths return 404. Oversized or
+  malformed requests are rejected by the shared `http` parser before reaching
+  the model. Streaming requests are validated before SSE
   headers are sent, and a failure after headers emits an SSE error event
   followed by `[DONE]`. The Gemma4 `serve` server (with or without a DFlash
   draft) follows the same error contract.

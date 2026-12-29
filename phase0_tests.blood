@@ -1136,6 +1136,25 @@ test "sampler probabilities and speculative residual sampling" {
     }
 }
 
+test "stop sequences parse and trim" {
+    let r_arr = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":[\"END\",\"<!->\"]}")[..])?
+    let stops = q_gen_stops(r_arr)
+    assert stops.len() == 2u64
+    let (shown, hit) = q_trim_stops("hello END world", stops[..])
+    assert hit && shown == "hello "
+    let (shown2, hit2) = q_trim_stops("keep this", stops[..])
+    assert !hit2 && shown2 == "keep this"
+    let r_one = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":\"\\n\"}")[..])?
+    let one = q_gen_stops(r_one)
+    let (shown3, hit3) = q_trim_stops("line1\nline2", one[..])
+    assert hit3 && shown3 == "line1"
+    let r_none = std.json.Value.parse_bytes(std.bytes.of_str("{}")[..])?
+    assert q_gen_stops(r_none).len() == 0u64
+    let empty_stop = q_gen_stops(std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":\"\"}")[..])?)
+    let (shown4, hit4) = q_trim_stops("abc", empty_stop[..])
+    assert !hit4 && shown4 == "abc"
+}
+
 test "gen sample parses defaults and overrides" {
     let root = std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[]}")[..])?
     let d = q_gen_sample(root)
@@ -1152,4 +1171,19 @@ test "gen sample parses defaults and overrides" {
     assert o.top_p > 0.89f32 && o.top_p < 0.91f32
     assert o.min_p > 0.09f32 && o.min_p < 0.11f32
     assert o.seed == 7u32
+
+    // Output limit precedence: n_predict > max_tokens > max_completion_tokens,
+    // capped at 512, with 0 meaning the 128 default.
+    let lim_default = std.json.Value.parse_bytes(std.bytes.of_str("{}")[..])?
+    assert q_gen_limit(lim_default) == 128u64
+    let lim_mct = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_completion_tokens\":300}")[..])?
+    assert q_gen_limit(lim_mct) == 300u64
+    let lim_mt = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_tokens\":40,\"max_completion_tokens\":300}")[..])?
+    assert q_gen_limit(lim_mt) == 40u64
+    let lim_np = std.json.Value.parse_bytes(std.bytes.of_str("{\"n_predict\":12,\"max_tokens\":40}")[..])?
+    assert q_gen_limit(lim_np) == 12u64
+    let lim_cap = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_completion_tokens\":4096}")[..])?
+    assert q_gen_limit(lim_cap) == 512u64
+    let lim_zero = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_tokens\":0}")[..])?
+    assert q_gen_limit(lim_zero) == 128u64
 }

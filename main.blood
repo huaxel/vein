@@ -464,6 +464,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -480,6 +485,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -498,6 +508,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -514,6 +529,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -528,6 +548,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -544,6 +569,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -562,6 +592,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -579,6 +614,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -595,6 +635,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -610,6 +655,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -628,6 +678,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -649,6 +704,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("gemma4 spec failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 spec failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -666,6 +726,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -682,6 +747,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -703,6 +773,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("gemma4 spec failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 spec failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -720,6 +795,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("gemma4 spec failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 spec failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -747,6 +827,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 return 0u8
@@ -766,6 +851,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -782,6 +872,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -800,6 +895,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -816,6 +916,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -834,6 +939,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 return 0u8
@@ -849,6 +959,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -867,6 +982,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -882,6 +1002,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -899,6 +1024,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
                         fail std.Malformed { at }
                     },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
@@ -915,6 +1045,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
                         fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
                     },
                     _ => ?,
                 }
@@ -946,6 +1081,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     std.sys.Stdio.eprintln("metal-probe failed at ${at}: ${msg}")
                     fail std.Malformed { at }
                 },
+                EngineFail { at } => {
+                    let msg = provide { MetalSys } { metal_last_error() }
+                    std.sys.Stdio.eprintln("metal-probe failed at ${at}: ${msg}")
+                    fail EngineFail { at }
+                },
                 _ => ?,
             }
             std.sys.Stdio.write_out(res)?
@@ -963,6 +1103,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     let msg = provide { MetalSys } { metal_last_error() }
                     std.sys.Stdio.eprintln("metal-probe failed at ${at}: ${msg}")
                     fail std.Malformed { at }
+                },
+                EngineFail { at } => {
+                    let msg = provide { MetalSys } { metal_last_error() }
+                    std.sys.Stdio.eprintln("metal-probe failed at ${at}: ${msg}")
+                    fail EngineFail { at }
                 },
                 _ => ?,
             }
@@ -1434,9 +1579,25 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             let _ = ok
             1u8
         },
-        std.sys.IoError { .. } => {
+        EngineFail { at } => {
+            let msg = "vein: engine error (code "
+            msg.push_u64(at)
+            msg.push(")\n")
             let ok = try {
-                std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str("vein: I/O error\n")[..])?
+                std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(msg)[..])?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = ok
+            1u8
+        },
+        std.sys.IoError { kind: _, path } => {
+            let msg = "vein: I/O error: "
+            msg.push(path)
+            msg.push("\n")
+            let ok = try {
+                std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(msg)[..])?
                 true
             } catch {
                 std.sys.IoError { .. } => false,

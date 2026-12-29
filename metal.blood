@@ -39,6 +39,14 @@ pub extern service MetalSys {
     fn vm_copy_bytes(dst: u64, src: u64, n: u64) = "vm_copy_bytes";
 }
 
+/// A GPU or Metal runtime failure (dispatch, command buffer, allocation,
+/// shader compilation). Distinct from `std.Malformed` (bad request input) so
+/// servers can return 500 and CLI callers can report the failing step.
+@derive(Copy)
+pub struct EngineFail {
+    at: u64,
+}
+
 /// A Metal context: device + command queue.
 @derive(Copy)
 pub struct MetalCtx {
@@ -53,11 +61,11 @@ pub struct MetalBuf {
     pub len: u64,
 }
 
-pub fn metal_ctx_new() -> MetalCtx needs { MetalSys } fails { std.Malformed } {
+pub fn metal_ctx_new() -> MetalCtx needs { MetalSys } fails { EngineFail } {
     let err = [0u8; 512]
     let h = MetalSys.vm_ctx_new(mut err[..])
     if h == 0u64 {
-        fail std.Malformed { at: 30_001u64 }
+        fail EngineFail { at: 30_001u64 }
     }
     MetalCtx { h }
 }
@@ -76,18 +84,18 @@ pub fn metal_ctx_free(ctx: MetalCtx) needs { MetalSys } {
     MetalSys.vm_ctx_free(ctx.h)
 }
 
-pub fn metal_buf_new(ctx: MetalCtx, bytes: u64) -> MetalBuf needs { MetalSys } fails { std.Malformed } {
+pub fn metal_buf_new(ctx: MetalCtx, bytes: u64) -> MetalBuf needs { MetalSys } fails { EngineFail } {
     let h = MetalSys.vm_buf_new(ctx.h, bytes)
     if h == 0u64 {
-        fail std.Malformed { at: 30_002u64 }
+        fail EngineFail { at: 30_002u64 }
     }
     MetalBuf { h, ptr: MetalSys.vm_buf_ptr(h), len: bytes }
 }
 
-pub fn metal_buf_wrap(ctx: MetalCtx, ptr: u64, bytes: u64) -> MetalBuf needs { MetalSys } fails { std.Malformed } {
+pub fn metal_buf_wrap(ctx: MetalCtx, ptr: u64, bytes: u64) -> MetalBuf needs { MetalSys } fails { EngineFail } {
     let h = MetalSys.vm_buf_wrap(ctx.h, ptr, bytes)
     if h == 0u64 {
-        fail std.Malformed { at: 30_003u64 }
+        fail EngineFail { at: 30_003u64 }
     }
     MetalBuf { h, ptr, len: bytes }
 }
@@ -98,13 +106,13 @@ pub fn metal_buf_free(buf: MetalBuf) needs { MetalSys } {
 
 /// mmap a file read-only and wrap it zero-copy as a Metal buffer. Returns the
 /// buffer and the mapped length (page-rounded); keep `mapped` to unmap later.
-pub fn metal_map_file(ctx: MetalCtx, path: str) -> (MetalBuf, u64) needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+pub fn metal_map_file(ctx: MetalCtx, path: str) -> (MetalBuf, u64) needs { MetalSys, std.Unsafe } fails { EngineFail } {
     let pb = std.bytes.of_str(path)
     let out_len = [0u64; 1]
     let err = [0u8; 512]
     let ptr = MetalSys.vm_map_file(pb[..], mut out_len[..], mut err[..])
     if ptr == 0u64 {
-        fail std.Malformed { at: 30_004u64 }
+        fail EngineFail { at: 30_004u64 }
     }
     let mapped = out_len[0]
     let buf = metal_buf_wrap(ctx, ptr, mapped)?
@@ -116,23 +124,23 @@ pub fn metal_unmap_file(ptr: u64, mapped: u64) needs { MetalSys } {
 }
 
 /// Compile MSL source into a library handle.
-pub fn metal_lib_new(ctx: MetalCtx, src: str) -> u64 needs { MetalSys } fails { std.Malformed } {
+pub fn metal_lib_new(ctx: MetalCtx, src: str) -> u64 needs { MetalSys } fails { EngineFail } {
     let sb = std.bytes.of_str(src)
     let err = [0u8; 1024]
     let h = MetalSys.vm_lib_new(ctx.h, sb[..], mut err[..])
     if h == 0u64 {
-        fail std.Malformed { at: 30_005u64 }
+        fail EngineFail { at: 30_005u64 }
     }
     h
 }
 
 /// Build a compute pipeline for `name` from a library handle.
-pub fn metal_pipe_new(ctx: MetalCtx, lib: u64, name: str) -> u64 needs { MetalSys } fails { std.Malformed } {
+pub fn metal_pipe_new(ctx: MetalCtx, lib: u64, name: str) -> u64 needs { MetalSys } fails { EngineFail } {
     let nb = std.bytes.of_str(name)
     let err = [0u8; 1024]
     let h = MetalSys.vm_pipe_new(ctx.h, lib, nb[..], mut err[..])
     if h == 0u64 {
-        fail std.Malformed { at: 30_006u64 }
+        fail EngineFail { at: 30_006u64 }
     }
     h
 }

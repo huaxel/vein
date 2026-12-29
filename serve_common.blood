@@ -6,6 +6,9 @@ pub struct QGenText {
     pub prompt_tokens: u64,
     pub generated_tokens: u64,
     pub stats: str,
+    /// OpenAI finish reason: "stop" for a stop token, "length" for a token or
+    /// context limit.
+    pub finish: str,
 }
 
 // ---- local OpenAI-compatible HTTP server -----------------------------------
@@ -22,6 +25,78 @@ pub fn q_json_u64(v: std.json.Value, key: str, default: u64) -> u64 {
         },
         .None => default,
     }
+}
+
+/// Stop sequences from an OpenAI request: a string or an array of strings.
+pub fn q_gen_stops(root: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match jget(root, "stop") {
+        .Some(v) => match v {
+            .Str { value } => out.push(value.clone()),
+            .List { items } => {
+                let i: u64 = 0
+                while i < std.buf.len(items) {
+                    match items[i].clone() {
+                        .Str { value } => out.push(value),
+                        _ => (),
+                    }
+                    i += 1u64
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Earliest occurrence of any stop sequence in `hay`, or MAX.
+pub fn q_stop_at(hay: [u8], stops: [str]) -> u64 {
+    let best = 0xFFFF_FFFFu64
+    let i: u64 = 0
+    while i < stops.len {
+        let nb = std.bytes.of_str(stops[i])
+        let nv = nb.view_of()
+        let n = nv.len
+        if n > 0u64 && n <= hay.len {
+            let j: u64 = 0
+            while j + n <= hay.len {
+                let m: u64 = 0
+                let ok = true
+                while m < n && ok {
+                    if hay[j + m] != nv[m] { ok = false }
+                    m += 1u64
+                }
+                if ok {
+                    if j < best { best = j }
+                    j = hay.len
+                } else {
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Truncate `text` at the first stop sequence; returns the trimmed text and
+/// whether a stop matched.
+pub fn q_trim_stops(text: str, stops: [str]) -> (str, bool) {
+    if stops.len == 0u64 { return (text.clone(), false) }
+    let b = std.bytes.of_str(text)
+    let at = q_stop_at(b[..], stops[..])
+    if at == 0xFFFF_FFFFu64 { return (text.clone(), false) }
+    (std.text.from_utf8_lossy(b[0u64..at]), true)
+}
+
+/// Output-token limit from an OpenAI/llama.cpp request: `n_predict` wins over
+/// `max_tokens`, which wins over `max_completion_tokens`; 0 means the default
+/// and the result is capped at 512.
+pub fn q_gen_limit(root: std.json.Value) -> u64 {
+    let mt = q_json_u64(root, "max_tokens", q_json_u64(root, "max_completion_tokens", 128u64))
+    let mt2 = q_json_u64(root, "n_predict", mt)
+    if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
 }
 
 pub fn q_json_str(v: std.json.Value, key: str) -> str {
@@ -151,10 +226,22 @@ pub fn sse_role(fd: std.os.Fd, model: str) -> () needs { std.sys.Net } fails { s
     sse_send(fd, ev)?
 }
 
-pub fn sse_finish(fd: std.os.Fd, model: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn sse_content(fd: std.os.Fd, model: str, txt: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    if txt.len() == 0u64 { return () }
     let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
     ev.push(jstr(model))
-    ev.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}")
+    ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+    ev.push(jstr(txt))
+    ev.push("},\"finish_reason\":null}]}")
+    sse_send(fd, ev)?
+}
+
+pub fn sse_finish(fd: std.os.Fd, model: str, reason: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
+    ev.push(jstr(model))
+    ev.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
+    ev.push(jstr(reason))
+    ev.push("}]}")
     sse_send(fd, ev)?
     sse_send(fd, "[DONE]")?
 }
