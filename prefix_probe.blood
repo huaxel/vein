@@ -22,8 +22,6 @@ priv struct ProbeFailure {
     code: u64,
 }
 
-const SERVER_RELEASE: str = "/opt/halo-box/releases/4a0c3570777b-slim-20261222-173049"
-const SERVER_MODEL: str = "/mnt/ai_models/models/qwen35-2b-abliterated/Huihui-Qwen3.5-2B-abliterated.Q6_K.gguf"
 const PROBE_PREFIX_REPEATS: u64 = 250
 
 priv fn make_base() -> str {

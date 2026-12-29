@@ -99,14 +99,6 @@ priv fn spec_src(cat: Catalog) -> SpecSrc needs { std.Unsafe, CMem, Hip, Dk, std
     spec_src_common(cat, path0, ebase, toktab)?
 }
 
-/// Like `spec_src`, but without uploading the 540 MB Q8_0 token table; the
-/// host embeds per token instead (for memory-tight single-session servers).
-pub fn spec_src_no_table(cat: Catalog) -> SpecSrc needs { std.Unsafe, CMem, Hip, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
-    let path0 = cat.path0.clone()
-    let ebase = embed_base(path0)?
-    spec_src_common(cat, path0, ebase, 0u64)?
-}
-
 /// Return the recurrent state to just after row `keep` of the last pass (of
 /// `n` rows). keep == n needs nothing.
 priv fn rollback(ws: [Blk], sts: [LState], n: u64, keep: u64) needs { Hip, Dk } fails { std.Malformed } {

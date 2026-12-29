@@ -115,18 +115,6 @@ pub fn metal_unmap_file(ptr: u64, mapped: u64) needs { MetalSys } {
     MetalSys.vm_unmap_file(ptr, mapped)
 }
 
-/// Create/truncate a file and mmap it read-write; returns the base pointer.
-pub fn metal_map_file_rw(path: str, len: u64) -> u64 needs { MetalSys, std.Unsafe } fails { std.Malformed } {
-    let pb = std.bytes.of_str(path)
-    let out_len = [0u64; 1]
-    let err = [0u8; 512]
-    let ptr = MetalSys.vm_map_file_rw(pb[..], len, mut out_len[..], mut err[..])
-    if ptr == 0u64 {
-        fail std.Malformed { at: 30_007u64 }
-    }
-    ptr
-}
-
 /// Compile MSL source into a library handle.
 pub fn metal_lib_new(ctx: MetalCtx, src: str) -> u64 needs { MetalSys } fails { std.Malformed } {
     let sb = std.bytes.of_str(src)
@@ -180,15 +168,6 @@ pub fn metal_write_u16(buf: MetalBuf, off: u64, v: u16) needs { std.Unsafe } {
 /// Write a u32 to a CPU-visible buffer at byte offset `off`.
 pub fn metal_write_u32(buf: MetalBuf, off: u64, v: u32) needs { std.Unsafe } {
     std.ffi.MutPtr<u32>.from_raw(buf.ptr + off).write(v)
-}
-
-/// Write raw bytes into a CPU-visible buffer at byte offset `off`.
-pub fn metal_write_bytes(buf: MetalBuf, off: u64, data: [u8]) needs { std.Unsafe } {
-    let i: u64 = 0
-    while i < data.len {
-        std.ffi.MutPtr<u8>.from_raw(buf.ptr + off + i).write(data[i])
-        i += 1
-    }
 }
 
 /// Read raw bytes out of a CPU-visible buffer at byte offset `off`.

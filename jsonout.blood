@@ -12,10 +12,6 @@ pub fn jf(x: f64) -> str {
     s
 }
 
-pub fn jf_fixed(x: f64, decimals: u64) -> str {
-    std.text.fmt_f64_fixed(x, decimals)
-}
-
 pub fn ju(x: u64) -> str {
     let s = ""
     s.push_u64(x)
@@ -27,15 +23,6 @@ pub fn jopt_u64(x: Option<u64>) -> str {
         .Some(v) => ju(v),
         .None => "null",
     }
-}
-
-pub fn jpair_f64(a: f64, b: f64) -> str {
-    let out = "["
-    out.push(jf(a))
-    out.push(",")
-    out.push(jf(b))
-    out.push("]")
-    out
 }
 
 pub fn jnum_list(xs: Vec<f64>) -> str {
