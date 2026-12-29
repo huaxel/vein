@@ -1,0 +1,346 @@
+/// Shared OpenAI-compatible HTTP/SSE/JSON helpers for the local Mac servers.
+namespace phase0
+
+pub struct QGenText {
+    pub text: str,
+    pub prompt_tokens: u64,
+    pub generated_tokens: u64,
+    pub stats: str,
+}
+
+// ---- local OpenAI-compatible HTTP server -----------------------------------
+
+pub fn q_find_bytes(hay: [u8], needle: [u8]) -> u64 {
+    let n = needle.len
+    let h = hay.len
+    if n == 0u64 { return 0u64 }
+    let i = 0u64
+    while i + n <= h {
+        let m = 0u64
+        let ok = true
+        while m < n && ok {
+            if hay[i + m] != needle[m] { ok = false }
+            m += 1u64
+        }
+        if ok { return i }
+        i += 1u64
+    }
+    0xFFFF_FFFFu64
+}
+
+pub fn q_http_content_length(header: [u8]) -> u64 {
+    let key: [u8] = "content-length:"
+    let h = header.len
+    let k = key.len
+    let i = 0u64
+    while i + k <= h {
+        let m = 0u64
+        let ok = true
+        while m < k && ok {
+            let a = header[i + m]
+            let b = key[m]
+            let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            if al != b { ok = false }
+            m += 1u64
+        }
+        if ok {
+            let j = i + k
+            while j < h && (header[j] == 32u8 || header[j] == 9u8) { j += 1u64 }
+            let v = 0u64
+            while j < h && header[j] >= 48u8 && header[j] <= 57u8 {
+                v = v * 10u64 + (header[j] - 48u8).to_u64()
+                j += 1u64
+            }
+            return v
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn q_json_u64(v: std.json.Value, key: str, default: u64) -> u64 {
+    match jget(v, key) {
+        .Some(x) => match x {
+            .Number { value } => std.num.parse_u64(value.text) ?? default,
+            _ => default,
+        },
+        .None => default,
+    }
+}
+
+pub fn q_json_str(v: std.json.Value, key: str) -> str {
+    match jget(v, key) {
+        .Some(x) => match x {
+            .Str { value } => value,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+pub fn q_json_f64(v: std.json.Value, key: str, default: f64) -> f64 {
+    match jget(v, key) {
+        .Some(x) => match x {
+            .Number { value } => std.num.parse_f64(value.text) ?? default,
+            _ => default,
+        },
+        .None => default,
+    }
+}
+
+@derive(Copy)
+pub struct GenSample {
+    pub temperature: f32,
+    pub top_k: i32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub seed: u32,
+}
+
+pub fn q_gen_sample(root: std.json.Value) -> GenSample {
+    let temp = q_json_f64(root, "temperature", 0.0)
+    let top_p = q_json_f64(root, "top_p", 0.95)
+    let top_k = q_json_f64(root, "top_k", 40.0).to_i32()
+    let min_p = q_json_f64(root, "min_p", 0.0)
+    let seed = q_json_u64(root, "seed", 0xBEEFu64).to_u32()
+    GenSample { temperature: temp.to_f32(), top_k: top_k, top_p: top_p.to_f32(), min_p: min_p.to_f32(), seed: seed }
+}
+
+pub fn q_sample_dense(ptr: u64, n: u64, rng: u64) -> u32 needs { std.Unsafe } {
+    let p = std.ffi.Ptr<f32>.from_raw(ptr)
+    let u = lbs.rng_uniform(rng)
+    let cum = 0.0f64
+    let last = 0u64
+    let i: u64 = 0
+    while i < n {
+        let v = p.read_at(i)
+        if v > 0.0f32 {
+            last = i
+            cum = cum + v.to_f64()
+            if cum >= u {
+                return i.to_u32()
+            }
+        }
+        i += 1u64
+    }
+    last.to_u32()
+}
+
+pub fn q_residual_sample(p_ptr: u64, q_ptr: u64, out_ptr: u64, n: u64, rng: u64) -> u32 needs { std.Unsafe } {
+    let pp = std.ffi.Ptr<f32>.from_raw(p_ptr)
+    let qp = std.ffi.Ptr<f32>.from_raw(q_ptr)
+    let op = std.ffi.MutPtr<f32>.from_raw(out_ptr)
+    let sum = 0.0f64
+    let i: u64 = 0
+    while i < n {
+        let d = pp.read_at(i) - qp.read_at(i)
+        let v = if d > 0.0f32 { d } else { 0.0f32 }
+        op.write_at(i, v)
+        sum = sum + v.to_f64()
+        i += 1u64
+    }
+    if sum <= 0.0f64 {
+        return q_sample_dense(p_ptr, n, rng)
+    }
+    let u = lbs.rng_uniform(rng) * sum
+    let cum = 0.0f64
+    let last = 0u64
+    i = 0u64
+    while i < n {
+        let v = op.read_at(i)
+        if v > 0.0f32 {
+            last = i
+            cum = cum + v.to_f64()
+            if cum >= u {
+                return i.to_u32()
+            }
+        }
+        i += 1u64
+    }
+    last.to_u32()
+}
+
+pub fn q_sample_next(mut w: lbs.Work, ptr: u64, n: u64, sp: GenSample, rng: u64) -> u32 needs { lbs.CAlloc, lbs.LibM, std.Unsafe } fails { std.Malformed } {
+    lbs.sample_raw_ws(mut w, ptr, n, sp.temperature, sp.top_k, sp.top_p, sp.min_p, rng)?
+}
+
+pub fn q_json_bool(v: std.json.Value, key: str) -> bool {
+    match jget(v, key) {
+        .Some(x) => match x {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn sse_send(fd: std.os.Fd, data: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = "data: "
+    out.push(data)
+    out.push("\n\n")
+    let b: [u8] = out
+    std.sys.Net.send(fd, b)?
+}
+
+pub fn sse_headers(fd: std.os.Fd) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    let b: [u8] = h
+    std.sys.Net.send(fd, b)?
+}
+
+pub fn sse_role(fd: std.os.Fd, model: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
+    ev.push(jstr(model))
+    ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}")
+    sse_send(fd, ev)?
+}
+
+pub fn sse_finish(fd: std.os.Fd, model: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
+    ev.push(jstr(model))
+    ev.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}")
+    sse_send(fd, ev)?
+    sse_send(fd, "[DONE]")?
+}
+
+pub fn sse_emit_token(st: u64, tok: u32, fd: std.os.Fd, model: str, mut pending: Vec<u8>) needs { std.Unsafe, std.sys.Net, lbt.CAlloc } fails { std.sys.IoError } {
+    lbt.token_piece(st, tok, mut pending, false)
+    let txt = std.text.from_utf8_slice(pending[..]) ?? ""
+    if txt.len() > 0u64 {
+        let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
+        ev.push(jstr(model))
+        ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+        ev.push(jstr(txt))
+        ev.push("},\"finish_reason\":null}]}")
+        sse_send(fd, ev)?
+        pending.clear()
+    }
+}
+
+pub fn sse_emit_pending(fd: std.os.Fd, model: str, pending: Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    if pending.len() > 0u64 {
+        let txt = std.text.from_utf8_lossy(pending[..])
+        if txt.len() > 0u64 {
+            let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
+            ev.push(jstr(model))
+            ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+            ev.push(jstr(txt))
+            ev.push("},\"finish_reason\":null}]}")
+            sse_send(fd, ev)?
+        }
+    }
+}
+
+pub fn q_send_json(fd: std.os.Fd, status: str, body: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let h = "HTTP/1.1 "
+    h.push(status)
+    h.push(" ")
+    h.push(http_reason(status))
+    h.push("\r\nContent-Type: application/json\r\nContent-Length: ")
+    h.push_u64(body.len())
+    h.push("\r\nConnection: close\r\n\r\n")
+    h.push(body)
+    let bytes: [u8] = h
+    std.sys.Net.send(fd, bytes)?
+}
+
+
+
+pub struct HttpState {
+    pub headers_sent: bool,
+}
+
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub body: Vec<u8>,
+}
+
+pub fn http_reason(status: str) -> str {
+    if status == "200" { return "OK" }
+    if status == "400" { return "Bad Request" }
+    if status == "404" { return "Not Found" }
+    if status == "500" { return "Internal Server Error" }
+    ""
+}
+
+/// Parse one complete HTTP/1.1 request from `raw`. Fails with `std.Malformed`
+/// when the header terminator or declared body is missing.
+pub fn http_parse_request(raw: [u8]) -> HttpRequest fails { std.Malformed } {
+    let sep: [u8] = "\r\n\r\n"
+    let hpos = q_find_bytes(raw, sep)
+    if hpos == 0xFFFF_FFFFu64 { fail std.Malformed { at: 53_001u64 } }
+    let header_end = hpos + 4u64
+    let hb = raw[0u64..hpos]
+    let clen = q_http_content_length(hb)
+    if raw.len < header_end + clen { fail std.Malformed { at: 53_002u64 } }
+    let method: Vec<u8> = Vec.new()
+    let path: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < hb.len && hb[i] != 32u8 {
+        method.push(hb[i])
+        i += 1u64
+    }
+    if i == hb.len { fail std.Malformed { at: 53_003u64 } }
+    while i < hb.len && hb[i] == 32u8 { i += 1u64 }
+    while i < hb.len && hb[i] != 32u8 {
+        path.push(hb[i])
+        i += 1u64
+    }
+    if path.len() == 0u64 { fail std.Malformed { at: 53_004u64 } }
+    let body: Vec<u8> = Vec.with_capacity(clen)
+    let b = 0u64
+    while b < clen {
+        body.push(raw[header_end + b])
+        b += 1u64
+    }
+    HttpRequest {
+        method: std.text.from_utf8_lossy(method[..]),
+        path: std.text.from_utf8_lossy(path[..]),
+        body: body,
+    }
+}
+
+/// Read one request from `fd` until header terminator + Content-Length bytes.
+pub fn http_read_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let sep: [u8] = "\r\n\r\n"
+    let header_end = 0xFFFF_FFFFu64
+    let clen = 0u64
+    let done = false
+    while !done {
+        let n = std.sys.Net.recv(fd, mut rx)?
+        if n == 0u64 { break }
+        if header_end == 0xFFFF_FFFFu64 {
+            let pos = q_find_bytes(rx.view_of(), sep)
+            if pos != 0xFFFF_FFFFu64 {
+                header_end = pos + 4u64
+                clen = q_http_content_length(rx.view_range(0u64, pos))
+            }
+        }
+        if header_end != 0xFFFF_FFFFu64 && rx.len() >= header_end + clen {
+            done = true
+        }
+    }
+    if header_end == 0xFFFF_FFFFu64 || rx.len() < header_end + clen {
+        fail std.Malformed { at: 53_005u64 }
+    }
+    http_parse_request(rx.view_of())?
+}
+
+/// Send a JSON error body with the given numeric status (e.g. "400").
+pub fn http_send_error(fd: std.os.Fd, status: str, message: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let body = "{\"error\":"
+    body.push(jstr(message))
+    body.push("}")
+    q_send_json(fd, status, body)?
+}
+
+/// SSE error event for failures after SSE headers were already sent.
+pub fn sse_error(fd: std.os.Fd, message: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let ev = "{\"error\":"
+    ev.push(jstr(message))
+    ev.push("}")
+    sse_send(fd, ev)?
+    sse_send(fd, "[DONE]")?
+}

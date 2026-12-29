@@ -768,6 +768,83 @@ pub fn sample_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32
     sample_select(data, w.hdr, n, temp, top_k, top_p, min_p, rng)
 }
 
+/// Write the normalized sampling distribution for `logits` (after the same
+/// top-k/top-p/min-p/temperature stages as `sample`) into `out_ptr` (n floats).
+/// Entries outside the stage support are zero. Used for speculative sampling.
+pub fn probs_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, out_ptr: u64) -> () needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed } {
+    if n == 0u64 {
+        return ()
+    }
+    let outp = std.ffi.MutPtr<f32>.from_raw(out_ptr)
+    let i: u64 = 0
+    while i < n {
+        outp.write_at(i, 0.0f32)
+        i += 1u64
+    }
+    if temp <= 0.0f32 {
+        let t = argmax_raw(logits_ptr, n)
+        outp.write_at(t.to_u64(), 1.0f32)
+        return ()
+    }
+    work_reserve(mut w, n)?
+    let data = w.data
+    let hdr = w.hdr
+    std.ffi.MutPtr<u64>.from_raw(hdr).write(data)
+    std.ffi.MutPtr<u64>.from_raw(hdr + 8u64).write(n)
+    std.ffi.MutPtr<i64>.from_raw(hdr + 16u64).write(-1i64)
+    std.ffi.MutPtr<u8>.from_raw(hdr + 24u64).write(0u8)
+    let lp = std.ffi.Ptr<f32>.from_raw(logits_ptr)
+    let i2: u64 = 0
+    while i2 < n {
+        std.ffi.MutPtr<i32>.from_raw(data + 12u64 * i2).write(i2.to_i32())
+        std.ffi.MutPtr<f32>.from_raw(data + 12u64 * i2 + 4u64).write(lp.read_at(i2))
+        std.ffi.MutPtr<f32>.from_raw(data + 12u64 * i2 + 8u64).write(0.0f32)
+        i2 += 1u64
+    }
+    if top_k > 0i32 {
+        top_k_apply(hdr, top_k)
+    }
+    if top_p < 1.0f32 {
+        top_p_apply(hdr, top_p, 0u64)
+    }
+    if min_p > 0.0f32 {
+        min_p_apply(hdr, min_p, 0u64)
+    }
+    temp_apply(hdr, temp)
+    let sz = arr_size(hdr)
+    if sz == 0u64 {
+        return ()
+    }
+    let d = arr_data(hdr)
+    let max_l = logit_at(d, 0u64)
+    let j: u64 = 1u64
+    while j < sz {
+        let l = logit_at(d, j)
+        max_l = if max_l < l { l } else { max_l }
+        j += 1u64
+    }
+    let sum = 0.0f32
+    j = 0u64
+    while j < sz {
+        let e = LibM.expf(logit_at(d, j) - max_l)
+        set_p(d, j, e)
+        sum = sum + e
+        j += 1u64
+    }
+    if sum <= 0.0f32 {
+        return ()
+    }
+    j = 0u64
+    while j < sz {
+        let td = td_at(d, j)
+        let pv = td.p / sum
+        if td.id >= 0i32 {
+            outp.write_at(td.id.to_u64(), pv)
+        }
+        j += 1u64
+    }
+}
+
 /// Like `sample`, but reads the logits row from a raw host pointer (`*const f32`)
 /// and avoids the intermediate `Vec<f32>` copy.
 pub fn sample_raw(logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed } {

@@ -908,6 +908,70 @@ test "arg helpers report position and malformed_message formats it" {
     assert malformed_message(1234u64) == "malformed input (code 1234)"
 }
 
+
+test "HTTP request parsing and error helpers" {
+    let raw = std.bytes.of_str("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello")
+    let req = http_parse_request(raw[..])?
+    assert req.method == "POST"
+    assert req.path == "/v1/chat/completions"
+    assert req.body.len() == 5u64
+    assert std.bytes.to_str(req.body[..])? == "hello"
+
+    let lower = std.bytes.of_str("POST /x HTTP/1.1\r\ncontent-length:   7\r\n\r\n1234567")
+    let req2 = http_parse_request(lower[..])?
+    assert req2.path == "/x"
+    assert req2.body.len() == 7u64
+    assert std.bytes.to_str(req2.body[..])? == "1234567"
+
+    let get = std.bytes.of_str("GET /health HTTP/1.1\r\n\r\n")
+    let req3 = http_parse_request(get[..])?
+    assert req3.method == "GET" && req3.path == "/health"
+    assert req3.body.len() == 0u64
+
+    let short = std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhe")
+    let bad_body = try {
+        let _ = http_parse_request(short[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert bad_body == "malformed"
+
+    let no_sep = std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 0\r\n")
+    let bad_head = try {
+        let _ = http_parse_request(no_sep[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert bad_head == "malformed"
+
+    assert q_http_content_length(std.bytes.of_str("Content-Length: 12")[..]) == 12u64
+    assert q_http_content_length(std.bytes.of_str("content-length:\t3")[..]) == 3u64
+    assert q_http_content_length(std.bytes.of_str("Host: localhost")[..]) == 0u64
+
+    assert http_reason("200") == "OK"
+    assert http_reason("400") == "Bad Request"
+    assert http_reason("404") == "Not Found"
+    assert http_reason("500") == "Internal Server Error"
+
+    let root = std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[]}")[..])?
+    let d = q_gen_sample(root)
+    assert d.temperature == 0.0f32
+    assert d.top_k == 40i32
+    assert d.top_p > 0.94f32 && d.top_p < 0.96f32
+    assert d.min_p == 0.0f32
+    assert d.seed == 0xBEEFu32
+
+    let root2 = std.json.Value.parse_bytes(std.bytes.of_str("{\"temperature\":0.8,\"top_k\":5,\"top_p\":0.9,\"min_p\":0.1,\"seed\":7}")[..])?
+    let o = q_gen_sample(root2)
+    assert o.temperature > 0.79f32 && o.temperature < 0.81f32
+    assert o.top_k == 5i32
+    assert o.top_p > 0.89f32 && o.top_p < 0.91f32
+    assert o.min_p > 0.09f32 && o.min_p < 0.11f32
+    assert o.seed == 7u32
+}
+
 test "chat template renders gemma4 prompt and tools" {
     let body = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}")
     let s = chat_gemma4_json(body[..])?
@@ -970,4 +1034,88 @@ test "native tokenizer gemma4 spm split, byte fallback and detok" {
         let sp = lbt.tokenize_text(st2, std.bytes.of_str("<s>a")[..], false, true)?
         assert sp.len() == 2u64 && sp[0] == 0u32 && sp[1] == 1u32
     }
+}
+
+@tag("native")
+test "sampler probabilities and speculative residual sampling" {
+    provide { std.Unsafe, lbs.CAlloc, lbs.LibM } {
+        let n = 3u64
+        let lp = lbs.CAlloc.malloc(n * 4u64)
+        let op = lbs.CAlloc.malloc(n * 4u64)
+        defer lbs.CAlloc.free(lp)
+        defer lbs.CAlloc.free(op)
+        let lm = std.ffi.MutPtr<f32>.from_raw(lp)
+        let rp = std.ffi.Ptr<f32>.from_raw(op)
+
+        lm.write_at(0u64, 0.0f32)
+        lm.write_at(1u64, 0.0f32)
+        lm.write_at(2u64, 0.0f32)
+        let mut_work = lbs.work_new()
+        defer lbs.work_free(move mut_work)
+        lbs.probs_raw_ws(mut mut_work, lp, n, 1.0f32, 0i32, 1.0f32, 0.0f32, op)?
+        let i: u64 = 0
+        while i < n {
+            let p = rp.read_at(i)
+            let d = if p > 0.33333334f32 { p - 0.33333334f32 } else { 0.33333334f32 - p }
+            assert d < 1e-5f32
+            i += 1u64
+        }
+
+        lm.write_at(0u64, 0.1f32)
+        lm.write_at(1u64, 2.0f32)
+        lm.write_at(2u64, -1.0f32)
+        lbs.probs_raw_ws(mut mut_work, lp, n, 1.0f32, 1i32, 1.0f32, 0.0f32, op)?
+        assert rp.read_at(0u64) == 0.0f32
+        assert rp.read_at(1u64) > 0.9999f32
+        assert rp.read_at(2u64) == 0.0f32
+
+        lbs.probs_raw_ws(mut mut_work, lp, n, 0.0f32, 0i32, 1.0f32, 0.0f32, op)?
+        assert rp.read_at(1u64) == 1.0f32
+        assert rp.read_at(0u64) == 0.0f32 && rp.read_at(2u64) == 0.0f32
+
+        let rng7 = lbs.rng_new(7u32)?
+        defer lbs.rng_free(rng7)
+        let rng8 = lbs.rng_new(8u32)?
+        defer lbs.rng_free(rng8)
+        assert q_sample_dense(op, n, rng7) == 1u32
+        assert q_sample_dense(op, n, rng8) == 1u32
+
+        let qp = lbs.CAlloc.malloc(n * 4u64)
+        let rptr = lbs.CAlloc.malloc(n * 4u64)
+        defer lbs.CAlloc.free(qp)
+        defer lbs.CAlloc.free(rptr)
+        let pm = std.ffi.MutPtr<f32>.from_raw(lp)
+        let qm = std.ffi.MutPtr<f32>.from_raw(qp)
+        pm.write_at(0u64, 0.0f32)
+        pm.write_at(1u64, 0.25f32)
+        pm.write_at(2u64, 0.75f32)
+        qm.write_at(0u64, 0.5f32)
+        qm.write_at(1u64, 0.25f32)
+        qm.write_at(2u64, 0.25f32)
+        let seed: u32 = 1u32
+        while seed <= 8u32 {
+            let rng = lbs.rng_new(seed)?
+            assert q_residual_sample(lp, qp, rptr, n, rng) == 2u32
+            lbs.rng_free(rng)
+            seed += 1u32
+        }
+    }
+}
+
+test "gen sample parses defaults and overrides" {
+    let root = std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[]}")[..])?
+    let d = q_gen_sample(root)
+    assert d.temperature == 0.0f32
+    assert d.top_k == 40i32
+    assert d.top_p > 0.94f32 && d.top_p < 0.96f32
+    assert d.min_p == 0.0f32
+    assert d.seed == 0xBEEFu32
+
+    let root2 = std.json.Value.parse_bytes(std.bytes.of_str("{\"temperature\":0.8,\"top_k\":5,\"top_p\":0.9,\"min_p\":0.1,\"seed\":7}")[..])?
+    let o = q_gen_sample(root2)
+    assert o.temperature > 0.79f32 && o.temperature < 0.81f32
+    assert o.top_k == 5i32
+    assert o.top_p > 0.89f32 && o.top_p < 0.91f32
+    assert o.min_p > 0.09f32 && o.min_p < 0.11f32
+    assert o.seed == 7u32
 }
