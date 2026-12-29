@@ -875,6 +875,12 @@ priv fn m_disk_load(
         l += 1u64
     }
     if Hip.upload(slots[si].snap_logits, data[off..off + VOCAB * 4u64], 1i32) != 0i32 { return false }
+    let _ = try {
+        std.sys.Fs.set_times(path.clone(), std.sys.FileTime.Now, std.sys.FileTime.Now)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
     true
 }
 
