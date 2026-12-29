@@ -576,6 +576,43 @@ priv fn m_pending_wait_ns(conns: [MConn]) -> u64 needs { std.sys.Clock } {
     if best == 0xFFFF_FFFFu64 { 0u64 } else { best }
 }
 
+priv fn m_serve_webui(raw: i32, webui_path: str, rp: str) needs { std.sys.Fs, std.sys.Net } {
+    let root = try {
+        std.sys.Fs.resolve(webui_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_body("not found"))
+            return ()
+        },
+    }
+    let fp = webui_path.clone()
+    fp.push(rp)
+    let real = try {
+        std.sys.Fs.resolve(fp)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_body("not found"))
+            return ()
+        },
+    }
+    let prefix = root.clone()
+    if prefix.len() > 0u64 && !prefix.ends_with("/") {
+        prefix.push("/")
+    }
+    if real.len() == 0u64 || !real.starts_with(prefix[..]) {
+        let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_body("not found"))
+        return ()
+    }
+    let fd = std.os.from_raw(raw)
+    let _ = try {
+        sr_serve_file(fd, real)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
 /// Handle one parsed request. `raw` is a blocking socket owned by this call
 /// (closed before returning unless it is handed to a slot).
 priv fn m_handle_conn(
@@ -655,16 +692,7 @@ priv fn m_handle_conn(
                 let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_body("not found"))
             } else {
                 let rp = if req.path == "/" { "/index.html" } else { req.path.clone() }
-                let fp = webui_path.clone()
-                fp.push(rp)
-                let fd = std.os.from_raw(raw)
-                let _ = try {
-                    sr_serve_file(fd, fp)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                let _ = std.os.into_raw(move fd)
+                m_serve_webui(raw, webui_path, rp)
             }
         } else {
             let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_body("not found"))
