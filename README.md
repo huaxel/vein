@@ -41,7 +41,7 @@ and kill criteria stay in `ai-inference-bench`. Open work is tracked in
 | `phase0_tests.blood` | Root unit tests for parsers, JSON helpers, sampler, arguments, and prefix arithmetic |
 | `tools/` | Python helpers and unit tests, llama.cpp reference/dump C++ tools |
 | `controls/` | Gufo Rust sampler control bench (`gufo-sampler-bench`) |
-| `docs/mac.md`, `BACKLOG.md`, `VISION.md`, `upstream/` | macOS engine notes/measurements, open engineering items, vision, upstream Blood issue/PR drafts |
+| `docs/mac.md`, `docs/nanoattention-muse-glimmer.md`, `BACKLOG.md`, `VISION.md`, `upstream/` | macOS engine notes/measurements, M5 comparison with nanoattention/Splash, open engineering items, vision, upstream Blood issue/PR drafts |
 
 ## Toolchain
 
