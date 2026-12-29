@@ -6,7 +6,9 @@ library_name: kernels
 # vein-q4-gemv (draft)
 
 Q4_0 GGUF matrix-vector kernels for Apple Silicon, from the
-[vein](https://github.com/huaxel/vein) inference project.
+[vein](https://github.com/huaxel/vein) inference project (root
+[MIT license](../../LICENSE); see [Kernel Hub notes](../../docs/hf-kernel-hub.md)
+and sibling draft [vein-gdn-rocm](../vein-gdn-rocm/CARD.md)).
 
 - `gemv_q4_0(x, weight, out=None)`: raw ggml Q4_0 layout (`18` bytes per 32 values).
 - `gemv_q4_0_repacked(x, weight, out=None)`: repacked layout (`d[nb]` padded to 16
@@ -37,5 +39,6 @@ y = k.gemv_q4_0_repacked(x, packed.to("mps"))  # float32 [M]
 
 ## Status
 
-Draft scaffold extracted from vein's `shaders/mac/gemv.metal`; not yet built or
-uploaded. See `README.md` for build and publishing notes.
+Draft scaffold extracted from vein's `shaders/mac/gemv.metal`, licensed MIT
+under the root [`LICENSE`](../../LICENSE). Not yet built or uploaded; no upload
+has been attempted. See [`README.md`](README.md) for build and publishing notes.

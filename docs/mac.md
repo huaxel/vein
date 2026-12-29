@@ -362,17 +362,18 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   draft) follows the same error contract. Both servers enforce loopback
   `Host` (`127.0.0.1`/`localhost`/`[::1]`), reject non-loopback browser
   `Origin`s, require an exact `Content-Type: application/json` media type on
-  POSTs (case-insensitive, parameters such as `charset=utf-8` allowed, 403/415),
-  and return `Access-Control-Allow-Origin` + `Vary: Origin` for loopback
-  origins with `OPTIONS` preflight (204) on API paths; printable requested
-  headers are echoed in `Access-Control-Allow-Headers`. JSON API responses
-  include `Cache-Control: no-store`, and a printable `X-Request-Id` request
-  header up to 128 bytes is echoed as `X-Request-Id` (invalid/control values
-  are omitted). `GET /health`, `GET /v1/models`, and `GET /props` also support
-  `HEAD` with headers only and matching `Content-Length`. `/v1/models` entries
-  include stable `created` and `owned_by` fields. Both Mac servers expose
-  llama.cpp-compatible `GET /props` (runtime `n_ctx`, `total_slots: 1`, and the
-  model chat template verbatim), `GET /slots` (`[]`), and `POST /tokenize`
+  POSTs, and answer loopback CORS/preflight requests. The exact rules are
+  canonical in
+  [`docs/server-api.md`](server-api.md#loopback-and-cors-policy); the matrix
+  there also covers Linux ROCm and Gemma4.
+  JSON API responses include `Cache-Control: no-store`, and a printable
+  `X-Request-Id` request header up to 128 bytes is echoed as `X-Request-Id`
+  (invalid/control values are omitted). `GET /health`, `GET /v1/models`, and
+  `GET /props` also support `HEAD` with headers only and matching
+  `Content-Length`. `/v1/models` entries include stable `created` and
+  `owned_by` fields. Both Mac servers expose llama.cpp-compatible `GET /props`
+  (runtime `n_ctx`, `total_slots: 1`, and the model chat template verbatim),
+  `GET /slots` (`[]`), and `POST /tokenize`
   (`{"content":"...","add_special":true,"parse_special":true}` ->
   `{"tokens":[...]}`); the two booleans default to true, empty content returns
   `{"tokens":[]}`, and missing/non-string content or malformed JSON returns a
@@ -392,6 +393,40 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   both servers. Requests validate `tool_choice` shapes (`auto`, `any`, `tool`
   with a name, `none`) and required `tool_use`/`tool_result` fields. Errors on
   `/v1/messages*` use the Anthropic error envelope.
+- **Anthropic `/v1/messages` examples** (both `qwen serve` and `gemma4 serve`):
+
+```sh
+# Text response
+curl -s -X POST http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.6-35b-a3b","max_tokens":32,"messages":[{"role":"user","content":"Say hello"}]}'
+
+# Tool use
+curl -s -X POST http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.6-35b-a3b","max_tokens":64,"messages":[{"role":"user","content":"Weather in Paris?"}],"tools":[{"name":"weather","description":"Get weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}'
+
+# Streaming SSE (message_start, content_block_start/delta/stop,
+# message_delta, message_stop)
+curl -N -s -X POST http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.6-35b-a3b","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"Count to three"}]}'
+
+# Token counting
+curl -s -X POST http://127.0.0.1:8080/v1/messages/count_tokens \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.6-35b-a3b","messages":[{"role":"user","content":"Hello"}]}'
+# {"input_tokens":...}
+```
+
+  Qwen streaming is incremental; Gemma4 returns the same Anthropic event
+  sequence buffered. Non-streaming responses use content blocks
+  (`thinking`, `text`, `tool_use`), `stop_reason` (`end_turn`, `max_tokens`,
+  `tool_use`, `stop_sequence`), and the matched `stop_sequence` when stopped.
+  Errors use `{"type":"error","error":{"type":"...","message":"..."}}`; Mac
+  OpenAI/completion errors use `{"error":"..."}`. See
+  [`docs/server-api.md`](server-api.md) for the full endpoint matrix and status
+  codes.
 - **CLI**: `vein qwen logits MODEL IDS OUT`, `gen MODEL IDS N`,
   `text MODEL PROMPT_FILE N`, `chat MODEL REQUEST.json N`, `bench MODEL
   [reps]`, `profile MODEL`, `debug MODEL IDS OUTDIR LAYER`,

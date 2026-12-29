@@ -6,7 +6,9 @@ library_name: kernels
 # vein-gdn-rocm
 
 ROCm/gfx1151 kernels for Qwen3.5's gated delta-net layers (linear attention),
-from the [vein](https://github.com/huaxel/vein) inference project. The op
+from the [vein](https://github.com/huaxel/vein) inference project (root
+[MIT license](../../LICENSE); see [Kernel Hub notes](../../docs/hf-kernel-hub.md)
+and sibling draft [vein-q4-gemv](../vein-q4-gemv/CARD.md)). The op
 contract and transformers layer mapping follow
 [`marcsun13/ggml-gated-delta-net`](https://huggingface.co/marcsun13/ggml-gated-delta-net)
 (MIT) and transformers' `Qwen3_5GatedDeltaNet` (Apache-2.0). Independent MIT
@@ -93,6 +95,11 @@ out, final_state = gdn.gated_delta_net(q, k, v, g, beta, state)
 ```
 
 ## Status
+
+License: MIT (root [`LICENSE`](../../LICENSE)). Status: all 14 required ROCm
+x86_64-linux variants are built and packaged, but **not published**; the Hub
+upload requires kernel-publishing approval for `huaxel` and nothing has been
+uploaded.
 
 Verified with `kernel-builder build` for all 14 required ROCm x86_64-linux
 torch variants (9 variants pass 24/24 op tests in their Nix test shells with 5

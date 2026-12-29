@@ -83,6 +83,9 @@ Existing community work worth reading before duplicating effort:
 
 ## Draft source repo: `hub/vein-q4-gemv/`
 
+See [`hub/vein-q4-gemv/README.md`](../hub/vein-q4-gemv/README.md) and
+[`CARD.md`](../hub/vein-q4-gemv/CARD.md).
+
 A draft kernel-builder source repo for the Metal Q4_0 GEMV is checked in at
 `hub/vein-q4-gemv/`:
 
@@ -109,7 +112,8 @@ The shader body is copied from `shaders/mac/gemv.metal`; the wrapper follows the
 The repacked layout is identical to `mac/metal_ctx.m::vm_repack_q4_0`.
 
 A second draft source repo is in `hub/vein-gdn-rocm/` for the Qwen3.5 gated delta-net
-ops on ROCm/gfx1151. It has been compiled with `kernel-builder 0.20.0-dev0` (pinned in
+ops on ROCm/gfx1151; see [`hub/vein-gdn-rocm/README.md`](../hub/vein-gdn-rocm/README.md)
+and [`CARD.md`](../hub/vein-gdn-rocm/CARD.md). It has been compiled with `kernel-builder 0.20.0-dev0` (pinned in
 `hub/vein-gdn-rocm/flake.lock`) for all 14 required ROCm variants; 9 pass 24/24
 op tests in their Nix test shells on gfx1151 (5 layer tests skip for lack of
 transformers there). The other 5 variants (`torch210-rocm70` plus the four

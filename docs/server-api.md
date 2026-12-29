@@ -1,0 +1,95 @@
+# Server API matrix
+
+Three loopback servers share most of their protocol surface:
+
+- **Linux ROCm**: `blood-host serve SHARD1 SHARD2 [PORT=8000] [MODEL_ID=qwen4] [DFLASH|-] [WEBUI|-]`
+  (`gufo_host/host/serve_multi.blood`).
+- **macOS Qwen**: `vein qwen serve MODEL [PORT=8080] [CTX=1024] [SHADER]`
+  (`qwen.blood`, `serve_common.blood`).
+- **macOS Gemma4**: `vein gemma4 serve MODEL [PORT=8080] [CTX=1024] [SHADER] [DRAFT] [DSHADER] [N_DRAFT=3]`
+  (`gemma4.blood`, including the DFlash speculative server).
+
+Every server binds loopback only and enforces the policy in
+[Loopback and CORS policy](#loopback-and-cors-policy).
+
+## Endpoints
+
+| Endpoint | Linux ROCm | macOS Qwen | macOS Gemma4 |
+|---|---|---|---|
+| `/health` | `GET` → `{"status":"ok"}` | `GET`, `HEAD` | `GET`, `HEAD` |
+| `/v1/models` | `GET` → OpenAI model list | `GET`, `HEAD`; includes `created`, `owned_by` | `GET`, `HEAD`; includes `created`, `owned_by` |
+| `/props` | `GET`; `total_slots: 8`, `n_ctx: 32768`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template |
+| `/slots` | `GET` → `[]` | `GET` → `[]` | `GET` → `[]` |
+| `/tokenize` | `POST` `{"content":...}` → `{"tokens":[...]}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` |
+| `/v1/completions` | `POST` raw `prompt`, JSON or SSE | `POST` alias for `/completion` | `POST` alias for `/completion` |
+| `/completion` | — | `POST`; non-streaming JSON | `POST`; non-streaming JSON |
+| `/v1/completion` | — | `POST` alias for `/completion` | `POST` alias for `/completion` |
+| `/v1/chat/completions` | `POST` OpenAI chat, tools, JSON or real-time SSE | `POST` OpenAI chat, tools, stop, JSON or real-time SSE | `POST` OpenAI chat, tools, stop, JSON or real-time SSE |
+| `/chat/completions` | — | `POST` alias for `/v1/chat/completions` | `POST` alias for `/v1/chat/completions` |
+| `/v1/messages` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; buffered SSE; Gemma4 tool parser; `stop_sequences` |
+| `/v1/messages/count_tokens` | `POST` → `{"input_tokens":N}` | `POST` → `{"input_tokens":N}` | `POST` → `{"input_tokens":N}` |
+| `/` | `GET` static WebUI index (`index.html` and assets) when `WEBUI_DIR` is set | — | — |
+
+`OPTIONS` preflight is supported on all API paths above except static files.
+Wrong methods on known Mac routes return `405` with `Allow`; unknown paths
+return `404`. Linux returns `404` for unknown paths and wrong methods.
+
+## Capabilities
+
+| Capability | Linux ROCm | macOS Qwen | macOS Gemma4 |
+|---|---|---|---|
+| Concurrent slots | up to 8, shared batched decode tick | 1 connection at a time | 1 connection at a time |
+| OpenAI chat tools (`tool_calls`) | JSON and real-time SSE | JSON and real-time SSE | JSON and real-time SSE |
+| Anthropic tools (`tool_use`) | JSON and real-time SSE | JSON and real-time SSE | JSON and buffered SSE |
+| Anthropic thinking blocks | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` |
+| Stop sequences | `stop` and `stop_sequences` | `stop` and `stop_sequences` | `stop` and `stop_sequences` |
+| Prompt cache reuse | cross-request prefix reuse in GPU state | per-request reset | per-request reset |
+| `HEAD` for health/models/props | — | yes, headers and matching `Content-Length` | yes, headers and matching `Content-Length` |
+| `Cache-Control: no-store` | JSON responses | JSON responses | JSON responses |
+| `X-Request-Id` echo | — | printable value up to 128 bytes | printable value up to 128 bytes |
+
+## Error shapes
+
+- Linux OpenAI/completion routes:
+  `{"error":{"message":"...","type":"invalid_request_error"}}`.
+- Linux and Mac Anthropic `/v1/messages*` routes:
+  `{"type":"error","error":{"type":"invalid_request_error|permission_error|overloaded_error|api_error|not_found_error","message":"..."}}`.
+- Mac OpenAI/completion routes: `{"error":"..."}`; streaming failures after
+  headers emit an SSE error event followed by `[DONE]`.
+- Linux statuses: `400` malformed request/JSON/tokenization, `403` access
+  refusal, `404` unknown path/method, `415` wrong media type, `500` prefill
+  mismatch, `503` busy/out-of-memory.
+- Mac statuses: `400` malformed HTTP/JSON/request, `403` access refusal, `404`
+  unknown path, `405` wrong method with `Allow`, `415` wrong media type, `500`
+  generation failure.
+
+## Loopback and CORS policy
+
+This is the canonical policy for both the Linux ROCm server and the macOS
+Qwen/Gemma4 servers.
+
+1. **Host check**: every request's `Host` header must be `127.0.0.1`,
+   `localhost`, or `[::1]`, optionally followed by `:PORT` where `PORT` is
+   `1..65535`. Missing or non-loopback hosts (for example `evil.test` or
+   `127.0.0.1.evil.test`) return `403`.
+2. **Origin check**: if an `Origin` header is present, it must be a loopback
+   HTTP origin: `http://127.0.0.1[:PORT]`, `http://localhost[:PORT]`, or
+   `http://[::1][:PORT]`. Non-loopback, HTTPS non-loopback, `null`, or
+   control-character origins return `403`.
+3. **JSON media type**: every POST to a known API path must send
+   `Content-Type: application/json` (media type compared case-insensitively;
+   parameters such as `; charset=utf-8` are allowed). Missing or other media
+   types, including `application/json-patch+json`, return `415`.
+4. **CORS response headers**: for an accepted loopback `Origin`, responses
+   include `Access-Control-Allow-Origin: <origin>` and `Vary: Origin`.
+   Non-loopback origins are never reflected.
+5. **Preflight**: `OPTIONS` on a known API path with a valid loopback `Host` and
+   `Origin` returns `204 No Content` with
+   `Access-Control-Allow-Methods: GET, POST, OPTIONS`,
+   `Access-Control-Max-Age: 600`, and
+   `Access-Control-Allow-Headers` set to the sanitized requested headers
+   (printable values only; otherwise a default JSON/auth header list).
+6. **Scope**: these checks apply before `/health`, `/props`, `/v1/models`,
+   WebUI files, and inference routes. They are local-process protections
+   against DNS rebinding and browser cross-origin requests, not authentication
+   for network exposure; do not bind the servers beyond loopback.

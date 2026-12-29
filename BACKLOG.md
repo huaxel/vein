@@ -108,6 +108,16 @@ wrapper count keeps growing.
   persistent external `llama-server` holding ~26 GB of GTT memory, leaving too
   little RAM for the 35 GB Qwen4 server. Full `just ci` passes. Cached/`<96`-token busy prompts and prompts above
   4,096 tokens still take the chunked per-slot path.
+- **Serving parity landed (2026-12-29):** Anthropic `/v1/messages` and
+  `/v1/messages/count_tokens` (thinking/tool translation, real-time SSE on
+  Linux and Mac Qwen, buffered SSE on Mac Gemma4, Anthropic error envelopes),
+  loopback `Host`/`Origin`/`Content-Type` hardening and CORS/preflight on Linux
+  and Mac, OpenAI tool streaming, stop-sequence trimming, and
+  llama.cpp-compatible `/props`, `/slots`, `/tokenize` on Linux and Mac. The
+  canonical policy and matrix are in
+  [`docs/server-api.md`](docs/server-api.md). Still open: shared-prefix
+  multi-agent decode across concurrent slots and disk-persisted KV/prompt cache;
+  Linux cross-request reuse is in-memory GPU state only.
 ### 13. macOS Metal engine follow-ups
 
 Open items from the Mac engine work; measurements and architecture are in
@@ -121,12 +131,15 @@ Open items from the Mac engine work; measurements and architecture are in
 - **Qwen3.6 comparison with MLX/oMLX:** the matching
   `mlx-community/Qwen3.6-35B-A3B-4bit` download previously stalled; benchmark
   it against `vein qwen` once available.
-- **Serving completeness:** Mac servers are loopback-only, single-connection,
-  and non-streaming on `/completion`; add streaming completions or concurrency
+- **Serving completeness:** Mac servers remain loopback-only and
+  single-connection. OpenAI chat and Anthropic streaming are implemented, while
+  `/completion` remains non-streaming; add streaming completions or concurrency
   only if needed for a concrete workload.
-- **Hardening pending landing:** advisor worktrees contain prompt-`max_ctx`
-  guards and JSON HTTP error responses for the Mac servers; land them before
-  further server work.
+- **Server hardening landed (2026-12-29):** prompt-`max_ctx` guards, JSON HTTP
+  error responses, loopback `Host`/`Origin`/`Content-Type` checks, CORS and
+  preflight, Anthropic Messages API, and llama.cpp-compatible `/props`,
+  `/slots`, and `/tokenize` are in the tree. See
+  [`docs/server-api.md`](docs/server-api.md).
 
 ## Already addressed in the cleanup batches
 

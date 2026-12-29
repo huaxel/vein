@@ -1,7 +1,9 @@
 # vein-gdn-rocm
 
 Kernel-builder source repo for Qwen3.5 gated delta-net ops on AMD
-Strix Halo (`gfx1151`) / ROCm. Built on gfx1151 with `kernel-builder` for all 14
+Strix Halo (`gfx1151`) / ROCm. Related: [root vein README](../../README.md),
+[root MIT LICENSE](../../LICENSE), [Kernel Hub notes](../../docs/hf-kernel-hub.md),
+and sibling draft [vein-q4-gemv](../vein-q4-gemv/README.md). Built on gfx1151 with `kernel-builder` for all 14
 required ROCm torch variants (9 pass 24/24 op tests in their Nix test shells; the
 5 older ROCm 7.0/7.1 shells segfault inside PyTorch GPU kernels on this host; direct
 build passes all 29 tests). Hub upload is waiting on Hugging Face Kernel Hub publishing
@@ -248,7 +250,8 @@ alternatively set `VEIN_GDN_ROCM_LOCAL=/path/to/staged-dir` to load a staged
   `kernels-community/fla` and runs decode fp32 end-to-end).
 - The layer does not handle speculative `record_past` or multiple conv states
   natively (falls back to transformers for those paths); Atlas handles them.
-- All 14 required ROCm variants are built and packaged, but **not published**:
+- All 14 required ROCm variants are built and packaged under the root MIT
+`LICENSE`, but **not published** (no upload has succeeded or been retried):
   `kernel-builder upload --repo-id huaxel/vein-gdn-rocm` was rejected with
   "You do not have permission to publish the kernel `huaxel/vein-gdn-rocm`. ...
   open a discussion on the `kernels-community` organization". Hugging Face requires

@@ -1,7 +1,9 @@
 # vein-q4-gemv (draft Hub kernel source)
 
-WIP kernel-builder source repo for vein's Metal Q4_0 GEMV kernels. **Not yet
-built or uploaded.** The shader is copied from `../../shaders/mac/gemv.metal`
+WIP kernel-builder source repo for vein's Metal Q4_0 GEMV kernels. **Draft:
+not yet built or uploaded.** Related: [root vein README](../../README.md),
+[root MIT LICENSE](../../LICENSE), [Kernel Hub notes](../../docs/hf-kernel-hub.md),
+and sibling draft [vein-gdn-rocm](../vein-gdn-rocm/README.md). The shader is copied from `../../shaders/mac/gemv.metal`
 and the dispatch wrapper follows the `relu-metal-cpp` example from
 `huggingface/kernels`.
 
@@ -45,7 +47,7 @@ kernel-builder build-and-upload --repo-id <owner>/vein-q4-gemv .
 
 The repo id in `build.toml` is set to `huaxel/vein-q4-gemv`; change it if the
 Hub account differs. `license = "MIT"` matches Blood/Gufo and the root vein
-`LICENSE`.
+[`LICENSE`](../../LICENSE). No upload has been attempted for this draft.
 
 ## Known draft issues to fix on first build
 

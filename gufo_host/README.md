@@ -510,16 +510,10 @@ an explicit HIP stream with prefetch disabled during capture:
   `{"type":"error","error":{"type":"invalid_request_error|permission_error|overloaded_error|api_error|not_found_error","message":...}}`)
 - `POST /v1/messages/count_tokens` (`{"messages":...}` →
   `{"input_tokens":N}`, using the same rendered prompt and tokenizer)
-- access checks (before every endpoint): the `Host` header must name
-  `127.0.0.1`, `localhost`, or `[::1]` (optional port), a browser `Origin`
-  header must be one of those loopback origins, and POST requests must use
-  `Content-Type: application/json` (exact media type; charset parameters
-  allowed); violations return JSON errors with 403 or 415 instead of serving
-  cross-origin/DNS-rebinding pages or non-JSON bodies. Loopback origins
-  (`http://127.0.0.1:*`, `http://localhost:*`, `http://[::1]:*`) are allowed
-  and receive `Access-Control-Allow-Origin` + `Vary: Origin` headers; known
-  API paths answer `OPTIONS` preflight with 204 and reflect the requested
-  headers (defaulting to JSON/auth/Anthropic headers)
+- access and CORS checks (before every endpoint): loopback `Host`, loopback
+  `Origin`, exact `Content-Type: application/json` on POSTs, loopback CORS
+  reflection, and `OPTIONS` preflight. The exact rules are canonical in
+  [`docs/server-api.md`](../docs/server-api.md#loopback-and-cors-policy)
 - request fields: `max_tokens`/`n_predict`, `temperature`, `top_k`, `top_p`,
   `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`,
   `repeat_last_n`/`penalty_last_n`, `seed`, `stop` (string or list), `ignore_eos`, `stream` (SSE:
@@ -545,6 +539,79 @@ an explicit HIP stream with prefetch disabled during capture:
   `reasoning_content` and `content` (streaming and non-streaming), treats
   negative `max_tokens`/`n_predict` as context-bounded unlimited generation,
   and aborts active SSE streams on client disconnect.
+
+### `/props`, `/slots`, and `/tokenize` examples
+
+```sh
+curl -s http://127.0.0.1:8000/props
+# {"default_generation_settings":{"n_ctx":32768,...},"total_slots":8,
+#  "model_path":"qwen4","role":"model","modalities":{"vision":false,...},
+#  "chat_template":"...","chat_template_caps":{"reasoning_effort_levels":["low","high","xhigh"]},...}
+
+curl -s http://127.0.0.1:8000/slots
+# []
+
+curl -s -X POST http://127.0.0.1:8000/tokenize \
+  -H 'Content-Type: application/json' \
+  -d '{"content":"Hello world"}'
+# {"tokens":[...]}
+```
+
+Linux `/tokenize` accepts `{"content":...}` and returns `{"tokens":[...]}`.
+Missing, non-string, or malformed content is treated as empty text and returns
+`{"tokens":[]}`; a tokenizer failure returns `400` with the standard error
+envelope. Mac `/tokenize` additionally accepts `add_special` and
+`parse_special` booleans (both default `true`) and returns structured `400`
+errors for malformed JSON, missing content, or non-string content.
+
+### Error shapes
+
+OpenAI/completion errors use
+`{"error":{"message":"...","type":"invalid_request_error"}}`:
+
+```json
+{"error":{"message":"Content-Type must be application/json","type":"invalid_request_error"}}
+```
+
+Common statuses are `400` (malformed JSON/request or tokenization), `403`
+(non-loopback `Host` or `Origin`), `404` (unknown path or non-POST inference
+path), `415` (wrong media type), `500` (prefill mismatch), and `503` (all slots
+busy or out of memory). Errors on `/v1/messages*` use the Anthropic envelope:
+
+```json
+{"type":"error","error":{"type":"invalid_request_error","message":"invalid Anthropic request"}}
+```
+
+### Anthropic `/v1/messages` examples
+
+```sh
+# Text response
+curl -s -X POST http://127.0.0.1:8000/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","max_tokens":32,"messages":[{"role":"user","content":"Say hello"}]}'
+# {"id":"msg_1","type":"message","role":"assistant","model":"qwen4",
+#  "content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn",
+#  "stop_sequence":null,"usage":{"input_tokens":...,"output_tokens":...}}
+
+# Tool use
+curl -s -X POST http://127.0.0.1:8000/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","max_tokens":64,"messages":[{"role":"user","content":"Weather in Paris?"}],"tools":[{"name":"weather","description":"Get weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}'
+# content includes {"type":"tool_use","id":"toolu_0","name":"weather","input":{"city":"Paris"}}
+# stop_reason is "tool_use"
+
+# Streaming (SSE events: message_start, content_block_start/delta/stop,
+# message_delta, message_stop)
+curl -N -s -X POST http://127.0.0.1:8000/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"Count to three"}]}'
+
+# Token counting
+curl -s -X POST http://127.0.0.1:8000/v1/messages/count_tokens \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"Hello"}]}'
+# {"input_tokens":...}
+```
 
 Verified 2026-12-26 on Qwen4-35B-A3B UD-Q4_K_XL: `GET /health`,
 `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions`
