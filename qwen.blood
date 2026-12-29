@@ -3304,8 +3304,8 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         q_send_json_req(fd, "200", q_props("qwen3.6-35b-a3b", chat_tmpl, 1u64, e.max_ctx), origin, hs.request_id, m_str == "HEAD")?
         return ()
     }
-    if m_str == "GET" && p_str == "/slots" {
-        q_send_json_req(fd, "200", "[]", origin, hs.request_id, false)?
+    if (m_str == "GET" || m_str == "HEAD") && p_str == "/slots" {
+        q_send_json_req(fd, "200", "[]", origin, hs.request_id, m_str == "HEAD")?
         return ()
     }
     if m_str == "POST" && p_str == "/tokenize" {
