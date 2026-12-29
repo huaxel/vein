@@ -194,8 +194,8 @@ Takeaways:
    long prompts; `has_backward = False` (adopted); support Qwen3Next and `record_past`
    states. All 14 required `kernel-builder` ROCm variants are now built (9 pass
    24/24 op tests in their Nix test shells; 5 older builds — `torch210-rocm70` plus
-   four `rocm71` — compile but their Nix ROCm 7.0/7.1 runtime segfaults on any GPU
-   op, even `torch.ones(..., device="cuda")`, before calling any kernel), and the
+   four `rocm71` — compile but their Nix ROCm 7.0/7.1 runtime segfaults inside
+   PyTorch GPU kernels (`torch.randn` / `torch.ones`) before calling any vein kernel), and the
    source supports torch 2.10 `c10::hip` through 2.16 `c10::cuda` APIs. Upload is
    blocked on Hugging Face Kernel Hub publishing approval for `huaxel`; an upstream
    mapping override remains.
@@ -209,7 +209,7 @@ Takeaways:
    making it the default would require an upstream mapping change. All 14 required
    ROCm variants build with `kernel-builder`; 9 pass op tests on gfx1151 and the 5
    older variants (`torch210-rocm70` plus four `rocm71`) hit a Nix ROCm 7.0/7.1
-   runtime segfault on any GPU op before our kernel is called. The repo carries a
+   runtime segfault in PyTorch GPU kernels before our kernel is called. The repo carries a
    root MIT `LICENSE`; keep MIT attribution to Gufo and `ggml-gated-delta-net`; see
    `docs/hf-kernel-hub.md` and `hub/vein-gdn-rocm/README.md`. Upload awaits Kernel
    Hub publishing approval.
@@ -224,8 +224,9 @@ Takeaways:
    M4 starts from a measured baseline instead of a guess.
 3. `hub/vein-gdn-rocm/` now builds across all 14 required ROCm torch variants,
    passes 29/29 direct tests, and passes 24/24 op tests in 9 Nix test shells (the
-   5 older ROCm 7.0/7.1 shells segfault on any GPU op, including `torch.ones`, on
-   this gfx1151 host before our kernel runs; all 14 compiled). Upload is blocked on
+   5 older ROCm 7.0/7.1 shells segfault inside PyTorch GPU kernels, including
+   `torch.randn` / `torch.ones`, on this gfx1151 host before our kernel runs; all
+   14 compiled). Upload is blocked on
    Kernel Hub publishing access approval for `huaxel`; the source branch still needs
    to be pushed so the request's source URI resolves. Optionally implement chunked
    prefill for contexts beyond 1024 tokens, or upstream the transformers mapping

@@ -461,8 +461,8 @@ Open items from the Mac engine work; measurements and architecture are in
   one clean source revision (torch 2.10 `c10::hip` vs 2.11+ `c10::cuda` guard/
   stream compat added). Nix test shells pass 24/24 op tests on 9 variants; the 5
   older builds (`torch210-rocm70` plus the four `rocm71` variants) compile but their
-  Nix ROCm 7.0/7.1 runtime segfaults on any GPU op (`torch.ones` / `torch.randn` on
-  cuda) on this gfx1151 host before any kernel op. All 14 artifacts have consistent
+  Nix ROCm 7.0/7.1 runtime segfaults in PyTorch GPU kernels (`torch.ones` /
+  `torch.randn` on cuda) on this gfx1151 host before any kernel op. All 14 artifacts have consistent
   metadata and verified digests. `kernel-builder upload --repo-id huaxel/vein-gdn-rocm`
   is rejected: HF Kernel Hub requires publishing approval via a discussion on
   `kernels-community/README` (draft text in `docs/hf-kernel-hub.md`); source commits
