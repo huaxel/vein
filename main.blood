@@ -203,9 +203,60 @@ priv fn path_join2(a: str, b: str) -> str {
     p
 }
 
+priv fn cli_usage() -> str {
+    let u = "usage: vein COMMAND [ARGS]\n"
+    u.push("  gemma4 <logits|prefill|prefill-bench|profile|prefill-debug|prefill-profile|gen|bench|bench-kernels|format|text|chat|spec|spec-text|spec-chat|serve> ...\n")
+    u.push("  qwen <logits|gen|bench|profile|debug|text|chat|prefill-bench|prefill-profile|serve> ...\n")
+    u.push("  metal-probe <info|gemv|gemv-repacked> ...\n")
+    u.push("  tokenize|detokenize|chat-format|geom|tensors|q4k-check|prefill-geom|vk-probe|coop-probe ...\n")
+    u.push("  vein EXP_DIR [REPO_ROOT]   rebuild the phase-0 ledger\n")
+    u.push("Run 'vein gemma4 --help' or 'vein qwen --help' for the macOS engine commands.\n")
+    u
+}
+
+priv fn g4_usage() -> str {
+    let u = "usage: vein gemma4 COMMAND ...\n"
+    u.push("  logits MODEL IDS.u32 OUT.f32 [shader] [max_ctx]\n")
+    u.push("  prefill MODEL IDS.u32 OUT.f32 [shader] [max_ctx] [max_layers]\n")
+    u.push("  prefill-bench MODEL IDS.u32 [shader] [max_layers] [reps]\n")
+    u.push("  prefill-profile MODEL IDS.u32 [shader] [max_layers]\n")
+    u.push("  prefill-debug MODEL IDS.u32 OUTDIR [shader] [max_layers]\n")
+    u.push("  gen MODEL IDS.u32 N [shader]\n")
+    u.push("  bench MODEL [reps] [shader]\n")
+    u.push("  bench-kernels MODEL [reps] [shader]\n")
+    u.push("  profile MODEL [shader]\n")
+    u.push("  format REQUEST.json\n")
+    u.push("  text MODEL PROMPT_FILE N [shader] [max_ctx]\n")
+    u.push("  chat MODEL REQUEST.json N [shader] [max_ctx]\n")
+    u.push("  spec MODEL DRAFT IDS.u32 N [n_draft] [shader] [dshader]\n")
+    u.push("  spec-text MODEL DRAFT PROMPT_FILE N [n_draft] [shader] [dshader]\n")
+    u.push("  spec-chat MODEL DRAFT REQUEST.json N [n_draft] [shader] [dshader]\n")
+    u.push("  serve MODEL [port=8080] [max_ctx=1024] [shader] [draft_path] [dshader] [n_draft]\n")
+    u
+}
+
+priv fn q_usage() -> str {
+    let u = "usage: vein qwen COMMAND ...\n"
+    u.push("  logits MODEL IDS.u32 OUT.f32 [shader] [max_ctx]\n")
+    u.push("  gen MODEL IDS.u32 N [shader] [max_ctx]\n")
+    u.push("  bench MODEL [reps] [shader] [max_ctx]\n")
+    u.push("  profile MODEL [shader] [max_ctx]\n")
+    u.push("  debug MODEL IDS.u32 OUTDIR LAYER [shader] [max_ctx]\n")
+    u.push("  text MODEL PROMPT_FILE N [shader] [max_ctx]\n")
+    u.push("  chat MODEL REQUEST.json N [shader] [max_ctx]\n")
+    u.push("  prefill-bench MODEL IDS.u32 [reps] [shader] [max_ctx]\n")
+    u.push("  prefill-profile MODEL IDS.u32 [shader] [max_ctx]\n")
+    u.push("  serve MODEL [port=8080] [max_ctx=1024] [shader]\n")
+    u
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     try {
         let args = std.os.args()
+    if args.len() >= 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+        std.sys.Stdio.write_out(cli_usage())?
+        return 0u8
+    }
     if args.len() >= 1 && args[0] == "prefix-probe" {
         let port = arg_u16(args[..], 1, 8925u16)?
         let model_path = arg_str(args[..], 2, "/mnt/ai_models/models/qwen35-2b-abliterated/Huihui-Qwen3.5-2B-abliterated.Q6_K.gguf")
@@ -449,6 +500,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         fail std.Malformed { at: 20_200u64 }
     }
     if std.os.target() is .MacOs {
+        if args.len() >= 1 && args[0] == "gemma4" && (args.len() < 2 || args[1] == "--help" || args[1] == "-h" || args[1] == "help" || args[1] == "serve" && args.len() < 3) {
+            if args.len() >= 2 && (args[1] == "--help" || args[1] == "-h" || args[1] == "help") {
+                std.sys.Stdio.write_out(g4_usage())?
+                return 0u8
+            }
+            std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(g4_usage())[..])?
+            return 2u8
+        }
         if args.len() >= 2 && args[0] == "gemma4" {
             let what = args[1].clone()
             if what == "logits" && args.len() >= 5 {
@@ -812,8 +871,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 std.sys.Stdio.write_out(text)?
                 return 0u8
             }
-            if what == "serve" && args.len() >= 4 {
-                let port = std.num.parse_u64(args[3].clone()) ?? 8080u64
+            if what == "serve" && args.len() >= 3 {
+                let port = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 8080u64 } else { 8080u64 }
                 let ctx = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 1024u64 } else { 1024u64 }
                 let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
                 let draft = if args.len() >= 7 { args[6].clone() } else { "" }
@@ -836,7 +895,20 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 }
                 return 0u8
             }
-            fail std.Malformed { at: 35_900u64 }
+            let msg = "unknown or incomplete gemma4 command: "
+            msg.push(what)
+            msg.push("\n")
+            msg.push(g4_usage())
+            std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(msg)[..])?
+            return 2u8
+        }
+        if args.len() >= 1 && args[0] == "qwen" && (args.len() < 2 || args[1] == "--help" || args[1] == "-h" || args[1] == "help" || args[1] == "serve" && args.len() < 3) {
+            if args.len() >= 2 && (args[1] == "--help" || args[1] == "-h" || args[1] == "help") {
+                std.sys.Stdio.write_out(q_usage())?
+                return 0u8
+            }
+            std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(q_usage())[..])?
+            return 2u8
         }
         if args.len() >= 2 && args[0] == "qwen" {
             let what = args[1].clone()
@@ -927,8 +999,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 std.sys.Stdio.write_out(res)?
                 return 0u8
             }
-            if what == "serve" && args.len() >= 4 {
-                let port = std.num.parse_u64(args[3].clone()) ?? 8080u64
+            if what == "serve" && args.len() >= 3 {
+                let port = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 8080u64 } else { 8080u64 }
                 let ctx = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 1024u64 } else { 1024u64 }
                 let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
                 let _res = try {
@@ -1035,8 +1107,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "debug" && args.len() >= 6 {
-                let sh = if args.len() >= 7 { args[7].clone() } else { "shaders/mac/qwen.metal" }
-                let ctx = if args.len() >= 8 { std.num.parse_u64(args[8].clone()) ?? 512u64 } else { 512u64 }
+                let sh = if args.len() >= 7 { args[6].clone() } else { "shaders/mac/qwen.metal" }
+                let ctx = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 512u64 } else { 512u64 }
                 let layer = std.num.parse_u64(args[5].clone()) ?? 0u64
                 let res = try {
                     provide { MetalSys, std.Unsafe } { qwen_debug(args[2].clone(), args[3].clone(), args[4].clone(), sh, ctx, layer)? }
@@ -1056,7 +1128,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 std.sys.Stdio.write_out(res)?
                 return 0u8
             }
-            fail std.Malformed { at: 52_900u64 }
+            let msg = "unknown or incomplete qwen command: "
+            msg.push(what)
+            msg.push("\n")
+            msg.push(q_usage())
+            std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(msg)[..])?
+            return 2u8
         }
         if args.len() >= 2 && args[0] == "metal-probe" {
         // metal-probe info | gemv MODEL.gguf TENSOR [reps] [shader.metal]
@@ -1351,7 +1428,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     }
     }
     if args.len() == 0 {
-        std.sys.Stdio.write_out("usage: vein SUBCOMMAND ...\n       vein EXP_DIR [REPO_ROOT]  (rebuild ledger)\n")?
+        std.sys.Stdio.write_out(cli_usage())?
         return 0u8
     }
     let exp_dir = args[0].clone()
