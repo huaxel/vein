@@ -2,11 +2,11 @@
 
 Research base: Blood `v0.0.25` release binary + `dev` at `fed349c15`.
 Target machine: AMD Strix Halo (`gfx1151`), Vulkan/RADV and ROCm/HIP.
-Nothing here has been filed or opened. PR 1–8 are implemented as local commits on the
-`feat/cli-cpu-flag` branch in `~/worktrees/blood/feat-cli-cpu-flag` (rebased on `origin/dev`;
-not pushed, no PRs opened). Note: `.github/PULL_REQUEST_TEMPLATE.md` says the repo is **not
-taking outside pull requests** ("please open an issue instead"), so the PR sequence below is
-an implementation plan for maintainers or local branches, not a set of PRs to open from outside.
+Nothing here has been filed or opened upstream. PR 1–8 are implemented and pushed to the
+fork branch `huaxel/blood` `feat/cli-cpu-flag` (tip `b96874848`, rebased on `origin/dev`;
+no PRs opened). Note: `.github/PULL_REQUEST_TEMPLATE.md` says the repo is **not taking
+outside pull requests** ("please open an issue instead"), so the PR sequence below is an
+implementation plan for maintainers or fork branches, not a set of PRs to open from outside.
 
 ## Existing upstream item
 
@@ -41,3 +41,13 @@ an implementation plan for maintainers or local branches, not a set of PRs to op
 | 8 | WMMA + wave ops | 4/4 | `std.gpu`, `compiler/llvm` target intrinsics |
 
 Each issue draft ends with the likely PR scope and acceptance test. See [prs/README.md](prs/README.md) for the per-PR test plan.
+
+
+## Implementation status (2026-12-29)
+
+- All 8 PRs are implemented on `huaxel/blood:feat/cli-cpu-flag` (`b96874848`), 12 commits
+  ahead of `origin/dev`; no upstream PR or issue has been filed.
+- Vein integration is on `huaxel/vein:feat/pure-blood-kernels` (`db5c818`): all 36
+  production kernels ported to pure Blood, pure kernels are the default build/test path,
+  dense/FFN host glue wired and verified, and `just test-server` passes 17/17 live
+  protocol tests with the pure kernels.

@@ -1,8 +1,9 @@
 # Proposed PR sequence and test plan
 
-Nothing here is opened or pushed. PR 1–8 are local commits on `feat/cli-cpu-flag` in
-`~/worktrees/blood/feat-cli-cpu-flag`; each PR should remain small, land in order, and keep
-host builds unchanged.
+Nothing here is opened upstream. PR 1–8 are implemented and pushed to the fork branch
+`huaxel/blood:feat/cli-cpu-flag` (tip `b96874848`); each PR should remain small, land in
+order, and keep host builds unchanged. Upstream does not accept outside PRs; use the fork
+branch for review or split it into maintainer-owned PRs.
 
 ## PR 1 — `--cpu` CLI flag (implemented locally)
 
