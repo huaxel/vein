@@ -269,7 +269,10 @@ pub fn chat_qwen4_json(body: [u8]) -> str fails { std.Malformed } {
 }
 
 /// Render an OpenAI chat request object and report whether the rendered prompt
-/// ends inside an open `<think>` block. This is the single request-parsing path
+/// ends inside an open `<think>` block. An empty `messages` array is accepted
+/// and renders the reasoning scaffold plus generation prompt; empty content
+/// arrays contribute no text; a system-only message list renders as a system
+/// turn followed by the generation prompt. This is the single request-parsing path
 /// for both `chat-format` and the HTTP server: `chat_template_kwargs` is a
 /// fallback for the thinking options, `reasoning_effort` accepts the WebUI
 /// aliases (`medium` -> `high`, `none` -> `off`), and
@@ -421,7 +424,10 @@ fn a_tool_message(id: str, content: str) -> std.json.Value {
 /// Translate an Anthropic `/v1/messages` request body into the OpenAI-style
 /// request object that `chat_qwen4_request` and the server already parse.
 /// Preserves messages, system prompt, tools, tool results, thinking settings,
-/// sampling fields, stop sequences and streaming.
+/// sampling fields, stop sequences and streaming. Requires a non-empty
+/// `messages` list; a top-level `system` with a user message whose content is
+/// an empty array yields a system-only converted request, while empty content
+/// arrays otherwise contribute no message text.
 pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.Malformed } {
     if !j_is_object(root.clone()) {
         fail std.Malformed { at: 503u64 }
@@ -597,8 +603,13 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
                         fail std.Malformed { at: 516u64 }
                     }
                     let name = j_get_str(t.clone(), "name")
+                    if name.len() == 0u64 { fail std.Malformed { at: 524u64 } }
                     let desc = j_get_str(t.clone(), "description")
-                    let schema = jget(t.clone(), "input_schema") ?? std.json.Value.Null
+                    let schema = match jget(t.clone(), "input_schema") {
+                        .Some(v) => v,
+                        .None => fail std.Malformed { at: 525u64 },
+                    }
+                    if !j_is_object(schema.clone()) { fail std.Malformed { at: 526u64 } }
                     let fnv = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
                     fnv.push("name", a_json_str(name))
                     if desc.len() > 0u64 {
@@ -1407,7 +1418,7 @@ priv fn g4_fmt_tool_response(name: str, response: std.json.Value) -> str {
     o
 }
 
-priv fn g4_fmt_tool_call(call: std.json.Value) -> str {
+pub fn g4_fmt_tool_call(call: std.json.Value) -> str {
     let name = ""
     let args: Option<std.json.Value> = .None
     match jget(call, "function") {
@@ -1556,6 +1567,9 @@ pub fn chat_gemma4_json(body: [u8]) -> str fails { std.Malformed } {
     chat_gemma4_root(root)?
 }
 
+/// Render an OpenAI-style request with the Gemma4 template. Empty `messages`
+/// arrays are accepted (`<bos>` plus the generation scaffold); system-only
+/// message lists render a system turn; empty content arrays contribute no text.
 pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
     if !j_is_object(root) { fail std.Malformed { at: 450u64 } }
     let msgs = match jget(root.clone(), "messages") {

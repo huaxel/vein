@@ -1297,3 +1297,197 @@ test "anthropic count_tokens prompt includes system and tools for both templates
     assert gprompt.contains("Sys one\nSys two") && gprompt.contains("get_weather")
     assert q_count_tokens_body(7u64) == "{\"input_tokens\":7}"
 }
+
+priv fn t4_anth_outcome(body: str) -> str {
+    let outcome = try {
+        let _ = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+        std.json.Bad { .. } => "malformed",
+    }
+    outcome
+}
+
+priv fn t4_qwen_outcome(body: str) -> str {
+    let outcome = try {
+        let _ = chat_qwen4_json(std.bytes.of_str(body)[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    outcome
+}
+
+priv fn t4_g4_outcome(body: str) -> str {
+    let outcome = try {
+        let _ = chat_gemma4_json(std.bytes.of_str(body)[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    outcome
+}
+
+test "anthropic rejects malformed request shapes and tool declarations" {
+    assert t4_anth_outcome("{\"max_tokens\":16}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":\"hi\"}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[\"hi\"]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"tool\",\"content\":\"x\"}]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":7}]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"assistant\",\"content\":7}]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":\"x\"}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[7]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"input_schema\":{\"type\":\"object\"}}]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"name\":\"f\"}]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"name\":\"f\",\"input_schema\":\"x\"}]}") == "malformed"
+}
+
+test "anthropic multiple tool results keep order and tool_call_id mapping" {
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Go\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"a\",\"input\":{}},{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"b\",\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"one\"},{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":\"two\"}]}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+    let enc = std.json.Value.encode(conv.clone())
+    let p1 = enc.split_once("\"tool_call_id\":\"t1\"")?
+    let between = p1.after.split_once("\"tool_call_id\":\"t2\"")?
+    assert between.before.contains("\"content\":\"one\"")
+    let p2 = between.after.split_once("\"content\":\"two\"")?
+    let _ = p2
+    let prompt = chat_qwen4_root(conv)?
+    let a = prompt.split_once("one")?
+    let b = a.after.split_once("two")?
+    let _ = b
+}
+
+test "templates preserve JSON special characters and Unicode fields" {
+    let special_sys = "Sys \"q\" \\ \n\t café"
+    let special_user = "User \"u\" \\ \n\t 日本"
+    let special_desc = "Desc \"d\" \\ \n\t naïve"
+    let special_arg = "Arg \"a\" \\ \n\t 東京"
+    let body = "{\"messages\":[{\"role\":\"system\",\"content\":"
+    body.push(jstr(special_sys.clone()))
+    body.push("},{\"role\":\"user\",\"content\":")
+    body.push(jstr(special_user.clone()))
+    body.push("}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"tool\",\"description\":")
+    body.push(jstr(special_desc.clone()))
+    body.push(",\"parameters\":{\"type\":\"object\",\"properties\":{\"arg\":{\"type\":\"string\",\"description\":")
+    body.push(jstr(special_arg.clone()))
+    body.push("}}}}}]}")
+    let qp = chat_qwen4_json(std.bytes.of_str(body)[..])?
+    assert qp.contains(special_sys) && qp.contains(special_user)
+    let t = qp.split_once("<tools>\n")?
+    let line = t.after.split_once("\n</tools>")?
+    let toolv = std.json.Value.parse_bytes(std.bytes.of_str(line.before.trim())[..])?
+    let fnv = jget(toolv, "function") ?? std.json.Value.Null
+    let descv = jget(fnv, "description") ?? std.json.Value.Null
+    match descv {
+        .Str { value } => assert value == special_desc,
+        _ => assert false,
+    }
+    let gp = chat_gemma4_json(std.bytes.of_str(body)[..])?
+    assert gp.contains(special_sys) && gp.contains(special_user)
+    let _decl = gp.split_once("<|tool>declaration:tool{description:<|\"|>")?
+    assert gp.contains(special_desc)
+}
+
+test "empty messages, empty content, and system-only requests have defined outcomes" {
+    assert t4_anth_outcome("{\"messages\":[]}") == "malformed"
+    let anth = "{\"system\":\"Sys only\",\"messages\":[{\"role\":\"user\",\"content\":[]}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(anth)[..])?)?
+    let ap = chat_qwen4_root(conv)?
+    assert ap.contains("Sys only")
+    let anth_sys = "{\"messages\":[{\"role\":\"system\",\"content\":\"Only system\"}]}"
+    let ap2 = chat_qwen4_root(anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(anth_sys)[..])?)?)?
+    assert ap2.contains("Only system")
+
+    assert t4_qwen_outcome("{\"messages\":[]}") == "ok"
+    let qempty = chat_qwen4_json(std.bytes.of_str("{\"messages\":[]}")[..])?
+    assert qempty.contains("<|im_start|>assistant")
+    assert t4_qwen_outcome("{\"messages\":[{\"role\":\"user\",\"content\":[]}]}") == "ok"
+    let qsys = chat_qwen4_json(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Only sys\"}]}")[..])?
+    assert qsys.contains("Only sys") && qsys.contains("<|im_start|>assistant")
+
+    assert t4_g4_outcome("{\"messages\":[]}") == "ok"
+    let gempty = chat_gemma4_json(std.bytes.of_str("{\"messages\":[]}")[..])?
+    assert gempty.starts_with("<bos>")
+    assert t4_g4_outcome("{\"messages\":[{\"role\":\"user\",\"content\":[]}]}") == "ok"
+    let gsys = chat_gemma4_json(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Only sys\"}]}")[..])?
+    assert gsys.contains("Only sys")
+}
+
+test "chat_template_kwargs is a fallback behind top-level thinking fields" {
+    let top = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":false,\"reasoning_effort\":\"off\",\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"low\"}}"
+    let ptop = chat_qwen4_json(std.bytes.of_str(top)[..])?
+    assert ptop.contains("Reasoning effort is set to off.") && ptop.ends_with("<think></think>") == true
+    let kw = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"low\"}}"
+    let pkw = chat_qwen4_json(std.bytes.of_str(kw)[..])?
+    assert pkw.contains("Reasoning effort is set to low.") && pkw.ends_with("<think>") == true
+    let mixed = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":true,\"reasoning_effort\":\"high\",\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"}}"
+    let pmix = chat_qwen4_json(std.bytes.of_str(mixed)[..])?
+    assert pmix.contains("Reasoning effort is set to high.")
+    assert t4_qwen_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"high\"}}") == "malformed"
+}
+
+test "Gemma4 template renders multiple tool declarations, calls, and responses" {
+    let body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Be helpful.\"},{\"role\":\"user\",\"content\":\"Compare\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}},{\"id\":\"c2\",\"function\":{\"name\":\"time\",\"arguments\":{\"tz\":\"UTC\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"sunny\"},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"noon\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"time\",\"description\":\"Get time\",\"parameters\":{\"type\":\"object\",\"properties\":{\"tz\":{\"type\":\"string\"}},\"required\":[\"tz\"]}}}],\"add_generation_prompt\":false}"
+    let p = chat_gemma4_json(std.bytes.of_str(body)[..])?
+    assert p.contains("<|tool>declaration:weather{") && p.contains("<|tool>declaration:time{")
+    let a = p.split_once("<|tool_call>call:weather{city:<|\"|>Paris<|\"|>}<tool_call|>")?
+    let b = a.after.split_once("<|tool_call>call:time{tz:<|\"|>UTC<|\"|>}<tool_call|>")?
+    let c = b.after.split_once("<|tool_response>response:weather{")?
+    let d = c.after.split_once("sunny")?
+    let e = d.after.split_once("<|tool_response>response:time{")?
+    let f = e.after.split_once("noon")?
+    let _ = f
+}
+
+test "Gemma4 formatter and parser round-trip sorted nested Unicode arguments" {
+    let special_a = "café \"q\" \\ \n\t"
+    let call_body = "{\"function\":{\"name\":\"fn\",\"arguments\":{\"a\":"
+    call_body.push(jstr(special_a.clone()))
+    call_body.push(",\"z\":{\"a\":[true,null,1.5,\"日本\"],\"b\":{\"x\":-2}}}}}")
+    let call_root = std.json.Value.parse_bytes(std.bytes.of_str(call_body)[..])?
+    let text = g4_fmt_tool_call(call_root.clone())
+    assert text.starts_with("<|tool_call>call:fn{")
+    let (rest, calls) = q_g4_parse_tool_calls(text)
+    assert rest == "" && calls.len() == 1u64 && calls[0].name == "fn"
+    let got = std.json.Value.parse_bytes(std.bytes.of_str(calls[0].arguments)[..])?
+    let fnv = jget(call_root, "function") ?? std.json.Value.Null
+    let args = jget(fnv, "arguments") ?? std.json.Value.Null
+    assert std.json.Value.encode(got) == std.json.Value.encode(args)
+    let unsorted = std.json.Value.parse_bytes(std.bytes.of_str("{\"function\":{\"name\":\"fn\",\"arguments\":{\"z\":1,\"a\":2}}}")[..])?
+    let sorted = g4_fmt_tool_call(unsorted)
+    assert sorted.contains("{a:2,z:1}")
+}
+
+test "sr_parse_tool_calls rejects malformed tags and empty function names" {
+    let bad1 = "x <tool_call>\n<function=>\n</function>\n</tool_call> y"
+    let (r1, c1) = sr_parse_tool_calls(bad1)
+    assert c1.len() == 0u64 && r1 == bad1
+    let bad2 = "x <tool_call>\n<parameter=a>\n1\n</parameter>\n</tool_call> y"
+    let (r2, c2) = sr_parse_tool_calls(bad2)
+    assert c2.len() == 0u64 && r2 == bad2
+    let bad3 = "x <tool_call>\n<function=f>\n<parameter=a>\n1\n</function>\n</tool_call> y"
+    let (r3, c3) = sr_parse_tool_calls(bad3)
+    assert c3.len() == 0u64 && r3 == bad3
+    let good = "<tool_call>\n<function=f>\n<parameter=j>\n{\"arr\":[1,2],\"s\":\"hi\"}\n</parameter>\n</function>\n</tool_call>"
+    let (r4, c4) = sr_parse_tool_calls(good)
+    assert r4 == "" && c4.len() == 1u64
+    assert c4[0].name == "f"
+    assert c4[0].arguments == "{\"j\":{\"arr\":[1,2],\"s\":\"hi\"}}"
+}
+
+test "sr_split_think handles markers at boundaries and trailing newlines" {
+    let (r0, c0) = sr_split_think(std.bytes.of_str("plain")[..], false)
+    assert r0 == "" && c0 == "plain"
+    let (r1, c1) = sr_split_think(std.bytes.of_str("still open")[..], true)
+    assert r1 == "still open" && c1 == ""
+    let (r2, c2) = sr_split_think(std.bytes.of_str("</think>after")[..], true)
+    assert r2 == "" && c2 == "after"
+    let (r3, c3) = sr_split_think(std.bytes.of_str("before</think>")[..], true)
+    assert r3 == "before" && c3 == ""
+    let (r4, c4) = sr_split_think(std.bytes.of_str("reason</think>\n\nanswer\n")[..], true)
+    assert r4 == "reason" && c4 == "answer\n"
+    let (r5, c5) = sr_split_think(std.bytes.of_str("</think>\n")[..], true)
+    assert r5 == "" && c5 == ""
+}

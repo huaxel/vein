@@ -989,15 +989,23 @@ pub fn q_g4_parse_tool_calls(text: str) -> (str, Vec<ToolCall>) {
         let bs = brace.to_u64()
         let name = std.text.from_utf8_lossy(b[inner..bs]).trim().clone()
         let nm = if name.starts_with("call:") { name[5..].clone() } else { name }
-        let parsed = try {
-            q_g4_parse_value(b[..], bs)?
+        let v = std.json.Value.Null
+        let parse_ok = try {
+            let (pv, _pni) = q_g4_parse_value(b[..], bs)?
+            v = pv
+            true
         } catch {
-            std.Malformed { .. } => (std.json.Value.Null, bs),
+            std.Malformed { .. } => false,
         }
-        let (v, _ni) = parsed
-        let args = std.json.Value.encode(v)
-        if nm.len() > 0u64 {
+        if parse_ok && nm.len() > 0u64 {
+            let args = std.json.Value.encode(v)
             calls.push(ToolCall { name: nm, arguments: args })
+        } else {
+            let ci2 = s
+            while ci2 < e + 12u64 {
+                content.push(b[ci2])
+                ci2 += 1u64
+            }
         }
         cur = e + 12u64
         scanning = cur < b.len()
@@ -1225,4 +1233,24 @@ test "Mac POST media types and CORS preflight headers are strict" {
     let bad = http_preflight_head("http://localhost:3000", "x-bad\r\nX-Evil: 1")
     assert bad.contains("X-Evil") == false
     assert bad.contains("Access-Control-Allow-Headers: Content-Type, Authorization")
+}
+
+test "q_g4_parse_tool_calls handles empty nested quoted and malformed inputs" {
+    let raw = "a<|tool_call>call:empty{}<tool_call|>b<|tool_call>call:complex{<|\"|>quoted key<|\"|>:{arr:[true,false,null,-3,4.5,<|\"|>日本<|\"|>],nested:{inner:<|\"|>x<|\"|>}}}<tool_call|>c"
+    let (rest, calls) = q_g4_parse_tool_calls(raw)
+    assert rest == "abc"
+    assert calls.len() == 2u64
+    assert calls[0].name == "empty" && calls[0].arguments == "{}"
+    assert calls[1].name == "complex"
+    let v = std.json.Value.parse_bytes(std.bytes.of_str(calls[1].arguments)[..])?
+    let enc = std.json.Value.encode(v)
+    assert enc.contains("\"quoted key\"")
+    assert enc.contains("\"arr\":[true,false,null,-3,4.5,\"日本\"]")
+    assert enc.contains("\"nested\":{\"inner\":\"x\"}")
+    let truncated = "keep <|tool_call>call:broken{x:1"
+    let (rest2, calls2) = q_g4_parse_tool_calls(truncated)
+    assert calls2.len() == 0u64 && rest2 == truncated
+    let bad_args = "pre <|tool_call>call:bad{<tool_call|> post"
+    let (rest3, calls3) = q_g4_parse_tool_calls(bad_args)
+    assert calls3.len() == 0u64 && rest3 == bad_args
 }
