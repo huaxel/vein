@@ -992,9 +992,9 @@ test "HTTP request parsing and error helpers" {
     }
     assert bad_head == "malformed"
 
-    assert q_http_content_length(std.bytes.of_str("Content-Length: 12")[..]) == 12u64
-    assert q_http_content_length(std.bytes.of_str("content-length:\t3")[..]) == 3u64
-    assert q_http_content_length(std.bytes.of_str("Host: localhost")[..]) == 0u64
+    assert q_http_content_length(std.bytes.of_str("Content-Length: 12")[..])? == 12u64
+    assert q_http_content_length(std.bytes.of_str("content-length:\t3")[..])? == 3u64
+    assert q_http_content_length(std.bytes.of_str("Host: localhost")[..])? == 0u64
 
     assert http_reason("200") == "OK"
     assert http_reason("400") == "Bad Request"

@@ -3150,9 +3150,9 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_
     let req_opt: Option<HttpRequest> = try {
         .Some(http_read_request(fd)?)
     } catch {
-        std.Malformed { .. } => {
+        std.Malformed { at } => {
             let _ = try {
-                http_send_error(fd, "400", "malformed HTTP request", "")?
+                http_send_error(fd, "400", http_malformed_status_message(at), "")?
                 true
             } catch {
                 std.sys.IoError { .. } => true,
@@ -3173,13 +3173,14 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_
         }
         true
     } catch {
-        std.Malformed { .. } => {
+        std.Malformed { at } => {
+            let msg = http_malformed_status_message(at)
             let _ = try {
                 if !hs.headers_sent {
                     if hs.anthropic {
-                        q_send_json(fd, "400", sr_anthropic_err_body(400u64, "invalid Anthropic request"), hs.origin)?
+                        q_send_json(fd, "400", sr_anthropic_err_body(400u64, msg), hs.origin)?
                     } else {
-                        http_send_error(fd, "400", "invalid request", hs.origin)?
+                        http_send_error(fd, "400", msg, hs.origin)?
                     }
                 } else {
                     sse_error(fd, "generation failed")?
