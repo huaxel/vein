@@ -19,11 +19,7 @@ priv fn spec_input(d: Dec, src: SpecSrc, seq: [u8], t0: u64) needs { std.Unsafe,
         fail std.Malformed { at: 131u64 }
     }
     hip_ok(Hip.upload_async(src.ids, seq[t0 * 4..(t0 + d.n) * 4], 1i32), 83)?
-    if src.toktab != 0u64 {
-        hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, d.n.to_u32(), 4u32), 134)?
-    } else {
-        embed_rows_host(src, seq, t0, d.n, d.res)?
-    }
+    hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, d.n.to_u32(), 4u32), 134)?
     let i: u64 = 0
     while i < d.n {
         let t = t0 + i
