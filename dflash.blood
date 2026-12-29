@@ -1065,7 +1065,7 @@ pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64,
     let e = g4_load(model_path, shader_path, max_ctx)?
     let mask_id = d4_read_mask_id(model_path)?
     let d = d4_load(draft_path, dshader_path, e.ctx, e.wbuf, e.tok_embd, e.tok_embd_row, e.head_q4, e.cfg.n_vocab, max_ctx, mask_id)?
-    let dummy_fd: std.os.Fd = std.os.from_raw(0)
+    let dummy_fd = std.sys.Fs.open("/dev/null", std.sys.OpenHow.Read)?
     defer std.sys.Net.close_quiet(move dummy_fd)
     let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, false, dummy_fd, "")?
     let out = r.text
