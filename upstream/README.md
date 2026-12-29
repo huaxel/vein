@@ -2,8 +2,8 @@
 
 Target machine: AMD Strix Halo (`gfx1151`), Vulkan/RADV and ROCm/HIP.
 A GPU-complete compiler implementation is on the public fork
-`huaxel/blood:feat/cli-cpu-flag` (tip `fe37a0971`, 30 commits ahead of
-`origin/dev` base `87bb2d62f`, cherry-picking `#11844` and adding `--cpu`,
+`huaxel/blood:feat/cli-cpu-flag` (tip `ad1b67cbd`, 33 commits ahead of
+`origin/dev` base `d756d1afc`, cherry-picking `#11844` and adding `--cpu`,
 AMDGCN/HSACO, Vulkan SPIR-V, and `@kernel` support). No PR was opened because
 `.github/PULL_REQUEST_TEMPLATE.md` says the repo is **not taking outside pull
 requests** ("please open an issue instead").
@@ -47,9 +47,9 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
 
 ## Implementation status (2026-12-29)
 
-- Fork `huaxel/blood:feat/cli-cpu-flag` (`fe37a0971`): NVPTX64 (`#11844`) + AMDGCN
-  (`amdgcn-amd-amdhsa`, `gfx1151` HSACO) + Vulkan SPIR-V + `--cpu`; 30 commits ahead of
-  `origin/dev` base `87bb2d62f`.
+- Fork `huaxel/blood:feat/cli-cpu-flag` (`ad1b67cbd`): NVPTX64 (`#11844`) + AMDGCN
+  (`amdgcn-amd-amdhsa`, `gfx1151` HSACO) + Vulkan SPIR-V + `--cpu`; 33 commits ahead of
+  `origin/dev` base `d756d1afc`.
 - Vein `feat/pure-blood-kernels`: all 36 production kernels ported to pure Blood
   (`@kernel`/`@device`, `std.gpu`), `package.lock` pins Blood `v0.0.26`.
 - Verified with the rebuilt toolchain (`blood 0.0.26`, 392-file std-store): all 36
@@ -61,3 +61,5 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
   on gfx1151 (`bad=0` at n=1000 and n=65537).
 
 - Rechecked with `0cffc6192` toolchain (`blood 0.0.26 #77c6f74d`): lavapipe + RADV 12/12 `bad=0`, live server 31/31 tests OK.
+
+- Refreshed to rebased fork `ad1b67cbd` over `origin/dev` `d756d1afc` and rebuilt toolchain (`blood 0.0.26 #f1333db8`): compiler check ok, AMDGCN LTO + GPU/SPIR-V tests pass, pure kernels 36 HSACO + 6 SPIR-V with `verify_pure.sh` 45 PASS / `fails=0`, dev `k_blocksum_kernel` `bad=0`, lavapipe + RADV 12/12 `bad=0`.
