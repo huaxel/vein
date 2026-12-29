@@ -1435,6 +1435,7 @@ struct QkvPostBatchParams {
     uint has_factors;
     uint max_ctx;
     float eps;
+    uint skip_q;
 };
 
 struct RopeTableParams {
@@ -1548,15 +1549,13 @@ kernel void qkv_post_batch(
         device half* cache = is_k != 0u ? kc : vc;
         device half* dst = cache + ((size_t)kvh * p.max_ctx * hd) + (size_t)pos * hd + i0;
         for (uint t = 0; t < step; ++t) {
-            const float val = vals[t];
-            x[i0 + t] = val;
-            dst[t] = half(val);
+            dst[t] = half(vals[t]);
         }
     } else {
         device half* qhr = qh + ((size_t)n * p.n_head + h) * hd + i0;
         for (uint t = 0; t < step; ++t) {
             const float val = vals[t];
-            x[i0 + t] = val;
+            if (p.skip_q == 0u) x[i0 + t] = val;
             qhr[t] = half(val);
         }
     }
@@ -1633,9 +1632,7 @@ kernel void rms_norm_epilogue3_batch(
     const float inv2 = rsqrt(red[0] / float(n) + p.eps);
     for (uint i = tid; i < n; i += 256u) {
         float val = yr[i] * inv2;
-        float v2 = val * w2[i];
-        y2r[i] = v2;
-        y2hr[i] = half(v2);
+        y2hr[i] = half(val * w2[i]);
         y3r[i] = val * w3[i];
     }
 }
@@ -1695,7 +1692,7 @@ kernel void rms_norm_epilogue2_batch(
     const float inv2 = rsqrt(red[0] / float(n) + p.eps);
     for (uint i = tid; i < n; i += 256u) {
         float v = yr[i] * inv2 * w2[i];
-        y2r[i] = v;
+        if (p.pad == 0u) y2r[i] = v;
         y2hr[i] = half(v);
     }
 }
@@ -1893,9 +1890,7 @@ kernel void gelu_mul_batch(
     if (gid >= total) return;
     const float x = gate[gid];
     const float gelu = 0.5f * x * (1.0f + tanh_safe(0.7978845608f * (x + 0.044715f * x * x * x)));
-    const float v = gelu * up[gid];
-    act[gid] = v;
-    acth[gid] = half(v);
+    acth[gid] = half(gelu * up[gid]);
 }
 
 // ---- grouped MoE ----------------------------------------------------------
@@ -2043,41 +2038,41 @@ kernel void gemm_tensor_q4_0_n64(
     uint tid [[thread_index_in_threadgroup]])
 {
     const uint m0 = tg.x * 64u;
-    const uint n0 = tg.y * 64u;
+    const uint n0 = tg.y * 128u;
     threadgroup half sa[64 * 72];
     const uint nblocks = p.K >> 5;
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        64, 64, 32, false, true, true,
+        64, 128, 32, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
     auto tA0 = metal::tensor((device half*)X, extents_t(32, 64), strides_t{1, (int)p.K});
     auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 72});
     auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
-    const uint n_rem = min(64u, p.N - n0);
+    const uint n_rem = min(128u, p.N - n0);
     for (uint b = 0; b < nblocks; b += 2u) {
-        for (uint work = tid; work < 64u * 4u; work += 128u) {
-            const uint row = work / 4u;
-            const uint kc = work % 4u;
+        {
+            const uint row = tid / 2u;
+            const uint bk = tid & 1u;
             const uint m = m0 + row;
-            const uint blk_idx = b + (kc >> 1u);
-            const device uchar* blk = W + (size_t)m * p.row_stride + (size_t)blk_idx * 18u;
-            const half d = (m < p.M) ? *(const device half*)blk : half(0.0f);
-            const float df = float(d);
-            const float md = -8.0f * df;
-            const device ushort* qs = (const device ushort*)(blk + 2u);
-            const ushort mask0 = ((kc & 1u) == 0u) ? 0x000Fu : 0x00F0u;
-            const ushort mask1 = (ushort)(mask0 << 8);
-            const float d1 = ((kc & 1u) == 0u) ? df : df / 16.0f;
-            const float d2 = d1 / 256.0f;
-            const uint col = kc * 16u;
-            #pragma unroll
-            for (uint i = 0; i < 8u; ++i) {
-                const ushort q = qs[i];
-                sa[row * 72u + col + 2u * i] = half(d1 * float(q & mask0) + md);
-                sa[row * 72u + col + 2u * i + 1u] = half(d2 * float(q & mask1) + md);
+            const uint blk_idx = b + bk;
+            if (blk_idx < nblocks) {
+                const device uchar* blk = W + (size_t)m * p.row_stride + (size_t)blk_idx * 18u;
+                const half d = (m < p.M) ? *(const device half*)blk : half(0.0f);
+                const half2 sc = half2(d, d);
+                const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
+                const device ushort* qs = (const device ushort*)(blk + 2u);
+                threadgroup half* srow = sa + row * 72u + bk * 32u;
+                #pragma unroll
+                for (uint i = 0; i < 8u; ++i) {
+                    const ushort q = qs[i];
+                    const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
+                    const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
+                    *((threadgroup half2*)(srow + 2u * i)) = p0;
+                    *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2357,24 +2352,22 @@ kernel void moe_gu_grouped_tensor16(
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
     for (uint b = 0; b < nblocks; ++b) {
-        for (uint work = tid; work < 64u * 2u; work += 128u) {
-            const uint row = work / 2u;
-            const uint kc = work % 2u;
+        if (tid < 64u) {
+            const uint row = tid;
             const uint m = m0 + row;
             const device uchar* blk = We + (size_t)m * p.row_stride + (size_t)b * 18u;
             const half d = (m < p.M) ? *(const device half*)blk : half(0.0f);
-            const float df = float(d);
-            const float md = -8.0f * df;
+            const half2 sc = half2(d, d);
+            const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
             const device ushort* qs = (const device ushort*)(blk + 2u);
-            const ushort mask0 = (kc == 0u) ? 0x000Fu : 0x00F0u;
-            const ushort mask1 = (ushort)(mask0 << 8);
-            const float d1 = (kc == 0u) ? df : df / 16.0f;
-            const float d2 = d1 / 256.0f;
+            threadgroup half* srow = sa + row * 32u;
             #pragma unroll
             for (uint i = 0; i < 8u; ++i) {
                 const ushort q = qs[i];
-                sa[row * 32u + kc * 16u + 2u * i] = half(d1 * float(q & mask0) + md);
-                sa[row * 32u + kc * 16u + 2u * i + 1u] = half(d2 * float(q & mask1) + md);
+                const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
+                const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
+                *((threadgroup half2*)(srow + 2u * i)) = p0;
+                *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2419,24 +2412,22 @@ kernel void moe_down_grouped_tensor16(
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
     for (uint b = 0; b < nblocks; ++b) {
-        for (uint work = tid; work < 64u * 2u; work += 128u) {
-            const uint row = work / 2u;
-            const uint kc = work % 2u;
+        if (tid < 64u) {
+            const uint row = tid;
             const uint m = m0 + row;
             const device uchar* blk = We + (size_t)m * p.row_stride + (size_t)b * 18u;
             const half d = (m < p.M) ? *(const device half*)blk : half(0.0f);
-            const float df = float(d);
-            const float md = -8.0f * df;
+            const half2 sc = half2(d, d);
+            const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
             const device ushort* qs = (const device ushort*)(blk + 2u);
-            const ushort mask0 = (kc == 0u) ? 0x000Fu : 0x00F0u;
-            const ushort mask1 = (ushort)(mask0 << 8);
-            const float d1 = (kc == 0u) ? df : df / 16.0f;
-            const float d2 = d1 / 256.0f;
+            threadgroup half* srow = sa + row * 32u;
             #pragma unroll
             for (uint i = 0; i < 8u; ++i) {
                 const ushort q = qs[i];
-                sa[row * 32u + kc * 16u + 2u * i] = half(d1 * float(q & mask0) + md);
-                sa[row * 32u + kc * 16u + 2u * i + 1u] = half(d2 * float(q & mask1) + md);
+                const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
+                const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
+                *((threadgroup half2*)(srow + 2u * i)) = p0;
+                *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2484,24 +2475,22 @@ kernel void moe_gu_grouped_tensor(
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
     for (uint b = 0; b < nblocks; ++b) {
-        for (uint work = tid; work < 64u * 2u; work += 128u) {
-            const uint row = work / 2u;
-            const uint kc = work % 2u;
+        if (tid < 64u) {
+            const uint row = tid;
             const uint m = m0 + row;
             const device uchar* blk = We + (size_t)m * p.row_stride + (size_t)b * 18u;
             const half d = (m < p.M) ? *(const device half*)blk : half(0.0f);
-            const float df = float(d);
-            const float md = -8.0f * df;
+            const half2 sc = half2(d, d);
+            const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
             const device ushort* qs = (const device ushort*)(blk + 2u);
-            const ushort mask0 = (kc == 0u) ? 0x000Fu : 0x00F0u;
-            const ushort mask1 = (ushort)(mask0 << 8);
-            const float d1 = (kc == 0u) ? df : df / 16.0f;
-            const float d2 = d1 / 256.0f;
+            threadgroup half* srow = sa + row * 32u;
             #pragma unroll
             for (uint i = 0; i < 8u; ++i) {
                 const ushort q = qs[i];
-                sa[row * 32u + kc * 16u + 2u * i] = half(d1 * float(q & mask0) + md);
-                sa[row * 32u + kc * 16u + 2u * i + 1u] = half(d2 * float(q & mask1) + md);
+                const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
+                const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
+                *((threadgroup half2*)(srow + 2u * i)) = p0;
+                *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2547,24 +2536,22 @@ kernel void moe_down_grouped_tensor(
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
     for (uint b = 0; b < nblocks; ++b) {
-        for (uint work = tid; work < 64u * 2u; work += 128u) {
-            const uint row = work / 2u;
-            const uint kc = work % 2u;
+        if (tid < 64u) {
+            const uint row = tid;
             const uint m = m0 + row;
             const device uchar* blk = We + (size_t)m * p.row_stride + (size_t)b * 18u;
             const half d = (m < p.M) ? *(const device half*)blk : half(0.0f);
-            const float df = float(d);
-            const float md = -8.0f * df;
+            const half2 sc = half2(d, d);
+            const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
             const device ushort* qs = (const device ushort*)(blk + 2u);
-            const ushort mask0 = (kc == 0u) ? 0x000Fu : 0x00F0u;
-            const ushort mask1 = (ushort)(mask0 << 8);
-            const float d1 = (kc == 0u) ? df : df / 16.0f;
-            const float d2 = d1 / 256.0f;
+            threadgroup half* srow = sa + row * 32u;
             #pragma unroll
             for (uint i = 0; i < 8u; ++i) {
                 const ushort q = qs[i];
-                sa[row * 32u + kc * 16u + 2u * i] = half(d1 * float(q & mask0) + md);
-                sa[row * 32u + kc * 16u + 2u * i + 1u] = half(d2 * float(q & mask1) + md);
+                const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
+                const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
+                *((threadgroup half2*)(srow + 2u * i)) = p0;
+                *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2838,13 +2825,14 @@ kernel void attn_softmax(
     const uint q = tg.y;
     const uint N = p.N;
     const uint pad = p.pad0;
+    const uint kend = min(((q >> 5u) + 1u) << 5u, N);
     const float scale = as_type<float>(p.scale_bits);
     const device float* srow = S + ((size_t)h * pad + q) * pad;
     device half* prow = P + ((size_t)h * pad + q) * pad;
     threadgroup float scores[1024];
     threadgroup float red[8];
     float mx = -INFINITY;
-    for (uint k = tid; k < N; k += 256u) {
+    for (uint k = tid; k < kend; k += 256u) {
         const float v = (k <= q) ? (srow[k] * scale) : -INFINITY;
         scores[k] = v;
         mx = max(mx, v);
@@ -2861,7 +2849,7 @@ kernel void attn_softmax(
     mx = red[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float sum = 0.0f;
-    for (uint k = tid; k < N; k += 256u) {
+    for (uint k = tid; k < kend; k += 256u) {
         const float e = (k <= q) ? exp(scores[k] - mx) : 0.0f;
         scores[k] = e;
         sum += e;
@@ -2876,7 +2864,7 @@ kernel void attn_softmax(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = 1.0f / red[0];
-    for (uint k = tid; k < N; k += 256u) {
+    for (uint k = tid; k < kend; k += 256u) {
         prow[k] = half(scores[k] * inv);
     }
 }

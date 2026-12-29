@@ -124,8 +124,10 @@ for the same fp16 Q4_0 GEMM, 3x faster, and is what llama.cpp's
   `attn_softmax` causal row softmax, `attn_pv_tensor` 32x64 tiles) with an
   f16 KV cache (like llama.cpp). A query-tiled scalar fallback
   (`attention_batch_tiled`, 16 query tokens per threadgroup) handles N > 1024.
-- **Dequant**: Q4_0 tiles are dequantized with 16-bit loads and the
-  `d/16`/`d/256` mask trick (as in llama.cpp), ~7% faster than byte loads.
+- **Dequant**: one thread per weight row loads each Q4_0 block once (16-bit
+  loads, no duplicate pair of threads) and stages low/high nibbles with
+  `half2` stores. Dense n64 and grouped MoE dequant use this layout; exact
+  against the previous float dequant on 32/100/128/512/1025-token logits.
 - **MoE output**: the down projection writes half precision; the combine
   kernel reads it through the inverse map, halving that traffic.
 - **Q4_0 output head**: the tied Q8_0 embedding/head is converted to Q4_0
@@ -139,9 +141,9 @@ Steady-state prefill on gemma-4-26B-A4B Q4_0 (warm GPU clock,
 
 | batch | vein ms | vein t/s | llama.cpp ms | llama.cpp t/s | ratio |
 |---:|---:|---:|---:|---:|---:|
-| 32 | 78.4 | 408.1 | 110.7 | 289.1 | **1.41x faster** |
-| 128 | 163.5 | 782.7 | 175.2 | 730.6 | **1.07x faster** |
-| 512 | 498.7 | 1026.6 | 488.7 | 1047.7 | 0.98x |
+| 32 | 75.9 | 421.6 | 110.7 | 289.1 | **1.46x faster** |
+| 128 | 154.2 | 830.3 | 175.2 | 730.6 | **1.14x faster** |
+| 512 | 463.4 | 1105.0 | 488.7 | 1047.7 | **1.05x faster** |
 
 Decode with the Q4_0 head (fanless M5 clock varies with heat; run in a cool
 window): **20.5 ms/token (48.7 t/s, GPU 19.7 ms / 50.7 t/s)** vs llama.cpp
@@ -151,7 +153,7 @@ window): **20.5 ms/token (48.7 t/s, GPU 19.7 ms / 50.7 t/s)** vs llama.cpp
 
 | engine | quant / size | decode t/s | pp512 t/s |
 |---|---|---:|---:|
-| **vein** | GGUF Q4_0, 14.6 GB | **48.7** | 1027 |
+| **vein** | GGUF Q4_0, 14.6 GB | **48.7** | 1105 |
 | oMLX | MLX 4-bit g64, 15.3 GB | 48.4 | 1051 avg (1167 warmed) |
 | mlx-lm | MLX 4-bit g64, 15.3 GB | 47.1 | 1040 |
 | llama.cpp | GGUF Q4_0, 14.6 GB | 41.6 | 961 |
@@ -166,9 +168,10 @@ Remaining prefill gap at large batch: dense GEMM runs at ~9.8 TFLOPS
 padded tiles). Tested 48/64-token MoE buckets: the larger tiles' higher
 accumulator register pressure lowers DRAM bandwidth and the extra dispatches
 add overhead, so the 16/32 split stays fastest. At batch 32 the MoE weight
-read is the floor and vein is at it. Closing pp512 further needs a repacked
-MoE layout with 16-byte vector loads (~127 GB/s vs ~92 GB/s on the GGUF
-layout) or a NAX-style register-fragment loader.
+read is the floor and vein is at it. Dequant now reads each Q4_0 block once
+per row with `half2` stores (see above). Closing the remaining gap vs oMLX
+warmed needs a repacked MoE layout with 16-byte vector loads (~127 GB/s vs
+~92 GB/s on the GGUF layout) or a NAX-style register-fragment loader.
 
 ## DFlash speculative decode (M4)
 

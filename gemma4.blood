@@ -1420,6 +1420,9 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
     let x_sorted = metal_buf_new(e.ctx, N * n_slots * n_embd * 2u64)?
     let pos_of = metal_buf_new(e.ctx, N * n_slots * 4u64)?
     let max_tiles_bound = 2u64 * cfg.n_expert + (N * n_slots + 31u64) / 32u64
+    // 32-token grouped tiles: sum ceil(count/32) <= n_expert + ceil(slots/32);
+    // grid y can use this tighter bound while the shared tile buffer keeps max_tiles_bound.
+    let tiles32_bound = cfg.n_expert + (N * n_slots + 31u64) / 32u64
     let moe_tiles_buf = metal_buf_new(e.ctx, max_tiles_bound * 3u64 * 4u64)?
     let moe_num_tiles = metal_buf_new(e.ctx, 16u64)?
     let q_h = metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 2u64)?
@@ -1455,7 +1458,7 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
 
         // QKV GEMMs: [N, n_embd] x W -> [N, q_dim/kv_dim]
         let use_n64 = N > 32u64
-        let gy_t = if use_n64 { ((N + 63u64) / 64u64).to_u32() } else { ((N + 31u64) / 32u64).to_u32() }
+        let gy_t = if use_n64 { ((N + 127u64) / 128u64).to_u32() } else { ((N + 31u64) / 32u64).to_u32() }
         let gemm_pipe = if use_n64 { e.p_gemm_tensor_n64 } else { e.p_gemm_tensor }
         let gemm_gy = gy_t
         let gqp = g4_params([q_dim.to_u32(), N.to_u32(), n_embd.to_u32(), rs_e.to_u32()])
@@ -1467,7 +1470,8 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
         let rtp = g4_params([N.to_u32(), (hd / 2u64).to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, pos0.to_u32(), 0u32, 0u32, 0u32])
         g4_dispatch(mut e, e.p_rope_table_batch, [e.wbuf.h, rope_cos.h, rope_sin.h],
             [e.rope_freqs, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rtp[..])?
-        let qpp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos0.to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, e.max_ctx.to_u32(), cfg.eps.to_bits()])
+        let skip_q = if N <= 1024u64 { 1u32 } else { 0u32 }
+        let qpp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos0.to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, e.max_ctx.to_u32(), cfg.eps.to_bits(), skip_q])
         g4_dispatch(mut e, e.p_qkv_post_batch, [q.h, k.h, v.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.kv_k[il].h, e.kv_v[il].h, q_h.h, rope_cos.h, rope_sin.h],
             [0u64, 0u64, 0u64, L.q_norm, L.k_norm, e.rope_freqs, 0u64, 0u64, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 1024u32, 1u32, 1u32, qpp[..])?
         // attention: TensorOps QK -> softmax -> PV (fallback to tiled for N > 1024)
@@ -1530,7 +1534,7 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
         g4_dispatch(mut e, e.p_moe_gu_grouped_tensor16, [e.wbuf.h, x_sorted.h, moe_gu.h, moe_tiles_buf.h, moe_num_tiles.h],
             [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
         g4_dispatch(mut e, e.p_moe_gu_grouped_tensor, [e.wbuf.h, x_sorted.h, moe_gu.h, moe_tiles_buf.h, moe_num_tiles.h],
-            [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), max_tiles_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
+            [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
         let mgb = g4_params([n_ff_exp.to_u32(), n_slots.to_u32(), N.to_u32(), 0u32])
         g4_dispatch(mut e, e.p_moe_gelu_batch, [moe_gu.h, moe_act.h, moe_act_h.h], [0u64, 0u64, 0u64], ((N * n_slots * n_ff_exp + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mgb[..])?
         let dn_rs = (n_ff_exp / 32u64) * 18u64
@@ -1539,13 +1543,14 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
         g4_dispatch(mut e, e.p_moe_down_grouped_tensor16, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
             [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
         g4_dispatch(mut e, e.p_moe_down_grouped_tensor, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
-            [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), max_tiles_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
+            [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
         // ffn = ffn + rms_norm(sum(partials)) * ffn_post_norm_2
         let mnp = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), n_slots.to_u32()])
         g4_dispatch(mut e, e.p_norm_epi_moe_batch, [moe_part.h, ffn.h, e.wbuf.h, ffn.h, pos_of.h, moe_sorted_weights.h], [0u64, 0u64, L.ffn_post_norm_2, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mnp[..])?
         // x = (rms_norm(ffn)*ffn_post_norm + attn_out)*layer_scale; xn = rms_norm(x)*next_norm
         let next_w = if il + 1u64 < cfg.n_layer { e.layers[il + 1u64].attn_norm } else { e.output_norm }
-        let e2p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), 0u32])
+        let skip_xn = if il + 1u64 < cfg.n_layer { 1u32 } else { 0u32 }
+        let e2p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), skip_xn])
         g4_dispatch(mut e, e.p_norm_epi2_batch, [ffn.h, attn_out.h, e.wbuf.h, e.wbuf.h, x.h, xn.h, xn_h.h],
             [0u64, 0u64, L.ffn_post_norm, next_w, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, e2p[..])?
         if dump_dir.len() > 0u64 {
@@ -1623,7 +1628,7 @@ priv fn g4_dense_mm(mut e: G4Engine, w: u64, x: MetalBuf, y: MetalBuf, m: u64, n
         g4_dispatch(mut e, pipe, [e.wbuf.h, x.h, y.h], [w, 0u64, 0u64], ((m + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, p[..])?
     } else if n > 32u64 {
         let p = g4_params([m.to_u32(), n.to_u32(), k.to_u32(), rs.to_u32()])
-        g4_dispatch(mut e, e.p_gemm_tensor_n64, [e.wbuf.h, x.h, y.h], [w, 0u64, 0u64], ((m + 63u64) / 64u64).to_u32(), ((n + 63u64) / 64u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
+        g4_dispatch(mut e, e.p_gemm_tensor_n64, [e.wbuf.h, x.h, y.h], [w, 0u64, 0u64], ((m + 63u64) / 64u64).to_u32(), ((n + 127u64) / 128u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
     } else {
         let p = g4_params([m.to_u32(), n.to_u32(), k.to_u32(), rs.to_u32()])
         g4_dispatch(mut e, e.p_gemm_tensor, [e.wbuf.h, x.h, y.h], [w, 0u64, 0u64], ((m + 63u64) / 64u64).to_u32(), ((n + 31u64) / 32u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
@@ -1678,6 +1683,9 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
     let x_sorted = metal_buf_new(e.ctx, N * n_slots * n_embd * 2u64)?
     let pos_of = metal_buf_new(e.ctx, N * n_slots * 4u64)?
     let max_tiles_bound = 2u64 * cfg.n_expert + (N * n_slots + 31u64) / 32u64
+    // 32-token grouped tiles: sum ceil(count/32) <= n_expert + ceil(slots/32);
+    // grid y can use this tighter bound while the shared tile buffer keeps max_tiles_bound.
+    let tiles32_bound = cfg.n_expert + (N * n_slots + 31u64) / 32u64
     let moe_tiles_buf = metal_buf_new(e.ctx, max_tiles_bound * 3u64 * 4u64)?
     let moe_num_tiles = metal_buf_new(e.ctx, 16u64)?
     let q_h = metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 2u64)?
@@ -1727,7 +1735,8 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
         let rtp = g4_params([N.to_u32(), (hd / 2u64).to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, pos0.to_u32(), 0u32, 0u32, 0u32])
         g4_dispatch(mut e, e.p_rope_table_batch, [e.wbuf.h, rope_cos.h, rope_sin.h],
             [e.rope_freqs, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rtp[..])?
-        let qpp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos0.to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, e.max_ctx.to_u32(), cfg.eps.to_bits()])
+        let skip_q = if pos0 == 0u64 && N <= 1024u64 { 1u32 } else { 0u32 }
+        let qpp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos0.to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, e.max_ctx.to_u32(), cfg.eps.to_bits(), skip_q])
         g4_dispatch(mut e, e.p_qkv_post_batch, [q.h, k.h, v.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.kv_k[il].h, e.kv_v[il].h, q_h.h, rope_cos.h, rope_sin.h],
             [0u64, 0u64, 0u64, L.q_norm, L.k_norm, e.rope_freqs, 0u64, 0u64, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 1024u32, 1u32, 1u32, qpp[..])?
         if pos0 == 0u64 && N <= 1024u64 {
@@ -1789,7 +1798,7 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
             g4_dispatch(mut e, e.p_moe_gu_grouped_tensor16, [e.wbuf.h, x_sorted.h, moe_gu.h, moe_tiles_buf.h, moe_num_tiles.h],
                 [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
             g4_dispatch(mut e, e.p_moe_gu_grouped_tensor, [e.wbuf.h, x_sorted.h, moe_gu.h, moe_tiles_buf.h, moe_num_tiles.h],
-                [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), max_tiles_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
+                [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
         }
         let mgb = g4_params([n_ff_exp.to_u32(), n_slots.to_u32(), N.to_u32(), 0u32])
         g4_dispatch(mut e, e.p_moe_gelu_batch, [moe_gu.h, moe_act.h, moe_act_h.h], [0u64, 0u64, 0u64], ((N * n_slots * n_ff_exp + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mgb[..])?
@@ -1803,12 +1812,12 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
             g4_dispatch(mut e, e.p_moe_down_grouped_tensor16, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
                 [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
             g4_dispatch(mut e, e.p_moe_down_grouped_tensor, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
-                [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), max_tiles_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
+                [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
         }
         let mnp = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), n_slots.to_u32()])
         g4_dispatch(mut e, e.p_norm_epi_moe_batch, [moe_part.h, ffn.h, e.wbuf.h, ffn.h, pos_of.h, moe_sorted_weights.h], [0u64, 0u64, L.ffn_post_norm_2, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mnp[..])?
         let next_w = if il + 1u64 < cfg.n_layer { e.layers[il + 1u64].attn_norm } else { e.output_norm }
-        let e2p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), 0u32])
+        let e2p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), 1u32])
         g4_dispatch(mut e, e.p_norm_epi2_batch, [ffn.h, attn_out.h, e.wbuf.h, e.wbuf.h, x.h, xn.h, xn_h.h],
             [0u64, 0u64, L.ffn_post_norm, next_w, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, e2p[..])?
         il += 1u64
