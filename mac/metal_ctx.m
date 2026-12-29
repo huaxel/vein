@@ -87,6 +87,10 @@ void *vm_ctx_new(char *err, size_t errlen) {
 void vm_ctx_info(void *h, char *out, size_t outlen) {
     VmCtx *c = (VmCtx *)h;
     if (!c || !out || outlen == 0) return;
+    int metal4 = 0;
+    if (@available(macOS 26.0, *)) {
+        metal4 = (int)[c->dev supportsFamily:MTLGPUFamilyMetal4];
+    }
     snprintf(out, outlen,
              "name=%s max_buffer=%llu working_set=%llu unified=%d metal3=%d metal4=%d",
              [[c->dev name] UTF8String],
@@ -94,7 +98,7 @@ void vm_ctx_info(void *h, char *out, size_t outlen) {
              (unsigned long long)[c->dev recommendedMaxWorkingSetSize],
              (int)[c->dev hasUnifiedMemory],
              (int)[c->dev supportsFamily:MTLGPUFamilyMetal3],
-             (int)[c->dev supportsFamily:MTLGPUFamilyMetal4]);
+             metal4);
 }
 
 void vm_ctx_free(void *h) {
