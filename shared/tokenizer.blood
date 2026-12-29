@@ -1466,29 +1466,46 @@ pub fn tokenize_text(st: u64, text: [u8], add_special: bool, parse_special: bool
             n = nn
         }
     }
+    let spec_n = get_u64(st, S_SPEC_N)
+    let spec_starts = get_u64(st, S_SPEC_START)
+    let spec_set = std.bytes.ByteSet.from_bitmap([
+        u64_at(spec_starts, 0u64), u64_at(spec_starts, 1u64),
+        u64_at(spec_starts, 2u64), u64_at(spec_starts, 3u64)])
     let pos: u64 = 0
     while pos < len {
-        if parse_special {
-            let sid = special_at(st, tbuf, pos, len)
-            if sid != 0xFFFF_FFFFu32 {
-                let (p, c, nn) = push_id(out, cap, n, sid)?
-                out = p
-                cap = c
-                n = nn
-                let sl = u32_at(get_u64(st, S_TOK_LEN), sid.to_u64()).to_u64()
-                pos += sl
-                continue
+        if parse_special && spec_n > 0u64 {
+            if std.bytes.ByteSet.contains(spec_set, text[pos]) {
+                let sid = special_at(st, tbuf, pos, len)
+                if sid != 0xFFFF_FFFFu32 {
+                    let (p, c, nn) = push_id(out, cap, n, sid)?
+                    out = p
+                    cap = c
+                    n = nn
+                    let sl = u32_at(get_u64(st, S_TOK_LEN), sid.to_u64()).to_u64()
+                    pos += sl
+                    continue
+                }
             }
         }
         // Raw fragment up to the next special token (or the end).
         let q = pos + 1u64
-        if parse_special {
+        if parse_special && spec_n > 0u64 {
             let hit = false
-            while q < len && !hit {
-                if special_at(st, tbuf, q, len) != 0xFFFF_FFFFu32 {
-                    hit = true
-                } else {
-                    q += 1
+            let scan = q
+            while !hit {
+                match std.bytes.ByteSet.find_first(spec_set, text, scan) {
+                    .Some(h) => {
+                        if special_at(st, tbuf, h, len) != 0xFFFF_FFFFu32 {
+                            q = h
+                            hit = true
+                        } else {
+                            scan = h + 1u64
+                        }
+                    },
+                    .None => {
+                        q = len
+                        hit = true
+                    },
                 }
             }
         } else {
