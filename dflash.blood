@@ -711,7 +711,7 @@ pub fn gemma4_spec_run(
     n_gen: u64,
     n_draft: u64,
     stops: [str],
-    completion: bool,
+    opts: G4StreamOpts,
     stream: bool,
     fd: std.os.Fd,
     model: str,
@@ -757,7 +757,8 @@ pub fn gemma4_spec_run(
     let drafts_buf = metal_buf_new(e.ctx, block_drafts * 4u64)?
     let vt: Vec<u32> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
-    let sink = g4_stream_new(stops, completion)
+    let sink = g4_stream_new(stops, opts)
+    sink.n_gen = n_gen
     let id_last0: u32 = ids[n_prompt]
     let id_last = id_last0
     let pos = n_prompt
@@ -875,7 +876,7 @@ pub fn gemma4_spec_run_sampled(
     n_draft: u64,
     sp: GenSample,
     stops: [str],
-    completion: bool,
+    opts: G4StreamOpts,
     stream: bool,
     fd: std.os.Fd,
     model: str,
@@ -921,7 +922,8 @@ pub fn gemma4_spec_run_sampled(
     let drafts_buf = metal_buf_new(e.ctx, block_drafts * 4u64)?
     let vt: Vec<u32> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
-    let sink = g4_stream_new(stops, completion)
+    let sink = g4_stream_new(stops, opts)
+    sink.n_gen = n_gen
     let mut_work = lbs.work_new()
     defer lbs.work_free(move mut_work)
     let rng = lbs.rng_new(sp.seed)?
@@ -1074,7 +1076,7 @@ pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64,
     let dummy_fd: std.os.Fd = std.os.from_raw(0)
     defer std.sys.Net.close_quiet(move dummy_fd)
     let no_stops: Vec<str> = Vec.new()
-    let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, no_stops[..], false, false, dummy_fd, "")?
+    let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, no_stops[..], g4_opts_chat(), false, dummy_fd, "")?
     let out = r.text
     d4_free(mut d)
     g4_free(mut e)

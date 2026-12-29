@@ -27,7 +27,7 @@ Every server binds loopback only and enforces the policy in
 | `/v1/completion` | — | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
 | `/v1/chat/completions` | `POST` OpenAI chat, tools, JSON or real-time SSE | `POST` OpenAI chat, tools, stop, JSON or real-time SSE | `POST` OpenAI chat, tools, stop, JSON or real-time SSE |
 | `/chat/completions` | — | `POST` alias for `/v1/chat/completions` | `POST` alias for `/v1/chat/completions` |
-| `/v1/messages` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; buffered SSE; Gemma4 tool parser; `stop_sequences` |
+| `/v1/messages` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` |
 | `/v1/messages/count_tokens` | `POST` → `{"input_tokens":N}` | `POST` → `{"input_tokens":N}` | `POST` → `{"input_tokens":N}` |
 | `/` | `GET` static WebUI index (`index.html` and assets) when `WEBUI_DIR` is set | — | — |
 
@@ -41,7 +41,7 @@ return `404`. Linux returns `404` for unknown paths and wrong methods.
 |---|---|---|---|
 | Concurrent slots | up to 8, shared batched decode tick | 1 connection at a time | 1 connection at a time |
 | OpenAI chat tools (`tool_calls`) | JSON and real-time SSE | JSON and real-time SSE | JSON and real-time SSE |
-| Anthropic tools (`tool_use`) | JSON and real-time SSE | JSON and real-time SSE | JSON and buffered SSE |
+| Anthropic tools (`tool_use`) | JSON and real-time SSE | JSON and real-time SSE | JSON and real-time SSE |
 | Anthropic thinking blocks | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` |
 | Stop sequences | `stop` and `stop_sequences` | `stop` and `stop_sequences` | `stop` and `stop_sequences` |
 | Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt; `pin_prefix` warmup keeps a shared prefix slot; `cache_prompt: false` forces a cold request | per-request reset | per-request reset |

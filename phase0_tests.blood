@@ -2256,12 +2256,12 @@ test "g4_stream_new computes stop holdback" {
     let stops: Vec<str> = Vec.new()
     stops.push("STOP")
     stops.push("XY")
-    let s = g4_stream_new(stops[..], false)
+    let s = g4_stream_new(stops[..], g4_opts_chat())
     assert s.hold == 4u64
     assert s.stops.len() == 2u64
     let long: Vec<str> = Vec.new()
     long.push("LONGSTOP")
-    let s2 = g4_stream_new(long[..], true)
+    let s2 = g4_stream_new(long[..], g4_opts_completion())
     assert s2.hold == 8u64
     assert s2.from == 0u64 && !s2.stopped && s2.generated == 0u64 && s2.completion
 }
@@ -2277,4 +2277,45 @@ test "completion SSE frames carry text and stop" {
     let stop = sse_completion_stop("m")
     assert stop.contains("\"finish_reason\":\"stop\"")
     assert stop.contains("\"text\":\"\"")
+}
+
+
+test "Gemma4 think split handles channel markers" {
+    let (r1, c1) = q_g4_split_think("\n<|channel>thought\nplan\n<channel|>Hello")
+    assert r1.trim() == "plan"
+    assert c1 == "Hello"
+    let (r2, c2) = q_g4_split_think("plain answer")
+    assert r2 == "" && c2 == "plain answer"
+    let (r3, c3) = q_g4_split_think("<|channel>thought\nstill thinking")
+    assert r3 == "still thinking" && c3 == ""
+}
+
+test "g4_anth_advance streams thinking and holds tool calls" {
+    let stops: Vec<str> = Vec.new()
+    let sink = g4_stream_new(stops[..], g4_opts_anthropic(true, 5u64))
+    sink.n_gen = 8u64
+    let raw = std.bytes.of_str("\n<|channel>thought\nplan\n<channel|>Hi <|tool_call>call:weather{city:<|\"|>Paris<|\"|>}<tool_call|>")
+    let i: u64 = 0u64
+    while i < raw.len() { sink.bytes.push(raw[i]); i += 1u64 }
+    let step = g4_anth_advance(mut sink)
+    assert step.contains("thinking_delta") && step.contains("plan")
+    assert step.contains("text_delta") && step.contains("Hi ")
+    assert !step.contains("tool_call")
+    let fin = g4_anth_finish(mut sink)
+    assert fin.contains("tool_use") && fin.contains("weather") && fin.contains("Paris")
+    assert fin.contains("message_stop")
+}
+
+test "g4_anth_advance trims stop sequences" {
+    let stops: Vec<str> = Vec.new()
+    stops.push("STOP")
+    let sink = g4_stream_new(stops[..], g4_opts_anthropic(false, 5u64))
+    sink.n_gen = 8u64
+    let raw = std.bytes.of_str("hello STOP world")
+    let i: u64 = 0u64
+    while i < raw.len() { sink.bytes.push(raw[i]); i += 1u64 }
+    let _ = g4_anth_advance(mut sink)
+    let fin = g4_anth_finish(mut sink)
+    assert fin.contains("stop_sequence") && fin.contains("STOP")
+    assert !fin.contains("world")
 }

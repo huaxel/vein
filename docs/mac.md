@@ -392,9 +392,9 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   `stop_sequences`). On `qwen serve`, `stream: true` emits the Anthropic SSE
   event sequence incrementally as tokens arrive, holding back `<tool_call>`
   blocks until they parse into `tool_use` blocks; `gemma4 serve` (normal and
-  DFlash speculative) returns the same Anthropic SSE sequence buffered and
-  parses Gemma4 `<|tool_call>call:name{...}<tool_call|>` blocks into
-  `tool_use`. `POST /v1/messages/count_tokens` returns `{"input_tokens":N}` on
+  DFlash speculative) also streams incrementally, splits
+  `<|channel>thought` reasoning into `thinking` blocks, and parses Gemma4
+  `<|tool_call>call:name{...}<tool_call|>` blocks into `tool_use`. `POST /v1/messages/count_tokens` returns `{"input_tokens":N}` on
   both servers. Requests validate `tool_choice` shapes (`auto`, `any`, `tool`
   with a name, `none`) and required `tool_use`/`tool_result` fields. Errors on
   `/v1/messages*` use the Anthropic error envelope.
@@ -424,8 +424,9 @@ curl -s -X POST http://127.0.0.1:8080/v1/messages/count_tokens \
 # {"input_tokens":...}
 ```
 
-  Qwen streaming is incremental; Gemma4 returns the same Anthropic event
-  sequence buffered. Non-streaming responses use content blocks
+  Qwen and Gemma4 streaming are both incremental; Gemma4 splits its thought
+  channel into `thinking` blocks and holds back tool-call blocks until finish.
+  Non-streaming responses use content blocks
   (`thinking`, `text`, `tool_use`), `stop_reason` (`end_turn`, `max_tokens`,
   `tool_use`, `stop_sequence`), and the matched `stop_sequence` when stopped.
   Errors use `{"type":"error","error":{"type":"...","message":"..."}}`; Mac

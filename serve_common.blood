@@ -460,7 +460,29 @@ pub fn sse_finish_completion(fd: std.os.Fd, model: str) needs { std.sys.Net } fa
     sse_send(fd, "[DONE]")?
 }
 
-/// Stop-aware OpenAI SSE state for the Mac Gemma4 servers.
+/// Stream options shared by the Mac Qwen/Gemma4 stream sinks.
+pub struct G4StreamOpts {
+    pub completion: bool,
+    pub anthropic: bool,
+    pub has_tools: bool,
+    pub prompt_n: u64,
+}
+
+pub fn g4_opts_chat() -> G4StreamOpts {
+    G4StreamOpts { completion: false, anthropic: false, has_tools: false, prompt_n: 0u64 }
+}
+
+pub fn g4_opts_completion() -> G4StreamOpts {
+    G4StreamOpts { completion: true, anthropic: false, has_tools: false, prompt_n: 0u64 }
+}
+
+pub fn g4_opts_anthropic(has_tools: bool, prompt_n: u64) -> G4StreamOpts {
+    G4StreamOpts { completion: false, anthropic: true, has_tools: has_tools, prompt_n: prompt_n }
+}
+
+/// Stop-aware SSE state for the Mac Gemma4 servers. Chat/completion mode emits
+/// OpenAI deltas; Anthropic mode emits real-time content_block events while
+/// holding back Gemma4 thought-channel and tool-call markers.
 pub struct G4StreamSink {
     pub pending: Vec<u8>,
     pub bytes: Vec<u8>,
@@ -470,9 +492,18 @@ pub struct G4StreamSink {
     pub hold: u64,
     pub generated: u64,
     pub completion: bool,
+    pub anthropic: bool,
+    pub has_tools: bool,
+    pub prompt_n: u64,
+    pub st: AnthStream,
+    pub dead: bool,
+    pub stop_seq: str,
+    pub think_sent: u64,
+    pub text_sent: u64,
+    pub n_gen: u64,
 }
 
-pub fn g4_stream_new(stops: [str], completion: bool) -> G4StreamSink {
+pub fn g4_stream_new(stops: [str], opts: G4StreamOpts) -> G4StreamSink {
     let copy: Vec<str> = Vec.new()
     let hold: u64 = 4u64
     let i: u64 = 0u64
@@ -484,14 +515,177 @@ pub fn g4_stream_new(stops: [str], completion: bool) -> G4StreamSink {
     }
     G4StreamSink {
         pending: Vec.new(), bytes: Vec.new(), from: 0u64, stops: copy,
-        stopped: false, hold: hold, generated: 0u64, completion: completion,
+        stopped: false, hold: hold, generated: 0u64,
+        completion: opts.completion, anthropic: opts.anthropic,
+        has_tools: opts.has_tools, prompt_n: opts.prompt_n,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        dead: false, stop_seq: "", think_sent: 0u64, text_sent: 0u64, n_gen: 0u64,
     }
+}
+
+/// Split Gemma4 `<|channel>thought` output into reasoning and visible text.
+pub fn q_g4_split_think_bytes(raw: [u8]) -> (str, str, bool) {
+    let open = std.bytes.of_str("<|channel>thought")
+    let close = std.bytes.of_str("<channel|>")
+    let i: u64 = 0u64
+    while i < raw.len && (raw[i] == 10u8 || raw[i] == 13u8) { i += 1u64 }
+    let found = if i + open.len() <= raw.len {
+        q_g4_find(raw, i, open[..]) == i.to_i64()
+    } else { false }
+    if !found {
+        return ("", std.text.from_utf8_lossy(raw), false)
+    }
+    let rs = i + open.len()
+    if rs < raw.len && raw[rs] == 10u8 { rs += 1u64 }
+    let cp = q_g4_find(raw, rs, close[..])
+    if cp < 0 {
+        return (std.text.from_utf8_lossy(raw[rs..]), "", true)
+    }
+    let ce = cp.to_u64()
+    let ss = ce + close.len()
+    while ss < raw.len && raw[ss] == 10u8 { ss += 1u64 }
+    (std.text.from_utf8_lossy(raw[rs..ce]), std.text.from_utf8_lossy(raw[ss..]), false)
+}
+
+pub fn q_g4_split_think(text: str) -> (str, str) {
+    let b = std.bytes.of_str(text)
+    let (r, c, _o) = q_g4_split_think_bytes(b[..])
+    (r, c)
+}
+
+fn g4_anth_stop_match(bytes: [u8], stops: [str]) -> str {
+    let best: i64 = -1i64
+    let matched = ""
+    let i: u64 = 0u64
+    while i < stops.len() {
+        let nb = std.bytes.of_str(stops[i])
+        let p = sr_find(bytes, nb[..])
+        if p >= 0 && (best < 0 || p < best) {
+            best = p
+            matched = stops[i].clone()
+        }
+        i += 1u64
+    }
+    matched
+}
+
+pub fn g4_anth_advance(mut sink: G4StreamSink) -> str {
+    if sink.dead { return "" }
+    if !sink.stopped && sink.stops.len() > 0u64 {
+        let pos = sr_stop_at(sink.bytes[..], sink.stops[..])
+        if pos >= 0 {
+            sink.stop_seq = g4_anth_stop_match(sink.bytes[..], sink.stops[..])
+            sink.stopped = true
+            sink.bytes.truncate(pos.to_u64())
+        }
+    }
+    let raw = sink.bytes[..]
+    let open = std.bytes.of_str("<|channel>thought")
+    let i: u64 = 0u64
+    while i < raw.len && (raw[i] == 10u8 || raw[i] == 13u8) { i += 1u64 }
+    if i == raw.len && i > 0u64 { return "" }
+    let rem = raw.len - i
+    let m = if rem < open.len() { rem } else { open.len() }
+    let prefix = true
+    let j: u64 = 0u64
+    while j < m {
+        if raw[i + j] != open[j] { prefix = false; break }
+        j += 1u64
+    }
+    if prefix && m < open.len() { return "" }
+    let (reasoning, shown_full, thinking_open) = q_g4_split_think_bytes(raw)
+    let rb = std.bytes.of_str(reasoning)
+    let sb = std.bytes.of_str(shown_full)
+    let stop_hold = sr_stream_hold(sink.stops[..])
+    let out = ""
+    let safe_r: u64 = if thinking_open {
+        let h = if stop_hold > 10u64 { stop_hold } else { 10u64 }
+        sr_safe_stream_len(rb[..], h)
+    } else { rb.len() }
+    if safe_r > sink.think_sent {
+        let txt = std.text.from_utf8_lossy(rb[sink.think_sent..safe_r])
+        sink.st = sr_anthropic_append_text(mut out, mut sink.st, txt, true)
+        sink.think_sent = safe_r
+    }
+    let safe_s: u64 = if sink.has_tools {
+        let marker = std.bytes.of_str("<|tool_call>")
+        let mp = sr_find(sb[..], marker[..])
+        if mp >= 0 {
+            mp.to_u64()
+        } else {
+            let h = if stop_hold > 12u64 { stop_hold } else { 12u64 }
+            sr_safe_stream_len(sb[..], h)
+        }
+    } else {
+        sr_safe_stream_len(sb[..], stop_hold)
+    }
+    if safe_s > sink.text_sent {
+        let txt = std.text.from_utf8_lossy(sb[sink.text_sent..safe_s])
+        sink.st = sr_anthropic_append_text(mut out, mut sink.st, txt, false)
+        sink.text_sent = safe_s
+    }
+    out
+}
+
+pub fn g4_anth_finish(mut sink: G4StreamSink) -> str {
+    if sink.dead { return "" }
+    if !sink.stopped && sink.stops.len() > 0u64 {
+        let pos = sr_stop_at(sink.bytes[..], sink.stops[..])
+        if pos >= 0 {
+            sink.stop_seq = g4_anth_stop_match(sink.bytes[..], sink.stops[..])
+            sink.stopped = true
+            sink.bytes.truncate(pos.to_u64())
+        }
+    }
+    let raw = sink.bytes[..]
+    let (reasoning, shown_full, _open) = q_g4_split_think_bytes(raw)
+    let rb = std.bytes.of_str(reasoning)
+    let calls: Vec<ToolCall> = Vec.new()
+    let shown = shown_full.clone()
+    if sink.has_tools {
+        let (rest, cs) = q_g4_parse_tool_calls(shown_full)
+        shown = rest
+        calls = cs
+    }
+    let sb = std.bytes.of_str(shown)
+    let out = ""
+    if sink.think_sent < rb.len() {
+        let txt = std.text.from_utf8_lossy(rb[sink.think_sent..])
+        sink.st = sr_anthropic_append_text(mut out, mut sink.st, txt, true)
+        sink.think_sent = rb.len()
+    }
+    let ts = if sink.text_sent > sb.len() { sb.len() } else { sink.text_sent }
+    if ts < sb.len() {
+        let txt = std.text.from_utf8_lossy(sb[ts..])
+        sink.st = sr_anthropic_append_text(mut out, mut sink.st, txt, false)
+        sink.text_sent = sb.len()
+    }
+    if sink.st.open {
+        out.push(sr_anth_stop_frame(sink.st.idx - 1u64))
+        sink.st.open = false
+        sink.st.kind = 0u64
+    }
+    if calls.len() == 0u64 && sink.st.idx == 0u64 {
+        out.push(sr_anth_open_frame(0u64, 2u64))
+        out.push(sr_anth_stop_frame(0u64))
+        sink.st.idx = 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < calls.len() {
+        out.push(sr_anth_tool_frames(sink.st.idx, calls[ci]))
+        sink.st.idx += 1u64
+        ci += 1u64
+    }
+    let finish = if sink.stopped { "stop" } else if sink.generated >= sink.n_gen { "length" } else { "stop" }
+    let stop_reason = sr_anthropic_stop(finish, calls.len(), sink.stop_seq.clone())
+    out.push(sr_anth_end_frames(stop_reason, sink.stop_seq.clone(), sink.generated))
+    out
 }
 
 pub fn g4_stream_emit(
     st: u64, tok: u32, fd: std.os.Fd, model: str, mut sink: G4StreamSink
 ) -> () needs { std.Unsafe, std.sys.Net, lbt.CAlloc } fails { std.sys.IoError } {
-    if sink.stopped { return () }
+    if sink.dead || sink.stopped { return () }
     lbt.token_piece(st, tok, mut sink.pending, false)
     let i: u64 = 0u64
     while i < sink.pending.len() {
@@ -499,6 +693,23 @@ pub fn g4_stream_emit(
         i += 1u64
     }
     sink.pending.clear()
+    if sink.anthropic {
+        let out = g4_anth_advance(mut sink)
+        sink.generated += 1u64
+        if out.len() > 0u64 {
+            let ok = try {
+                q_send_raw_str(fd, out)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok {
+                sink.dead = true
+                sink.stopped = true
+            }
+        }
+        return ()
+    }
     if sink.stops.len() > 0u64 {
         let pos = sr_stop_at(sink.bytes[..], sink.stops[..])
         if pos >= 0i64 {
@@ -523,6 +734,14 @@ pub fn g4_stream_emit(
 pub fn g4_stream_finish(
     fd: std.os.Fd, model: str, mut sink: G4StreamSink
 ) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    if sink.anthropic {
+        if sink.dead { return () }
+        let out = g4_anth_finish(mut sink)
+        if out.len() > 0u64 {
+            q_send_raw_str(fd, out)?
+        }
+        return ()
+    }
     if sink.bytes.len() > sink.from {
         let txt = std.text.from_utf8_lossy(sink.bytes[sink.from..])
         if sink.completion {
