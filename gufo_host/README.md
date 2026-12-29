@@ -805,6 +805,16 @@ the same system message and thinking settings then share it. Unpin with
 ring-size and busy-slot limits. Branching at an arbitrary shorter prefix that
 was not pinned still needs per-block prefix snapshots.
 
+Shared-prefix benchmark (2026-12-29): `tools/shared_prefix_bench.py` warms a
+pinned system prompt and measures sequential vs concurrent decode on a fresh
+server per mode. On Qwen4-35B-A3B Q4_K_XL + DFlash2 (Strix Halo gfx1151,
+4-slot build, guard paused) with a 601-603 token pinned prefix and three
+agents, every measured request reported `cache_n == prefix_n` and only 20-22
+prompt tokens evaluated. Observed aggregate decode was 86-106 tok/s
+concurrent vs 66-86 tok/s sequential (1.15-1.82x wall-time speedup across
+runs); run-to-run variance was significant, so treat this as a sanity check
+of shared-prefix reuse rather than a fixed performance claim.
+
 Blood GPU MoE FFN prefill (2026-12-27): setting `VEIN_BLOOD_FFN_DIR=<dir>`
 routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written
 gfx1151 WMMA `.hsaco` kernels instead of Gufo's `RoutedGatedF16Gemm` /

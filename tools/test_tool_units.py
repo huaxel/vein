@@ -15,6 +15,7 @@ import common
 import gpuclients
 import scoreboard
 import server_protocol_test
+import shared_prefix_bench
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -375,6 +376,40 @@ class RepoHygieneTests(unittest.TestCase):
                 calls = f.read()
             self.assertIn(os.path.join(shader_out, 'routed_q4k.spv'), calls)
             self.assertIn('VAL --target-env\nVAL vulkan1.3', calls)
+
+
+class SharedPrefixBenchTests(unittest.TestCase):
+    def test_payloads_and_summary(self):
+        system = shared_prefix_bench.make_system_prompt('m', 2)
+        self.assertIn('m Follow this shared system instruction carefully.', system)
+        req = shared_prefix_bench.build_request(system, 'Explain why ice floats.',
+                                                64, 0.25)
+        self.assertEqual(req['messages'][1]['content'], 'Explain why ice floats.')
+        self.assertEqual(req['max_tokens'], 64)
+        self.assertEqual(req['temperature'], 0.25)
+        self.assertFalse(req['enable_thinking'])
+        with self.assertRaises(ValueError):
+            shared_prefix_bench.make_system_prompt('m', 0)
+        with self.assertRaises(ValueError):
+            shared_prefix_bench.build_request(system, 'x', 0)
+        results = [
+            {'wall_s': 0.5, 'completion_tokens': 20,
+             'timings': {'cache_n': 601, 'prompt_n': 21,
+                         'predicted_per_second': 40.0, 'prompt_ms': 100.0},
+             'usage': {'prompt_tokens': 622}},
+            {'wall_s': 0.25, 'completion_tokens': 10,
+             'timings': {'cache_n': 601, 'prompt_n': 20},
+             'usage': {'prompt_tokens': 621}},
+        ]
+        out = shared_prefix_bench.summarize('conc', 601, 2, 64, 0.75, results)
+        self.assertEqual(out['agg_tok_s'], 40.0)
+        self.assertEqual(out['cache_n'], [601, 601])
+        self.assertEqual(out['prompt_n'], [21, 20])
+        self.assertEqual(out['completion_tokens'], 30)
+        with self.assertRaises(ValueError):
+            shared_prefix_bench.summarize('bad', 601, 1, 1, 1.0, results)
+        with self.assertRaises(ValueError):
+            shared_prefix_bench.summarize('seq', 601, 1, 1, 0.0, results)
 
 
 if __name__ == '__main__':
