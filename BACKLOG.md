@@ -408,3 +408,53 @@ Open items from the Mac engine work; measurements and architecture are in
 - `blood_gpu/retarget_llvm.cpp` tile shim dedup is done (shared prologue, activation
   fetch, Q4_K scale decode, and epilogue helpers; generated kernels are
   byte-identical). The remaining rewrite is item 1 above.
+
+### 13. Publish Metal/Hub kernels and compare Qwen3.5 GDN
+
+- **HF Kernel Hub:** draft source repo for the Metal Q4_0 GEMV at
+  `hub/vein-q4-gemv/`; plan, format requirements, existing community kernels
+  and open blockers (license, macOS/Xcode build, Hub auth) in
+  `docs/hf-kernel-hub.md`. Build on the Mac, add a root LICENSE, then upload
+  with explicit approval; a `cpp-rocm` GDN package is now drafted at
+  `hub/vein-gdn-rocm/`.
+- **Qwen3.5 GDN/Metal gap:** the Dec 2026 Holiday Kernels thread's Metal GDN
+  kernels moved M1 Qwen3.5-0.8B decode 21.6 -> 27.2 tok/s and TTFT 1.28 ->
+  0.73 s. Our gfx1151 GDN is Gufo's fused HIP path (~1.5 ms of ~23 ms verify
+  pass) with no Metal/Vulkan port; M4 on Mac lists Qwen3.6 GDN. Reference
+  sources and a comparison/plan are in `docs/qwen35-gdn.md`; inspect
+  `marcsun13/ggml-gated-delta-net` and add a Metal GDN probe before M4.
+- **ROCm GDN draft:** `hub/vein-gdn-rocm/` implements the transformers
+  `Qwen3_5GatedDeltaNet` ops for gfx1151 (also covers `Qwen3_5MoeGatedDeltaNet`
+  via the shared layer name), `has_backward = False`. Built with `kernel-builder`
+  for `torch214-rocm72-x86_64-linux` and `torch212-rocm72-x86_64-linux` (24/24
+  op tests pass on both rebuilt artifacts; 5 layer tests skip in the test shells);
+  direct build passes all 29 tests including `DynamicCache` layer parity, GQA
+  `num_key_heads=16,num_value_heads=32` layer parity, and bf16 cached decode /
+  prefill speedups. Adaptive lanes-per-row (32 lanes for T=1, 16 for 2<=T<=32, 8
+  for prefill T>32) made `gated_delta_net` 1.26-1.53x faster than the initial
+  4-lane kernel, with a second interleaved sweep adding ~6-14% at T=1/8/16/32
+  (4.4 us T=1, 8.3 us T=8, 12.3 us T=16, 20.3 us T=32, 34.5 us T=64, 125.5 us
+  T=256, 749 us T=1024). Fused decode `causal_conv_update_qk_l2_norm` (conv+SiLU+
+  q/k L2 norm per head, `Hv=Hk` and `Hv=2*Hk`, with/without bias) measured
+  3.5-4.0 us vs 13.4-14.9 us for conv+2x l2_norm in interleaved A/B; full-layer
+  bf16 cached decode 244.9 us fused vs 258.6 us unfused (5.3%; native 488.8 us
+  same run), prefill 424.9 vs 790.8 us (1.86x). Both kernel-builder variants were
+  rebuilt and re-passed 24/24 op tests after the fused op. End-to-end Qwen3.5-0.8B
+  via official transformers 5.27.1 `kernelize` (`benchmarks/qwen35_e2e.py`,
+  medians): 81 tok prefill 38.0 -> 27.3 ms (1.39x), decode 39.3 -> 48.9 tok/s
+  (1.24x), greedy 64/64 match; 241 tok 62.2 -> 43.5 ms (1.43x), decode 39.9 ->
+  48.5 tok/s (1.22x); 1001 tok 181.2 -> 134.9 ms (1.34x), decode 47.4 tok/s.
+  **Atlas-Inference/gdn is the public existing kernel on this slot**
+  (AGPL-3.0-only, branch `v1` rev `296e5199...`, mapped by transformers 5.27.1
+  for ROCm capability 115): same-run Atlas 30.7/51.9/138.2 ms at 81/241/1001 tok,
+  decode 48.2/47.9/46.7 tok/s; ours is slightly faster across all three lengths
+  (adaptive lanes closed the earlier long-prompt prefill gap); the rebuilt
+  torch214 variant re-verified official `kernelize` greedy matches 64/64, 32/32,
+  16/16 after the lane retune (the e2e table predates the later fused decode op,
+  which improves only the decode layer stage and was not re-run end-to-end).
+  Learnings: fuse decode conv+SiLU+Q/K L2 norm (adopted: 3.5-4.0 us vs
+  13.4-14.9 us separate; layer 244.9 vs 258.6 us), chunked prefill for contexts
+  beyond 1024, `has_backward=False` (adopted). Because the default mapping points
+  at Atlas, select ours with a ROCm capability-115 `use_kernel_mapping` override
+  (snippet in README) or an upstream mapping change. Remaining: build the other
+  12 ROCm variants, root LICENSE and commit authorization, and Hub upload.

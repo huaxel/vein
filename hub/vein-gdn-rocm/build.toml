@@ -1,0 +1,25 @@
+[general]
+name = "vein-gdn-rocm"
+version = 1
+edition = 6
+license = "MIT"
+backends = ["rocm"]
+
+[general.hub]
+repo-id = "huaxel/vein-gdn-rocm"
+
+[torch]
+src = [
+    "torch-ext/torch_binding.cpp",
+    "torch-ext/torch_binding.h",
+]
+include = ["torch-ext"]
+
+[kernel.vein_gdn_rocm]
+language = "cpp-rocm"
+depends = ["torch"]
+rocm-archs = ["gfx1151"]
+include = ["torch-ext"]
+src = [
+    "vein_gdn_rocm/vein_gdn.hip",
+]
