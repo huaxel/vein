@@ -88,7 +88,7 @@ pub fn sr_json_error_body(msg: str) -> str {
 /// Paths that accept browser CORS preflight requests.
 pub fn sr_preflight_path(path: str) -> bool {
     path == "/health" || path == "/v1/models" || path == "/props" ||
-    path == "/slots" || path == "/tokenize" || path == "/v1/completions" ||
+    path == "/slots" || path == "/slots/unpin" || path == "/tokenize" || path == "/v1/completions" ||
     path == "/v1/chat/completions" || path == "/v1/messages" ||
     path == "/v1/messages/count_tokens" || path == "/"
 }

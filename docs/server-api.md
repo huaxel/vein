@@ -20,6 +20,7 @@ Every server binds loopback only and enforces the policy in
 | `/v1/models` | `GET`, `HEAD` → OpenAI model list | `GET`, `HEAD`; includes `created`, `owned_by` | `GET`, `HEAD`; includes `created`, `owned_by` |
 | `/props` | `GET`, `HEAD`; `total_slots: 8`, `n_ctx: 32768`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template |
 | `/slots` | `GET`, `HEAD` → active slot objects (`[]` when idle) | `GET` → `[]` | `GET` → `[]` |
+| `/slots/unpin` | `POST` `{}` or `{"id":N}` → `{"unpinned":N}`; clears pinned prefix slots | — | — |
 | `/tokenize` | `POST` `{"content":...}` → `{"tokens":[...]}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` |
 | `/v1/completions` | `POST` raw `prompt`, JSON or SSE | `POST` alias for `/completion` | `POST` alias for `/completion` |
 | `/completion` | — | `POST`; non-streaming JSON | `POST`; non-streaming JSON |
@@ -43,10 +44,27 @@ return `404`. Linux returns `404` for unknown paths and wrong methods.
 | Anthropic tools (`tool_use`) | JSON and real-time SSE | JSON and real-time SSE | JSON and buffered SSE |
 | Anthropic thinking blocks | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` |
 | Stop sequences | `stop` and `stop_sequences` | `stop` and `stop_sequences` | `stop` and `stop_sequences` on JSON and Anthropic routes; OpenAI SSE streams emit untrimmed tokens |
-| Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt | per-request reset | per-request reset |
+| Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt; `pin_prefix` warmup keeps a shared prefix slot | per-request reset | per-request reset |
 | `HEAD` for health/models/props/slots | health/models/props/slots | health/models/props | health/models/props |
 | `Cache-Control: no-store` | JSON and SSE responses; static files remain `no-cache` | JSON and SSE responses | JSON and SSE responses |
 | `X-Request-Id` echo | JSON, SSE, preflight headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes |
+
+### Pinned shared-prefix slots (Linux ROCm)
+
+A request with `"pin_prefix": true` and `max_tokens: 1` keeps its prompt
+snapshot in the serving slot after it finishes. The slot is then reserved as a
+read-only donor and is not assigned to new requests. Prompts that extend the
+pinned prefix copy its recurrent state, full-attention KV/ring/blocks, and
+suffix-prefill only the remaining tokens. This allows several agent requests to
+share a system prefix without re-prefilling it.
+
+For a chat system prompt, warm the prefix with a system-only request and
+`add_generation_prompt: false`; normal agent requests with the same system
+message and thinking options then extend that prefix. The prompt must leave at
+least one token of indexer-ring room (`n_prompt + 1 <= 8192`), and
+`max_tokens` must be `1`. Use `POST /slots/unpin` with `{}` to unpin all slots
+or `{"id": N}` to unpin one; the server also clears pins on restart. When every
+slot is pinned or busy, requests return `503`.
 
 ## Error shapes
 

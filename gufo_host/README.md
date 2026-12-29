@@ -793,9 +793,17 @@ shared prompt when a second request arrives while the first slot is active.
 Verified live on Qwen4-35B-A3B (`test_shared_prefix_donor_reuse`): the
 extending prompt reported `cache_n > 100` with `prompt_n < prompt_tokens`, an
 exact prompt match reported `prompt_n: 0` with `cache_n == prompt_tokens`, and
-the server remained healthy afterward. Arbitrary branching at a shorter shared
-system prefix still needs per-block prefix snapshots; the donor must have
-cached the whole shared prefix first.
+the server remained healthy afterward.
+
+To keep a shared prefix available across many requests, warm it with
+`"pin_prefix": true` and `max_tokens: 1`. The serving slot keeps its prompt
+snapshot and is excluded from request assignment; prompts that extend it copy
+the pinned state and prefill only their suffix. For a chat system prompt, send
+a system-only warmup with `add_generation_prompt: false`; agent requests with
+the same system message and thinking settings then share it. Unpin with
+`POST /slots/unpin` (`{}` or `{"id": N}`). See `docs/server-api.md` for the
+ring-size and busy-slot limits. Branching at an arbitrary shorter prefix that
+was not pinned still needs per-block prefix snapshots.
 
 Blood GPU MoE FFN prefill (2026-12-27): setting `VEIN_BLOOD_FFN_DIR=<dir>`
 routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written

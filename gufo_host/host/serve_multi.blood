@@ -45,6 +45,10 @@ struct MSlot {
     /// Prompt tokens whose recurrent state and raw logits are saved in snap_*.
     pcache: Vec<u8>,
     pcache_valid: bool,
+    /// Request asked to keep this prompt snapshot pinned as a shared prefix.
+    pin_requested: bool,
+    /// Slot holds a pinned shared-prefix snapshot and is not assigned to requests.
+    pinned_prefix: bool,
     snap_conv: Vec<u64>,
     snap_state: Vec<u64>,
     snap_ple: Vec<u64>,
@@ -85,6 +89,7 @@ priv fn m_slot_new() -> MSlot {
         produced: 0u64, finish: "length", stop_seq: "", alive: true,
         prompt_ns: 0u64, decode_start_ns: 0u64, rng: 0u64,
         cache: Vec.new(), cache_valid: false, pcache: Vec.new(), pcache_valid: false,
+        pin_requested: false, pinned_prefix: false,
         snap_conv: Vec.new(), snap_state: Vec.new(), snap_ple: Vec.new(), snap_logits: 0u64,
         full_logits: false, d2_ready: false, d2_avail: false,
         d2_seen: Vec.new(), d2_hit: Vec.new(), d2_resume: NO_RESUME, d2_copy_trust: 1.0f64,
@@ -385,8 +390,29 @@ priv fn m_finish_slot(mut slots: Vec<MSlot>, si: u64, model_id: str, decode_ns: 
     if slots[si].produced > 0u64 && !m_prompt_cache_valid(slots[si].n_prompt, slots[si].produced) {
         slots[si].pcache_valid = false
     }
+    slots[si].pinned_prefix = slots[si].pin_requested && slots[si].pcache_valid
+    slots[si].pin_requested = false
     slots[si].active = false
     slots[si].raw = -1i32
+}
+
+/// Clear pinned shared-prefix state. `id < 0` unpins all slots; otherwise only
+/// the matching slot is cleared. Returns the number of slots unpinned.
+priv fn m_unpin_prefix_slots(mut slots: Vec<MSlot>, id: i64) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        let hit = id < 0i64 || id.to_u64() == i
+        if hit && slots[i].pinned_prefix {
+            slots[i].pinned_prefix = false
+            slots[i].pin_requested = false
+            slots[i].pcache_valid = false
+            slots[i].cache_valid = false
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
 }
 
 /// Copy slot `si`'s recurrent layer state and raw prompt-end logits into its
@@ -690,6 +716,33 @@ priv fn m_handle_request(
         m_close_raw(raw)
         return false
     }
+    if req.method == "POST" && req.path == "/slots/unpin" {
+        let id: i64 = -1i64
+        if req.body.len() > 0u64 {
+            let parsed = try {
+                std.json.Value.parse_bytes(req.body[..])?
+            } catch {
+                std.json.Bad { .. } => {
+                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid request"), req.origin, rid.clone())
+                    m_close_raw(raw)
+                    return false
+                },
+            }
+            id = sr_get_i64(parsed, "id", -1i64)
+        }
+        if id < -1i64 || id >= MSLOTS.to_i64() {
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "slot id out of range"), req.origin, rid.clone())
+            m_close_raw(raw)
+            return false
+        }
+        let n = m_unpin_prefix_slots(mut slots, id)
+        let body = "{\"unpinned\":"
+        body.push_u64(n)
+        body.push("}")
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
     if req.method != "POST" || (req.path != "/v1/completions" && req.path != "/v1/chat/completions" && !is_anthropic) {
         if req.method == "GET" && webui_path.len() > 0u64 {
             if sr_find(std.bytes.of_str(req.path)[..], "..") >= 0 {
@@ -825,6 +878,17 @@ priv fn m_handle_request(
     } else {
         false
     }
+    let pin_prefix = sr_get_bool(req_root.clone(), "pin_prefix", false)
+    if pin_prefix && n_prompt + 1u64 > RING.to_u64() {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "pin_prefix prompt must leave room in the indexer ring"), req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
+    if pin_prefix && mt != 1u64 {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "pin_prefix requires max_tokens: 1"), req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
     if mt == 0u64 {
         let empty: Vec<u8> = Vec.new()
         m_send_final(raw, is_chat, thinking_open, empty[..], "length", "", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false, has_tools, is_anthropic, AnthStream { open: false, kind: 0u64, idx: 0u64 }, req.origin, rid.clone())
@@ -835,7 +899,7 @@ priv fn m_handle_request(
     let best_mode: u64 = 0u64
     let k: u64 = 0
     while k < MSLOTS {
-        if !slots[k].active && !slots[k].prefilling && !slots[k].pending {
+        if !slots[k].active && !slots[k].prefilling && !slots[k].pending && !slots[k].pinned_prefix {
             let cp_full = if slots[k].cache_valid { sr_cache_prefix(slots[k].cache[..], pids[..]) } else { 0u64 }
             let cp_prompt = if slots[k].pcache_valid { sr_cache_prefix(slots[k].pcache[..], pids[..]) } else { 0u64 }
             let cp = if cp_full > cp_prompt { cp_full } else { cp_prompt }
@@ -968,6 +1032,8 @@ priv fn m_handle_request(
     // invalidate both cached-token claims until this request owns the slot.
     slots[si].cache_valid = false
     slots[si].pcache_valid = false
+    slots[si].pin_requested = pin_prefix
+    slots[si].pinned_prefix = false
     slots[si].d2_ready = use_d2_prompt
     slots[si].d2_avail = use_d2_prompt
     if use_d2_prompt {
@@ -1023,6 +1089,7 @@ priv fn m_reject_pending(mut slots: Vec<MSlot>, si: u64, msg: str) needs { std.s
     slots[si].active = false
     slots[si].raw = -1i32
     slots[si].alive = false
+    slots[si].pin_requested = false
     slots[si].seq.clear()
 }
 
@@ -1390,6 +1457,7 @@ priv fn m_prefill_error(mut slots: Vec<MSlot>, si: u64, status: u64, msg: str, f
     }
     slots[si].raw = -1i32
     slots[si].prefilling = false
+    slots[si].pin_requested = false
 }
 
 /// Advance one prefilling slot by one chunk and return whether work was done.
@@ -2439,4 +2507,24 @@ test "m_slots_body lists active slots and omits idle slots" {
     assert body.contains("\"state\":\"queued\"")
     assert body.contains("\"is_processing\":false")
     assert !body.contains("\"id\":0")
+}
+
+
+test "m_unpin_prefix_slots clears one or all pinned prefixes" {
+    let slots: Vec<MSlot> = Vec.new()
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        slots.push(m_slot_new())
+        i += 1u64
+    }
+    slots[0].pinned_prefix = true
+    slots[0].pcache_valid = true
+    slots[0].cache_valid = true
+    slots[2].pinned_prefix = true
+    slots[2].pcache_valid = true
+    assert m_unpin_prefix_slots(mut slots, 0i64) == 1u64
+    assert !slots[0].pinned_prefix && !slots[0].pcache_valid && !slots[0].cache_valid
+    assert slots[2].pinned_prefix && slots[2].pcache_valid
+    assert m_unpin_prefix_slots(mut slots, -1i64) == 1u64
+    assert !slots[2].pinned_prefix && !slots[2].pcache_valid
 }

@@ -963,6 +963,53 @@ class ServerProtocolTest(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(json.loads(body), [])
 
+    def test_pinned_prefix_slots_reuse_shared_system_prompt(self):
+        marker = 'pinned-system-' + str(time.time_ns())
+        system = marker + ' ' + ('Keep this shared instruction. ' * 36)
+        # Warm up the shared system prefix without the assistant generation prompt.
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system}],
+            'add_generation_prompt': False,
+            'enable_thinking': False,
+            'max_tokens': 1,
+            'temperature': 0,
+            'pin_prefix': True,
+        })
+        self.assertEqual(st, 200, body[:300])
+        warm = json.loads(body)
+        prefix_n = warm['usage']['prompt_tokens']
+        self.assertGreater(prefix_n, 100)
+        # Pin requires a one-token warmup.
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': 'hello', 'max_tokens': 2, 'pin_prefix': True})
+        self.assertEqual(st, 400)
+        # Two concurrent agent prompts share the pinned system prefix.
+        def ask(user):
+            return self.post_json('/v1/chat/completions', {
+                'messages': [
+                    {'role': 'system', 'content': system},
+                    {'role': 'user', 'content': user},
+                ],
+                'enable_thinking': False,
+                'max_tokens': 4,
+                'temperature': 0,
+            })
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(ask, ['First question', 'Second question']))
+        for st, _, body in results:
+            self.assertEqual(st, 200, body[:300])
+            r = json.loads(body)
+            self.assertEqual(r['timings']['cache_n'], prefix_n)
+            self.assertEqual(r['timings']['prompt_n'],
+                             r['usage']['prompt_tokens'] - prefix_n)
+            self.assertLess(r['timings']['prompt_n'],
+                            r['usage']['prompt_tokens'])
+        st, _, body = self.post_json('/slots/unpin', {})
+        self.assertEqual(st, 200)
+        self.assertGreaterEqual(json.loads(body)['unpinned'], 1)
+        st, _, body = self.request('GET', '/slots', timeout=5)
+        self.assertEqual(json.loads(body), [])
+
     def test_shared_prefix_donor_reuse(self):
         prefix = ('shared-donor-' + str(time.time_ns()) + ' ' +
                   'The quick brown fox jumps over the lazy dog.\n' * 24)
