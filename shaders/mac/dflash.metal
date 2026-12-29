@@ -491,20 +491,28 @@ kernel void d4_head_q4(
             const uint row = work / 2u;
             const uint kc = work % 2u;
             const uint m = m0 + row;
-            const device uchar* blk = W + (size_t)m * p.row_stride + (size_t)b * 18u;
-            const half d = (m < p.M) ? *(const device half*)blk : half(0.0f);
-            const float df = float(d);
-            const float md = -8.0f * df;
-            const device ushort* qs = (const device ushort*)(blk + 2u);
             const ushort mask0 = (kc == 0u) ? 0x000Fu : 0x00F0u;
             const ushort mask1 = (ushort)(mask0 << 8);
-            const float d1 = (kc == 0u) ? df : df / 16.0f;
-            const float d2 = d1 / 256.0f;
-            #pragma unroll
-            for (uint i = 0; i < 8u; ++i) {
-                const ushort q = qs[i];
-                sa[row * 32u + kc * 16u + 2u * i] = half(d1 * float(q & mask0) + md);
-                sa[row * 32u + kc * 16u + 2u * i + 1u] = half(d2 * float(q & mask1) + md);
+            if (m < p.M) {
+                const device uchar* blk = W + (size_t)m * p.row_stride + (size_t)b * 18u;
+                const half d = *(const device half*)blk;
+                const float df = float(d);
+                const float md = -8.0f * df;
+                const device ushort* qs = (const device ushort*)(blk + 2u);
+                const float d1 = (kc == 0u) ? df : df / 16.0f;
+                const float d2 = d1 / 256.0f;
+                #pragma unroll
+                for (uint i = 0; i < 8u; ++i) {
+                    const ushort q = qs[i];
+                    sa[row * 32u + kc * 16u + 2u * i] = half(d1 * float(q & mask0) + md);
+                    sa[row * 32u + kc * 16u + 2u * i + 1u] = half(d2 * float(q & mask1) + md);
+                }
+            } else {
+                #pragma unroll
+                for (uint i = 0; i < 8u; ++i) {
+                    sa[row * 32u + kc * 16u + 2u * i] = half(0.0f);
+                    sa[row * 32u + kc * 16u + 2u * i + 1u] = half(0.0f);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
