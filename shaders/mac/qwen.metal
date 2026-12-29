@@ -2847,10 +2847,11 @@ kernel void q_mtp_concat_one(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     const uint n = p.n;
+    const device float* hr = (p.base_pos == 0u) ? nullptr : hprev;
     float se = 0.0f, sh = 0.0f;
     for (uint i = tid; i < n; i += 256u) {
         const float ev = emb[i];
-        const float hv = hprev[i];
+        const float hv = (hr == nullptr) ? 0.0f : hr[i];
         se += ev * ev;
         sh += hv * hv;
     }
