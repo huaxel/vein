@@ -452,7 +452,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         if args.len() >= 2 && args[0] == "gemma4" {
             let what = args[1].clone()
             if what == "logits" && args.len() >= 5 {
-                let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal".clone() }
+                let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
                 let max_ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
                 let res = try {
                     provide { MetalSys, std.Unsafe } {
@@ -472,7 +472,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             if what == "gemm-tensor" && args.len() >= 4 {
                 let n_tokens = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 32u64 } else { 32u64 }
                 let reps = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 5u64 } else { 5u64 }
-                let shader = if args.len() >= 7 { args[6].clone() } else { "shaders/mac/gemma4.metal".clone() }
+                let shader = if args.len() >= 7 { args[6].clone() } else { "shaders/mac/gemma4.metal" }
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_gemm_tensor(args[2].clone(), args[3].clone(), shader, n_tokens, reps)? }
                 } catch {
@@ -489,7 +489,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             if what == "gemm-test" && args.len() >= 3 {
                 let n_tokens = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 64u64 } else { 64u64 }
                 let reps = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 20u64 } else { 20u64 }
-                let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal".clone() }
+                let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_gemm_test(args[2].clone(), shader, n_tokens, reps)? }
                 } catch {
@@ -505,7 +505,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "bench-kernels" && args.len() >= 3 {
                 let reps = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 100u64 } else { 100u64 }
-                let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal".clone() }
+                let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal" }
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_bench_kernels(args[2].clone(), shader, reps)? }
                 } catch {
@@ -520,7 +520,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "profile" && args.len() >= 3 {
-                let shader = if args.len() >= 4 { args[3].clone() } else { "shaders/mac/gemma4.metal".clone() }
+                let shader = if args.len() >= 4 { args[3].clone() } else { "shaders/mac/gemma4.metal" }
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_profile(args[2].clone(), shader)? }
                 } catch {
@@ -536,7 +536,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "bench" && args.len() >= 3 {
                 let reps = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 32u64 } else { 32u64 }
-                let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal".clone() }
+                let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal" }
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_bench(args[2].clone(), reps, shader)? }
                 } catch {
@@ -551,7 +551,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "prefill" && args.len() >= 5 {
-                let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal".clone() }
+                let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
                 let max_ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
                 let max_layers = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 0u64 } else { 0u64 }
                 let res = try {
@@ -568,7 +568,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "prefill-bench" && args.len() >= 4 {
-                let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal".clone() }
+                let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal" }
                 let max_layers = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 0u64 } else { 0u64 }
                 let reps = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 10u64 } else { 10u64 }
                 let res = try {
@@ -585,7 +585,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "prefill-profile" && args.len() >= 4 {
-                let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal".clone() }
+                let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal" }
                 let max_layers = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 0u64 } else { 0u64 }
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_prefill_profile(args[2].clone(), args[3].clone(), shader, max_layers)? }
@@ -601,7 +601,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "prefill-debug" && args.len() >= 5 {
-                let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal".clone() }
+                let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
                 let max_layers = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 0u64 } else { 0u64 }
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_prefill_debug(args[2].clone(), args[3].clone(), args[4].clone(), shader, max_layers)? }
@@ -617,7 +617,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "gen" && args.len() >= 5 {
-                let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal".clone() }
+                let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
                 let n_gen = std.num.parse_u64(args[4].clone()) ?? 16u64
                 let res = try {
                     provide { MetalSys, std.Unsafe } {
@@ -634,7 +634,294 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 std.sys.Stdio.write_out(res)?
                 return 0u8
             }
+            if what == "spec" && args.len() >= 6 {
+                let n_draft = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 3u64 } else { 3u64 }
+                let shader = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/gemma4.metal" }
+                let dshader = if args.len() >= 9 { args[8].clone() } else { "shaders/mac/dflash.metal" }
+                let n_gen = std.num.parse_u64(args[5].clone()) ?? 16u64
+                let res = try {
+                    provide { MetalSys, std.Unsafe } {
+                        gemma4_spec(args[2].clone(), args[3].clone(), args[4].clone(), n_gen, n_draft, shader, dshader)?
+                    }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 spec failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "text" && args.len() >= 5 {
+                let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
+                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
+                let n_gen = std.num.parse_u64(args[4].clone()) ?? 128u64
+                let res = try {
+                    provide { MetalSys, std.Unsafe, lbt.CAlloc } { gemma4_text(args[2].clone(), args[3].clone(), n_gen, sh, ctx)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "chat" && args.len() >= 5 {
+                let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
+                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
+                let n_gen = std.num.parse_u64(args[4].clone()) ?? 128u64
+                let res = try {
+                    provide { MetalSys, std.Unsafe, lbt.CAlloc } { gemma4_chat(args[2].clone(), args[3].clone(), n_gen, sh, ctx)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "spec-text" && args.len() >= 6 {
+                let n_gen = std.num.parse_u64(args[5].clone()) ?? 128u64
+                let nd = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 3u64 } else { 3u64 }
+                let sh = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/gemma4.metal" }
+                let ds = if args.len() >= 9 { args[8].clone() } else { "shaders/mac/dflash.metal" }
+                let raw = std.sys.Fs.read(args[4].clone())?
+                let text = std.text.from_utf8_lossy(raw[..])
+                let res = try {
+                    provide { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net.Live } { gemma4_spec_text(args[2].clone(), args[3].clone(), text, n_gen, nd, true, 2048u64, sh, ds)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 spec failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "spec-chat" && args.len() >= 6 {
+                let n_gen = std.num.parse_u64(args[5].clone()) ?? 128u64
+                let nd = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 3u64 } else { 3u64 }
+                let sh = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/gemma4.metal" }
+                let ds = if args.len() >= 9 { args[8].clone() } else { "shaders/mac/dflash.metal" }
+                let res = try {
+                    provide { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net.Live } { gemma4_spec_chat(args[2].clone(), args[3].clone(), args[4].clone(), n_gen, nd, 2048u64, sh, ds)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 spec failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "format" && args.len() >= 4 {
+                let body = std.sys.Fs.read(args[3].clone())?
+                let text = chat_gemma4_json(body[..])?
+                std.sys.Stdio.write_out(text)?
+                return 0u8
+            }
+            if what == "serve" && args.len() >= 4 {
+                let port = std.num.parse_u64(args[3].clone()) ?? 8080u64
+                let ctx = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 1024u64 } else { 1024u64 }
+                let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
+                let draft = if args.len() >= 7 { args[6].clone() } else { "" }
+                let ds = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/dflash.metal" }
+                let nd = if args.len() >= 9 { std.num.parse_u64(args[8].clone()) ?? 3u64 } else { 3u64 }
+                let _res = try {
+                    provide { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net.Live, lbs.CAlloc, lbs.LibM } { gemma4_serve(args[2].clone(), port, sh, ctx, draft, ds, nd)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                return 0u8
+            }
             fail std.Malformed { at: 35_900u64 }
+        }
+        if args.len() >= 2 && args[0] == "qwen" {
+            let what = args[1].clone()
+            if what == "logits" && args.len() >= 5 {
+                let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
+                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { qwen_logits(args[2].clone(), args[3].clone(), args[4].clone(), sh, ctx)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "gen" && args.len() >= 5 {
+                let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
+                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
+                let n_gen = std.num.parse_u64(args[4].clone()) ?? 16u64
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { qwen_gen(args[2].clone(), args[3].clone(), n_gen, sh, ctx)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "chat" && args.len() >= 5 {
+                let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
+                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
+                let n_gen = std.num.parse_u64(args[4].clone()) ?? 256u64
+                let res = try {
+                    provide { MetalSys, std.Unsafe, lbt.CAlloc } { qwen_chat(args[2].clone(), args[3].clone(), n_gen, sh, ctx)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "text" && args.len() >= 5 {
+                let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
+                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
+                let n_gen = std.num.parse_u64(args[4].clone()) ?? 256u64
+                let res = try {
+                    provide { MetalSys, std.Unsafe, lbt.CAlloc } { qwen_text(args[2].clone(), args[3].clone(), n_gen, sh, ctx)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "serve" && args.len() >= 4 {
+                let port = std.num.parse_u64(args[3].clone()) ?? 8080u64
+                let ctx = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 1024u64 } else { 1024u64 }
+                let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
+                let _res = try {
+                    provide { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net.Live, lbs.CAlloc, lbs.LibM } { qwen_serve(args[2].clone(), port, sh, ctx)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                return 0u8
+            }
+            if what == "bench" && args.len() >= 3 {
+                let reps = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 32u64 } else { 32u64 }
+                let sh = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/qwen.metal" }
+                let ctx = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 512u64 } else { 512u64 }
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { qwen_bench(args[2].clone(), reps, sh, ctx)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "prefill-bench" && args.len() >= 4 {
+                let reps = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 4u64 } else { 4u64 }
+                let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
+                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { qwen_prefill_bench(args[2].clone(), args[3].clone(), reps, sh, ctx)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "prefill-profile" && args.len() >= 4 {
+                let sh = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/qwen.metal" }
+                let ctx = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 512u64 } else { 512u64 }
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { qwen_prefill_profile(args[2].clone(), args[3].clone(), sh, ctx)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "profile" && args.len() >= 3 {
+                let sh = if args.len() >= 4 { args[3].clone() } else { "shaders/mac/qwen.metal" }
+                let ctx = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 512u64 } else { 512u64 }
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { qwen_profile(args[2].clone(), sh, ctx)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "debug" && args.len() >= 6 {
+                let sh = if args.len() >= 7 { args[7].clone() } else { "shaders/mac/qwen.metal" }
+                let ctx = if args.len() >= 8 { std.num.parse_u64(args[8].clone()) ?? 512u64 } else { 512u64 }
+                let layer = std.num.parse_u64(args[5].clone()) ?? 0u64
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { qwen_debug(args[2].clone(), args[3].clone(), args[4].clone(), sh, ctx, layer)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            fail std.Malformed { at: 52_900u64 }
         }
         if args.len() >= 2 && args[0] == "metal-probe" {
         // metal-probe info | gemv MODEL.gguf TENSOR [reps] [shader.metal]
