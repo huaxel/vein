@@ -203,6 +203,32 @@ pub fn sr_http_head_rid(code: u64, ctype: str, body_len: u64, origin: str, reque
     head
 }
 
+pub fn sr_http_head_allow_rid(code: u64, ctype: str, body_len: u64, origin: str, request_id: str, allow: str) -> str {
+    let head = "HTTP/1.1 "
+    head.push_u64(code)
+    head.push(" ")
+    head.push(sr_status_text(code))
+    head.push("\r\nContent-Type: ")
+    head.push(ctype)
+    head.push("\r\nCache-Control: no-store\r\nContent-Length: ")
+    head.push_u64(body_len)
+    let rid = sr_request_id(request_id)
+    if rid.len() > 0u64 {
+        head.push("\r\nX-Request-Id: ")
+        head.push(rid)
+    }
+    let co = sr_cors_origin(origin)
+    if co.len() > 0u64 {
+        head.push("\r\nAccess-Control-Allow-Origin: ")
+        head.push(co)
+        head.push("\r\nVary: Origin")
+    }
+    head.push("\r\nAllow: ")
+    head.push(allow)
+    head.push("\r\nConnection: close\r\n\r\n")
+    head
+}
+
 pub fn sr_static_head(ctype: str, body_len: u64, origin: str) -> str {
     let head = "HTTP/1.1 200 OK\r\nContent-Type: "
     head.push(ctype)

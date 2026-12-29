@@ -577,9 +577,8 @@ OpenAI/completion errors use
 ```
 
 Common statuses are `400` (malformed JSON/request or tokenization), `403`
-(non-loopback `Host` or `Origin`), `404` (unknown path or non-POST inference
-path), `415` (wrong media type), `500` (prefill mismatch), and `503` (all slots
-busy or out of memory). Errors on `/v1/messages*` use the Anthropic envelope:
+(non-loopback `Host` or `Origin`), `404` (unknown path), `405` (wrong method with `Allow`), `415` (wrong media type), `500` (prefill
+mismatch), and `503` (all slots busy or out of memory). Errors on `/v1/messages*` use the Anthropic envelope:
 
 ```json
 {"type":"error","error":{"type":"invalid_request_error","message":"invalid Anthropic request"}}

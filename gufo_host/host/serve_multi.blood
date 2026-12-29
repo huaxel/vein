@@ -107,6 +107,33 @@ priv fn m_slot_new() -> MSlot {
     }
 }
 
+priv fn m_allow_for(path: str, webui: bool) -> str {
+    if path == "/health" || path == "/v1/models" || path == "/props" || path == "/slots" {
+        return "GET, HEAD, OPTIONS"
+    }
+    if path == "/tokenize" || path == "/slots/unpin" || path == "/v1/completions" ||
+       path == "/completion" || path == "/v1/completion" || path == "/v1/chat/completions" ||
+       path == "/chat/completions" || path == "/v1/messages" || path == "/v1/messages/count_tokens" {
+        return "POST, OPTIONS"
+    }
+    if path == "/" && webui { return "GET, OPTIONS" }
+    ""
+}
+
+priv fn m_method_ok(method: str, path: str, webui: bool) -> bool {
+    if method == "OPTIONS" { return true }
+    if method == "GET" || method == "HEAD" {
+        return path == "/health" || path == "/v1/models" || path == "/props" || path == "/slots" ||
+            (path == "/" && method == "GET" && webui)
+    }
+    if method == "POST" {
+        return path == "/tokenize" || path == "/slots/unpin" || path == "/v1/completions" ||
+            path == "/completion" || path == "/v1/completion" || path == "/v1/chat/completions" ||
+            path == "/chat/completions" || path == "/v1/messages" || path == "/v1/messages/count_tokens"
+    }
+    false
+}
+
 priv fn sr_err_for(anthropic: bool, status: u64, msg: str) -> str {
     if anthropic {
         sr_anthropic_err_body(status, msg)
@@ -1004,6 +1031,17 @@ priv fn m_handle_request(
     }
     if req.method == "OPTIONS" && sr_preflight_path(req.path) {
         let _ = sr_preflight_raw_rid(raw, req.origin, req.acrh, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
+    let allow = m_allow_for(req.path.clone(), webui_path.len() > 0u64)
+    if allow.len() > 0u64 && !m_method_ok(req.method.clone(), req.path.clone(), webui_path.len() > 0u64) {
+        let msg = sr_err_for(is_anthropic, 405u64, "method not allowed")
+        let _ = if req.method == "HEAD" {
+            sr_http_raw_head_allow(raw, 405u64, "application/json", msg.len(), req.origin, rid.clone(), allow.clone())
+        } else {
+            sr_http_raw_allow_rid(raw, 405u64, "application/json", msg, req.origin, rid.clone(), allow.clone())
+        }
         m_close_raw(raw)
         return false
     }
@@ -2998,4 +3036,20 @@ test "m_disk_tmp_path appends unique suffix" {
 test "m_disk checksum uses standard fnv1a" {
     let b = std.bytes.of_str("hello")
     assert std.hash.fnv1a(b[..]) == 0xa430d84680aabd0bu64
+}
+
+
+test "m_allow_for and m_method_ok cover known Linux routes" {
+    assert m_allow_for("/health", false) == "GET, HEAD, OPTIONS"
+    assert m_allow_for("/tokenize", false) == "POST, OPTIONS"
+    assert m_allow_for("/", true) == "GET, OPTIONS"
+    assert m_allow_for("/", false) == ""
+    assert m_allow_for("/unknown", false) == ""
+    assert m_method_ok("GET", "/health", false)
+    assert m_method_ok("HEAD", "/props", false)
+    assert !m_method_ok("POST", "/health", false)
+    assert m_method_ok("POST", "/completion", false)
+    assert !m_method_ok("GET", "/completion", false)
+    assert m_method_ok("GET", "/", true)
+    assert !m_method_ok("HEAD", "/", true)
 }

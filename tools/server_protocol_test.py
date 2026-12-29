@@ -263,8 +263,14 @@ class ServerProtocolTest(unittest.TestCase):
 
     def test_http_errors(self):
         st, _, body = self.request('GET', '/v1/completions')
-        self.assertEqual(st, 404)
-        self.assertIn('not found', json.loads(body)['error']['message'])
+        self.assertEqual(st, 405)
+        self.assertIn('method not allowed', json.loads(body)['error']['message'])
+
+        st, _, body = self.request('POST', '/health', b'{}',
+                                   {'Content-Type': 'application/json',
+                                    'Content-Length': '2'})
+        self.assertEqual(st, 405)
+        self.assertEqual(json.loads(body)['error']['message'], 'method not allowed')
 
         st, _, body = self.request('POST', '/nope', b'{}',
                                    {'Content-Type': 'application/json',
@@ -291,6 +297,16 @@ class ServerProtocolTest(unittest.TestCase):
         st, _, body = self.post_json('/v1/chat/completions', {})
         self.assertEqual(st, 400)
         self.assertIn('invalid request', json.loads(body)['error']['message'])
+
+        raw = self.raw_request(
+            b'GET /tokenize HTTP/1.1\r\nHost: ' + self.host_header() + b'\r\n\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 405 Method Not Allowed'), raw[:80])
+        self.assertIn(b'Allow: POST, OPTIONS', raw)
+        raw = self.raw_request(
+            b'POST /health HTTP/1.1\r\nHost: ' + self.host_header() +
+            b'\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 405 Method Not Allowed'), raw[:80])
+        self.assertIn(b'Allow: GET, HEAD, OPTIONS', raw)
 
     def test_malformed_http_requests(self):
         raw = self.raw_request(b'BAD\r\n\r\n')

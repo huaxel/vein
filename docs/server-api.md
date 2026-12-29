@@ -32,8 +32,8 @@ Every server binds loopback only and enforces the policy in
 | `/` | `GET` static WebUI index (`index.html` and assets) when `WEBUI_DIR` is set | — | — |
 
 `OPTIONS` preflight is supported on all API paths above except static files. Linux and Mac JSON/SSE responses include `Cache-Control: no-store`; static WebUI files keep `Cache-Control: no-cache`.
-Wrong methods on known Mac routes return `405` with `Allow`; unknown paths
-return `404`. Linux returns `404` for unknown paths and wrong methods.
+Wrong methods on known routes return `405` with `Allow`; unknown paths return
+`404`.
 
 ## Capabilities
 
@@ -84,8 +84,8 @@ removed so they cannot shadow valid snapshots.
 - Mac OpenAI/completion routes: `{"error":"..."}`; streaming failures after
   headers emit an SSE error event followed by `[DONE]`.
 - Linux statuses: `400` malformed request/JSON/tokenization, `403` access
-  refusal, `404` unknown path/method, `415` wrong media type, `500` prefill
-  mismatch, `503` busy/out-of-memory.
+  refusal, `404` unknown path, `405` wrong method with `Allow`, `415` wrong
+  media type, `500` prefill mismatch, `503` busy/out-of-memory.
 - Mac statuses: `400` malformed HTTP/JSON/request, `403` access refusal, `404`
   unknown path, `405` wrong method with `Allow`, `415` wrong media type, `500`
   generation failure.

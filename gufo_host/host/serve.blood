@@ -155,6 +155,18 @@ priv fn sr_http_raw_rid(raw: i32, code: u64, ctype: str, body: str, origin: str,
     sr_send_raw(raw, body)
 }
 
+priv fn sr_http_raw_allow_rid(raw: i32, code: u64, ctype: str, body: str, origin: str, request_id: str, allow: str) -> bool needs { std.sys.Net } {
+    let head = sr_http_head_allow_rid(code, ctype, body.len(), origin, request_id, allow)
+    if !sr_send_raw(raw, head) {
+        return false
+    }
+    sr_send_raw(raw, body)
+}
+
+priv fn sr_http_raw_head_allow(raw: i32, code: u64, ctype: str, body_len: u64, origin: str, request_id: str, allow: str) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_http_head_allow_rid(code, ctype, body_len, origin, request_id, allow))
+}
+
 priv fn sr_http_raw_head(raw: i32, code: u64, ctype: str, body_len: u64, origin: str, request_id: str) -> bool needs { std.sys.Net } {
     sr_send_raw(raw, sr_http_head_rid(code, ctype, body_len, origin, request_id))
 }
