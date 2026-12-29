@@ -489,8 +489,11 @@ pub fn gemma4_spec(
     // prompt prefill (all but last token) -> target feature taps -> draft KV
     let fp_bytes = if n_prompt > 0u64 { n_prompt * feat_row_bytes } else { 16u64 }
     let feats_prompt = metal_buf_new(e.ctx, fp_bytes)?
+    defer metal_buf_free(feats_prompt)
     let dummy_argmax = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_argmax)
     let dummy_logits = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_logits)
     if n_prompt > 0u64 {
         MetalSys.vm_cmd_begin(e.ctx.h)
         g4_batch(mut e, ids[..], n_prompt, 0u64, d.cfg.taps[..], feats_prompt, dummy_logits, dummy_argmax, false)?
@@ -510,15 +513,16 @@ pub fn gemma4_spec(
             off += chunk
         }
     }
-    metal_buf_free(feats_prompt)
-    metal_buf_free(dummy_logits)
-    metal_buf_free(dummy_argmax)
 
     // verify buffers
     let feats_v = metal_buf_new(e.ctx, n_block * feat_row_bytes)?
+    defer metal_buf_free(feats_v)
     let logits_v = metal_buf_new(e.ctx, 16u64 * e.cfg.n_vocab * 4u64)?
+    defer metal_buf_free(logits_v)
     let argmax_v = metal_buf_new(e.ctx, 16u64 * 4u64)?
+    defer metal_buf_free(argmax_v)
     let drafts_buf = metal_buf_new(e.ctx, block_drafts * 4u64)?
+    defer metal_buf_free(drafts_buf)
     let vt: Vec<u32> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
 
@@ -688,10 +692,6 @@ pub fn gemma4_spec(
             }
         }
     }
-    metal_buf_free(feats_v)
-    metal_buf_free(logits_v)
-    metal_buf_free(argmax_v)
-    metal_buf_free(drafts_buf)
     d4_free(mut d)
     g4_free(mut e)
     out
@@ -726,8 +726,11 @@ pub fn gemma4_spec_run(
     let n_block = block_drafts + 1u64
     let fp_bytes = if n_prompt > 0u64 { n_prompt * feat_row_bytes } else { 16u64 }
     let feats_prompt = metal_buf_new(e.ctx, fp_bytes)?
+    defer metal_buf_free(feats_prompt)
     let dummy_argmax = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_argmax)
     let dummy_logits = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_logits)
     if n_prompt > 0u64 {
         MetalSys.vm_cmd_begin(e.ctx.h)
         g4_batch(mut e, ids[..], n_prompt, 0u64, d.cfg.taps[..], feats_prompt, dummy_logits, dummy_argmax, false)?
@@ -746,13 +749,14 @@ pub fn gemma4_spec_run(
             off += chunk
         }
     }
-    metal_buf_free(feats_prompt)
-    metal_buf_free(dummy_logits)
-    metal_buf_free(dummy_argmax)
     let feats_v = metal_buf_new(e.ctx, n_block * feat_row_bytes)?
+    defer metal_buf_free(feats_v)
     let logits_v = metal_buf_new(e.ctx, 16u64 * e.cfg.n_vocab * 4u64)?
+    defer metal_buf_free(logits_v)
     let argmax_v = metal_buf_new(e.ctx, 16u64 * 4u64)?
+    defer metal_buf_free(argmax_v)
     let drafts_buf = metal_buf_new(e.ctx, block_drafts * 4u64)?
+    defer metal_buf_free(drafts_buf)
     let vt: Vec<u32> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
     let pending: Vec<u8> = Vec.new()
@@ -845,10 +849,6 @@ pub fn gemma4_spec_run(
     }
     if stream {
         sse_emit_pending(fd, model, pending)?
-        metal_buf_free(feats_v)
-        metal_buf_free(logits_v)
-        metal_buf_free(argmax_v)
-        metal_buf_free(drafts_buf)
         return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: "" }
     }
     let mut_bytes: Vec<u8> = Vec.new()
@@ -857,10 +857,6 @@ pub fn gemma4_spec_run(
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
-    metal_buf_free(feats_v)
-    metal_buf_free(logits_v)
-    metal_buf_free(argmax_v)
-    metal_buf_free(drafts_buf)
     QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: "" }
 }
 
@@ -888,8 +884,11 @@ pub fn gemma4_spec_run_sampled(
     let n_block = block_drafts + 1u64
     let fp_bytes = if n_prompt > 0u64 { n_prompt * feat_row_bytes } else { 16u64 }
     let feats_prompt = metal_buf_new(e.ctx, fp_bytes)?
+    defer metal_buf_free(feats_prompt)
     let dummy_argmax = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_argmax)
     let dummy_logits = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_logits)
     if n_prompt > 0u64 {
         MetalSys.vm_cmd_begin(e.ctx.h)
         g4_batch(mut e, ids[..], n_prompt, 0u64, d.cfg.taps[..], feats_prompt, dummy_logits, dummy_argmax, false)?
@@ -908,13 +907,14 @@ pub fn gemma4_spec_run_sampled(
             off += chunk
         }
     }
-    metal_buf_free(feats_prompt)
-    metal_buf_free(dummy_logits)
-    metal_buf_free(dummy_argmax)
     let feats_v = metal_buf_new(e.ctx, n_block * feat_row_bytes)?
+    defer metal_buf_free(feats_v)
     let logits_v = metal_buf_new(e.ctx, 16u64 * e.cfg.n_vocab * 4u64)?
+    defer metal_buf_free(logits_v)
     let argmax_v = metal_buf_new(e.ctx, 16u64 * 4u64)?
+    defer metal_buf_free(argmax_v)
     let drafts_buf = metal_buf_new(e.ctx, block_drafts * 4u64)?
+    defer metal_buf_free(drafts_buf)
     let vt: Vec<u32> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
     let pending: Vec<u8> = Vec.new()
@@ -1040,10 +1040,6 @@ pub fn gemma4_spec_run_sampled(
     }
     if stream {
         sse_emit_pending(fd, model, pending)?
-        metal_buf_free(feats_v)
-        metal_buf_free(logits_v)
-        metal_buf_free(argmax_v)
-        metal_buf_free(drafts_buf)
         return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: stats }
     }
     let mut_bytes: Vec<u8> = Vec.new()
@@ -1052,10 +1048,6 @@ pub fn gemma4_spec_run_sampled(
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
-    metal_buf_free(feats_v)
-    metal_buf_free(logits_v)
-    metal_buf_free(argmax_v)
-    metal_buf_free(drafts_buf)
     QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: stats }
 }
 
