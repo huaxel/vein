@@ -53,10 +53,13 @@ static void* DevFrom(const std::vector<T>& v) {
   return p;
 }
 static std::vector<u8> Load(const char* path, const char* off, std::size_t n) {
+  char* end = nullptr;
+  const unsigned long long offset = std::strtoull(off, &end, 10);
+  if (end == off || *end != '\0') Ok(-1, "offset");
   std::vector<u8> v(n);
   std::ifstream f(path, std::ios::binary);
   if (!f) Ok(-1, "open");
-  f.seekg(static_cast<std::streamoff>(std::strtoull(off, nullptr, 10)));
+  f.seekg(static_cast<std::streamoff>(offset));
   if (!f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n))) Ok(-1, "read");
   return v;
 }

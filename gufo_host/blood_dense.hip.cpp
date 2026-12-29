@@ -72,6 +72,7 @@ bool EnsureInit() {
     (void)hipModuleUnload(g_dense.mod);
     g_dense.mod = nullptr;
     g_dense.fn = nullptr;
+    g_dense.arg_size = 0;
     (void)hipGetLastError();
     g_dense.init_state = -1;
     return false;

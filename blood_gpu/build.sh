@@ -26,6 +26,12 @@ ROCM=${BLOOD_GPU_ROCM:-${nix_outs[2]}/bin}
 if [ ! -x "$ROCM/clang" ] || [ ! -x "$ROCM/clang++" ]; then
   echo "error: ROCm clang toolchain not found under $ROCM" >&2; exit 1
 fi
+for tool in "$LLVM22/llc" "$LLVM22/llvm-link" "$LLVM22/opt" "$SPIRV_TOOLS/spirv-val" \
+  "$SPIRV_TOOLS/spirv-dis" "$SPIRV_TOOLS/spirv-as"; do
+  if [ ! -x "$tool" ]; then
+    echo "error: required tool not executable: $tool" >&2; exit 1
+  fi
+done
 LLVM22_DEV=${nix_outs[3]}
 LLVM22_LIB=${nix_outs[4]}
 export PATH="$HOME/.blood/bin:$SPIRV_TOOLS:$PATH" BLOOD_CC=$ROCM/clang

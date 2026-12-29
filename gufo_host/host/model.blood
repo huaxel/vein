@@ -648,12 +648,16 @@ priv fn meta_ints(buf: [u8], want: str) -> Vec<u64> fails { std.Malformed } {
 /// trigram. An EOS (or the start) hides every older token.
 @overflow(wrap)
 priv fn ngram_rows(t0: u64, t1: u64, t2: u64, mul: [u64], offs: [u64], vocab: [u64]) -> [u64; 16] {
+    let out: [u64; 16] = [0u64; 16]
+    if mul.len() < 3u64 || offs.len() < 16u64 || vocab.len() < 16u64 {
+        return out
+    }
     let two = (t0 * mul[0]) ^ (t1 * mul[1])
     let three = two ^ (t2 * mul[2])
-    let out: [u64; 16] = [0u64; 16]
     let h: u64 = 0
     while h < 16 {
-        out[h] = (if h < 8 { two } else { three }) % vocab[h] + offs[h]
+        let v = vocab[h]
+        out[h] = if v == 0u64 { 0u64 } else { (if h < 8 { two } else { three }) % v + offs[h] }
         h += 1
     }
     out
@@ -664,6 +668,11 @@ priv fn ngram_ids(tokens: [u8], t: u64, eos: u64) -> (u64, u64, u64) {
     let t1 = if t >= 1 { std.bytes.load_u32_le(tokens, (t - 1) * 4).to_u64() } else { eos }
     let t2 = if t >= 2 && t1 != eos { std.bytes.load_u32_le(tokens, (t - 2) * 4).to_u64() } else { eos }
     (std.bytes.load_u32_le(tokens, t * 4).to_u64(), t1, t2)
+}
+
+test "improvement blk_name formats layer suffixes" {
+    assert blk_name(0u64, "attn_norm.weight") == "blk.0.attn_norm.weight"
+    assert blk_name(40u64, "nextn.eh_proj.weight") == "blk.40.nextn.eh_proj.weight"
 }
 
 test "improvement ngram_ids and ngram_rows handle start and eos" {
@@ -692,6 +701,13 @@ test "improvement ngram_ids and ngram_rows handle start and eos" {
         assert rows[h] < 22u64
         h += 1u64
     }
+    let short_mul: Vec<u64> = [1u64]
+    let empty_rows = ngram_rows(1u64, 2u64, 3u64, short_mul[..], offs[..], vocab[..])
+    assert empty_rows[0] == 0u64
+    let zero_vocab: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+                                0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let zero_rows = ngram_rows(1u64, 2u64, 3u64, mul[..], offs[..], zero_vocab[..])
+    assert zero_rows[0] == 0u64
 }
 
 /// Starts reading the n-gram rows of tokens [from, from + n) into the page

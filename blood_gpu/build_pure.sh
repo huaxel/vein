@@ -38,6 +38,12 @@ fi
 LLVM22=${nix_outs[0]}/bin
 SPIRV_TOOLS=${nix_outs[1]}/bin
 ROCM=${nix_outs[2]}/bin
+if [ ! -x "$ROCM/clang" ]; then
+  echo "error: ROCm clang not found under $ROCM" >&2; exit 1
+fi
+if [ ! -x "$SPIRV_TOOLS/spirv-val" ]; then
+  echo "error: spirv-val not found under $SPIRV_TOOLS" >&2; exit 1
+fi
 
 COOP_NAMES=(); HSACO=(); BUILT=()
 while read -r kind name; do

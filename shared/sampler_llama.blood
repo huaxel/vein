@@ -81,7 +81,7 @@ priv fn top_sorted(d: u64, n: u64, npartial: u64) -> Vec<Td> needs { std.Unsafe 
     let i: u64 = 0
     while i < n {
         let f = scale * logit_at(d, i) + inter
-        let ib = if f >= 127.0f32 { 127u64 } else if f < 1.0f32 { 0u64 } else { f.to_u64() }
+        let ib = if f >= 127.0f32 { 127u64 } else if !(f >= 1.0f32) { 0u64 } else { f.to_u64() }
         bucket.push(ib.to_u8())
         hist[ib] = hist[ib] + 1
         i += 1

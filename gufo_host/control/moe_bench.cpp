@@ -51,9 +51,12 @@ template <typename T> static std::vector<T> Host(const void* p, std::size_t n) {
   std::vector<T> v(n); Hip(hipMemcpy(v.data(), p, n * sizeof(T), hipMemcpyDeviceToHost), "download"); return v;
 }
 static std::vector<u8> Load(const char* path, const char* off, std::size_t n) {
+  char* end = nullptr;
+  const unsigned long long offset = std::strtoull(off, &end, 10);
+  Ok(end != off && *end == '\0', "offset");
   std::vector<u8> v(n); std::ifstream f(path, std::ios::binary);
   Ok(bool(f), "open weights");
-  f.seekg(static_cast<std::streamoff>(std::strtoull(off, nullptr, 10)));
+  f.seekg(static_cast<std::streamoff>(offset));
   Ok(bool(f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n))), "read weights"); return v;
 }
 static void Sync() { Hip(hipDeviceSynchronize(), "sync"); Hip(hipGetLastError(), "last error"); }

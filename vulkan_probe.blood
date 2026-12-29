@@ -38,6 +38,9 @@ pub extern service CRt {
 }
 
 pub fn vk_probe_text(size_mib: u64, reps: u64) -> str needs { std.Unsafe, CRt, VkSys, std.sys.Clock } fails { std.Malformed } {
+    if size_mib == 0u64 || reps < 3u64 {
+        fail std.Malformed { at: 50u64 }
+    }
     let size_bytes = size_mib * 1024u64 * 1024u64
     let ctx = vk_ctx_new_transfer()?
     let buf_a = vk_buf_device(ctx, size_bytes, 3u32, 20u64)?

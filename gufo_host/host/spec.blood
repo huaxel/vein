@@ -13,6 +13,12 @@ priv fn id_at(seq: [u8], t: u64) -> u64 {
     std.bytes.load_u32_le(seq, t * 4).to_u64()
 }
 
+test "improvement spec id_at reads little-endian token ids" {
+    let b: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    assert id_at(b[..], 0u64) == 1u64
+    assert id_at(b[..], 1u64) == 2u64
+}
+
 /// Writes the inputs of tokens `seq[t0 .. t0 + d.n]` (u32 ids) for one pass.
 priv fn spec_input(d: Dec, src: SpecSrc, seq: [u8], t0: u64) needs { std.Unsafe, CMem, Hip, Dk, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     if d.start != t0 {

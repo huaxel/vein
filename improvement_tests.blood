@@ -33,6 +33,7 @@ test "improvement arg helpers and malformed message boundaries" {
     assert malformed_message(9_005_000u64) == "u16 argument out of range at position 0"
     assert malformed_message(9_006_000u64) == "malformed input (code 9006000)"
     assert malformed_message(20_300u64) == "detokenize input size is not a multiple of 4"
+    assert malformed_message(20_201u64) == "q4k-check tensor is not Q4_K"
 }
 
 test "improvement prefill_passes covers small and exact-multiple prompts" {
@@ -101,6 +102,21 @@ test "improvement log parsers handle multiple memcpy sizes and ops dedup" {
         std.Malformed { .. } => true,
     }
     assert missing
+    let id_row = "  MUL_MAT_ID(type_a=q5_K,type_b=f32,m=512,n=1,k=2048,n_mats=256,n_used=8,bs=[1,1]): 10 runs - 100.00 us/run - 1.00 MFLOP/run - 10.00 GFLOPS\n"
+    let ids = parse_ops_text(id_row)
+    assert ids.len() == 1u64
+    assert ids[0].shape == "m=512 n=1 k=2048 n_mats=256 n_used=8"
+}
+
+test "improvement penalty parser rejects partial records" {
+    let bad: Vec<u8> = [1u8, 2u8, 3u8]
+    let failed = try {
+        let _ = penalties_from_bytes(bad)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert failed
 }
 
 test "improvement neumaier and JSON escaping helpers" {
@@ -309,6 +325,188 @@ test "improvement sampler handles empty input" {
         assert lbs.sample(empty[..], 1.0f32, 0i32, 1.0f32, 0.0f32, 0u64)? == 0u32
         assert lbs.sample_raw(0u64, 0u64, 1.0f32, 0i32, 1.0f32, 0.0f32, 0u64)? == 0u32
     }
+}
+
+test "improvement penalty generation and logit rows handle zero inputs" {
+    let p0 = make_penalties(0u64, 0u64, 1u64)
+    assert p0.len() == 0u64
+    let too_many = make_penalties(2u64, 3u64, 1u64)
+    assert too_many.len() == 0u64
+    let p = make_penalties(5u64, 2u64, 7u64)
+    assert p.len() == 2u64
+    assert p[0].token < p[1].token
+    let empty = logit_row(0u64, 0u64, 1u64)
+    assert empty.len() == 0u64
+    let row = logit_row(8u64, 0u64, 1u64)
+    assert row.len() == 8u64
+}
+
+test "improvement sampler ranking and penalty helpers" {
+    let v: Vec<f64> = [3.0f64, 1.0f64, 4.0f64, 1.5f64, 2.0f64]
+    let a0 = v.clone()
+    assert nth_largest(mut a0, 0u64) == nth_largest_small(v[..], 0u64)
+    let a2 = v.clone()
+    assert nth_largest(mut a2, 2u64) == nth_largest_small(v[..], 2u64)
+    let a4 = v.clone()
+    assert nth_largest(mut a4, 4u64) == nth_largest_small(v[..], 4u64)
+    let empty: Vec<Cand> = Vec.new()
+    let bad = try {
+        let _ = draw_token(empty[..], 1u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert bad
+    let one: Vec<Cand> = [Cand { token: 7u32, value: 1.0f64 }]
+    let (s1, t1) = draw_token(one[..], 42u64)?
+    assert s1 == 42u64 && t1 == 7u32
+    let (s2, r2) = xorshift_next(0u64)
+    assert s2 != 0u64 && r2 != 0u64
+    let c = SamplerConfig { repeat_penalty: 1.5f32, frequency_penalty: 0.25f32, presence_penalty: 0.5f32 }
+    let pen = Penalty { token: 1u32, generated_count: 2u32, repeated: 1u32 }
+    assert penalize(2.0, c, pen) > 0.0 && penalize(-2.0, c, pen) < 0.0
+    let pens: Vec<Penalty> = [pen]
+    let bytes = penalties_bytes(pens[..])
+    let parsed = penalties_from_bytes(bytes)?
+    assert parsed.len() == 1u64
+    assert parsed[0].token == 1u32 && parsed[0].generated_count == 2u32 && parsed[0].repeated == 1u32
+}
+
+test "improvement probe helpers and parser edge cases" {
+    assert f16_bits_of(65504.0f64) == 0x7BFFu16
+    assert f16_bits_of(65520.0f64) == 0x7C00u16
+    assert f16_bits_of(1.0e12f64) == 0x7C00u16
+    assert routed_flops(10u64, 20u64, 30u64) == 12000.0
+    let groups: Vec<u64> = [4u64, 8u64]
+    let (w, x) = routed_traffic(groups.clone(), 128u64, 256u64, 64u64)
+    assert w > 0.0 && x > 0.0
+    let (zw, zx) = routed_traffic(groups, 128u64, 256u64, 0u64)
+    assert zw == 0.0 && zx == 0.0
+    let row = "| qwen35 27B Q4_K - Small | 16.68 GiB | 27.32 B | Vulkan | 99 | 1 | tg128 | 12.47 ± 0.06 |\n"
+    assert parse_bench_text(row, "decode")?.tps == 12.47
+    let trace = "A: 1 x 1.0 us = 1.0 us\nTotal time: 1.0 us.\nB: 2 x 2.0 us = 4.0 us\nTotal time: 4.0 us.\n"
+    let tr = parse_trace_text(trace)?
+    assert tr.blocks.len() == 2u64
+    assert tr.total_us == 4.0 && tr.calls_per_token == 2u64
+    let no_disasm = try {
+        let _ = isa_hot_loop("no dump")?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert no_disasm
+}
+
+test "improvement GGUF scalar value decoding and geometry" {
+    let buf: Vec<u8> = [0xFFu8, 0xFEu8]
+    assert value_at_u64(buf[..], 0u64, .Int8)? == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert value_at_u64(buf[..], 0u64, .Uint8)? == 255u64
+    let geom = ModelGeom { arch: "qwen4exp", block_count: 40u64, expert_count: .Some(256u64), expert_used_count: .Some(8u64), total_params_B: 35.0, active_params_B: 3.4, total_bytes_GB: 24.7, active_bytes_GB: 3.16, file_size: 100u64 }
+    assert geom.block_count == 40u64 && geom.expert_used_count == .Some(8u64)
+}
+
+test "improvement coopmat flops and wmma share handle boundaries" {
+    assert coop_dispatch_flops(0u64, 4u64, 2u64) == 0.0
+    let l = IsaLoop { header: "BB0", lines: 1u64, wmma: 0u64, valu: 0u64, lds: 0u64, vmem: 0u64, smem: 0u64, salu: 0u64, wait: 0u64, vgprs: 0u64, spilled_vgprs: 0u64, subgroups_per_simd: 0u64 }
+    assert wmma_share(l, 2.0) == 0.0
+    let l2 = IsaLoop { header: "BB0", lines: 1u64, wmma: 1u64, valu: 1u64, lds: 0u64, vmem: 0u64, smem: 0u64, salu: 0u64, wait: 0u64, vgprs: 0u64, spilled_vgprs: 0u64, subgroups_per_simd: 0u64 }
+    let s = wmma_share(l2, 2.0)
+    assert s > 0.94 && s < 0.95
+}
+
+@tag("native")
+test "improvement token_piece_chat ignores out-of-range ids" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["a", "b"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let out: Vec<u8> = Vec.new()
+        lbt.token_piece_chat(st, 9999u32, mut out, true)
+        assert out.len() == 0u64
+        lbt.token_piece_chat(st, 0u32, mut out, true)
+        assert std.bytes.to_str(out[..])? == "a"
+        let plain: Vec<u8> = Vec.new()
+        lbt.token_piece(st, 9999u32, mut plain, false)
+        assert plain.len() == 0u64
+        let toks2 = ["", "a"]
+        let mrg2: Vec<str> = Vec.new()
+        let ty2 = [3i64, 1i64]
+        let st2 = lbt.create(toks2[..], mrg2[..], ty2[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st2)
+        let ids2 = lbt.tokenize_text(st2, std.bytes.of_str("a")[..], false, true)?
+        assert ids2.len() == 1u64 && ids2[0] == 1u32
+    }
+}
+
+test "improvement make_groups handles empty and capped runs" {
+    let empty: Vec<u32> = Vec.new()
+    assert make_groups(empty, 2u64).len() == 0u64
+    let tiles: Vec<u32> = [1u32, 1u32, 2u32, 2u32, 2u32, 1u32]
+    let g = make_groups(tiles, 2u64)
+    assert g == [1u32, 0u32, 2u32, 2u32, 2u32, 2u32, 2u32, 4u32, 1u32, 1u32, 5u32, 1u32]
+}
+
+test "improvement find_copy handles prompt longer than sequence" {
+    let b = imp_ids_bytes([1u32, 2u32, 3u32])
+    let (f, m) = find_copy_min(b[..], 5u64, NO_RESUME, COPY_MIN)
+    assert f == 0u64 && m == 0u64
+    let (f2, m2) = find_copy_min(b[..], 3u64, NO_RESUME, COPY_MIN)
+    assert f2 == 0u64 && m2 == 0u64
+}
+
+test "improvement q4k/q8 dequant reject out-of-range inputs" {
+    let blk = imp_zero_bytes(34u64)
+    assert q8_0_dequant(blk[..], 0u64)? == 0.0
+    let bad_k = try {
+        let _ = q8_0_dequant(blk[..], 32u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert bad_k
+    let short = try {
+        let _ = q8_0_dequant(blk[0..33], 0u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert short
+    let q4 = imp_zero_bytes(144u64)
+    assert q4k_dequant(q4[..], 0u64)? == 0.0
+    let bad_q4 = try {
+        let _ = q4k_dequant(q4[..], 256u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert bad_q4
+}
+
+test "improvement log and json helpers handle empty inputs" {
+    let mem = parse_memcpy_text("")?
+    assert mem.len() == 0u64
+    let empty: Vec<f64> = Vec.new()
+    assert jnum_list(empty) == "[]"
+    let empty_u: Vec<u64> = Vec.new()
+    assert ju_list(empty_u) == "[]"
+    let empty_opt: Vec<Option<f64>> = Vec.new()
+    assert jnum_list_opt(empty_opt) == "[]"
+    let flags: Vec<u32> = Vec.new()
+    assert pick_mem_type(flags[..], MEM_DEVICE).is_none()
+}
+
+test "improvement dense synthetic weights and activations have expected sizes" {
+    let w = make_q8_0(3u64, 64u64, 1u64)
+    assert w.len() == 3u64 * 2u64 * 34u64
+    let x = make_x(4u64, 64u64, 1u64)
+    assert x.len() == 256u64
+    assert k_saxpy(2.0f32, 3.0f32, 4.0f32) == 10.0f32
+    let cases = sampler_cases()
+    assert cases.len() == 3u64 && cases[0].name == "plain"
+    let topk = topk_cases()
+    assert topk.len() == 2u64 && topk[0].name == "qwen-thinking"
 }
 
 test "improvement find_copy handles empty and stricter match thresholds" {

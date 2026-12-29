@@ -256,36 +256,71 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
     }
     if (k == "general.alignment" && vt == 4) {
       std::uint32_t a = 32;
-      read_u32(f, &a);
+      if (!read_u32(f, &a) || a == 0) {
+        std::fclose(f);
+        delete D;
+        return 0;
+      }
       align = a;
     } else if (k == "dflash.rope.freq_base" && vt == 6) {
-      std::fread(&D->theta, 4, 1, f);
+      if (std::fread(&D->theta, 4, 1, f) != 1) {
+        std::fclose(f);
+        delete D;
+        return 0;
+      }
     } else if (k == "dflash.attention.layer_norm_rms_epsilon" && vt == 6) {
-      std::fread(&D->eps, 4, 1, f);
+      if (std::fread(&D->eps, 4, 1, f) != 1) {
+        std::fclose(f);
+        delete D;
+        return 0;
+      }
     } else if (k == "dflash.final_logit_softcapping" && vt == 6) {
-      std::fread(&D->softcap, 4, 1, f);
+      if (std::fread(&D->softcap, 4, 1, f) != 1) {
+        std::fclose(f);
+        delete D;
+        return 0;
+      }
     } else if (k == "dflash.attention.causal" && vt == 7) {
       std::uint8_t b = 1;
-      std::fread(&b, 1, 1, f);
+      if (std::fread(&b, 1, 1, f) != 1) {
+        std::fclose(f);
+        delete D;
+        return 0;
+      }
       D->causal = b != 0;
     } else if (k == "tokenizer.ggml.mask_token_id" && vt == 4) {
       std::uint32_t m = 248077;
-      read_u32(f, &m);
+      if (!read_u32(f, &m)) {
+        std::fclose(f);
+        delete D;
+        return 0;
+      }
       D->mask_id = static_cast<int>(m);
     } else if (k == "dflash.target_layers" && vt == 9) {
       std::uint32_t et = 0;
       std::uint64_t n = 0;
-      read_u32(f, &et);
-      read_u64(f, &n);
+      if (!read_u32(f, &et) || !read_u64(f, &n)) {
+        std::fclose(f);
+        delete D;
+        return 0;
+      }
       for (std::uint64_t j = 0; j < n; ++j) {
         std::int64_t v = 0;
         if (et == 4 || et == 5) {
           std::uint32_t u = 0;
-          read_u32(f, &u);
+          if (!read_u32(f, &u)) {
+            std::fclose(f);
+            delete D;
+            return 0;
+          }
           v = static_cast<std::int64_t>(u);
         } else if (et == 10 || et == 11) {
           std::uint64_t u = 0;
-          read_u64(f, &u);
+          if (!read_u64(f, &u)) {
+            std::fclose(f);
+            delete D;
+            return 0;
+          }
           v = static_cast<std::int64_t>(u);
         }
         if (j < 5) D->target_layers[j] = static_cast<int>(v);

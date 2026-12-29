@@ -101,14 +101,33 @@ def _read_int_file(path):
         raise RuntimeError(f'cannot read {path}: {e}') from e
 
 
+def _mem_available_mib():
+    try:
+        with open('/proc/meminfo') as f:
+            m = re.search(r'MemAvailable:\s+(\d+)', f.read())
+    except OSError as e:
+        raise RuntimeError(f'cannot read /proc/meminfo: {e}') from e
+    if m is None:
+        raise RuntimeError('/proc/meminfo has no MemAvailable field')
+    return int(m[1]) >> 20
+
+
+def _load_average():
+    try:
+        with open('/proc/loadavg') as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError) as e:
+        raise RuntimeError(f'cannot read /proc/loadavg: {e}') from e
+
+
 def quiet(limit=6 * 3600):
+    if limit < 0:
+        raise ValueError('limit must be non-negative')
     end, ok = time.time() + limit, 0
     while time.time() < end:
-        with open('/proc/meminfo') as f:
-            avail = int(re.search(r'MemAvailable:\s+(\d+)', f.read())[1]) >> 20
+        avail = _mem_available_mib()
         busy = _read_int_file('/sys/class/drm/card1/device/gpu_busy_percent')
-        with open('/proc/loadavg') as f:
-            load = float(f.read().split()[0])
+        load = _load_average()
         ok = ok + 1 if avail >= 34 and busy <= 5 and load < 10 and not foreign() else 0
         if ok >= 4:
             return

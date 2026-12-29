@@ -430,6 +430,12 @@ test "improvement d2_bin and d2_prior handle edge probabilities" {
     assert d2_prior(0u64) > 0.0 && d2_prior(13u64) <= 1.0
 }
 
+test "improvement d2_verify_ms grows with rows and context" {
+    assert d2_verify_ms(1u64, 0u64) < d2_verify_ms(2u64, 0u64)
+    assert d2_verify_ms(8u64, 0u64) < d2_verify_ms(8u64, 262144u64)
+    assert d2_draft_ms() > 0.0
+}
+
 test "improvement d2_width_at_rate falls back to the prior for unseen bins" {
     let p: Vec<f32> = [0.99f32]
     let seen: Vec<f64> = Vec.with_capacity(14u64)

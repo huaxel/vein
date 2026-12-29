@@ -15,6 +15,10 @@ if [ ! -d "$repo" ]; then
   echo "error: Gufo checkout not found at $repo (set GUFO)" >&2
   exit 1
 fi
+if ! command -v blood >/dev/null 2>&1; then
+  echo "error: blood compiler not found on PATH (set BLOOD_BIN_DIR or add ~/.blood/bin)" >&2
+  exit 1
+fi
 # Build exactly the pinned Gufo qwen sources. If the checkout moved on (or has
 # local edits in those paths), use a temporary detached worktree at the pin so
 # the caller's checkout is never modified.

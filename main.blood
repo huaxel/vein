@@ -429,6 +429,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         // q4k-check GGUF TENSOR: block-header sanity of a Q4_K tensor at its parsed offset
         for t in read_tensors(args[1].clone())? {
             if t.name == args[2] {
+                if t.ggml_type != 12u32 {
+                    fail std.Malformed { at: 20_201u64 }
+                }
                 let fd = std.sys.Fs.open(args[1].clone(), std.sys.OpenHow.ReadNonBlock)?
                 defer std.sys.Fs.close_quiet(move fd)
                 let data = std.sys.Fs.read_exact_at(fd, t.offset, t.nbytes)?
@@ -1257,7 +1260,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     mem_out.push(sizes_body)
     mem_out.push("}")
 
-    let ops = parse_ops_file(path_join2(runs, "op-probe.log"))
+    let ops = parse_ops_file(path_join2(runs, "op-probe.log"))?
     let peak: f64 = 0.0
     for r in ops {
         if r.label is .Some(lbl) && lbl == "coopmat_q8_0_practical" {

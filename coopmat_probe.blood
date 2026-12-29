@@ -110,6 +110,9 @@ priv fn free_blob(addr: u64) needs { std.Unsafe, CRt } {
 /// Runs each variant `reps` times (first two discarded as warm-up).
 /// `required_sg` 0 keeps the driver default subgroup size; 32 or 64 pins it.
 pub fn coopmat_probe(variants: Vec<CoopVariant>, workgroups: u32, local_size: u32, iters: u32, required_sg: u32, reps: u64) -> Vec<CoopResult> needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    if workgroups == 0u32 || local_size < 32u32 || local_size % 32u32 != 0u32 || iters == 0u32 || reps == 0u64 || (required_sg != 0u32 && required_sg != 32u32 && required_sg != 64u32) {
+        fail std.Malformed { at: 10_020u64 }
+    }
     let ctx = vk_ctx_new()?
     // Buffers (sized for the largest accumulator type).
     let sg_upper: u64 = local_size.to_u64() / 32 // subgroups per WG at wave32 (upper bound)

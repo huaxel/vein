@@ -1185,6 +1185,14 @@ test "choose_dflash_widths keeps copy rows and skips drafting when all copy" {
     assert w[1] == 3u64
 }
 
+test "improvement batch verify and draft cost helpers are monotonic" {
+    assert d2_batch_base(1u64) == 15.4
+    assert d2_batch_base(8u64) > d2_batch_base(4u64)
+    assert d2_batch_verify_ms(2u64, 1u64, 0u64) > d2_batch_verify_ms(1u64, 1u64, 0u64)
+    assert d2_batch_verify_ms(8u64, 4u64, 4096u64) >= d2_batch_verify_ms(4u64, 4u64, 4096u64)
+    assert d2_batch_draft_ms(4u64) > d2_batch_draft_ms(1u64)
+}
+
 test "improvement batch_rates handles zero denominators" {
     let r = batch_rates(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     assert r.agg_tps == 0.0

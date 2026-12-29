@@ -1207,6 +1207,9 @@ int main(int argc, char** argv){
     size_t m=argc>5? std::strtoull(argv[5],nullptr,10):512;
     size_t k=argc>6? std::strtoull(argv[6],nullptr,10):2048;
     int reps=argc>7? std::atoi(argv[7]):50;
+    if (E == 0 || rows == 0 || m == 0 || k == 0 || reps < 0) {
+      std::fprintf(stderr, "bench: E, rows, m, k must be > 0 and reps >= 0\n"); return 2;
+    }
     if(run_bench(argv[1],"q4","",144,E,rows,m,k,reps)) return 1;
     if(run_bench(argv[1],"q4","_h",144,E,rows,m,k,reps)) return 1;
     if(run_bench_gu(argv[1],E,rows,m,k,reps)) return 1;
@@ -1223,6 +1226,9 @@ int main(int argc, char** argv){
     size_t hidden=argc>5? std::strtoull(argv[5],nullptr,10):2048;
     size_t inter=argc>6? std::strtoull(argv[6],nullptr,10):512;
     int reps=argc>7? std::atoi(argv[7]):80;
+    if (E == 0 || rows == 0 || hidden == 0 || inter == 0 || reps < 0) {
+      std::fprintf(stderr, "ffnbench: E, rows, hidden, inter must be > 0 and reps >= 0\n"); return 2;
+    }
     return run_bench_ffn(argv[1], E, rows, hidden, inter, reps);
   }
   if(cmd=="realverify"){

@@ -1353,6 +1353,16 @@ test "improvement prefill_rows is the widest pass" {
     assert prefill_rows(12288u64) == 4096u64
 }
 
+test "improvement pos_bytes packs position and block" {
+    let p = pos_bytes(17u64)
+    assert p.len() == 8u64
+    assert std.bytes.load_u32_le(p[..], 0u64) == 17u32
+    assert std.bytes.load_u32_le(p[..], 4u64) == 4u32
+    let q = pos_bytes(0u64)
+    assert std.bytes.load_u32_le(q[..], 0u64) == 0u32
+    assert std.bytes.load_u32_le(q[..], 4u64) == 0u32
+}
+
 test "improvement d2_slot maps only the five dflash layers" {
     assert d2_slot(20u64) == 0i32
     assert d2_slot(24u64) == 1i32

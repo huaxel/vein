@@ -31,6 +31,11 @@ so the host can load the output directory unchanged (`VEIN_BLOOD_FFN_DIR`,
 use `main`, pure-Blood kernels use `k_*_kernel`), so the same launchers run
 both.
 
+Both build scripts require exactly one output-directory argument and validate
+their compiler/tool paths before doing work; `verify_pure.sh` preflights the
+required `.hsaco` files so a partial build fails immediately instead of midway
+through the HIP host tests.
+
 # Legacy shim pipeline (historical)
 
 Before Blood had native GPU targets, kernels were retargeted from

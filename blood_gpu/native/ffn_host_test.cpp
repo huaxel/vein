@@ -196,8 +196,16 @@ int main(int argc, char** argv) {
     return true;
   };
 
+  auto release = [&]() {
+    (void)hipFree(dg); (void)hipFree(du); (void)hipFree(dd); (void)hipFree(dx);
+    (void)hipFree(dtiles); (void)hipFree(dbounds); (void)hipFree(drip); (void)hipFree(drs);
+    (void)hipFree(dmid); (void)hipFree(dout);
+  };
   std::vector<std::uint16_t> ym, yp;
-  if (!run(mapped, ym) || !run(panel, yp)) return 1;
+  if (!run(mapped, ym) || !run(panel, yp)) {
+    release();
+    return 1;
+  }
   std::size_t bad = 0;
   std::size_t first = std::size_t(-1);
   for (std::size_t i = 0; i < ym.size(); ++i) {
@@ -211,5 +219,6 @@ int main(int argc, char** argv) {
   if (bad != 0 && first != std::size_t(-1))
     std::printf("  first bad slot=%zu feat=%zu mapped=%04x panel=%04x\n",
                 first / hidden, first % hidden, ym[first], yp[first]);
+  release();
   return bad == 0 ? 0 : 1;
 }

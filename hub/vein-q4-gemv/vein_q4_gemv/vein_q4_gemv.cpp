@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 #include "torch_binding.h"
 
@@ -93,8 +94,11 @@ NS::String* makeNSString(const std::string& value) {
 MTL::Library* loadLibrary(MTL::Device* device) {
   const char* errorMsg = nullptr;
   void* library = loadEmbeddedMetalLibrary(reinterpret_cast<void*>(device), &errorMsg);
-  TORCH_CHECK(library != nullptr, "Failed to create Metal library from embedded data: ",
-              errorMsg ? errorMsg : "Unknown error");
+  if (library == nullptr) {
+    std::string msg = errorMsg ? errorMsg : "Unknown error";
+    if (errorMsg) free(const_cast<char*>(errorMsg));
+    TORCH_CHECK(false, "Failed to create Metal library from embedded data: ", msg);
+  }
   if (errorMsg) {
     free(const_cast<char*>(errorMsg));
   }
@@ -167,6 +171,7 @@ void gemv_q4_0(torch::Tensor& out, const torch::Tensor& x, const torch::Tensor& 
   const int64_t M = weight.size(0);
   const int64_t K = x.numel();
   TORCH_CHECK(M > 0 && K > 0 && K % 32 == 0, "M > 0 and K a positive multiple of 32");
+  TORCH_CHECK(M <= UINT32_MAX && K <= UINT32_MAX, "M and K must fit uint32");
   TORCH_CHECK(weight.size(1) == (K / 32) * 18, "weight row bytes must be K/32*18");
   TORCH_CHECK(out.numel() == M, "out must have M elements");
 
@@ -185,6 +190,7 @@ void gemv_q4_0_repacked(torch::Tensor& out, const torch::Tensor& x, const torch:
   const int64_t M = weight.size(0);
   const int64_t K = x.numel();
   TORCH_CHECK(M > 0 && K > 0 && K % 32 == 0, "M > 0 and K a positive multiple of 32");
+  TORCH_CHECK(M <= UINT32_MAX && K <= UINT32_MAX, "M and K must fit uint32");
   const int64_t nb = K / 32;
   const int64_t dstride = ((nb * 2 + 15) / 16) * 16;
   const int64_t qstride = nb * 16;

@@ -65,6 +65,7 @@ static void Escape8(const float* cx, const float* cy, float* out) {
 // (blocksum*.hsaco): args (u32* x, u32* out, i32 n), 256 threads per workgroup.
 // out[block] must equal the exact CPU sum of that block's 256 inputs.
 static int RunBlocksum(const char* module, const char* symbol, size_t n) {
+  if (n == 0) { std::fprintf(stderr, "blocksum: n must be > 0\n"); return 2; }
   const size_t blocks = (n + 255) / 256;
   std::vector<uint32_t> x(n), out(blocks);
   uint64_t s = 0xB10C5;
@@ -105,6 +106,7 @@ static int RunBlocksum(const char* module, const char* symbol, size_t n) {
 // args (u8* a, u8* w, i32* y, i32 m, i32 n, i32 k), grid (ceil(n/16), ceil(m/16)),
 // 256 threads. Every y[m,n] is checked exactly against the CPU int32 dot product.
 static int RunGemm(const char* module, size_t m, size_t n, size_t k) {
+  if (m == 0 || n == 0 || k == 0) { std::fprintf(stderr, "gemm: m, n, k must be > 0\n"); return 2; }
   std::vector<int8_t> a(m * k), w(n * k);
   std::vector<int32_t> y(m * n);
   uint64_t s = 0x1A8E5;
@@ -150,6 +152,7 @@ static int RunGemm(const char* module, size_t m, size_t n, size_t k) {
 // (f32sum.hsaco): args (float* x, float* out, i32 n), 256 threads per workgroup.
 // out[b] must match the host tree sum (stride 128..1) bit for bit.
 static int RunF32Sum(const char* module, size_t n) {
+  if (n == 0) { std::fprintf(stderr, "f32sum: n must be > 0\n"); return 2; }
   const size_t blocks = (n + 255) / 256;
   std::vector<float> x(n), out(blocks);
   uint64_t s = 0xF325;
@@ -191,6 +194,7 @@ static int RunF32Sum(const char* module, size_t n) {
 // args (float* a, float* w, float* y, i32 m, i32 n, i32 k), grid (ceil(n/16), ceil(m/16)),
 // 256 threads. Every y[m,n] is checked bit for bit against the CPU ascending-k sum.
 static int RunF32Gemm(const char* module, size_t m, size_t n, size_t k) {
+  if (m == 0 || n == 0 || k == 0) { std::fprintf(stderr, "f32gemm: m, n, k must be > 0\n"); return 2; }
   std::vector<float> a(m * k), w(n * k), y(m * n);
   uint64_t s = 0xF86E1;
   auto next_f = [&]() {
@@ -237,6 +241,7 @@ static int RunF32Gemm(const char* module, size_t m, size_t n, size_t k) {
 // nonnegative small-integer BF16 values (0..3) so both CPU and matrix-unit sums are exact;
 // every y[m,n] is checked bit for bit against the CPU ascending-k dot product.
 static int RunBf16WmmaGemm(const char* module, size_t m, size_t n, size_t k) {
+  if (m == 0 || n == 0 || k == 0) { std::fprintf(stderr, "wmma: m, n, k must be > 0\n"); return 2; }
   if (k % 16 != 0) { std::fprintf(stderr, "wmma: k must be a multiple of 16\n"); return 2; }
   std::vector<uint16_t> a(m * k), b(n * k);
   std::vector<float> y(m * n);
@@ -1496,6 +1501,10 @@ int main(int argc, char** argv) {
   if (argc < 3) return 2;
   const bool escape = std::strcmp(argv[2], "escape") == 0;
   const size_t n = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : (escape ? 1u << 20 : 1u << 20);
+  if (n == 0 || n % 64 != 0) {
+    std::fprintf(stderr, "simd probe n must be a positive multiple of 64\n");
+    return 2;
+  }
   std::vector<float> x(n), w(n), y(n), m(n / 8);
   uint64_t s = 0x51D8;
   const size_t side = 1024;

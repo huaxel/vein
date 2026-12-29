@@ -39,8 +39,11 @@ class Watch:
 
 
 def resets(since):
-    o = subprocess.run(['journalctl', '-k', '--since', '@%d' % since], capture_output=True, text=True).stdout
-    return len(re.findall(r'amdgpu.*(?:reset|timeout)', o))
+    try:
+        r = subprocess.run(['journalctl', '-k', '--since', '@%d' % since], capture_output=True, text=True)
+    except OSError as e:
+        raise RuntimeError(f'cannot read kernel journal: {e}') from e
+    return len(re.findall(r'amdgpu.*(?:reset|timeout)', r.stdout))
 
 
 def ask(model, prompt, n, stream=False):
@@ -167,6 +170,10 @@ def main():
         ap.error('HOSTDIR is required unless --report is used')
     if args.rounds < 1:
         ap.error('rounds must be >= 1')
+    if not os.path.isdir(args.hostdir):
+        ap.error(f'HOSTDIR is not a directory: {args.hostdir}')
+    if not os.path.isdir(args.outdir):
+        ap.error(f'OUTDIR is not a directory: {args.outdir}')
     text = vocab()
     order = [('gufo', 'off'), ('vein', 'off'), ('gufo', 'mtp'), ('vein', 'spec'), ('gufo', 'dflash2'), ('vein', 'dflash')]
     if args.engines is not None:

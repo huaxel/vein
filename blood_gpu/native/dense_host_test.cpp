@@ -77,29 +77,39 @@ bool run_case(const char* name, int m, int n, int k, int stride, int t_step,
   }
 
   void *dw = nullptr, *dx = nullptr, *dy = nullptr;
+  auto release = [&]() {
+    if (dw) (void)hipFree(dw);
+    if (dx) (void)hipFree(dx);
+    if (dy) (void)hipFree(dy);
+  };
   if (hipMalloc(&dw, w.size()) != hipSuccess ||
       hipMalloc(&dx, x.size() * 2) != hipSuccess ||
       hipMalloc(&dy, size_t(n) * m * 4) != hipSuccess) {
     std::fprintf(stderr, "%s: malloc failed\n", name);
+    release();
     return false;
   }
   if (hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice) != hipSuccess ||
       hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice) != hipSuccess) {
     std::fprintf(stderr, "%s: h2d failed\n", name);
+    release();
     return false;
   }
   const int rc = blood_dense_f16(dw, dx, dy, n, m, k, stride, nullptr);
   if (rc != 1) {
     std::fprintf(stderr, "%s: blood_dense_f16 returned %d\n", name, rc);
+    release();
     return false;
   }
   if (hipDeviceSynchronize() != hipSuccess) {
     std::fprintf(stderr, "%s: sync failed\n", name);
+    release();
     return false;
   }
   std::vector<float> y(size_t(n) * m);
   if (hipMemcpy(y.data(), dy, y.size() * 4, hipMemcpyDeviceToHost) != hipSuccess) {
     std::fprintf(stderr, "%s: d2h failed\n", name);
+    release();
     return false;
   }
 
@@ -126,9 +136,7 @@ bool run_case(const char* name, int m, int n, int k, int stride, int t_step,
       if (err > 5e-4 * mag + 1e-4) ++bad;
     }
   }
-  (void)hipFree(dw);
-  (void)hipFree(dx);
-  (void)hipFree(dy);
+  release();
   std::printf("dense host %-10s m=%d n=%d k=%d stride=%d bad=%d max_err=%.4g %s\n",
               name, m, n, k, stride, bad, max_err, bad == 0 ? "PASS" : "FAIL");
   return bad == 0;

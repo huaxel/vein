@@ -285,6 +285,9 @@ pub fn q4k_scan(data: [u8]) -> (u64, u64, f64, f64) {
 /// weight rows and re-reads the group's padded activation rows.
 /// Returns (weight_bytes, activation_bytes).
 pub fn routed_traffic(group_rows: Vec<u64>, m: u64, k: u64, bm: u64) -> (f64, f64) {
+    if bm == 0u64 {
+        return (0.0, 0.0)
+    }
     let row_bytes = (k / Q4K_BLOCK_ELEMS * Q4K_BLOCK_BYTES).to_f64()
     let blocks = (m / bm).to_f64()
     let wbytes = 0.0

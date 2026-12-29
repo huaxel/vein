@@ -16,6 +16,9 @@ priv fn mprobe_read_u16(base: u64, off: u64) -> u16 needs { std.Unsafe } {
 
 /// Reference dot of one Q4_0 row (18-byte blocks) with f16 activations.
 priv fn ref_q4_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed } {
+    if k == 0u64 || k % 32u64 != 0u64 || x.len < k {
+        fail std.Malformed { at: 31_010u64 }
+    }
     let acc: f64 = 0.0
     let nb = k / 32u64
     let b: u64 = 0
@@ -39,6 +42,9 @@ priv fn ref_q4_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fa
 
 /// Reference dot of one Q8_0 row (34-byte blocks) with f16 activations.
 priv fn ref_q8_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed } {
+    if k == 0u64 || k % 32u64 != 0u64 || x.len < k {
+        fail std.Malformed { at: 31_011u64 }
+    }
     let acc: f64 = 0.0
     let nb = k / 32u64
     let b: u64 = 0
@@ -60,6 +66,9 @@ priv fn ref_q8_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fa
 
 /// Reference dot of one F16 row with f16 activations.
 priv fn ref_f16_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed } {
+    if k == 0u64 || x.len < k {
+        fail std.Malformed { at: 31_012u64 }
+    }
     let acc: f64 = 0.0
     let j: u64 = 0
     while j < k {
@@ -96,12 +105,15 @@ pub fn metal_probe_gemv(
         fail std.Malformed { at: 31_001u64 }
     }
     let t = found[0]
-    if t.dims.len() < 2u64 {
+    if t.dims.len() < 2u64 || reps == 0u64 {
         fail std.Malformed { at: 31_002u64 }
     }
     let k = t.dims[0]
     let m = t.dims[1]
     let ty = t.ggml_type
+    if k == 0u64 || m == 0u64 || ((ty == 2u32 || ty == 8u32) && k % 32u64 != 0u64) {
+        fail std.Malformed { at: 31_013u64 }
+    }
     let base_kernel = if ty == 2u32 {
         "gemv_q4_0"
     } else if ty == 8u32 {
@@ -315,11 +327,14 @@ pub fn metal_probe_gemv_repacked(
         fail std.Malformed { at: 32_001u64 }
     }
     let t = found[0]
-    if t.dims.len() < 2u64 || t.ggml_type != 2u32 {
+    if t.dims.len() < 2u64 || t.ggml_type != 2u32 || reps == 0u64 {
         fail std.Malformed { at: 32_002u64 }
     }
     let k = t.dims[0]
     let m = t.dims[1]
+    if k == 0u64 || m == 0u64 || k % 32u64 != 0u64 {
+        fail std.Malformed { at: 32_007u64 }
+    }
     let nb = k / 32u64
     let dstride = ((nb * 2u64 + 15u64) / 16u64) * 16u64
     let qstride = nb * 16u64

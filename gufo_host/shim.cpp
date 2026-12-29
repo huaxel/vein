@@ -820,8 +820,11 @@ std::uint64_t gk_toktab_upload(const std::uint8_t* iq4, std::uint64_t iq4_bytes,
   static const std::int8_t kBook[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                          1,    13,   25,   38,   53,   69,   89,   113};
   const std::uint64_t blocks = cols / 32;
+  if (blocks == 0 || rows == 0) return 0;
+  if (blocks > SIZE_MAX / 18 || blocks > SIZE_MAX / 34) return 0;
   const std::size_t src_row = blocks * 18, dst_row = blocks * 34;
-  if (blocks == 0 || rows == 0 || iq4_bytes != rows * src_row) return 0;
+  if (rows > SIZE_MAX / src_row) return 0;
+  if (iq4_bytes != rows * src_row) return 0;
   if (rows > SIZE_MAX / dst_row) return 0;
   const std::size_t bytes = rows * dst_row;
   std::vector<std::uint8_t> out(bytes);

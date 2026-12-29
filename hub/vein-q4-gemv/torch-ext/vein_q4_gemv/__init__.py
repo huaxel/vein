@@ -27,6 +27,8 @@ def gemv_q4_0(x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor]
     if weight.dim() != 2 or weight.dtype != torch.uint8:
         raise ValueError("weight must be 2-D uint8 [M, K/32*18]")
     M = weight.shape[0]
+    if M == 0:
+        raise ValueError("weight must have at least one row")
     K = x.numel()
     if K == 0 or K % 32 != 0 or weight.shape[1] != (K // 32) * 18:
         raise ValueError("K must be a positive multiple of 32 and weight row bytes K/32*18")
@@ -42,6 +44,8 @@ def gemv_q4_0_repacked(
     if weight.dim() != 2 or weight.dtype != torch.uint8:
         raise ValueError("weight must be 2-D uint8 repacked")
     M = weight.shape[0]
+    if M == 0:
+        raise ValueError("weight must have at least one row")
     K = x.numel()
     if K == 0 or K % 32 != 0:
         raise ValueError("K must be a positive multiple of 32")

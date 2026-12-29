@@ -1340,24 +1340,24 @@ pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, b
         set_arr_u64(starts, smi, 0u64)
         smi += 1u64
     }
-    let all_bytes = false
     let tlen = get_u64(st, S_TOK_LEN)
     let j: u64 = 0
     i = 0
     while i < n_tok && i < n_types {
         let ty = types[i]
         if ty == 2i64 || ty == 3i64 || ty == 4i64 {
-            // insertion sort: longer token texts first
+            // insertion sort: longer token texts first; empty specials would
+            // match at every position and make tokenize_text advance by zero
             let cur = i.to_u32()
             let clen = u32_at(tlen, i)
             if clen == 0u32 {
-                all_bytes = true
-            } else {
-                let off = u64_at(get_u64(st, S_TOK_OFF), i)
-                let b = byte_at(get_u64(st, S_KEYBUF), off).to_u64()
-                let wi = b >> 6
-                set_arr_u64(starts, wi, u64_at(starts, wi) | (1u64 << (b & 63)))
+                i += 1
+                continue
             }
+            let off = u64_at(get_u64(st, S_TOK_OFF), i)
+            let b = byte_at(get_u64(st, S_KEYBUF), off).to_u64()
+            let wi = b >> 6
+            set_arr_u64(starts, wi, u64_at(starts, wi) | (1u64 << (b & 63)))
             let k = j
             while k > 0 && u32_at(tlen, u32_at(ids, k - 1).to_u64()) < clen {
                 set_u32(ids, k, u32_at(ids, k - 1))
@@ -1368,14 +1368,7 @@ pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, b
         }
         i += 1
     }
-    if all_bytes {
-        smi = 0
-        while smi < 4u64 {
-            set_arr_u64(starts, smi, 0xFFFF_FFFF_FFFF_FFFFu64)
-            smi += 1u64
-        }
-    }
-    set_u64(st, S_SPEC_N, ns)
+    set_u64(st, S_SPEC_N, j)
     ok = true
     st
 }
@@ -1424,6 +1417,10 @@ priv fn special_at(st: u64, tbuf: u64, pos: u64, len: u64) -> u32 needs { std.Un
     while k < ns {
         let id = u32_at(ids, k).to_u64()
         let l = u32_at(tlen, id).to_u64()
+        if l == 0u64 {
+            k += 1
+            continue
+        }
         if pos + l <= len {
             let off = u64_at(toff, id)
             let m: u64 = 0

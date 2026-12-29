@@ -109,6 +109,24 @@ class CommonTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'cannot read'):
             common._read_int_file('/nonexistent/vein-test-file')
 
+    def test_quiet_rejects_negative_limit(self):
+        with self.assertRaisesRegex(ValueError, 'non-negative'):
+            common.quiet(limit=-1)
+
+    def test_meminfo_and_load_helpers_report_missing_data(self):
+        with mock.patch('builtins.open', mock.mock_open(read_data='MemTotal: 1 kB\n')):
+            with self.assertRaisesRegex(RuntimeError, 'MemAvailable'):
+                common._mem_available_mib()
+        with mock.patch('builtins.open', mock.mock_open(read_data='')):
+            with self.assertRaisesRegex(RuntimeError, 'loadavg'):
+                common._load_average()
+
+    def test_meminfo_and_load_helpers_parse_values(self):
+        with mock.patch('builtins.open', mock.mock_open(read_data='MemTotal: 1 kB\nMemAvailable: 67108864 kB\n')):
+            self.assertEqual(common._mem_available_mib(), 64)
+        with mock.patch('builtins.open', mock.mock_open(read_data='0.25 0.1 0.1 1/100 1234\n')):
+            self.assertEqual(common._load_average(), 0.25)
+
     def test_vocab_uses_vein_cli(self):
         seen = {}
         def fake_run(args, **kwargs):
@@ -178,6 +196,12 @@ class BurstPrefillTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             burst_prefill.slices((1, 2), 1, 0)
 
+    def test_burst_rejects_nonpositive_reps(self):
+        with self.assertRaisesRegex(ValueError, 'reps'):
+            burst_prefill.gufo_burst(lambda x: '', (1, 2), reps=0)
+        with self.assertRaisesRegex(ValueError, 'reps'):
+            burst_prefill.vein_burst('/tmp/nonexistent', 'tokens.i32', reps=0)
+
 
 class ScoreboardTests(unittest.TestCase):
     def test_report_missing_file_fails_cleanly(self):
@@ -199,6 +223,26 @@ class ScoreboardTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     scoreboard.main()
+
+    def test_main_rejects_missing_host_directory(self):
+        import sys
+        with mock.patch.object(sys, 'argv', ['scoreboard.py', 'out', '/nonexistent/host', '1']):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    scoreboard.main()
+
+    def test_main_rejects_missing_output_directory(self):
+        import sys
+        with tempfile.TemporaryDirectory() as host:
+            with mock.patch.object(sys, 'argv', ['scoreboard.py', '/nonexistent/out', host, '1']):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        scoreboard.main()
+
+    def test_resets_reports_missing_journalctl(self):
+        with mock.patch.object(scoreboard.subprocess, 'run', side_effect=OSError('no journalctl')):
+            with self.assertRaisesRegex(RuntimeError, 'cannot read kernel journal'):
+                scoreboard.resets(0)
 
 
 class ScriptTests(unittest.TestCase):

@@ -46,7 +46,8 @@ int main(int argc, char** argv) {
   if (argc > 5) {
     char* layers_end = nullptr;
     const unsigned long layers = std::strtoul(argv[5], &layers_end, 10);
-    if (layers_end == argv[5] || *layers_end != '\0') Fail("invalid layer count");
+    if (layers_end == argv[5] || *layers_end != '\0' || layers > UINT32_MAX)
+      Fail("invalid layer count");
     c.num_layers = static_cast<std::uint32_t>(layers);
   }
   std::uint32_t stride = 64;

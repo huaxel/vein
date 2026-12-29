@@ -6,13 +6,14 @@ honor its STOP conditions, and update your row when done.
 
 **Planned at commit:** `9f0d37f` on branch `main`.
 
-**Working-tree note:** the Mac engine work is uncommitted in the worktree at
-planning time (`qwen.blood`, `dflash.blood`, `shaders/mac/qwen.metal`,
-`shaders/mac/dflash.metal` are untracked; `gemma4.blood`, `main.blood`,
-`shaders/mac/gemma4.metal`, `docs/mac.md`, `shared/*` have unstaged edits).
-`git diff --stat 9f0d37f..HEAD` does **not** show uncommitted or untracked
-changes; every plan's drift check must compare its "Current state" excerpts
-against the live working tree.
+**Planning-time working-tree note (historical):** the Mac engine work was
+uncommitted in the worktree when these plans were written (`qwen.blood`,
+`dflash.blood`, `shaders/mac/qwen.metal`, `shaders/mac/dflash.metal` were
+untracked; `gemma4.blood`, `main.blood`, `shaders/mac/gemma4.metal`,
+`docs/mac.md`, `shared/*` had unstaged edits). `git diff --stat
+9f0d37f..HEAD` does **not** show uncommitted or untracked changes; every plan's
+drift check must compare its "Current state" excerpts against the live working
+tree. All five plans are DONE; current follow-up work lives in `BACKLOG.md`.
 
 ## Execution order & status
 

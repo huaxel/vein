@@ -158,6 +158,13 @@ priv fn median(xs: Vec<u64>) -> f64 {
     v[v.len() / 2].to_f64()
 }
 
+test "improvement host push_u32 writes little endian bytes" {
+    let out: Vec<u8> = Vec.new()
+    push_u32(mut out, 0x1234_5678u32)
+    assert out.len() == 4u64
+    assert out[0] == 0x78u8 && out[1] == 0x56u8 && out[2] == 0x34u8 && out[3] == 0x12u8
+}
+
 test "improvement host median and half conversion helpers" {
     let empty: Vec<u64> = Vec.new()
     assert median(empty) == 0.0

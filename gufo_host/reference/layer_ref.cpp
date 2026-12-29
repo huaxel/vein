@@ -46,7 +46,8 @@ int main(int argc, char** argv) {
     Fail("tokens");
   char* layers_end = nullptr;
   const unsigned long layers_value = std::strtoul(argv[2], &layers_end, 10);
-  if (layers_end == argv[2] || *layers_end != '\0') Fail("invalid layer count");
+  if (layers_end == argv[2] || *layers_end != '\0' || layers_value > UINT32_MAX)
+    Fail("invalid layer count");
   const auto layers = static_cast<std::uint32_t>(layers_value);
   auto& c = weights->config;
   std::printf("eps=%.9g hidden=%u hc=%u rank=%u kheads=%u vheads=%u dim=%u experts=%u/%u ff=%u ple_layer=%d linear0=%d\n",
@@ -65,6 +66,7 @@ int main(int argc, char** argv) {
     for (const auto t : tokens) {
       if (!model.Step(t, {}, res, &error)) Fail(error);
       out.write(reinterpret_cast<const char*>(res.data()), static_cast<std::streamsize>(res.size() * 4));
+      if (!out) Fail("write");
     }
     if (!out) Fail("write");
   }

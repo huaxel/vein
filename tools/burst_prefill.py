@@ -34,10 +34,14 @@ def ask1(model, prompt):
     except urllib.error.HTTPError as e:
         raise RuntimeError(f'HTTP {e.code}: {e.read().decode(errors="replace")}') from e
     d = json.load(r)
+    if 'timings' not in d:
+        raise RuntimeError(f'completion response has no timings: {str(d)[:200]}')
     return time.time() - t0, d['timings']
 
 
 def gufo_burst(text, toks, reps=3):
+    if reps < 1:
+        raise ValueError('reps must be >= 1')
     subprocess.run(['docker', 'rm', '-f', NAME], capture_output=True)
     subprocess.run(['docker', 'run', '-d', '--rm', '--name', NAME, '--device=/dev/kfd', '--device=/dev/dri', '-v', f'{MODELS}:/models:ro',
                     '-p', f'127.0.0.1:{PORT}:{PORT}', IMG, 'gufo', 'serve', 'llm', '-m', '/models/' + REL % 1, '-c', '4096', '-j', '8',
@@ -72,6 +76,8 @@ def gufo_burst(text, toks, reps=3):
 
 
 def vein_burst(host, tok_path, reps=3):
+    if reps < 1:
+        raise ValueError('reps must be >= 1')
     binary = os.path.join(host, 'blood-host')
     if not os.path.isfile(binary):
         sys.exit(f'blood-host not found at {binary}')
