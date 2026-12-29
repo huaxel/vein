@@ -212,25 +212,13 @@ priv fn sr_send_raw(raw: i32, body: str) -> bool needs { std.sys.Net } {
 }
 
 priv fn sr_sse_delta_frame(chat: bool, model_id: str, text: str, reasoning: bool) -> str {
-    let body = "data: {"
     if chat {
-        body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
-        body.push(sr_json_str(model_id))
-        if reasoning {
-            body.push(",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":")
-        } else {
-            body.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-        }
-        body.push(sr_json_str(text))
-        body.push("},\"finish_reason\":null}]}\n\n")
+        let field = if reasoning { "reasoning_content" } else { "content" }
+        let payload = oa_chat_chunk("chatcmpl-1", model_id, oa_delta_text(field, text), "null", .Some(0u64), "")
+        oa_sse_frame(payload)
     } else {
-        body.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
-        body.push(sr_json_str(model_id))
-        body.push(",\"choices\":[{\"text\":")
-        body.push(sr_json_str(text))
-        body.push(",\"index\":0,\"finish_reason\":null,\"logprobs\":null}]}\n\n")
+        oa_sse_frame(oa_text_chunk("cmpl-1", model_id, text, "null", .Some(0u64), ""))
     }
-    body
 }
 
 priv fn sr_sse_delta(raw: i32, chat: bool, model_id: str, text: str, reasoning: bool) -> bool needs { std.sys.Net } {
@@ -242,111 +230,38 @@ priv fn sr_sse_delta(raw: i32, chat: bool, model_id: str, text: str, reasoning: 
 
 priv fn sr_sse_final_frame(chat: bool, model_id: str, finish: str, prompt_n: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) -> str {
     let eval_n = if prompt_n > cache_n { prompt_n - cache_n } else { 0u64 }
-    let body = "data: {"
-    if chat {
-        body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
-        body.push(sr_json_str(model_id))
-        body.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
-        body.push(sr_json_str(finish))
-        body.push("}],")
+    let tail = ",\"usage\":{\"prompt_tokens\":"
+    tail.push_u64(prompt_n)
+    tail.push(",\"completion_tokens\":")
+    tail.push_u64(pred_n)
+    tail.push(",\"total_tokens\":")
+    tail.push_u64(prompt_n + pred_n)
+    tail.push("},\"timings\":{\"cache_n\":")
+    tail.push_u64(cache_n)
+    tail.push(",\"prompt_n\":")
+    tail.push_u64(eval_n)
+    tail.push(",\"prompt_ms\":")
+    sr_push_ms(mut tail, prompt_ns)
+    tail.push(",\"predicted_n\":")
+    tail.push_u64(pred_n)
+    tail.push(",\"predicted_ms\":")
+    sr_push_ms(mut tail, decode_ns)
+    tail.push(",\"predicted_per_second\":")
+    sr_push_rate(mut tail, pred_n, decode_ns)
+    tail.push("}")
+    let finish_json = jstr(finish)
+    let payload = if chat {
+        oa_chat_chunk("chatcmpl-1", model_id, "{}", finish_json, .Some(0u64), tail)
     } else {
-        body.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
-        body.push(sr_json_str(model_id))
-        body.push(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":")
-        body.push(sr_json_str(finish))
-        body.push(",\"logprobs\":null}],")
+        oa_text_chunk("cmpl-1", model_id, "", finish_json, .Some(0u64), tail)
     }
-    body.push("\"usage\":{\"prompt_tokens\":")
-    body.push_u64(prompt_n)
-    body.push(",\"completion_tokens\":")
-    body.push_u64(pred_n)
-    body.push(",\"total_tokens\":")
-    body.push_u64(prompt_n + pred_n)
-    body.push("},\"timings\":{\"cache_n\":")
-    body.push_u64(cache_n)
-    body.push(",\"prompt_n\":")
-    body.push_u64(eval_n)
-    body.push(",\"prompt_ms\":")
-    sr_push_ms(mut body, prompt_ns)
-    body.push(",\"predicted_n\":")
-    body.push_u64(pred_n)
-    body.push(",\"predicted_ms\":")
-    sr_push_ms(mut body, decode_ns)
-    body.push(",\"predicted_per_second\":")
-    sr_push_rate(mut body, pred_n, decode_ns)
-    body.push("}}\n\ndata: [DONE]\n\n")
-    body
+    let out = oa_sse_frame(payload)
+    out.push("data: [DONE]\n\n")
+    out
 }
 
 priv fn sr_sse_final(raw: i32, chat: bool, model_id: str, finish: str, prompt_n: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) needs { std.sys.Net } {
     let _ = sr_send_raw(raw, sr_sse_final_frame(chat, model_id, finish, prompt_n, cache_n, pred_n, prompt_ns, decode_ns))
-}
-
-priv fn sr_json_str(s: str) -> str {
-    let v: std.json.Value = .Str { value: s.clone() }
-    std.json.Value.encode(v)
-}
-
-
-priv fn sr_get_f64(root: std.json.Value, key: str, def: f64) -> f64 {
-    match jget(root, key) {
-        .Some(v) => std.json.Value.as_f64(v) ?? def,
-        .None => def,
-    }
-}
-
-priv fn sr_get_i64(root: std.json.Value, key: str, def: i64) -> i64 {
-    match jget(root, key) {
-        .Some(v) => std.json.Value.as_i64(v) ?? def,
-        .None => def,
-    }
-}
-
-priv fn sr_get_bool(root: std.json.Value, key: str, def: bool) -> bool {
-    match jget(root, key) {
-        .Some(v) => match v {
-            .Bool { value } => value,
-            _ => def,
-        },
-        .None => def,
-    }
-}
-
-priv fn sr_stops(root: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    match jget(root, "stop") {
-        .Some(v) => match v {
-            .Str { value } => out.push(value.clone()),
-            .List { items } => {
-                let i: u64 = 0
-                while i < std.buf.len(items) {
-                    match items[i].clone() {
-                        .Str { value } => out.push(value),
-                        _ => (),
-                    }
-                    i += 1
-                }
-            },
-            _ => (),
-        },
-        .None => (),
-    }
-    out
-}
-
-/// Earliest stop sequence in `text`, or -1.
-priv fn sr_stop_at(text: [u8], stops: [str]) -> i64 {
-    let best: i64 = -1
-    let i: u64 = 0
-    while i < stops.len {
-        let nb = std.bytes.of_str(stops[i])
-        let p = sr_find(text, nb[..])
-        if p >= 0 && (best < 0 || p < best) {
-            best = p
-        }
-        i += 1
-    }
-    best
 }
 
 /// Earliest stop sequence in `text` starting at or after `from`, or -1.
@@ -688,12 +603,12 @@ pub fn sr_parse_tool_calls(text: str) -> (str, Vec<ToolCall>) {
                             let pval = std.json.Value.parse_bytes(b[vs..ve])?
                             std.json.Value.encode(pval)
                         } catch {
-                            std.json.Bad { .. } => sr_json_str(raw),
+                            std.json.Bad { .. } => jstr(raw),
                         }
                         if nargs > 0u64 {
                             args.push(",")
                         }
-                        args.push(sr_json_str(key))
+                        args.push(jstr(key))
                         args.push(":")
                         args.push(enc)
                         nargs += 1u64
@@ -743,9 +658,9 @@ pub fn sr_tool_calls_json(calls: [ToolCall]) -> str {
         out.push("{\"id\":\"call_")
         out.push_u64(i)
         out.push("\",\"type\":\"function\",\"function\":{\"name\":")
-        out.push(sr_json_str(calls[i].name))
+        out.push(jstr(calls[i].name))
         out.push(",\"arguments\":")
-        out.push(sr_json_str(calls[i].arguments))
+        out.push(jstr(calls[i].arguments))
         out.push("}}")
         i += 1u64
     }
@@ -766,9 +681,9 @@ pub fn sr_tool_calls_delta_json(calls: [ToolCall]) -> str {
         out.push(",\"id\":\"call_")
         out.push_u64(i)
         out.push("\",\"type\":\"function\",\"function\":{\"name\":")
-        out.push(sr_json_str(calls[i].name))
+        out.push(jstr(calls[i].name))
         out.push(",\"arguments\":")
-        out.push(sr_json_str(calls[i].arguments))
+        out.push(jstr(calls[i].arguments))
         out.push("}}")
         i += 1u64
     }
@@ -808,6 +723,13 @@ test "sr_find handles boundaries" {
     assert sr_find(std.bytes.of_str("abc")[..], "") == 0
 }
 
+test "sr_sse frames preserve OpenAI chunk layouts" {
+    let d = sr_sse_delta_frame(true, "m", "hi", false)
+    assert d == "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n"
+    let f = sr_sse_final_frame(false, "m", "stop", 2u64, 0u64, 1u64, 0u64, 0u64)
+    assert f == "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":\"m\",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":\"stop\",\"logprobs\":null}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3},\"timings\":{\"cache_n\":0,\"prompt_n\":2,\"prompt_ms\":0.0,\"predicted_n\":1,\"predicted_ms\":0.0,\"predicted_per_second\":0.0}}\n\ndata: [DONE]\n\n"
+}
+
 test "sr_status_text names all supported error codes" {
     assert sr_status_text(200u64) == "OK"
     assert sr_status_text(400u64) == "Bad Request"
@@ -816,15 +738,15 @@ test "sr_status_text names all supported error codes" {
     assert sr_status_text(503u64) == "Service Unavailable"
 }
 
-test "sr_stops accepts a string or list and sr_stop_at picks the earliest" {
+test "q_gen_stops accepts a string or list and q_stop_at picks the earliest" {
     let one = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":\"END\"}")[..])?
-    let stops1 = sr_stops(one)
+    let stops1 = q_gen_stops(one)
     assert stops1.len() == 1u64 && stops1[0] == "END"
     let many = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":[\"world\",\"STOP\"]}")[..])?
-    let stops2 = sr_stops(many)
+    let stops2 = q_gen_stops(many)
     assert stops2.len() == 2u64
     let text = std.bytes.of_str("hello STOP world")[..]
-    assert sr_stop_at(text, stops2[..]) == 6
+    assert q_stop_at(text, stops2[..]) == 6u64
     let stop_bytes: Vec<Vec<u8>> = Vec.new()
     stop_bytes.push(std.bytes.of_str("STOP"))
     stop_bytes.push(std.bytes.of_str("world"))
@@ -901,9 +823,9 @@ priv fn sr_props(model_id: str, chat_tmpl: str, total_slots: u64) -> str {
     b.push("\"total_slots\":")
     b.push_u64(total_slots)
     b.push(",\"model_path\":")
-    b.push(sr_json_str(model_id))
+    b.push(jstr(model_id))
     b.push(",\"role\":\"model\",\"modalities\":{\"vision\":false,\"audio\":false,\"video\":false},\"chat_template\":")
-    b.push(sr_json_str(chat_tmpl))
+    b.push(jstr(chat_tmpl))
     b.push(",\"chat_template_caps\":{\"reasoning_effort_levels\":[\"low\",\"high\",\"xhigh\"]},\"bos_token\":\"\",\"eos_token\":\"\",\"build_info\":\"vein\",\"ui_settings\":{}}")
     b
 }

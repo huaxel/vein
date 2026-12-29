@@ -1186,4 +1186,23 @@ test "gen sample parses defaults and overrides" {
     assert q_gen_limit(lim_cap) == 512u64
     let lim_zero = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_tokens\":0}")[..])?
     assert q_gen_limit(lim_zero) == 128u64
+
+    // Shared fit-aware limit: negative means context fit, positive clamps to
+    // both the request cap and the caller's available context.
+    let lim_neg = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_tokens\":-1}")[..])?
+    assert q_gen_limit_fit(lim_neg, 1000u64, 512u64, 128u64) == 512u64
+    let lim_fit = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_tokens\":900}")[..])?
+    assert q_gen_limit_fit(lim_fit, 100u64, 512u64, 128u64) == 100u64
+    let lim_prec = std.json.Value.parse_bytes(std.bytes.of_str("{\"n_predict\":12,\"max_tokens\":40,\"max_completion_tokens\":300}")[..])?
+    assert q_gen_limit_fit(lim_prec, 1000u64, 512u64, 128u64) == 12u64
+}
+
+test "shared OpenAI SSE chunk builders preserve wire layouts" {
+    let chat_created = oa_chat_chunk("chatcmpl-1", "m", "{}", "null", .Some(0u64), "")
+    assert chat_created == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}"
+    let chat_plain = oa_chat_chunk("chatcmpl-vein", "m", oa_delta_text("content", "hi"), "null", .None, "")
+    assert chat_plain == "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}"
+    let text_tail = oa_text_chunk("cmpl-1", "m", "", jstr("stop"), .Some(0u64), ",\"usage\":{}}")
+    assert text_tail == "{\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":\"m\",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":\"stop\",\"logprobs\":null}],\"usage\":{}}}"
+    assert oa_sse_frame("x") == "data: x\n\n"
 }

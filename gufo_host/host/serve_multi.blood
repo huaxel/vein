@@ -91,10 +91,7 @@ priv fn m_slot_new() -> MSlot {
 }
 
 priv fn sr_err_body(msg: str) -> str {
-    let body = "{\"error\":{\"message\":"
-    body.push(sr_json_str(msg))
-    body.push(",\"type\":\"invalid_request_error\"}}")
-    body
+    oa_error_json(msg)
 }
 
 priv fn m_close_raw(raw: i32) needs { std.sys.Net } {
@@ -167,62 +164,48 @@ priv fn m_send_final(
             }
         }
     } else if stream {
-        let st = "data: {"
+        let st = ""
         if is_chat {
-            st.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
-            st.push(sr_json_str(model_id))
-            st.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-            st.push(sr_json_str(shown))
-            st.push("},\"finish_reason\":null}]}")
+            st.push(oa_sse_frame(oa_chat_chunk("chatcmpl-1", model_id, oa_delta_text("content", shown), "null", .Some(0u64), "")))
             if calls.len() > 0u64 {
-                st.push("\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
-                st.push(sr_json_str(model_id))
-                st.push(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":")
-                st.push(sr_tool_calls_delta_json(calls[..]))
-                st.push("},\"finish_reason\":null}]}")
+                let tc = "{\"tool_calls\":"
+                tc.push(sr_tool_calls_delta_json(calls[..]))
+                tc.push("}")
+                st.push(oa_sse_frame(oa_chat_chunk("chatcmpl-1", model_id, tc, "null", .Some(0u64), "")))
             }
-            st.push("\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
-            st.push(sr_json_str(model_id))
-            st.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
-            st.push(sr_json_str(finish_eff))
-            st.push("}]}\n\ndata: [DONE]\n\n")
+            st.push(oa_sse_frame(oa_chat_chunk("chatcmpl-1", model_id, "{}", jstr(finish_eff), .Some(0u64), "")))
+            st.push("data: [DONE]\n\n")
         } else {
-            st.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
-            st.push(sr_json_str(model_id))
-            st.push(",\"choices\":[{\"text\":")
-            st.push(sr_json_str(shown))
-            st.push(",\"index\":0,\"finish_reason\":null,\"logprobs\":null}]}\n\ndata: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
-            st.push(sr_json_str(model_id))
-            st.push(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":")
-            st.push(sr_json_str(finish))
-            st.push(",\"logprobs\":null}]}\n\ndata: [DONE]\n\n")
+            st.push(oa_sse_frame(oa_text_chunk("cmpl-1", model_id, shown, "null", .Some(0u64), "")))
+            st.push(oa_sse_frame(oa_text_chunk("cmpl-1", model_id, "", jstr(finish), .Some(0u64), "")))
+            st.push("data: [DONE]\n\n")
         }
         let _ = sr_http_raw(raw, 200u64, "text/event-stream", st)
     } else {
         let body = "{"
         if is_chat {
             body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":")
-            body.push(sr_json_str(model_id))
+            body.push(jstr(model_id))
             body.push(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
-            body.push(sr_json_str(shown))
+            body.push(jstr(shown))
             if reasoning.len() > 0u64 {
                 body.push(",\"reasoning_content\":")
-                body.push(sr_json_str(reasoning))
+                body.push(jstr(reasoning))
             }
             if calls.len() > 0u64 {
                 body.push(",\"tool_calls\":")
                 body.push(sr_tool_calls_json(calls[..]))
             }
             body.push("},\"finish_reason\":")
-            body.push(sr_json_str(finish_eff))
+            body.push(jstr(finish_eff))
             body.push("}],")
         } else {
             body.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
-            body.push(sr_json_str(model_id))
+            body.push(jstr(model_id))
             body.push(",\"choices\":[{\"text\":")
-            body.push(sr_json_str(shown))
+            body.push(jstr(shown))
             body.push(",\"index\":0,\"finish_reason\":")
-            body.push(sr_json_str(finish))
+            body.push(jstr(finish))
             body.push(",\"logprobs\":null}],")
         }
         body.push("\"usage\":{\"prompt_tokens\":")
@@ -609,7 +592,7 @@ priv fn m_handle_conn(
     }
     if req.path == "/v1/models" {
         let body = "{\"object\":\"list\",\"data\":[{\"id\":"
-        body.push(sr_json_str(model_id))
+        body.push(jstr(model_id))
         body.push(",\"object\":\"model\",\"owned_by\":\"vein\"}]}")
         let _ = sr_http_raw(raw, 200u64, "application/json", body)
         m_close_raw(raw)
@@ -728,31 +711,22 @@ priv fn m_handle_conn(
         m_close_raw(raw)
         return false
     }
-    let m_tok = sr_get_i64(parsed, "max_tokens", sr_get_i64(parsed, "n_predict", 128i64))
     let max_fit = 32768u64 - n_prompt - 1
-    let mt = if m_tok < 0i64 {
-        max_fit
-    } else if m_tok == 0i64 {
-        0u64
-    } else {
-        let u = m_tok.to_u64()
-        if u > max_fit { max_fit } else { u }
-    }
-    let temp = sr_get_f64(parsed, "temperature", 1.0).to_f32()
-    let top_k64 = sr_get_i64(parsed, "top_k", 0i64)
-    let top_k = if top_k64 > 2147483647i64 { 2147483647i32 } else if top_k64 < -2147483648i64 { -2147483648i32 } else { top_k64.to_i32() }
-    let top_p = sr_get_f64(parsed, "top_p", 1.0).to_f32()
-    let min_p = sr_get_f64(parsed, "min_p", 0.0).to_f32()
-    let repeat_penalty = sr_get_f64(parsed, "repeat_penalty", 1.0).to_f32()
-    let presence_penalty = sr_get_f64(parsed, "presence_penalty", 0.0).to_f32()
-    let frequency_penalty = sr_get_f64(parsed, "frequency_penalty", 0.0).to_f32()
-    let penalty_last_n = sr_get_i64(parsed, "repeat_last_n", sr_get_i64(parsed, "penalty_last_n", 64i64))
+    let mt = q_gen_limit_fit(parsed, max_fit, 512u64, 128u64)
+    let sp = q_gen_sample(parsed)
+    let temp = sp.temperature
+    let top_k = sp.top_k
+    let top_p = sp.top_p
+    let min_p = sp.min_p
+    let repeat_penalty = q_json_f64(parsed, "repeat_penalty", 1.0).to_f32()
+    let presence_penalty = q_json_f64(parsed, "presence_penalty", 0.0).to_f32()
+    let frequency_penalty = q_json_f64(parsed, "frequency_penalty", 0.0).to_f32()
+    let penalty_last_n = q_json_i64(parsed, "repeat_last_n", q_json_i64(parsed, "penalty_last_n", 64i64))
     let penalties_on = repeat_penalty != 1.0f32 || presence_penalty != 0.0f32 || frequency_penalty != 0.0f32
-    let seed_in = sr_get_i64(parsed, "seed", -1i64)
-    let seed = if seed_in < 0i64 { std.sys.Clock.now() } else { seed_in.to_u64() }
-    let ignore_eos = sr_get_bool(parsed, "ignore_eos", false)
-    let stream = sr_get_bool(parsed, "stream", false)
-    let stops = sr_stops(parsed)
+    let seed = sp.seed.to_u64()
+    let ignore_eos = q_json_bool(parsed, "ignore_eos")
+    let stream = q_json_bool(parsed, "stream")
+    let stops = q_gen_stops(parsed)
     let stop_bytes: Vec<Vec<u8>> = Vec.new()
     let sb_i: u64 = 0
     while sb_i < stops.len() {

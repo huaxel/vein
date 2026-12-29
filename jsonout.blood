@@ -1,11 +1,6 @@
 /// Small deterministic JSON writer helpers for the Phase 0 ledger.
 namespace phase0
 
-pub fn jstr(s: str) -> str {
-    let v: std.json.Value = .Str { value: s.clone() }
-    std.json.Value.encode(v)
-}
-
 pub fn jf(x: f64) -> str {
     let s = ""
     std.text.push_f64_shortest(mut s, x)

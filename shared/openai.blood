@@ -1,0 +1,252 @@
+/// OpenAI-compatible request parsing and sampling defaults shared by the Mac
+/// and Strix servers. Keeping this in one place prevents the two backends from
+/// drifting on defaults, stop handling, and token-limit precedence.
+namespace phase0
+
+pub struct GenSample {
+    pub temperature: f32,
+    pub top_k: i32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub seed: u32,
+}
+
+pub fn q_json_u64(v: std.json.Value, key: str, default: u64) -> u64 {
+    match jget(v, key) {
+        .Some(x) => std.json.Value.as_u64(x) ?? default,
+        .None => default,
+    }
+}
+
+pub fn q_json_i64(v: std.json.Value, key: str, default: i64) -> i64 {
+    match jget(v, key) {
+        .Some(x) => std.json.Value.as_i64(x) ?? default,
+        .None => default,
+    }
+}
+
+priv fn q_json_i64_opt(v: std.json.Value, key: str) -> Option<i64> {
+    match jget(v, key) {
+        .Some(x) => std.json.Value.as_i64(x),
+        .None => .None,
+    }
+}
+
+pub fn q_json_f64(v: std.json.Value, key: str, default: f64) -> f64 {
+    match jget(v, key) {
+        .Some(x) => std.json.Value.as_f64(x) ?? default,
+        .None => default,
+    }
+}
+
+pub fn q_json_str(v: std.json.Value, key: str) -> str {
+    match jget(v, key) {
+        .Some(x) => match x {
+            .Str { value } => value,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+pub fn q_json_bool(v: std.json.Value, key: str) -> bool {
+    match jget(v, key) {
+        .Some(x) => match x {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Stop sequences from an OpenAI request: a string or an array of strings.
+pub fn q_gen_stops(root: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match jget(root, "stop") {
+        .Some(v) => match v {
+            .Str { value } => out.push(value.clone()),
+            .List { items } => {
+                let i: u64 = 0
+                while i < std.buf.len(items) {
+                    match items[i].clone() {
+                        .Str { value } => out.push(value),
+                        _ => (),
+                    }
+                    i += 1u64
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Earliest occurrence of any stop sequence in `hay`, or MAX.
+pub fn q_stop_at(hay: [u8], stops: [str]) -> u64 {
+    let best = 0xFFFF_FFFFu64
+    let i: u64 = 0
+    while i < stops.len {
+        let nb = std.bytes.of_str(stops[i])
+        let nv = nb.view_of()
+        let n = nv.len
+        if n > 0u64 && n <= hay.len {
+            let j: u64 = 0
+            while j + n <= hay.len {
+                let m: u64 = 0
+                let ok = true
+                while m < n && ok {
+                    if hay[j + m] != nv[m] { ok = false }
+                    m += 1u64
+                }
+                if ok {
+                    if j < best { best = j }
+                    j = hay.len
+                } else {
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Truncate `text` at the first stop sequence; returns the trimmed text and
+/// whether a stop matched.
+pub fn q_trim_stops(text: str, stops: [str]) -> (str, bool) {
+    if stops.len == 0u64 { return (text.clone(), false) }
+    let b = std.bytes.of_str(text)
+    let at = q_stop_at(b[..], stops[..])
+    if at == 0xFFFF_FFFFu64 { return (text.clone(), false) }
+    (std.text.from_utf8_lossy(b[0u64..at]), true)
+}
+
+/// Output-token limit from an OpenAI/llama.cpp request: `n_predict` wins over
+/// `max_tokens`, which wins over `max_completion_tokens`; 0 means the default,
+/// negative means the full available fit, and positive values are clamped to
+/// `min(max_fit, cap)`.
+pub fn q_gen_limit_fit(root: std.json.Value, max_fit: u64, cap: u64, default: u64) -> u64 {
+    let limit = if max_fit < cap { max_fit } else { cap }
+    let def = if default > limit { limit } else { default }
+    let raw = match q_json_i64_opt(root, "n_predict") {
+        .Some(n) => n,
+        .None => match q_json_i64_opt(root, "max_tokens") {
+            .Some(n) => n,
+            .None => match q_json_i64_opt(root, "max_completion_tokens") {
+                .Some(n) => n,
+                .None => def.to_i64(),
+            },
+        },
+    }
+    if raw < 0i64 {
+        return limit
+    }
+    if raw == 0i64 {
+        return def
+    }
+    let u = raw.to_u64()
+    if u > limit { limit } else { u }
+}
+
+/// Mac server output limit: 128 default, 512 cap.
+pub fn q_gen_limit(root: std.json.Value) -> u64 {
+    q_gen_limit_fit(root, 512u64, 512u64, 128u64)
+}
+
+/// Sampling parameters with the shared defaults: greedy temperature 0,
+/// top-k 40, top-p 0.95, min-p 0, fixed seed 0xBEEF.
+pub fn q_gen_sample(root: std.json.Value) -> GenSample {
+    let temp = q_json_f64(root, "temperature", 0.0)
+    let top_p = q_json_f64(root, "top_p", 0.95)
+    let top_k = q_json_f64(root, "top_k", 40.0).to_i32()
+    let min_p = q_json_f64(root, "min_p", 0.0)
+    let seed = q_json_u64(root, "seed", 0xBEEFu64).to_u32()
+    GenSample { temperature: temp.to_f32(), top_k: top_k, top_p: top_p.to_f32(), min_p: min_p.to_f32(), seed: seed }
+}
+
+/// JSON-encode a string as a quoted JSON value.
+pub fn jstr(s: str) -> str {
+    let v: std.json.Value = .Str { value: s.clone() }
+    std.json.Value.encode(v)
+}
+
+/// Unified OpenAI-compatible error body.
+pub fn oa_error_json(message: str) -> str {
+    let body = "{\"error\":{\"message\":"
+    body.push(jstr(message))
+    body.push("}}")
+    body
+}
+
+/// Wrap a JSON payload as one SSE data frame.
+pub fn oa_sse_frame(payload: str) -> str {
+    let out = "data: "
+    out.push(payload)
+    out.push("\n\n")
+    out
+}
+
+/// Build a chat.completion.chunk object; `created` is omitted when absent and
+/// `tail` is appended after the choices array (before the final `}`).
+pub fn oa_chat_chunk(
+    id: str, model: str, delta_json: str, finish_json: str, created: Option<u64>, tail: str
+) -> str {
+    let out = "{\"id\":"
+    out.push(jstr(id))
+    out.push(",\"object\":\"chat.completion.chunk\"")
+    match created {
+        .Some(c) => {
+            out.push(",\"created\":")
+            out.push_u64(c)
+        },
+        .None => (),
+    }
+    out.push(",\"model\":")
+    out.push(jstr(model))
+    out.push(",\"choices\":[{\"index\":0,\"delta\":")
+    out.push(delta_json)
+    out.push(",\"finish_reason\":")
+    out.push(finish_json)
+    out.push("}]")
+    out.push(tail)
+    out.push("}")
+    out
+}
+
+/// Build a text_completion chunk object; same `created`/`tail` conventions as
+/// `oa_chat_chunk`.
+pub fn oa_text_chunk(
+    id: str, model: str, text: str, finish_json: str, created: Option<u64>, tail: str
+) -> str {
+    let out = "{\"id\":"
+    out.push(jstr(id))
+    out.push(",\"object\":\"text_completion\"")
+    match created {
+        .Some(c) => {
+            out.push(",\"created\":")
+            out.push_u64(c)
+        },
+        .None => (),
+    }
+    out.push(",\"model\":")
+    out.push(jstr(model))
+    out.push(",\"choices\":[{\"text\":")
+    out.push(jstr(text))
+    out.push(",\"index\":0,\"finish_reason\":")
+    out.push(finish_json)
+    out.push(",\"logprobs\":null}]")
+    out.push(tail)
+    out.push("}")
+    out
+}
+
+/// Build a delta object with one string field (content/reasoning_content).
+pub fn oa_delta_text(field: str, text: str) -> str {
+    let out = "{\""
+    out.push(field)
+    out.push("\":")
+    out.push(jstr(text))
+    out.push("}")
+    out
+}

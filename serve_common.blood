@@ -17,126 +17,6 @@ const HTTP_MAX_HEAD: u64 = 65536u64
 const HTTP_MAX_HEADERS: u64 = 256u64
 const HTTP_MAX_BODY: u64 = 16777216u64
 
-pub fn q_json_u64(v: std.json.Value, key: str, default: u64) -> u64 {
-    match jget(v, key) {
-        .Some(x) => match x {
-            .Number { value } => std.num.parse_u64(value.text) ?? default,
-            _ => default,
-        },
-        .None => default,
-    }
-}
-
-/// Stop sequences from an OpenAI request: a string or an array of strings.
-pub fn q_gen_stops(root: std.json.Value) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    match jget(root, "stop") {
-        .Some(v) => match v {
-            .Str { value } => out.push(value.clone()),
-            .List { items } => {
-                let i: u64 = 0
-                while i < std.buf.len(items) {
-                    match items[i].clone() {
-                        .Str { value } => out.push(value),
-                        _ => (),
-                    }
-                    i += 1u64
-                }
-            },
-            _ => (),
-        },
-        .None => (),
-    }
-    out
-}
-
-/// Earliest occurrence of any stop sequence in `hay`, or MAX.
-pub fn q_stop_at(hay: [u8], stops: [str]) -> u64 {
-    let best = 0xFFFF_FFFFu64
-    let i: u64 = 0
-    while i < stops.len {
-        let nb = std.bytes.of_str(stops[i])
-        let nv = nb.view_of()
-        let n = nv.len
-        if n > 0u64 && n <= hay.len {
-            let j: u64 = 0
-            while j + n <= hay.len {
-                let m: u64 = 0
-                let ok = true
-                while m < n && ok {
-                    if hay[j + m] != nv[m] { ok = false }
-                    m += 1u64
-                }
-                if ok {
-                    if j < best { best = j }
-                    j = hay.len
-                } else {
-                    j += 1u64
-                }
-            }
-        }
-        i += 1u64
-    }
-    best
-}
-
-/// Truncate `text` at the first stop sequence; returns the trimmed text and
-/// whether a stop matched.
-pub fn q_trim_stops(text: str, stops: [str]) -> (str, bool) {
-    if stops.len == 0u64 { return (text.clone(), false) }
-    let b = std.bytes.of_str(text)
-    let at = q_stop_at(b[..], stops[..])
-    if at == 0xFFFF_FFFFu64 { return (text.clone(), false) }
-    (std.text.from_utf8_lossy(b[0u64..at]), true)
-}
-
-/// Output-token limit from an OpenAI/llama.cpp request: `n_predict` wins over
-/// `max_tokens`, which wins over `max_completion_tokens`; 0 means the default
-/// and the result is capped at 512.
-pub fn q_gen_limit(root: std.json.Value) -> u64 {
-    let mt = q_json_u64(root, "max_tokens", q_json_u64(root, "max_completion_tokens", 128u64))
-    let mt2 = q_json_u64(root, "n_predict", mt)
-    if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
-}
-
-pub fn q_json_str(v: std.json.Value, key: str) -> str {
-    match jget(v, key) {
-        .Some(x) => match x {
-            .Str { value } => value,
-            _ => "",
-        },
-        .None => "",
-    }
-}
-
-pub fn q_json_f64(v: std.json.Value, key: str, default: f64) -> f64 {
-    match jget(v, key) {
-        .Some(x) => match x {
-            .Number { value } => std.num.parse_f64(value.text) ?? default,
-            _ => default,
-        },
-        .None => default,
-    }
-}
-
-@derive(Copy)
-pub struct GenSample {
-    pub temperature: f32,
-    pub top_k: i32,
-    pub top_p: f32,
-    pub min_p: f32,
-    pub seed: u32,
-}
-
-pub fn q_gen_sample(root: std.json.Value) -> GenSample {
-    let temp = q_json_f64(root, "temperature", 0.0)
-    let top_p = q_json_f64(root, "top_p", 0.95)
-    let top_k = q_json_f64(root, "top_k", 40.0).to_i32()
-    let min_p = q_json_f64(root, "min_p", 0.0)
-    let seed = q_json_u64(root, "seed", 0xBEEFu64).to_u32()
-    GenSample { temperature: temp.to_f32(), top_k: top_k, top_p: top_p.to_f32(), min_p: min_p.to_f32(), seed: seed }
-}
-
 pub fn q_sample_dense(ptr: u64, n: u64, rng: u64) -> u32 needs { std.Unsafe } {
     let p = std.ffi.Ptr<f32>.from_raw(ptr)
     let u = lbs.rng_uniform(rng)
@@ -195,16 +75,6 @@ pub fn q_sample_next(mut w: lbs.Work, ptr: u64, n: u64, sp: GenSample, rng: u64)
     lbs.sample_raw_ws(mut w, ptr, n, sp.temperature, sp.top_k, sp.top_p, sp.min_p, rng)?
 }
 
-pub fn q_json_bool(v: std.json.Value, key: str) -> bool {
-    match jget(v, key) {
-        .Some(x) => match x {
-            .Bool { value } => value,
-            _ => false,
-        },
-        .None => false,
-    }
-}
-
 pub fn sse_send(fd: std.os.Fd, data: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     let out = "data: "
     out.push(data)
@@ -220,28 +90,18 @@ pub fn sse_headers(fd: std.os.Fd) -> () needs { std.sys.Net } fails { std.sys.Io
 }
 
 pub fn sse_role(fd: std.os.Fd, model: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-    ev.push(jstr(model))
-    ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}")
+    let ev = oa_chat_chunk("chatcmpl-vein", model, "{\"role\":\"assistant\"}", "null", .None, "")
     sse_send(fd, ev)?
 }
 
 pub fn sse_content(fd: std.os.Fd, model: str, txt: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     if txt.len() == 0u64 { return () }
-    let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-    ev.push(jstr(model))
-    ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-    ev.push(jstr(txt))
-    ev.push("},\"finish_reason\":null}]}")
+    let ev = oa_chat_chunk("chatcmpl-vein", model, oa_delta_text("content", txt), "null", .None, "")
     sse_send(fd, ev)?
 }
 
 pub fn sse_finish(fd: std.os.Fd, model: str, reason: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-    ev.push(jstr(model))
-    ev.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
-    ev.push(jstr(reason))
-    ev.push("}]}")
+    let ev = oa_chat_chunk("chatcmpl-vein", model, "{}", jstr(reason), .None, "")
     sse_send(fd, ev)?
     sse_send(fd, "[DONE]")?
 }
@@ -250,11 +110,7 @@ pub fn sse_emit_token(st: u64, tok: u32, fd: std.os.Fd, model: str, mut pending:
     lbt.token_piece(st, tok, mut pending, false)
     let txt = std.text.from_utf8_slice(pending[..]) ?? ""
     if txt.len() > 0u64 {
-        let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-        ev.push(jstr(model))
-        ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-        ev.push(jstr(txt))
-        ev.push("},\"finish_reason\":null}]}")
+        let ev = oa_chat_chunk("chatcmpl-vein", model, oa_delta_text("content", txt), "null", .None, "")
         sse_send(fd, ev)?
         pending.clear()
     }
@@ -264,11 +120,7 @@ pub fn sse_emit_pending(fd: std.os.Fd, model: str, pending: Vec<u8>) needs { std
     if pending.len() > 0u64 {
         let txt = std.text.from_utf8_lossy(pending[..])
         if txt.len() > 0u64 {
-            let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-            ev.push(jstr(model))
-            ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-            ev.push(jstr(txt))
-            ev.push("},\"finish_reason\":null}]}")
+            let ev = oa_chat_chunk("chatcmpl-vein", model, oa_delta_text("content", txt), "null", .None, "")
             sse_send(fd, ev)?
         }
     }
@@ -359,17 +211,11 @@ pub fn http_read_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fai
 
 /// Send a JSON error body with the given numeric status (e.g. "400").
 pub fn http_send_error(fd: std.os.Fd, status: str, message: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    let body = "{\"error\":"
-    body.push(jstr(message))
-    body.push("}")
-    q_send_json(fd, status, body)?
+    q_send_json(fd, status, oa_error_json(message))?
 }
 
 /// SSE error event for failures after SSE headers were already sent.
 pub fn sse_error(fd: std.os.Fd, message: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    let ev = "{\"error\":"
-    ev.push(jstr(message))
-    ev.push("}")
-    sse_send(fd, ev)?
+    sse_send(fd, oa_error_json(message))?
     sse_send(fd, "[DONE]")?
 }
