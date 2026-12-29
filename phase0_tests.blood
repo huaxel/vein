@@ -910,25 +910,25 @@ test "arg helpers report position and malformed_message formats it" {
 
 
 test "HTTP request parsing and error helpers" {
-    let raw = std.bytes.of_str("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello")
+    let raw = std.bytes.of_str("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")
     let req = http_parse_request(raw[..])?
     assert req.method == "POST"
     assert req.path == "/v1/chat/completions"
     assert req.body.len() == 5u64
     assert std.bytes.to_str(req.body[..])? == "hello"
 
-    let lower = std.bytes.of_str("POST /x HTTP/1.1\r\ncontent-length:   7\r\n\r\n1234567")
+    let lower = std.bytes.of_str("POST /x HTTP/1.1\r\nHost: localhost\r\ncontent-length:   7\r\n\r\n1234567")
     let req2 = http_parse_request(lower[..])?
     assert req2.path == "/x"
     assert req2.body.len() == 7u64
     assert std.bytes.to_str(req2.body[..])? == "1234567"
 
-    let get = std.bytes.of_str("GET /health HTTP/1.1\r\n\r\n")
+    let get = std.bytes.of_str("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
     let req3 = http_parse_request(get[..])?
     assert req3.method == "GET" && req3.path == "/health"
     assert req3.body.len() == 0u64
 
-    let short = std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhe")
+    let short = std.bytes.of_str("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhe")
     let bad_body = try {
         let _ = http_parse_request(short[..])?
         "ok"
@@ -937,7 +937,7 @@ test "HTTP request parsing and error helpers" {
     }
     assert bad_body == "malformed"
 
-    let no_sep = std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 0\r\n")
+    let no_sep = std.bytes.of_str("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n")
     let bad_head = try {
         let _ = http_parse_request(no_sep[..])?
         "ok"
@@ -946,9 +946,43 @@ test "HTTP request parsing and error helpers" {
     }
     assert bad_head == "malformed"
 
-    assert q_http_content_length(std.bytes.of_str("Content-Length: 12")[..]) == 12u64
-    assert q_http_content_length(std.bytes.of_str("content-length:\t3")[..]) == 3u64
-    assert q_http_content_length(std.bytes.of_str("Host: localhost")[..]) == 0u64
+    // Content-Length is matched by exact header name, and an oversized or
+    // overflowed length is a clean malformed-request failure, not a trap.
+    let prefixed = std.bytes.of_str("POST /x HTTP/1.1\r\nHost: localhost\r\nX-Original-Content-Length: 900\r\nContent-Length: 2\r\n\r\n{}")
+    let req4 = http_parse_request(prefixed[..])?
+    assert req4.body.len() == 2u64
+    let get_only = std.bytes.of_str("GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\n\r\n")
+    let missing_body = try {
+        let _ = http_parse_request(get_only[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert missing_body == "malformed"
+    let overflow_cl = std.bytes.of_str("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999999999999999999\r\n\r\n{}")
+    let overflow_res = try {
+        let _ = http_parse_request(overflow_cl[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert overflow_res == "malformed"
+    let max_cl = std.bytes.of_str("POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n{}")
+    let max_res = try {
+        let _ = http_parse_request(max_cl[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert max_res == "malformed"
+    let too_big = std.bytes.of_str("POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16777217\r\n\r\n")
+    let big_res = try {
+        let _ = http_parse_request(too_big[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert big_res == "malformed"
 
     assert http_reason("200") == "OK"
     assert http_reason("400") == "Bad Request"

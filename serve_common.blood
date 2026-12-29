@@ -10,53 +10,9 @@ pub struct QGenText {
 
 // ---- local OpenAI-compatible HTTP server -----------------------------------
 
-pub fn q_find_bytes(hay: [u8], needle: [u8]) -> u64 {
-    let n = needle.len
-    let h = hay.len
-    if n == 0u64 { return 0u64 }
-    let i = 0u64
-    while i + n <= h {
-        let m = 0u64
-        let ok = true
-        while m < n && ok {
-            if hay[i + m] != needle[m] { ok = false }
-            m += 1u64
-        }
-        if ok { return i }
-        i += 1u64
-    }
-    0xFFFF_FFFFu64
-}
-
-pub fn q_http_content_length(header: [u8]) -> u64 {
-    let key: [u8] = "content-length:"
-    let h = header.len
-    let k = key.len
-    let i = 0u64
-    while i + k <= h {
-        let m = 0u64
-        let ok = true
-        while m < k && ok {
-            let a = header[i + m]
-            let b = key[m]
-            let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
-            if al != b { ok = false }
-            m += 1u64
-        }
-        if ok {
-            let j = i + k
-            while j < h && (header[j] == 32u8 || header[j] == 9u8) { j += 1u64 }
-            let v = 0u64
-            while j < h && header[j] >= 48u8 && header[j] <= 57u8 {
-                v = v * 10u64 + (header[j] - 48u8).to_u64()
-                j += 1u64
-            }
-            return v
-        }
-        i += 1u64
-    }
-    0u64
-}
+const HTTP_MAX_HEAD: u64 = 65536u64
+const HTTP_MAX_HEADERS: u64 = 256u64
+const HTTP_MAX_BODY: u64 = 16777216u64
 
 pub fn q_json_u64(v: std.json.Value, key: str, default: u64) -> u64 {
     match jget(v, key) {
@@ -264,68 +220,54 @@ pub fn http_reason(status: str) -> str {
     ""
 }
 
-/// Parse one complete HTTP/1.1 request from `raw`. Fails with `std.Malformed`
-/// when the header terminator or declared body is missing.
-pub fn http_parse_request(raw: [u8]) -> HttpRequest fails { std.Malformed } {
-    let sep: [u8] = "\r\n\r\n"
-    let hpos = q_find_bytes(raw, sep)
-    if hpos == 0xFFFF_FFFFu64 { fail std.Malformed { at: 53_001u64 } }
-    let header_end = hpos + 4u64
-    let hb = raw[0u64..hpos]
-    let clen = q_http_content_length(hb)
-    if raw.len < header_end + clen { fail std.Malformed { at: 53_002u64 } }
-    let method: Vec<u8> = Vec.new()
-    let path: Vec<u8> = Vec.new()
-    let i = 0u64
-    while i < hb.len && hb[i] != 32u8 {
-        method.push(hb[i])
-        i += 1u64
+/// Parse one complete HTTP/1.1 request from `raw` with the stdlib `http`
+/// parser: bounded head/body, exact header names, and checked lengths.
+priv fn http_parse_request(raw: [u8]) -> HttpRequest fails { std.Malformed } {
+    let last_scan: u64 = 0u64
+    let limits = http.ConnLimits { max_head: HTTP_MAX_HEAD, max_headers: HTTP_MAX_HEADERS, max_body: HTTP_MAX_BODY }
+    let req = match http.next_request_with_limits(raw, mut last_scan, limits) {
+        .Whole { req } => req,
+        .Refused { status, at } => fail std.Malformed { at: status.to_u64() * 1000u64 + at },
+        .More => fail std.Malformed { at: 53_002u64 },
     }
-    if i == hb.len { fail std.Malformed { at: 53_003u64 } }
-    while i < hb.len && hb[i] == 32u8 { i += 1u64 }
-    while i < hb.len && hb[i] != 32u8 {
-        path.push(hb[i])
-        i += 1u64
+    let method = http.method_name(req.head.method)
+    let path = http.path(raw, req.head)
+    let body: Vec<u8> = Vec.with_capacity(req.body.len.to_u64())
+    let bstart = req.body.off.to_u64()
+    let bend = bstart + req.body.len.to_u64()
+    if bend > bstart {
+        body.push_bytes(raw[bstart..bend])
     }
-    if path.len() == 0u64 { fail std.Malformed { at: 53_004u64 } }
-    let body: Vec<u8> = Vec.with_capacity(clen)
-    let b = 0u64
-    while b < clen {
-        body.push(raw[header_end + b])
-        b += 1u64
-    }
-    HttpRequest {
-        method: std.text.from_utf8_lossy(method[..]),
-        path: std.text.from_utf8_lossy(path[..]),
-        body: body,
-    }
+    HttpRequest { method, path, body }
 }
 
-/// Read one request from `fd` until header terminator + Content-Length bytes.
+/// Read one request from `fd` until the stdlib parser has the whole head and
+/// declared body. Oversized or malformed requests fail as `std.Malformed`.
 pub fn http_read_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fails { std.Malformed, std.sys.IoError } {
     let rx = std.bytes.Bytes.new()
-    let sep: [u8] = "\r\n\r\n"
-    let header_end = 0xFFFF_FFFFu64
-    let clen = 0u64
-    let done = false
-    while !done {
+    let last_scan: u64 = 0u64
+    let limits = http.ConnLimits { max_head: HTTP_MAX_HEAD, max_headers: HTTP_MAX_HEADERS, max_body: HTTP_MAX_BODY }
+    loop {
+        let parsed = http.next_request_with_limits(rx.view_of(), mut last_scan, limits)
+        match parsed {
+            .Whole { req } => {
+                let v = rx.view_of()
+                let method = http.method_name(req.head.method)
+                let path = http.path(v, req.head)
+                let body: Vec<u8> = Vec.with_capacity(req.body.len.to_u64())
+                let bstart = req.body.off.to_u64()
+                let bend = bstart + req.body.len.to_u64()
+                if bend > bstart {
+                    body.push_bytes(v[bstart..bend])
+                }
+                return HttpRequest { method, path, body }
+            },
+            .Refused { status, at } => fail std.Malformed { at: status.to_u64() * 1000u64 + at },
+            .More => (),
+        }
         let n = std.sys.Net.recv(fd, mut rx)?
-        if n == 0u64 { break }
-        if header_end == 0xFFFF_FFFFu64 {
-            let pos = q_find_bytes(rx.view_of(), sep)
-            if pos != 0xFFFF_FFFFu64 {
-                header_end = pos + 4u64
-                clen = q_http_content_length(rx.view_range(0u64, pos))
-            }
-        }
-        if header_end != 0xFFFF_FFFFu64 && rx.len() >= header_end + clen {
-            done = true
-        }
+        if n == 0u64 { fail std.Malformed { at: 53_005u64 } }
     }
-    if header_end == 0xFFFF_FFFFu64 || rx.len() < header_end + clen {
-        fail std.Malformed { at: 53_005u64 }
-    }
-    http_parse_request(rx.view_of())?
 }
 
 /// Send a JSON error body with the given numeric status (e.g. "400").
