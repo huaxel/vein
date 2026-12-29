@@ -127,6 +127,27 @@ wrapper count keeps growing.
   prompts when admitted, but admission still runs on the active stream and
   pauses decoding slots. Add overlap or non-blocking admission if late-arrival
   prompts matter.
+
+### 13. macOS Metal engine follow-ups
+
+Open items from the Mac engine work; measurements and architecture are in
+[`docs/mac.md`](docs/mac.md). Keep the GPU-free `just ci` gate green.
+
+- **Gemma-4 pp512 gap vs oMLX:** vein is at ~1027 t/s vs oMLX 1051 avg
+  (1167 warmed); dense/MoE kernels are near the fp16 TensorOps limit. Closing
+  the gap needs a repacked MoE layout with 16-byte vector loads or a NAX-style
+  register-fragment loader (do not re-try 48/64-token MoE tiles; measured
+  slower).
+- **Qwen3.6 comparison with MLX/oMLX:** the matching
+  `mlx-community/Qwen3.6-35B-A3B-4bit` download previously stalled; benchmark
+  it against `vein qwen` once available.
+- **Serving completeness:** Mac servers are loopback-only, single-connection,
+  and non-streaming on `/completion`; add streaming completions or concurrency
+  only if needed for a concrete workload.
+- **Hardening pending landing:** advisor worktrees contain prompt-`max_ctx`
+  guards and JSON HTTP error responses for the Mac servers; land them before
+  further server work.
+
 ## Already addressed in the cleanup batches
 
 - Tokenizer allocation cleanup (`defer` in `tokenize_text`, `destroy`,

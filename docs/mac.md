@@ -19,7 +19,7 @@ the output head). Effective decode bandwidth is `active_bytes * t/s`.
 
 ## Hardware limits measured on this M5
 
-Metal microbenchmarks (`/tmp/bwtest*.m`, `metal-probe`):
+Metal microbenchmarks (scratch harnesses, not checked in, plus `metal-probe`):
 
 | measurement | value |
 |---|---:|
@@ -70,7 +70,8 @@ ceiling. The gap is structural:
 ## Architecture
 
 - **Host: Blood** (`metal.blood`, `metal_probe.blood`, engine files). Blood
-  already owns GGUF parsing, the Qwen tokenizer, chat template, and samplers;
+  already owns GGUF parsing, the Qwen4/Gemma4 tokenizers, chat templates, and
+  samplers;
   it compiles natively on macOS arm64.
 - **Metal host shim: `mac/metal_ctx.m`** (C ABI, ObjC/ARC). Device, queue,
   shared-storage buffers, zero-copy mmap of GGUF files, runtime MSL
@@ -84,6 +85,325 @@ ceiling. The gap is structural:
   for logits; sampling on GPU or CPU from the shared buffer.
 - **MoE**: fused expert dispatch (all top-k experts for a layer in one grid,
   grouped by expert) so a token pays one dispatch per layer, not 8.
+
+## Prefill (M3)
+
+The M5's `simdgroup_matrix<half,8,8>` runs at the FP32 rate: a microbenchmark
+that stores every accumulator measures **~3.7 TFLOPS** (not the 112 TFLOPS a
+dead-code-eliminated probe reports). Metal 4 TensorOps
+(`mpp::tensor_ops::matmul2d`, the Neural Accelerator) reaches **~10 TFLOPS**
+for the same fp16 Q4_0 GEMM, 3x faster, and is what llama.cpp's
+`mul_mm_tensor.metal` uses. The prefill path is built on it:
+
+- **Dense GEMM**: `gemm_tensor_q4_0` (32-token tile for N <= 32) and
+  `gemm_tensor_q4_0_n64` (64-token x 64-feature x BK=64 tile with padded
+  shared stride 72 for N > 32) dequantize Q4_0 tiles into threadgroup memory
+  and run Metal 4 TensorOps matmuls. The 64-token tile doubles weight reuse
+  per load and halves the K-loop barrier count; activations are converted to
+  half by producer kernels (norm epilogues, gelu, attention).
+- **MoE**: router top-8 -> GPU counting sort (`moe_group`) -> split tile list
+  (`moe_tiles`, 16-token tiles for experts with <=16 tokens and 32-token
+  tiles for the rest) -> grouped TensorOps gate_up/down
+  (`moe_gu_grouped_tensor16`/`moe_gu_grouped_tensor`,
+  `moe_down_grouped_tensor16`/`moe_down_grouped_tensor`) reading each expert's
+  weights once per tile. The down output is stored in sorted order and the
+  combine kernel reads it through an inverse map, avoiding a scatter pass.
+  `moe_gelu_mul_batch` writes only the f16 activation consumed by the grouped
+  down kernels, and `rms_norm_epilogue_moe_batch` caches combined partials in
+  registers.
+- **Router**: `router_prep_batch` computes the normalized half activation once
+  per token; router weights are converted once at load to f16
+  (`router_w_h`, reused by decode and prefill) and a TensorOps half GEMM
+  (`gemm_tensor_half` / `gemm_tensor_half_n64` with `half4` loads and BK=64)
+  produces all 128 expert logits.
+- **QKV post**: one 1024-thread threadgroup per token with one simdgroup per
+  head (no threadgroup barriers); norm + Q/K norm + weightless V norm + RoPE +
+  KV/qh store. RoPE cos/sin tables (`rope_table_batch`) are computed once per
+  layer per token instead of recomputing `pow`/`cos`/`sin` per head.
+- **Attention**: TensorOps 3-kernel attention (`attn_qk_tensor` 32x32 tiles,
+  `attn_softmax` causal row softmax, `attn_pv_tensor` 32x64 tiles) with an
+  f16 KV cache (like llama.cpp). A query-tiled scalar fallback
+  (`attention_batch_tiled`, 16 query tokens per threadgroup) handles N > 1024.
+- **Dequant**: Q4_0 tiles are dequantized with 16-bit loads and the
+  `d/16`/`d/256` mask trick (as in llama.cpp), ~7% faster than byte loads.
+- **MoE output**: the down projection writes half precision; the combine
+  kernel reads it through the inverse map, halving that traffic.
+- **Q4_0 output head**: the tied Q8_0 embedding/head is converted to Q4_0
+  once at load with per-block adaptive scaling (`q8_to_q4`), cutting the head
+  read from 785 MB to 415 MB per token. This is the same tradeoff as
+  llama.cpp's `--output-tensor-type q4_0`; top-1 matches llama.cpp, top-10
+  overlap is 9-10/10, mean logit diff ~0.55 (Q8 head ~0.54).
+
+Steady-state prefill on gemma-4-26B-A4B Q4_0 (warm GPU clock,
+`vein gemma4 prefill-bench MODEL IDS.u32 shader 0 2`):
+
+| batch | vein ms | vein t/s | llama.cpp ms | llama.cpp t/s | ratio |
+|---:|---:|---:|---:|---:|---:|
+| 32 | 78.4 | 408.1 | 110.7 | 289.1 | **1.41x faster** |
+| 128 | 163.5 | 782.7 | 175.2 | 730.6 | **1.07x faster** |
+| 512 | 498.7 | 1026.6 | 488.7 | 1047.7 | 0.98x |
+
+Decode with the Q4_0 head (fanless M5 clock varies with heat; run in a cool
+window): **20.5 ms/token (48.7 t/s, GPU 19.7 ms / 50.7 t/s)** vs llama.cpp
+24.1 ms/token (41.5 t/s), ~1.17x faster.
+
+**MLX / oMLX comparison (Gemma-4-26B-A4B, 4-bit)** — same M5 window:
+
+| engine | quant / size | decode t/s | pp512 t/s |
+|---|---|---:|---:|
+| **vein** | GGUF Q4_0, 14.6 GB | **48.7** | 1027 |
+| oMLX | MLX 4-bit g64, 15.3 GB | 48.4 | 1051 avg (1167 warmed) |
+| mlx-lm | MLX 4-bit g64, 15.3 GB | 47.1 | 1040 |
+| llama.cpp | GGUF Q4_0, 14.6 GB | 41.6 | 961 |
+
+Correctness vs llama.cpp on the same 32-token prompt: top-1 matches, top-10
+9/10, mean abs logit diff 0.55 (Q8 head: 10/10, 0.54). Per-layer outputs match
+llama.cpp to ~1e-3 at layer 0. Top-1 matches for batch sizes 6, 32, 48, 64,
+96, 100, 104, 128, 512. Greedy generation matches the Q8-head output.
+
+Remaining prefill gap at large batch: dense GEMM runs at ~9.8 TFLOPS
+(standalone 64x64x32 tile peaks at ~10.3) and MoE at ~9 TFLOPS (16/32
+padded tiles). Tested 48/64-token MoE buckets: the larger tiles' higher
+accumulator register pressure lowers DRAM bandwidth and the extra dispatches
+add overhead, so the 16/32 split stays fastest. At batch 32 the MoE weight
+read is the floor and vein is at it. Closing pp512 further needs a repacked
+MoE layout with 16-byte vector loads (~127 GB/s vs ~92 GB/s on the GGUF
+layout) or a NAX-style register-fragment loader.
+
+## DFlash speculative decode (M4)
+
+`dflash.blood` + `shaders/mac/dflash.metal` implement the 430M Q8_0
+block-diffusion draft model for gemma-4-26B-A4B and greedy speculative
+decoding against the target engine:
+
+- **Draft model**: 5 layers (n_embd 2816, n_ff 5632, 32/8 heads, hd 128, NEOX
+  RoPE base 1e6), SiLU FFN, per-head Q/K RMSNorm, non-causal block attention
+  over `[context, id_last, MASK * (n_draft)]`. Weights are Q8_0; draft
+  layers use batched Q8_0 GEMV (`d4_q8_batch4/8/16`), the head reuses the
+  target Q4_0 head through a batched Q4_0 GEMV (`d4_q4_batch*`), and the f16
+  KV cache holds the injected context K/V.
+- **Encoder/injection**: `fc` (16896 -> 2816) + `enc.output_norm` fuse the
+  target's layer-input features from tap layers [2, 7, 12, 18, 23, 28];
+  `d4_inject` computes each layer's K/V and writes them at the token
+  positions. Target features come from `g4_batch` (`tap_copy` at the start of
+  each tapped layer).
+- **Verification**: `g4_batch` runs `[id_last, drafts...]` at `pos0` with
+  context attention (`attention_batch_tiled`), stores all-row logits
+  (`gemm_tensor_q4_0` / batched GEMV on the Q4_0 head) and GPU argmax
+  (`argmax_rows`). Draft count is configurable (`n_draft`, default 3). Accepted drafts plus the target bonus token are
+  committed; target features of the verified batch are injected into the
+  draft KV for the next round.
+- **Small-batch target path**: for N <= 16 the batched verify path replaces
+  the 32-token TensorOps tiles with weight-reusing GEMV kernels
+  (`gemv_q4_0_batch4/8/16`, `router_gemv_batch*`, `moe_gu_grouped_gemv`,
+  `moe_down_grouped_gemv`). The grouped MoE GEMV packs up to 4 output rows per
+  simdgroup to keep lanes busy when K is small (e.g. down K=704, 22 blocks).
+- **Long-prompt prefill**: `g4_batch` uses the 64-token dense GEMM tile
+  (`gemm_tensor_q4_0_n64`) for N > 32, matching `g4_prefill`. On a 511-token
+  DFlash spec prompt this cut the profile total from 532 ms to 521 ms (~2%)
+  with identical greedy output; the router half GEMM stayed on the 32-token
+  tile because the 64-token half kernel was slightly slower at N=512.
+- **Adaptive fallback**: if accepted drafts per round fall below 0.9 after
+  8 rounds, the loop switches to plain `g4_forward` decode (reusing the same
+  target KV cache) instead of continuing to lose to verification overhead.
+- **Sampled DFlash**: for `temperature > 0` the draft logits rows are turned
+  into normalized top-k/top-p/min-p/temperature distributions on the CPU and
+  draft tokens are drawn from them; target verification applies speculative
+  rejection sampling (`min(1, p/q)`, residual `max(0, p-q)` on rejection, or
+  target row `a` after all drafts accepted). Streaming and non-streaming
+  server requests share this loop. `VEIN_MTP_STATS=1` logs rounds/proposed/
+  accepted on sampled and greedy server requests.
+- **Attention tail fix**: the TensorOps QK/PV attention kernels now use a
+  32-padded S/P layout (`N_pad`) and QK/PV strides, so prefill lengths that
+  are not multiples of 32 are correct (previously N=20/31 produced NaNs).
+
+Sampled DFlash on the 21-token chat prompt "Count from one to twenty in
+words." (temperature 0.8, seed 42, 41 generated tokens before stop, warmed
+resident server): 0.82 s vs 0.98-1.01 s plain sampled decode (~16-18%
+faster); 14 rounds, 42 proposed, 27 accepted (64%); same-seed outputs are
+deterministic, streaming SSE deltas concatenate to the non-stream response
+exactly, and a `top_k=1` sampled request matches greedy DFlash output
+token-for-token. Greedy speculative generation matches the decode path
+exactly across test prompts (including after the decode fallback). Measured
+on the same M5 with the 21-token Gemma chat prompt for "The capital of France
+is" (32 generated tokens):
+
+| | ms/token | t/s | notes |
+|---|---:|---:|---|
+| decode | 22.1 | 45.2 | `g4_forward` |
+| **spec (n_draft=3)** | **19.4** | **51.4** | 13 rounds, 21/39 drafts accepted |
+| llama.cpp DFlash (n_max=3) | 20.1 | 49.8 | same prompt, greedy |
+
+Breakdown per verification round (N=4): target verify ~39 ms (dense+head
+13.6 ms, grouped MoE ~22.9 ms, attention/norm/router ~2.5 ms), draft ~7.9 ms,
+injection ~0.9 ms. Verification reads each used expert once, so its bandwidth
+scales with the number of drafted tokens; n_draft=3 is the sweet spot for
+this model (longer blocks read many more experts). Sequential `g4_forward`
+remains the fast path when draft acceptance is low (the adaptive fallback
+hits it on rambling prompts).
+
+## Qwen3.6-35B-A3B decode (M4)
+
+`qwen.blood` + `shaders/mac/qwen.metal` implement the 40-layer hybrid
+qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
+
+- **Trunk**: 30 Gated Delta Net layers (conv1d state + 32-head delta-rule
+  recurrence, L2-normalized q/k, sigmoid beta, softplus*ssm_a decay, gated
+  RMSNorm output) and 10 full-attention layers (GQA 16/2, head_dim 256,
+  Q+K RMSNorm, partial IMROPE on 64 dims, per-head sigmoid Q-gate). Inputs use
+  RMSNorm and post-attention norm before the MoE FFN.
+- **FFN**: 256-expert top-8 softmax router + shared expert with its own
+  sigmoid gate; routed experts in IQ3_S (gate/up), IQ4_XS and Q6_K (down) at
+  their original GGUF block layouts, shared expert and dense projections in
+  Q8_0/Q4_0. Experts use the same `(rows, K, expert_id)` slot GEMV interface.
+- **Kernels**: dedicated IQ3_S / IQ4_XS / Q6_K dequant-dot GEMVs specialized
+  for K=2048/512 block counts (4/16 lanes per 256-weight block);
+  f32-activation Q8/Q4 GEMVs; vectorized float4 F32 GEMV for the router;
+  dual alpha/beta projection; fused shared-expert gate + FFN residual kernel;
+  parallel 256-thread router softmax/top-8; GDN recurrence kernel keeping the
+  128x128 state per head coalesced; full-attention decode with online softmax.
+- **Weight conversion at load**: dense Q8_0 weights are converted once to
+  Q4_0 (2-pass least-squares block scale) and the Q6_K output head to Q4_0
+  (also 2-pass least squares), cutting token weight traffic from ~2.54 GB to
+  ~1.61 GB. `VEIN_Q4` selects dense Q4 groups by bitmask (default 31 = all;
+  `0` keeps dense Q8_0) and `VEIN_HEAD=q8` selects a Q8_0 head (default Q4_0
+  head).
+- **Batched prefill** (chunks of 512 tokens; triggered by `qwen logits` and
+  `gen`, and `prefill-bench` / `prefill-profile`):
+  - **Dense Q4 GEMM**: Metal 4 TensorOps tile 64 features x 128 tokens x K=32,
+    dequantizing Q4_0 blocks into shared half. Dense weights are read once per
+    128 tokens.
+  - **GDN recurrence**: one 512-thread threadgroup per head; each thread owns
+    32 elements of its value column of the 128x128 state (kept in registers
+    across the whole chunk), with 4-lane simdgroup reductions for the delta
+    and output dots. Conv1d runs across the chunk in one pass. State is
+    stored in f16 (accumulated in f32), halving decode state traffic; MTP
+    verification snapshots/restores f16 state via `q_copy_half`.
+  - **Grouped MoE**: GPU counting sort (`hist` / `prefix scan` / `scatter`)
+    builds up to 32-token expert tasks; experts with <=16 routed tokens are
+    listed first and dispatched to the NT=16 TensorOps kernel, larger tasks to
+    NT=32, so each expert's weights are still dequantized once per task while
+    small expert tasks do not pay the 32-token tile cost. Task-tiled kernels
+    dequantize IQ3_S / IQ4_XS / Q6_K blocks into shared half and compute
+    gate/up/down on sorted slot rows. Gate/up input is gathered to sorted
+    slot order once; an inverse `q_pos` map combines outputs without a scatter
+    pass. SwiGLU and down output are consumed in sorted order.
+  - **Router**: F32 router weights converted once to half at load and run with
+    a device-weight TensorOps GEMM; router selection runs one threadgroup per
+    token. Alpha/beta F32 projections use a batched F32 GEMM.
+  - **Full attention**: batched Q/K norm+RoPE, KV store and online-softmax
+    attention over an f16 KV cache for all 512 tokens (same f16 KV for the
+    MTP layer). KV memory halved vs f32; vectorized half4 loads in the
+    attention kernels; 512-token prefill is ~546 ms (~937 t/s), random-512
+    prefill vs sequential top-1 agreement with 10/10 top-10 overlap and
+    MAE 0.060; 17/32/100-token chunks also agree on top-1 with 10/10 top-10
+    overlap; greedy and MTP chat output unchanged.
+  - **Fallback**: `VEIN_Q4 != 31` (or `VEIN_PREFILL=0`) takes the sequential
+    decode loop for prefill, useful for debugging and exact dense-Q8 runs.
+- **MTP speculative decode (greedy)**: the local GGUF's `blk.40` nextn block
+  (full-attention layer + MoE + `nextn.eh_proj/enorm/hnorm/shared_head_norm`)
+  is loaded alongside the 40-layer trunk. MTP dense weights stay Q8_0 for the
+  draft layer, BF16 router and shared-gate weights are converted to F32 at
+  load, routed experts use Q3_K (gate/up) and Q4_K (down) GEMVs, and the
+  draft head uses the Q4_0 head. Draft KV is filled from `[enorm(embed),
+  hnorm(h_prev)]` -> `eh_proj` -> K/V projections; drafts chain on the GPU
+  (one command buffer for all `k` draft tokens, Q4 head argmax writes the next
+  draft id). Target verification runs a 4-token batch through the prefill
+  path (smallest TensorOps dense tile + scalar decode MoE GEMVs for small
+  batches), snapshots GDN/conv state for prefix rollback, and syncs accepted
+  prefix MTP KV entries. For `temperature > 0` the same MTP layer proposes
+  sampled drafts: each draft logits row is turned into a normalized
+  top-k/top-p/min-p/temperature distribution on the CPU (`lbs.probs_raw_ws`),
+  a draft is drawn from it, and target verification accepts each draft with
+  min(1, p/q), sampling the replacement from residual max(0, p-q) on
+  rejection (or from the target row after all drafts are accepted). The
+  sampled loop is identical in streaming and non-streaming responses.
+  `VEIN_MTP=0` disables speculation,
+  `VEIN_MTP_DRAFT=N` sets drafts per round (default 3, max 6),
+  `VEIN_MTP_STATS=1` appends per-round acceptance/timing stats. Requires
+  `VEIN_Q4=31` (default).
+- **End-to-end text/chat CLI**: `qwen text MODEL PROMPT_FILE N [shader]
+  [max_ctx]` tokenizes a raw prompt with the existing Blood Qwen4 BPE
+  tokenizer, runs the MTP/decode loop until EOS (`<|im_end|>`) or `N` tokens,
+  and detokenizes the result. `qwen chat MODEL REQUEST.json N [shader]
+  [max_ctx]` renders OpenAI-style `messages` with the existing Qwen4 chat
+  template (`chat_qwen4_json`) before the same tokenize/generate/detokenize
+  path; only generated tokens are printed, and EOS is not included.
+- **Local OpenAI-compatible server**: `qwen serve MODEL [port=8080]
+  [max_ctx=1024] [shader]` loads the tokenizer and engine once and serves
+  loopback HTTP: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`
+  (and `/chat/completions`), and `POST /completion` / `/v1/completions` /
+  `/v1/completion`. Chat requests render the Qwen4 template (OpenAI `messages`
+  with `add_generation_prompt` defaulting to true), use `max_tokens` or
+  `n_predict` capped at 512, run greedy MTP/decode, and return JSON with usage
+  token counts. `stream: true` switches chat completions to SSE
+  (`text/event-stream`, role delta, per-token content deltas, finish chunk,
+  `[DONE]`); delta bytes are buffered until valid UTF-8, and concatenated
+  deltas match the non-streaming content exactly.
+  **Sampling**: requests with `temperature > 0` use the existing llama.cpp-
+  compatible CPU sampler chain (top-k default 40, top-p default 0.95, min-p
+  default 0, temperature, MT19937 dist; override with `top_k`, `top_p`,
+  `min_p`, `seed` default `0xBEEF`) and probabilistic MTP speculation. Same
+  seed is deterministic; temperature 0 / omitted keeps the GPU-argmax greedy
+  + MTP fast path. Sampling applies to `/v1/chat/completions` (streaming and
+  non-streaming) and completion routes. Per-request GDN/conv state is reset before
+  prompt prefill; KV entries are overwritten by the new prompt. Handles one
+  connection at a time. Malformed HTTP/JSON, empty prompts, and prompts over
+  `max_ctx` return HTTP 400 with `{"error": ...}`; generation failures return
+  500; unknown paths return 404. Streaming requests are validated before SSE
+  headers are sent, and a failure after headers emits an SSE error event
+  followed by `[DONE]`. The Gemma4 `serve` server (with or without a DFlash
+  draft) follows the same error contract.
+- **CLI**: `vein qwen logits MODEL IDS OUT`, `gen MODEL IDS N`,
+  `text MODEL PROMPT_FILE N`, `chat MODEL REQUEST.json N`, `bench MODEL
+  [reps]`, `profile MODEL`, `debug MODEL IDS OUTDIR LAYER`,
+  `prefill-bench MODEL IDS [reps] [shader] [max_ctx]`,
+  `prefill-profile MODEL IDS [shader] [max_ctx]`. `max_ctx` defaults to 512;
+  pass a larger value when generating after a 512-token prompt (e.g. `1024`).
+
+Measured on the same M5, Qwen3.6-35B-A3B UD-IQ4_XS (llama.cpp build 13368
+re-measured in the same window with `llama-bench -p 512 -n 64 -r 2`:
+tg64 41.95 ± 0.03 t/s, pp512 877.74 ± 3.67 t/s):
+
+| | ms | t/s | note |
+|---|---:|---:|---|
+| **vein decode (default)** | **18.8/token** | **53.1** | Q4 dense + Q4 head + f16 GDN state; 1.26x llama.cpp |
+| llama.cpp tg64 | 23.8/token | 42.0 | same window |
+| vein decode (`VEIN_HEAD=q8`) | 20.9/token | 47.9 | Q4 dense + Q8 head |
+| vein decode (`VEIN_Q4=0`) | ~27.3/token | ~36.7 | dense Q8_0 + Q8 head |
+| **vein prefill 512 (random prompt)** | **546.5** | **936.6** | 3 reps; 1.07x llama.cpp |
+| vein prefill 512 (tiled prompt) | 513.5 | 997.0 | 3 reps; more skewed expert mix |
+| llama.cpp pp512 | 583.3 | 877.7 | same window |
+
+Prefill kernel breakdown for the random 512-token prompt (profile): dense Q4
+141 ms, MoE IQ3_S 162 ms (91 ms NT32 + 72 ms NT16), MoE IQ4_XS 87 ms (48 + 39),
+GDN step 46 ms, attention 19 ms, combine 11 ms, conv 9 ms, Q6_K 9 ms,
+to_half 8 ms, F32 alpha/beta 8 ms, SwiGLU 8 ms, finish 6 ms.
+
+MTP speculative decode (`VEIN_MTP_STATS=1`): on the 32-token prompt with 64
+fixed generated tokens, MTP wall time is 1.84 s vs 2.14 s with `VEIN_MTP=0`
+(both include model load; 20 rounds, 60 drafts, 43 accepted = 72 %, mean 3.15
+tokens/round; accumulated fill 24.8 ms + draft 177.4 ms + verify 914.0 ms,
+~57 t/s vs 52.7 t/s decode bench), output matches plain greedy decode
+token-for-token. On the 15-token chat prompt the answer stops at EOS after 12
+tokens in 0.86 s MTP vs 0.91 s plain, identical token-for-token; 3 rounds,
+9/9 drafts accepted, accumulation 2.4 + 26.7 + 137.5 ms (~72 t/s). On the
+same prompt llama.cpp MTP reports 62.3 t/s (CLI process ~2.2 s including
+load). Sampled MTP (`temperature=0.8`, fixed seed) uses probabilistic
+acceptance with residual resampling; same-seed non-stream responses match and
+streaming SSE deltas concatenate to the non-stream response exactly, and a
+`top_k=1` sampled request matches greedy MTP output token-for-token.
+
+Default (Q4 head) accuracy: 5-token prompt top-5 exact, top-10 10/10, mean
+abs logit diff 0.281; 32-token prompt top-5 exact, top-10 9/10, MAE 0.361.
+With `VEIN_HEAD=q8` the corresponding MAE is 0.235 / 0.348 and greedy
+generation matches llama.cpp for 8/8 tokens on both prompts. Batched prefill
+matches sequential decode with the same head; on a random 512-token prompt
+top-5 agrees, top-10 10/10, MAE 0.063. With `VEIN_Q4=0` the 5-token MAE drops
+to 0.0091. f16 GDN state preserves top-1 and greedy/MTP outputs and changes
+random-512 MAE by ~0.004. The default decode path reads roughly 1.58 GB/token
+(dense Q4 790 MB, Q4 head 286 MB, active experts ~460 MB, router/f16 GDN
+state ~43 MB).
 
 ## Milestones
 
@@ -109,13 +429,66 @@ ceiling. The gap is structural:
   Q4_0 vs llama.cpp 41.5 t/s in the same window (was 25 t/s before fusion).
   Per-kernel bandwidth: head 131 GB/s (DRAM), QKV 126, MoE gate_up 119,
   MoE down 110, O gemv 140, dense gate_up 141.
-- **M3 (next)**: prefill GEMM (simdgroup_matrix, 128x128 tiles, fused dequant)
-  + flash attention. Current prefill is decode-only (one token at a time,
-  ~45 ms/token) vs llama.cpp 1032 t/s pp512. This is the largest remaining
-  gap for real use.
-- **M4**: Qwen3.6-35B-A3B IQ4_XS kernels (IQ4_XS dequant, GDN/attention
-  hybrid), MTP/dflash speculative decode (amortizes the 6 ms head across
-  draft tokens), KV quant, batching, HTTP server.
+- **M3 (done, 2026-12-28)**: batched prefill with Metal 4 TensorOps
+  (`mpp::tensor_ops::matmul2d`, the M5 Neural Accelerator), grouped MoE with
+  a tile prepass, query-tiled attention, and an f16 KV cache. See the prefill
+  section below.
+- **M4 (in progress, 2026-12-28)**: Gemma4 tokenizer mode (SPM-style BPE:
+  space -> U+2581, newline-run split, `<0xXX>` byte fallback, ▁/byte-token
+  detokenization) and canonical Gemma4 chat template with tool declarations,
+  tool calls and tool responses added; Gemma4
+  `text`/`chat`/`format` and `gemma4 serve` (OpenAI-compatible `/health`,
+  `/v1/models`, `/v1/chat/completions`, `/completion`) work end-to-end.
+  Token IDs match `llama-tokenize` exactly on ASCII, Unicode, CRLF/newline,
+  and special-token prompts; chat prompt tokens match the canonical Gemma4
+  template; server responses match CLI output and repeat identically.
+  Gemma4 tool rendering matches the canonical Jinja template byte-for-byte
+  across simple/nested/multi-type schemas, tool calls, OpenAI role-tool
+  responses, legacy `tool_responses`, and multi-call turns; rendered tool
+  prompt token IDs match `llama-tokenize`; end-to-end server requests with
+  tools emit canonical `<|tool_call>...</tool_call|>` text and answer from
+  tool history.
+  DFlash speculative decode done
+  (`vein gemma4 spec MODEL DRAFT IDS.u32 N [n_draft] [shader] [dshader]`),
+  greedy, with adaptive decode fallback; 51.4 t/s vs 45.2 decode and 49.8
+  llama.cpp DFlash on the same prompt. Qwen3.6-35B-A3B decode engine done
+  (hybrid GDN/full-attention trunk, IQ3_S/IQ4_XS/Q6_K experts, shared expert,
+  Q4 dense + Q4 head conversion, 2-pass least-squares scales, f16 GDN state):
+  18.8 ms/token (53.1 t/s) vs llama.cpp 42.0 t/s; batched prefill 512 tokens
+  in 546.5 ms
+  (936.6 t/s) vs llama.cpp
+  pp512 877.7 t/s in the same window, with greedy generation verified on
+  5/32-token prompts and prefill/sequential top-10 agreement on random
+  512-token prompts. Qwen MTP speculative decode done (greedy, 4-token
+  verification batches, GDN state rollback): 64-token chat generation 1.48 s
+  end-to-end vs 1.79 s plain decode (~61 t/s), output identical to plain
+  greedy decode. End-to-end Qwen text/chat generation added using the Blood
+  tokenizer and Qwen4 template (`qwen text`, `qwen chat`): greedy output
+  matches the ID-level `qwen gen` baseline/MTP token-for-token, with EOS
+  stopping. Local OpenAI-compatible server added (`qwen serve`, endpoints
+  `/health`, `/v1/models`, `/v1/chat/completions`, `/completion`) with
+  per-request state reset; server chat and raw completion responses match the
+  CLI baseline text exactly across consecutive requests, and `stream:true`
+  SSE deltas concatenate to the non-streaming response for both models.
+  Gemma4 DFlash integrated into `spec-text`/`spec-chat` and the `gemma4 serve`
+  (pass the DFlash draft GGUF); greedy spec output matches plain decode on the
+  test chat prompt and spec SSE streaming matches non-streaming; sampled
+  requests on the spec server use probabilistic DFlash (warmed 0.82 s vs
+  0.98-1.01 s plain sampled, same-seed deterministic, streaming parity,
+  top_k=1 equals greedy).
+  Probabilistic sampling added to both servers (temperature/top-k/top-p/min-p/
+  seed via the llama.cpp-compatible CPU sampler chain; greedy/MTP fast path
+  unchanged at temperature 0); same-seed determinism and sampled
+  streaming/non-streaming parity verified on Qwen and Gemma4, and different
+  seeds diverge at temperature 1.2. Qwen full-attention and MTP KV caches
+  converted to f16 with vectorized half4 attention loads (half the KV memory;
+  prefill ~937 t/s; greedy/MTP output unchanged). Qwen probabilistic MTP
+  sampling added (temp/top-k/top-p/min-p; rejection sampling with residual
+  resample; streaming and non-streaming identical; sampled server ~12% faster
+  than plain sampled decode; top_k=1 equals greedy). Gemma4 canonical tool
+  declarations/calls/responses implemented and verified against the Jinja
+  template. Remaining work is tracked in
+  [BACKLOG.md](../BACKLOG.md#13-macos-metal-engine-follow-ups).
 
 ## Notes
 
@@ -124,10 +497,36 @@ ceiling. The gap is structural:
   (25.9 vs 25.3 ms/token) because the engine's f32 activations and shapes
   favour the original-layout kernel; the repack cache (14 GB, ~2 min build)
   was removed. The probe keeps `gemv-repacked` for reference.
-- The `gemma4` subcommands: `logits MODEL IDS.u32 OUT.f32`, `gen MODEL
-  IDS.u32 N`, `bench MODEL [reps]`, `bench-kernels MODEL [reps]`, `profile
-  MODEL`. `tools/llama_ref.cpp` and `tools/llama_dump.cpp` build against a
-  llama.cpp checkout for reference logits and intermediate tensors.
+- The `gemma4` subcommands: `logits MODEL IDS.u32 OUT.f32`, `prefill MODEL
+  IDS.u32 OUT.f32 [shader] [max_ctx] [max_layers]`, `prefill-bench MODEL
+  IDS.u32 [shader] [max_layers] [reps]`, `prefill-profile MODEL IDS.u32
+  [shader] [max_layers]`, `prefill-debug MODEL IDS.u32 OUTDIR [shader]
+  [max_layers]`, `gen MODEL IDS.u32 N`, `bench MODEL [reps]`,
+  `bench-kernels MODEL [reps]`, `profile MODEL`, `spec MODEL DRAFT IDS.u32 N
+  [n_draft] [shader] [dshader]` (greedy speculative decode; `VEIN_SPEC_PROF=1`
+  prints per-kernel GPU timings), `format REQUEST.json` (render the canonical
+  Gemma4 chat prompt), `text MODEL PROMPT_FILE N [shader] [max_ctx]` (raw
+  tokenize/generate/detokenize, stops at `<eos>`/`<turn|>`),
+  `chat MODEL REQUEST.json N [shader] [max_ctx]` (Gemma4 chat template, greedy
+  text), `spec-text MODEL DRAFT PROMPT_FILE N [n_draft] [shader] [dshader]`,
+  `spec-chat MODEL DRAFT REQUEST.json N [n_draft] [shader] [dshader]`
+  (DFlash speculative text/chat, stop-aware at `<eos>`/`<turn|>`, default
+  3 drafts, greedy), `serve MODEL [port=8080] [max_ctx=1024] [shader]
+  [draft_path] [dshader] [n_draft]` (OpenAI-compatible loopback server; with a
+  draft path it uses DFlash for greedy and sampled chat/completion requests
+  with adaptive decode fallback; engine and draft reused across requests; `stream:true` SSE chat deltas match
+  non-streaming text), and the Qwen commands `qwen logits MODEL
+  IDS.u32 OUT.f32 [shader] [max_ctx]`, `qwen gen MODEL IDS.u32 N [shader]
+  [max_ctx]`, `qwen bench MODEL [reps] [shader] [max_ctx]`, `qwen profile
+  MODEL [shader] [max_ctx]`, `qwen debug MODEL IDS.u32 OUTDIR LAYER [shader]
+  [max_ctx]`, `qwen text MODEL PROMPT_FILE N [shader] [max_ctx]`, `qwen chat
+  MODEL REQUEST.json N [shader] [max_ctx]`, `qwen serve MODEL [port] [max_ctx]
+  [shader]`, `qwen prefill-bench MODEL IDS.u32 [reps] [shader] [max_ctx]`,
+  `qwen prefill-profile MODEL IDS.u32 [shader] [max_ctx]` (`VEIN_SEQ=1` dumps
+  the sequential path; `VEIN_PREFILL=0` forces sequential prefill).
+  `tools/llama_ref.cpp` and
+  `tools/llama_dump.cpp` build against a llama.cpp checkout for reference
+  logits and intermediate tensors.
 
 ## Commands
 

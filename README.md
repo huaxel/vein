@@ -1,13 +1,15 @@
 # vein
 
 Blood implementation of the Strix Halo (`gfx1151`, RADV) Vulkan inference
-Phase 0 measurement harness. The recorded evidence, logs, conclusions, and
-kill criteria live in the sibling experiment at
-`../ai-inference-bench/experiments/20261223-strix-halo-vulkan-phase0/`.
+Phase 0 measurement harness, plus the macOS Metal engine
+([docs/mac.md](docs/mac.md)). The recorded evidence, logs, conclusions, and
+kill criteria for the phase-0 work live in the separate `ai-inference-bench`
+repo, in the phase-0 experiment (`20261223-strix-halo-vulkan-phase0/`).
 
-See [VISION.md](VISION.md) for the vision covering both Vulkan/RADV and
-ROCm/HIP paths. It is expected to shift with measurements; the dated evidence
-and kill criteria stay in `../ai-inference-bench`.
+See [VISION.md](VISION.md) for the vision covering the Strix Halo
+(Vulkan/RADV and ROCm/HIP) and macOS Metal paths. It is expected to shift with measurements; the dated evidence
+and kill criteria stay in `ai-inference-bench`. Open work is tracked in
+[BACKLOG.md](BACKLOG.md).
 
 ## What is here
 
@@ -27,13 +29,19 @@ and kill criteria stay in `../ai-inference-bench`.
 | `vkctx.blood` | Shared Vulkan compute context: device features, mapped UMA buffers, N-binding pipelines with push constants, timed dispatch |
 | `routed_probe.blood` + `shaders/routed_q4k.comp` | Routed MoE Q4_K GEMM (v1, correctness first) on real GGUF expert weights, timed and checked against the reference |
 | `dense_probe.blood`, `read_bw.blood`, `blood_kernel_run.blood`, `logits.blood` | Dense/read/kernel probes and logits fixtures |
+| `metal.blood`, `metal_probe.blood`, `mac/metal_ctx.m` | Metal C-ABI host shim and Blood bindings plus the GEMV bandwidth probe (macOS arm64) |
+| `gemma4.blood`, `dflash.blood`, `shaders/mac/gemma4.metal`, `shaders/mac/dflash.metal` | gemma-4-26B-A4B Metal decode/prefill engine and DFlash speculative draft model |
+| `qwen.blood` + `shaders/mac/qwen.metal` | Qwen3.6-35B-A3B hybrid Gated Delta Net + full-attention Metal decode/prefill/MTP engine |
 | `shaders/` | GLSL compute kernels and checked-in SPIR-V; `shaders/build.sh` rebuilds and verifies them |
-| `main.blood` | Root CLI: ledger/analysis build plus `tokenize`, `detokenize`, `chat-format`, `geom`, `tensors`, `q4k-check`, `prefill-geom`, `gen-logits`, `sampler-bench`, `topk-bench`, `vk-probe`, `coop-probe`, `routed-probe`, `dense-probe`, `read-bw`, `prefix-probe`, and `blood-*` kernel probes |
+| `main.blood` | Root CLI: ledger/analysis build plus `tokenize`, `detokenize`, `chat-format`, `geom`, `tensors`, `q4k-check`, `prefill-geom`, `gen-logits`, `sampler-bench`, `topk-bench`, `vk-probe`, `coop-probe`, `routed-probe`, `dense-probe`, `read-bw`, `prefix-probe`, the Metal `metal-probe` / `gemma4` / `qwen` groups on macOS, and `blood-*` kernel probes |
 | `gufo_host/host/` | Host binary (`hostentry.main`): `model`, `decode-gen`, `batch-gen`, `batch-spec-gen`, `batch-dflash-gen`, `spec-gen`, `dflash-gen`, `packed-prefill`, `serve`, and related checks |
 | `gufo_host/build.sh` | Builds pinned Gufo kernels, C++ shim/controls, and the Blood host with cached native objects |
 | `blood_gpu/build.sh` | Builds SPIR-V and gfx1151 kernels from `blood_gpu/kernels.manifest` with validation and spill gate |
 | `blood_gpu/retarget.py` | LLVM IR/SPIR-V retargeting helpers for the Blood GPU kernels |
 | `phase0_tests.blood` | Root unit tests for parsers, JSON helpers, sampler, arguments, and prefix arithmetic |
+| `tools/` | Python helpers and unit tests, llama.cpp reference/dump C++ tools |
+| `controls/` | Gufo Rust sampler control bench (`gufo-sampler-bench`) |
+| `docs/mac.md`, `BACKLOG.md`, `VISION.md`, `upstream/` | macOS engine notes/measurements, open engineering items, vision, upstream Blood issue/PR drafts |
 
 ## Toolchain
 
@@ -66,14 +74,14 @@ Reads the saved raw logs in the experiment `runs/` directory and recorded
 and `runs/analysis.json` (including the Gemma measurement and prefix probe):
 
 ```sh
-cd /home/juan/projects/oss-repos/vein
 blood run phase0.main -- \
-  /home/juan/projects/ai-inference-bench/experiments/20261223-strix-halo-vulkan-phase0 \
-  /home/juan/projects/ai-inference-bench
+  <experiment-dir> \
+  <ai-inference-bench-root>
 ```
 
-Pass any experiment directory and repository root as the two positional
-arguments.
+Run from the repo root; pass any experiment directory and `ai-inference-bench`
+repository root as the two positional arguments (for example the phase-0
+experiment `20261223-strix-halo-vulkan-phase0/`).
 
 ## Run the Blood probes
 
@@ -244,8 +252,9 @@ N/8 and never looked at two of the four token tiles.)
 **Measured on the GPU (2026-12-23): both kernels miss the ~30 TF gate.**
 Routed v2 peaks at 12.8 TF and this kernel at 12.7 TF, against a 49-55 TF
 matrix ceiling in the same session. The static matrix-share figures here and
-above are upper bounds, and were about 3x too optimistic. Details:
-`ai-inference-bench/experiments/20261223-strix-halo-phase1-gufo-bar/`.
+above are upper bounds, and were about 3x too optimistic. Details are in the
+phase-1 Gufo-bar experiment (`20261223-strix-halo-phase1-gufo-bar/`) in the
+`ai-inference-bench` repo.
 
 Blood host on Gufo's HIP kernels (`gufo_host/`, own package): Blood drives
 Gufo's real prefill kernels with outputs bit-identical to a C++ host. See
@@ -384,5 +393,6 @@ blood lint
 `just ci` also checks the host workspace package and runs its VM tests
 (`gufo_host/check.sh`).
 
-External baselines (`llama-bench`, `test-backend-ops`) remain pinned binaries in
-`../umallama-slim`; `vein` owns only the Blood measurement and analysis code.
+External baselines (`llama-bench`, `test-backend-ops`) remain pinned binaries
+kept outside this repo; `vein` owns only the Blood measurement and analysis
+code.

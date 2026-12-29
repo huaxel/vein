@@ -6,11 +6,11 @@ measured evidence and kill criteria decide what survives.
 
 ## Short version
 
-`vein` is a Blood-native inference engineering repo for AMD Strix Halo
-(`gfx1151`) targeting **both Vulkan/RADV and ROCm/HIP backends**: a
-measurement-first home for model-specific kernels, static graphs, and serving
-primitives that beat the pinned llama.cpp/HaloBox/Gufo/Strata baselines only
-where real, end-to-end headroom exists.
+`vein` is a Blood-native inference engineering repo with two measured targets:
+AMD Strix Halo (`gfx1151`) with **Vulkan/RADV and ROCm/HIP backends**, and
+**Apple Silicon (macOS Metal)**. It is a measurement-first home for
+model-specific kernels, static graphs, and serving primitives that beat pinned
+baselines only where real, end-to-end headroom exists.
 
 The name is intentional: a vein carries flow through the system. Here it is the
 path from measured hardware behavior to a Blood inference engine.
@@ -18,7 +18,8 @@ path from measured hardware behavior to a Blood inference engine.
 ## North-star question
 
 Where can model-specific Blood code beat the pinned baselines by at least 1.5x
-end-to-end, on Vulkan or ROCm/HIP, without changing model quality?
+end-to-end — on Vulkan/RADV or ROCm/HIP for Strix Halo, or on Metal for Apple
+Silicon — without changing model quality?
 
 If the answer is "nowhere on this stack," the repo should say so and keep the
 measurement harness. A measured "do not build" is a valid outcome.
@@ -27,11 +28,13 @@ measurement harness. A measured "do not build" is a valid outcome.
 
 - A Blood lab for GGUF geometry, roofline ceilings, kernel traces, prefix reuse,
   and quality-parity gates.
-- The home for model-specific Vulkan and ROCm/HIP experiments in Blood.
+- The home for model-specific Vulkan, ROCm/HIP, and Metal experiments in
+  Blood, including the macOS Gemma-4-26B-A4B, Qwen3.6-35B-A3B, and DFlash
+  engines documented in `docs/mac.md`.
 - A place where one set of model shapes, quant formats, and parity tests can be
   evaluated against more than one backend.
 - The candidate side of the benchmark loop; pinned evidence and baseline
-  controls remain in `../ai-inference-bench`.
+  controls remain in the separate `ai-inference-bench` repo.
 
 ## What it is not
 
@@ -78,17 +81,23 @@ measurement harness. A measured "do not build" is a valid outcome.
 - **Backend choice:** per kernel and per model, based on measured throughput
   and parity on this machine, not on API preference. A Vulkan win is not a ROCm
   win until both are measured on the same contract.
+- **macOS Metal (second measured platform):** the Metal engine targets Apple
+  Silicon decode, prefill, and speculative decoding with the same
+  measurement-first and quality-parity rules. Current evidence lives in
+  `docs/mac.md` (Gemma-4-26B-A4B Q4_0 and Qwen3.6-35B-A3B IQ4_XS versus
+  llama.cpp, MLX, and oMLX); keep the Strix Halo direction above intact.
 
 ## How this document shifts
 
 This file should be rewritten when the measurements change the thesis, for
 example if ROCm/HIP opens a different kernel path, if a hybrid kernel hits the
-roofline, or if the baseline moves. Keep the evidence in the dated experiment
-under `../ai-inference-bench/experiments/`; keep the high-level direction here.
+roofline, or if the baseline moves. Keep the Strix Halo evidence in the dated
+experiments under `experiments/` in `ai-inference-bench`; keep the macOS Metal
+evidence and measurements in `docs/mac.md`; keep the high-level direction here.
 
 ## Landscape check — 2026-12-28
 
-Pinned summary: `../ai-inference-bench/docs/strix-halo-landscape-2026-q4.md`
+Pinned summary: `docs/strix-halo-landscape-2026-q4.md` in `ai-inference-bench`
 (source: the Q4 2026 Strix Halo engine overview at
 <https://cc-bjojac.github.io/strixhalo-overview/>). It lists 20+ overfit
 engines, nearly all HIP-first, with Qwen4-35B-A3B leaders reporting 3.3–4.2k
