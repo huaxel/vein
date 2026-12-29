@@ -585,6 +585,33 @@ priv fn m_disk_prune(dir: str, max_bytes: u64) needs { std.sys.Fs } {
     }
 }
 
+priv fn m_model_key_from_parts(path0: str, path1: str, model_id: str, len0: u64, len1: u64) -> u64 {
+    let s = path0.clone()
+    s.push("\n")
+    s.push(path1.clone())
+    s.push("\n")
+    s.push(model_id.clone())
+    s.push("\n")
+    s.push_u64(len0)
+    s.push(":")
+    s.push_u64(len1)
+    m_prompt_hash(std.bytes.of_str(s)[..])
+}
+
+priv fn m_model_cache_key(path0: str, path1: str, model_id: str) -> u64 needs { std.sys.Fs } {
+    let len0 = try {
+        std.sys.Fs.stat(path0.clone())?.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let len1 = try {
+        std.sys.Fs.stat(path1.clone())?.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    m_model_key_from_parts(path0, path1, model_id, len0, len1)
+}
+
 priv fn m_disk_path(dir: str, hash: u64) -> str {
     let p = dir.clone()
     p.push("/p")
@@ -2058,7 +2085,15 @@ priv fn m_prefill_step(
 }
 
 pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
-    let prompt_cache_dir = std.sys.Env.var("VEIN_PROMPT_CACHE_DIR") ?? ""
+    let prompt_cache_root = std.sys.Env.var("VEIN_PROMPT_CACHE_DIR") ?? ""
+    let prompt_cache_dir = if prompt_cache_root.len() > 0u64 {
+        let d = prompt_cache_root.clone()
+        d.push("/m")
+        d.push_u64(m_model_cache_key(path0.clone(), path1.clone(), model_id.clone()))
+        d
+    } else {
+        ""
+    }
     let prompt_cache_max = m_disk_max_from_mb(std.sys.Env.var("VEIN_PROMPT_CACHE_MAX_MB") ?? "")
     if prompt_cache_dir.len() > 0u64 {
         let _ = try {
@@ -3072,4 +3107,14 @@ test "m_allow_for and m_method_ok cover known Linux routes" {
     assert !m_method_ok("GET", "/completion", false)
     assert m_method_ok("GET", "/", true)
     assert !m_method_ok("HEAD", "/", true)
+}
+
+
+test "m_model_key_from_parts separates models and shard sizes" {
+    let a = m_model_key_from_parts("/a.gguf", "/b.gguf", "qwen4", 10u64, 20u64)
+    let b = m_model_key_from_parts("/a.gguf", "/b.gguf", "qwen4", 11u64, 20u64)
+    let c = m_model_key_from_parts("/a.gguf", "/b.gguf", "other", 10u64, 20u64)
+    assert a != b
+    assert a != c
+    assert a == m_model_key_from_parts("/a.gguf", "/b.gguf", "qwen4", 10u64, 20u64)
 }

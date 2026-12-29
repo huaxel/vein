@@ -120,8 +120,9 @@ wrapper count keeps growing.
   copies the donor's recurrent/KV/ring/logit snapshot and prefills only the
   suffix, even while the donor is active (live `test_shared_prefix_donor_reuse`).
   `VEIN_PROMPT_CACHE_DIR` persists pinned-prefix snapshots (recurrent state,
-  prefix KV/ring/block rows, and prompt logits) to disk and reloads the longest
-  matching prefix after a restart; corrupt files fall back to normal prefill.
+  prefix KV/ring/block rows, and prompt logits) under a per-model subdirectory
+  and reloads the longest matching prefix after a restart; corrupt files fall
+  back to normal prefill.
   Saves use temp-file rename, an FNV-1a payload checksum trailer, remove corrupt
   snapshots on load failure, and prune oldest snapshots above
   `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk saves).

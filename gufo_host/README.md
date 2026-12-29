@@ -803,9 +803,11 @@ and full-prefill path differ by kernel rounding, so reuse is not guaranteed
 bitwise identical for near-tie greedy choices.
 
 To persist pinned prefixes across restarts, set
-`VEIN_PROMPT_CACHE_DIR=<dir>` when starting the Linux server. A successful
-`pin_prefix` warmup writes the prompt snapshot, KV/ring prefix rows, and logits
-to a file keyed by the prompt-token hash; later requests scan that directory and
+`VEIN_PROMPT_CACHE_DIR=<dir>` when starting the Linux server. Snapshots live
+under a per-model subdirectory (`<dir>/m<hash>` keyed by model id, shard paths,
+and shard sizes) so one cache directory can serve several models safely. A
+successful `pin_prefix` warmup writes the prompt snapshot, KV/ring prefix rows,
+and logits to a file keyed by the prompt-token hash; later requests scan that directory and
 load the longest matching prefix instead of re-prefilling it. Saves write a
 `.tmp` file and rename it into place, then prune oldest `.bin` snapshots so the
 directory stays under `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk
