@@ -116,7 +116,7 @@ static int RunCase(hipModule_t mod, hipFunction_t fn, size_t m, size_t n, size_t
                 m, n, k, bad, max_err, max_mag, ms_g, tf / (ms_g > 0 ? ms_g : 1), ms_o, tf / (ms_o > 0 ? ms_o : 1),
                 ms_o > 0 ? ms_g / ms_o : 0.0, bad == 0 ? "PASS" : "FAIL");
   }
-  hipFree(da); hipFree(db); hipFree(dref); hipFree(dours);
+  (void)hipFree(da); (void)hipFree(db); (void)hipFree(dref); (void)hipFree(dours);
   return bad == 0 ? 0 : 1;
 }
 
@@ -146,6 +146,6 @@ int main(int argc, char** argv) {
       if (r) rc = r;
     }
   }
-  hipModuleUnload(mod);
+  (void)hipModuleUnload(mod);
   return rc;
 }

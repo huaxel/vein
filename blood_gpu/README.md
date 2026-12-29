@@ -15,6 +15,11 @@ GPU kernels without hand-editing the Blood code:
    - amdgcn: Blood's `alloca`s move to addrspace(5); `__blood_trap_bounds`
      becomes `llvm.trap`; the trap's host site record becomes null.
    - vulkan: scalar functions only (see limits).
+   - All hand-written GPU IR bodies are checked-in LLVM IR under `shims/`:
+     the 23 gfx1151 WMMA/W8A8 tile shims (`<symbol>.ll`), `_base.ll`,
+     `_globals.ll`, `_decls.ll`, `_vulkan_defs_{3,4}.ll`,
+     `_legacy_{vulkan,amdgcn}.ll`, and `_vulkan_entry.ll`/`_amdgcn_entry.ll`;
+     `retarget.py` loads only the shims a kernel closure calls.
 4. `build.sh OUT`: LLVM 22 SPIR-V backend -> `saxpy_blood.spv` (validated
    with `spirv-val --target-env vulkan1.3`); ROCm LLVM 22 amdgcn ->
    `blood.hsaco` for gfx1151 plus its disassembly.
@@ -396,17 +401,23 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   `qh`, and the code chunks are cached across the four stages of a Q6_K
   superblock (and header/qh across Q5_K stages), cutting global weight loads
   per stage. The activation B quarter selection and lane weight chunk use the
-  same `half_id` mapping as the dense kernels (`f_c = half_id`), preserving
-  bit-exact K16 accumulation order on odd rows (an early parity-swapped
-  mapping differed by up to 2 F16 ULP on 20 of 131k synthetic outputs).
-  Static (with `rows_in` map setup): 162 VGPR / 36 SGPR / 17,408 B LDS / 0
-  spills (Q5_K MoE) and 167 VGPR / 33 SGPR / 17,408 B LDS / 0 spills (Q6_K
-  MoE); dense and f32 MoE variants remain on the LDS-staged 25,728 B path.
+  Gufo `RoutedDownF16Kernel` lane mapping: `f_c = half_id ^ (sub_lane & 1)` and
+  fixed K32 B quarters (`sub_lane + {0, 258}`), so both row parities accumulate
+  K in Gufo's order. Q6_K also keeps a zero bias operand in the packed FMA, as
+  Gufo does (a `-0` zero code under a negative scale becomes `+0`). Q5_K/Q6_K
+  outputs are now bit-identical to Gufo's `RoutedDownF16Kernel` on real weights
+  and routing (67,108,864 outputs each at 4096 tokens, uniform+skew); the
+  per-expert dense shim retains the older `f_c = half_id` mapping and differs
+  by at most 4 F16 ULP (Q6_K) / 1 ULP (Q5_K) on the synthetic verify cases.
+  Static (with `rows_in` map setup): 160 VGPR / 36 SGPR / 17,408 B LDS / 0
+  spills (Q5_K MoE) and 166 VGPR / 33 SGPR / 17,408 B LDS / 0 spills (Q6_K
+  MoE); panel variants are 160/34 and 166/31. Dense and f32 MoE variants remain
+  on the LDS-staged 25,728 B path.
   Q5_K/Q6_K 128-token tile counts match Gufo's exactly (380 uniform / 392
-  skew at 4096; 256 / 267 at 1024). Verified bit-for-bit against the
-  per-expert dense kernels on 3 experts with buckets 64/128/64 (`m=512,
-  k=256`, variable live rows) for all five kernels. Real Qwen4 4096-token
-  weight runs (UD-Q4_K_XL shard 1, layers 0/16/24/40 covering all
+  skew at 4096; 256 / 267 at 1024). Synthetic 3-expert verification
+  (buckets 64/128/64, `m=512, k=256`, variable live rows) is exact for
+  q4/q5/q6/q4_h and within 4/1 ULP for q6_h/q5_h dense comparison. Real Qwen4
+  4096-token weight runs (UD-Q4_K_XL shard 1, layers 0/16/24/40 covering all
   gate Q4_K/Q5_K x down Q5_K/Q6_K combinations) pass against ggml-exact double
   dequant: max gate/up error ~5e-4 (Q4_K) / ~8e-4 (Q5_K), down ~1e-4, zero
   padding exact, with 16-row bucket
@@ -452,7 +463,8 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   accumulates the two K16 halves of a K32 sub-block in the opposite order for
   odd row parities; double-precision error bound unchanged). Grouped MoE is
   bit-identical to per-expert dense (`E=3`, buckets `64/128/64`, `pad_nz=0`),
-  chained into the Q5_K slot-scatter down kernel bit-identically (synthetic
+  chained into the Q5_K slot-scatter down kernel within 1 F16 ULP (the down
+  shim's Gufo K-order differs from the dense shim's older order; synthetic
   identity maps; real route shares `row_slot` for pair `rows_out` and down
   `rows_in`/`rows_out`), and passes real-weight verification at 4096 and 1024
   tokens (uniform and skew, layers 0/16/24/40 covering Q4_K/Q5_K gate/up x
@@ -585,9 +597,9 @@ checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
 | native gfx1151 Q4_K×F16 half-out `k_q4kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (1x1x256, 17x23x512, 128x64x256, 256x64x256, 271x77x512, 256x256x1024; tolerance 1.2e-3*mag+1e-4) |
 | native gfx1151 Q5_K×F16 WMMA `k_q5kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 17x23x512, 256x64x256, 271x77x512, 256x256x1024; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
 | native gfx1151 Q5_K×F16 half-out `k_q5kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (1x1x256, 17x23x512, 128x64x256, 256x64x256, 271x77x512, 256x256x1024; tolerance 1.2e-3*mag+1e-4) |
-| native gfx1151 grouped MoE `k_q4/q5/q6kf16_moe_wmma` (+`_h`) | — | — | — | — | — | 0 bad, PASS: bit-identical vs per-expert dense on E=3 padded buckets 64/128/64, m=512, k=256 (q4/q5/q6 + q4_h/q5_h/q6_h) |
+| native gfx1151 grouped MoE `k_q4/q5/q6kf16_moe_wmma` (+`_h`) | — | — | — | — | — | 0 bad, PASS: q4/q5/q6/q4_h bit-identical vs per-expert dense on E=3 padded buckets 64/128/64, m=512, k=256; q6_h/q5_h within 4/1 F16 ULP (slot kernels bit-identical to Gufo RoutedDownF16Kernel) |
 | native gfx1151 MoE slot combine `k_moe_combine_slots_f32` | — | — | — | — | — | 0 bad, PASS: every `(token, hidden)` matches double-weighted slot sum for real Qwen4 weights at 1024/4096 tokens, uniform+skew, layers 0/16 (max_err ≤ 3.2e-8) |
-| native gfx1151 paired Q4_K gate+up+SwiGLU `k_q4kf16[_moe]_gate_up_swiglu_h` | — | — | — | — | — | 0 bad, PASS: <=4 ULP vs separate GPU gate/up + CPU SwiGLU (1x1x256, 1x1x0, 17x23x512, 128x64x256, 135x77x512, 256x256x1024; same double-ref error); bit-identical MoE + zero-pad + q5_h FFN chain |
+| native gfx1151 paired Q4_K gate+up+SwiGLU `k_q4kf16[_moe]_gate_up_swiglu_h` | — | — | — | — | — | 0 bad, PASS: <=4 ULP vs separate GPU gate/up + CPU SwiGLU (1x1x256, 1x1x0, 17x23x512, 128x64x256, 135x77x512, 256x256x1024; same double-ref error); bit-identical MoE + zero-pad + q5_h FFN chain within 1 ULP |
 | native gfx1151 real Qwen4-35B-A3B weights (UD-Q4_K_XL shard 1, layers 0/16/24/40) | — | — | — | — | — | 0 bad, PASS: real Q4_K/Q5_K gate/up + Q5_K/Q6_K down (both F16 output), 1024/4096 tokens uniform+skew, ggml-exact double dequant reference (max ~5e-4 Q4_K / ~8e-4 Q5_K gate, ~1e-4 down); pad_nz=0; 16-row buckets 1.06x/1.22x live |
 | native gfx1151 Q6_K×F16 WMMA `k_q6kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 3x5x256, 16x16x256, 128x128x512, 17x23x512, 64x64x1024, 256x512x2048; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
 | native gfx1151 Q6_K×F16 half-out `k_q6kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (128x128x256, 256x64x1024; tolerance 1.2e-3*mag+1e-4; bit-identical MoE parity) |
@@ -774,6 +786,28 @@ Splitting the 16-byte weight header load across the two partner lanes was also
 tried and rejected: both lanes' duplicate loads hit the same cache lines (no
 bandwidth to recover), and the extra `v_permlanex16` exchange cost ~1-3% in a
 controlled same-process A/B.
+
+**MoE down lane mapping (2026-12-28):** Q5_K/Q6_K slot-scatter down now follows
+Gufo's `RoutedDownF16Kernel` lane mapping, `f_c = half_id ^ (sub_lane & 1)` with
+fixed K32 B quarters (`sub_lane + {0, 258}`), and Q6_K kept the zero bias FMA
+operand. Real Qwen4-35B-A3B weights/routing at 4096 tokens matched Gufo
+bit-for-bit over 67,108,864 outputs for both Q5_K and Q6_K (uniform and skew);
+synthetic `verify` passes with exact q4/q5/q6/q4_h and dense-order q6_h/q5_h
+within 4/1 F16 ULP. VGPR dropped to 160 (Q5_K) / 166 (Q6_K) with 0 spills. In
+same-process real-weight A/B against the pre-change shim, interleaved medians
+were q5 2.413 vs 2.871 ms (skew) and q6 2.742 vs 3.265 ms (uniform); direct
+interleaved Gufo comparison on the shared GPU had vein equal or faster
+(q5 2.679 vs 2.716, q6 3.029 vs 3.607 uniform; q5 2.939 vs 3.174, q6 3.274 vs
+3.866 skew). A two-stage ping-pong loop rewrite was tried and reverted
+(slower: 2.507 vs 2.285 ms Q5_K, 177 vs 160 VGPR).
+Full-model checks on `long.i32` with the new kernels: top1 matched Gufo baseline
+at both N=1024 (748, logit 23.0874 vs 23.0993) and N=4096 (321, logit 25.5255
+vs 25.5368); `decode-gen N=1024 K=16` generated the same 16 token IDs as
+baseline (Blood teacher-forced prefill agreement 16/16, baseline 15/16).
+Current N=4096 last-sample hash is `17511036006614925126` (full logits
+`15196733038750128831`); the earlier documented `12908493355752779822` /
+`10411345115650449594` hashes predate the lane remap. Full-model hashes change
+slightly at the ULP level as expected; top1 is unchanged.
 
 
 Two further memory-path experiments on the paired gate/up kernel were rejected

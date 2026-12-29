@@ -144,7 +144,14 @@ static std::vector<int32_t> MakeTiles(const std::vector<int32_t>& bounds, size_t
   return tiles;
 }
 
-static int run_verify(const char* moddir, const char* kind, const char* suffix, size_t rowbytes) {
+static int F16Ulp(uint16_t a, uint16_t b) {
+  const int ia = (a & 0x8000) ? -(a & 0x7fff) : (a & 0x7fff);
+  const int ib = (b & 0x8000) ? -(b & 0x7fff) : (b & 0x7fff);
+  return std::abs(ia - ib);
+}
+
+static int run_verify(const char* moddir, const char* kind, const char* suffix, size_t rowbytes,
+                      int max_ulp = 0) {
   // variable padded buckets: 64, 128, 64 rows for 3 experts
   std::vector<int> rows = {64, 128, 64};
   size_t total = 256, m = 512, k = 256;
@@ -214,7 +221,8 @@ static int run_verify(const char* moddir, const char* kind, const char* suffix, 
   OK(hipDeviceSynchronize());
   std::vector<uint8_t> yg(ybytes);
   OK(hipMemcpy(yg.data(), dy, ybytes, hipMemcpyDeviceToHost));
-  size_t bad=0;
+  size_t bad=0, ulp_diffs=0;
+  int max_seen=0;
   std::vector<uint8_t> yd(m*rows[0]*(half?2:4));
   for(size_t e=0;e<E;++e){
     size_t nr=rows[e];
@@ -233,11 +241,25 @@ static int run_verify(const char* moddir, const char* kind, const char* suffix, 
     for(size_t r=0;r<m;++r) for(size_t c=0;c<nr;++c){
       size_t gidx = scatter ? (size_t(bounds[e]+c)*m + r)
                             : (r*total + bounds[e]+c);
-      if (std::memcmp(&yg[gidx*stride_g], &yd[(r*nr + c)*stride_g], stride_g)!=0) ++bad;
+      if (stride_g == 2 && max_ulp > 0) {
+        uint16_t a, b;
+        std::memcpy(&a, &yg[gidx*2], 2);
+        std::memcpy(&b, &yd[(r*nr + c)*2], 2);
+        const int d = F16Ulp(a, b);
+        if (d) ++ulp_diffs;
+        if (d > max_seen) max_seen = d;
+        if (d > max_ulp) ++bad;
+      } else if (std::memcmp(&yg[gidx*stride_g], &yd[(r*nr + c)*stride_g], stride_g)!=0) {
+        ++bad;
+      }
     }
     OK(hipFree(dy2));
   }
-  std::printf("%s%s verify E=%zu m=%zu total=%zu k=%zu bad=%zu %s\n", kind, suffix, E, m, total, k, bad, bad? "FAIL":"PASS");
+  if (max_ulp > 0)
+    std::printf("%s%s verify E=%zu m=%zu total=%zu k=%zu bad=%zu max_ulp=%d ulp_diffs=%zu (limit %d) %s\n",
+                kind, suffix, E, m, total, k, bad, max_seen, ulp_diffs, max_ulp, bad? "FAIL":"PASS");
+  else
+    std::printf("%s%s verify E=%zu m=%zu total=%zu k=%zu bad=%zu %s\n", kind, suffix, E, m, total, k, bad, bad? "FAIL":"PASS");
   if(bad) fails++;
   OK(hipFree(dw)); OK(hipFree(dx)); OK(hipFree(dy)); OK(hipFree(dtiles)); OK(hipFree(dbounds)); OK(hipFree(drows_in)); OK(hipFree(drows_out));
   OK(hipModuleUnload(gm)); OK(hipModuleUnload(dm));
@@ -515,7 +537,8 @@ static int run_verify_gu_moe(const char* moddir, bool q5_gu = false) {
   OK(hipDeviceSynchronize());
   std::vector<uint16_t> yffn(m_down * total);
   OK(hipMemcpy(yffn.data(), dyout, m_down * total * 2, hipMemcpyDeviceToHost));
-  size_t ffn_bad = 0;
+  size_t ffn_bad = 0, ffn_ulp_diffs = 0;
+  int ffn_max_ulp = 0;
   for (size_t e = 0; e < E; ++e) {
     size_t nr = rows[e];
     uint16_t* dy_e = nullptr; OK(hipMalloc(&dy_e, m_down * nr * 2));
@@ -526,11 +549,17 @@ static int run_verify_gu_moe(const char* moddir, bool q5_gu = false) {
     OK(hipDeviceSynchronize());
     std::vector<uint16_t> yref(m_down * nr);
     OK(hipMemcpy(yref.data(), dy_e, m_down * nr * 2, hipMemcpyDeviceToHost));
-    for (size_t c = 0; c < nr; ++c) for (size_t r = 0; r < m_down; ++r)
-      if (yffn[(bounds[e] + c) * m_down + r] != yref[r * nr + c]) ++ffn_bad;
+    for (size_t c = 0; c < nr; ++c) for (size_t r = 0; r < m_down; ++r) {
+      const uint16_t a = yffn[(bounds[e] + c) * m_down + r], b = yref[r * nr + c];
+      const int d = F16Ulp(a, b);
+      if (d) ++ffn_ulp_diffs;
+      if (d > ffn_max_ulp) ffn_max_ulp = d;
+      if (d > 1) ++ffn_bad;
+    }
     OK(hipFree(dy_e));
   }
-  std::printf("ffn chain (%s_gu_swiglu_h -> q5_h) verify E=%zu bad=%zu %s\n", q5_gu ? "q5" : "q4", E, ffn_bad, ffn_bad ? "FAIL" : "PASS");
+  std::printf("ffn chain (%s_gu_swiglu_h -> q5_h) verify E=%zu bad=%zu max_ulp=%d ulp_diffs=%zu %s\n",
+              q5_gu ? "q5" : "q4", E, ffn_bad, ffn_max_ulp, ffn_ulp_diffs, ffn_bad ? "FAIL" : "PASS");
   if (ffn_bad) fails++;
 
   OK(hipFree(dwd)); OK(hipFree(dyout)); OK(hipFree(drows_id));
@@ -1153,9 +1182,12 @@ int main(int argc, char** argv){
     if(run_verify(argv[1],"q4","",144)) return 1;
     if(run_verify(argv[1],"q5","",176)) return 1;
     if(run_verify(argv[1],"q6","",210)) return 1;
-    if(run_verify(argv[1],"q6","_h",210)) return 1;
+    // Q5_K/Q6_K down now match Gufo's RoutedDownF16Kernel bit for bit; the
+    // dense shim still accumulates the two K16 halves in the other order and
+    // differs by up to these few F16 ULPs.
+    if(run_verify(argv[1],"q6","_h",210,4)) return 1;
     if(run_verify(argv[1],"q4","_h",144)) return 1;
-    if(run_verify(argv[1],"q5","_h",176)) return 1;
+    if(run_verify(argv[1],"q5","_h",176,1)) return 1;
     if(run_verify_gu_dense(argv[1], 1, 1, 256)) return 1;
     if(run_verify_gu_dense(argv[1], 1, 1, 0)) return 1;
     if(run_verify_gu_dense(argv[1], 17, 23, 512)) return 1;
