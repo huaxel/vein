@@ -429,6 +429,13 @@ pub fn q_props(model_id: str, chat_tmpl: str, total_slots: u64, n_ctx: u64) -> s
     b
 }
 
+pub fn q_count_tokens_body(n: u64) -> str {
+    let b = "{\"input_tokens\":"
+    b.push_u64(n)
+    b.push("}")
+    b
+}
+
 pub fn q_tokenize_body(ids: [u32]) -> str {
     let tb = "{\"tokens\":["
     let i: u64 = 0u64

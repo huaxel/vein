@@ -1165,3 +1165,135 @@ test "gen sample parses defaults and overrides" {
     assert o.min_p > 0.09f32 && o.min_p < 0.11f32
     assert o.seed == 7u32
 }
+
+priv fn t3_anth_tool_choice_outcome(tc: str) -> str {
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":"
+    body.push(tc)
+    body.push("}")
+    let outcome = try {
+        let _ = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+        std.json.Bad { .. } => "malformed",
+    }
+    outcome
+}
+
+priv fn t3_anth_message_outcome(role: str, content_json: str) -> str {
+    let body = "{\"messages\":[{\"role\":\""
+    body.push(role)
+    body.push("\",\"content\":")
+    body.push(content_json)
+    body.push("}]}")
+    let outcome = try {
+        let _ = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+        std.json.Bad { .. } => "malformed",
+    }
+    outcome
+}
+
+priv fn t3_anth_effort_fields(effort: str, enabled: bool) -> (bool, str, str) fails { std.Malformed } {
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]"
+    if enabled {
+        body.push(",\"thinking\":{\"type\":\"enabled\"}")
+        if effort.len() > 0u64 {
+            body.push(",\"output_config\":{\"effort\":\"")
+            body.push(effort)
+            body.push("\"}")
+        }
+    } else {
+        body.push(",\"thinking\":{\"type\":\"disabled\"}")
+    }
+    body.push("}")
+    let root = std.json.Value.parse_bytes(std.bytes.of_str(body)[..]) catch { std.json.Bad { .. } => fail std.Malformed { at: 1u64 } }
+    let conv = anthropic_to_openai(root)?
+    let en = q_json_bool(conv.clone(), "enable_thinking")
+    let re = q_json_str(conv.clone(), "reasoning_effort")
+    let prompt = chat_qwen4_root(conv)?
+    (en, re, prompt)
+}
+
+test "anthropic tool_choice validates allowed shapes" {
+    assert t3_anth_tool_choice_outcome("{\"type\":\"auto\"}") == "ok"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"any\"}") == "ok"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"none\"}") == "ok"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"tool\",\"name\":\"f\"}") == "ok"
+    assert t3_anth_tool_choice_outcome("\"auto\"") == "malformed"
+    assert t3_anth_tool_choice_outcome("{}") == "malformed"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"required\"}") == "malformed"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"tool\"}") == "malformed"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"tool\",\"name\":\"\"}") == "malformed"
+    let none_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"none\"}}"
+    let none = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(none_body)[..])?)?
+    assert jget(none, "tools") is .None
+}
+
+test "anthropic content blocks reject malformed shapes and missing fields" {
+    assert t3_anth_message_outcome("assistant", "[{\"type\":\"image\"}]") == "malformed"
+    assert t3_anth_message_outcome("assistant", "[\"text\"]") == "malformed"
+    assert t3_anth_message_outcome("user", "[{\"type\":\"image\"}]") == "malformed"
+    assert t3_anth_message_outcome("user", "[7]") == "malformed"
+    assert t3_anth_message_outcome("assistant", "[{\"type\":\"tool_use\",\"name\":\"f\",\"input\":{}}]") == "malformed"
+    assert t3_anth_message_outcome("assistant", "[{\"type\":\"tool_use\",\"id\":\"t1\",\"input\":{}}]") == "malformed"
+    assert t3_anth_message_outcome("assistant", "[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"f\"}]") == "malformed"
+    assert t3_anth_message_outcome("assistant", "[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"f\",\"input\":\"x\"}]") == "malformed"
+    assert t3_anth_message_outcome("user", "[{\"type\":\"tool_result\",\"content\":\"x\"}]") == "malformed"
+}
+
+test "anthropic system blocks preserve order and ignore cache_control" {
+    let body = "{\"system\":[{\"type\":\"text\",\"text\":\"First\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Second\"},{\"type\":\"text\",\"text\":\"Third\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+    let prompt = chat_qwen4_root(conv)?
+    let p = prompt.split_once("First\nSecond\nThird")?
+    assert p.before.len() > 0u64
+    assert prompt.contains("cache_control") == false
+    assert prompt.contains("ephemeral") == false
+}
+
+test "anthropic redacted thinking is dropped without corrupting neighbors" {
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Q\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"reason\",\"signature\":\"sig\"},{\"type\":\"redacted_thinking\",\"data\":\"secret\"},{\"type\":\"text\",\"text\":\"visible\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"fn\",\"input\":{\"x\":1}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+    let prompt = chat_qwen4_root(conv)?
+    assert prompt.contains("redacted") == false
+    assert prompt.contains("secret") == false
+    let a = prompt.split_once("reason")?
+    let b = a.after.split_once("visible")?
+    let c = b.after.split_once("fn")?
+    let d = c.after.split_once("ok")?
+    let _ = d
+}
+
+test "anthropic thinking effort aliases map to Qwen template fields" {
+    let (l_en, l_re, l_p) = t3_anth_effort_fields("low", true)?
+    assert l_en && l_re == "low" && l_p.contains("Reasoning effort is set to low.")
+    let (m_en, m_re, m_p) = t3_anth_effort_fields("medium", true)?
+    assert m_en && m_re == "high" && m_p.contains("Reasoning effort is set to high.")
+    let (h_en, h_re, h_p) = t3_anth_effort_fields("high", true)?
+    assert h_en && h_re == "high" && h_p.contains("Reasoning effort is set to high.")
+    let (x_en, x_re, x_p) = t3_anth_effort_fields("max", true)?
+    assert x_en && x_re == "xhigh" && x_p.contains("Reasoning effort is set to xhigh.")
+    let (u_en, u_re, u_p) = t3_anth_effort_fields("bogus", true)?
+    assert u_en && u_re == "high" && u_p.contains("Reasoning effort is set to high.")
+    let (d_en, d_re, d_p) = t3_anth_effort_fields("low", false)?
+    assert d_en == false && d_re == "off"
+    assert d_p.contains("Reasoning effort is set to off.") && d_p.ends_with("<think></think>") == true
+}
+
+test "anthropic count_tokens prompt includes system and tools for both templates" {
+    let anth_body = "{\"system\":[{\"type\":\"text\",\"text\":\"Sys one\"},{\"type\":\"text\",\"text\":\"Sys two\"}],\"messages\":[{\"role\":\"user\",\"content\":\"Use tool\"}],\"tools\":[{\"name\":\"get_weather\",\"description\":\"Get weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(anth_body)[..])?)?
+    let qprompt = chat_qwen4_root(conv.clone())?
+    let gprompt = chat_gemma4_root(conv)?
+    let openai_body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Sys one\\nSys two\"},{\"role\":\"user\",\"content\":\"Use tool\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],\"enable_thinking\":false,\"reasoning_effort\":\"off\"}"
+    let (qwant, _) = chat_qwen4_request(std.json.Value.parse_bytes(std.bytes.of_str(openai_body)[..])?)?
+    let gwant = chat_gemma4_root(std.json.Value.parse_bytes(std.bytes.of_str(openai_body)[..])?)?
+    assert qprompt == qwant
+    assert gprompt == gwant
+    assert qprompt.contains("Sys one\nSys two") && qprompt.contains("get_weather")
+    assert gprompt.contains("Sys one\nSys two") && gprompt.contains("get_weather")
+    assert q_count_tokens_body(7u64) == "{\"input_tokens\":7}"
+}

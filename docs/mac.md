@@ -389,7 +389,9 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   DFlash speculative) returns the same Anthropic SSE sequence buffered and
   parses Gemma4 `<|tool_call>call:name{...}<tool_call|>` blocks into
   `tool_use`. `POST /v1/messages/count_tokens` returns `{"input_tokens":N}` on
-  both servers. Errors on `/v1/messages*` use the Anthropic error envelope.
+  both servers. Requests validate `tool_choice` shapes (`auto`, `any`, `tool`
+  with a name, `none`) and required `tool_use`/`tool_result` fields. Errors on
+  `/v1/messages*` use the Anthropic error envelope.
 - **CLI**: `vein qwen logits MODEL IDS OUT`, `gen MODEL IDS N`,
   `text MODEL PROMPT_FILE N`, `chat MODEL REQUEST.json N`, `bench MODEL
   [reps]`, `profile MODEL`, `debug MODEL IDS OUTDIR LAYER`,

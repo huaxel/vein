@@ -2561,10 +2561,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         let conv = anthropic_to_openai(root)?
         let prompt = chat_gemma4_root(conv)?
         let ids = lbt.tokenize_text(st, prompt[..], false, true)?
-        let resp = "{\"input_tokens\":"
-        resp.push_u64(ids.len())
-        resp.push("}")
-        q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
+        q_send_json_req(fd, "200", q_count_tokens_body(ids.len()), origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && p_str == "/v1/messages" {
@@ -2742,10 +2739,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         let conv = anthropic_to_openai(root)?
         let prompt = chat_gemma4_root(conv)?
         let ids = lbt.tokenize_text(st, prompt[..], false, true)?
-        let resp = "{\"input_tokens\":"
-        resp.push_u64(ids.len())
-        resp.push("}")
-        q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
+        q_send_json_req(fd, "200", q_count_tokens_body(ids.len()), origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && p_str == "/v1/messages" {
@@ -2876,4 +2870,19 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         return ()
     }
     q_send_error_req(fd, "404", "not found", origin, hs.request_id)?
+}
+
+test "Gemma4 stop helpers ignore empty stops and keep earliest match" {
+    let root = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":[\"\",\"STOP\",\"STOP\",\"END\"]}")[..])?
+    let stops = q_stops(root)
+    assert stops.len() == 3u64
+    let (out1, m1) = q_apply_stops("x END y STOP", stops[..])
+    assert out1 == "x " && m1 == "END"
+    let (out2, m2) = q_apply_stops("x STOP y END", stops[..])
+    assert out2 == "x " && m2 == "STOP"
+    let empty = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":[\"\"]}")[..])?
+    let es = q_stops(empty)
+    assert es.len() == 0u64
+    let (out3, m3) = q_apply_stops("keep me", es[..])
+    assert out3 == "keep me" && m3 == ""
 }

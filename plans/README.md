@@ -24,7 +24,7 @@ tree. All five plans are DONE; current follow-up work lives in `BACKLOG.md`.
 | 003  | Add regression tests for Gemma4 template/tokenizer and sampler distributions | P1 | S | — | DONE |
 | 004  | Use last-row head for Gemma4 text/chat/server prompt prefill | P2 | S | — | DONE |
 | 005  | Align VISION/README/BACKLOG with the macOS Metal engine | P3 | S | — | DONE |
-| 006  | 100-item safe improvement plan (10 batches) | P2 | L | — | IN PROGRESS (Batch 2/10) |
+| 006  | 100-item safe improvement plan (10 batches) | P2 | L | — | IN PROGRESS (Batch 3/10) |
 
 Status values: TODO | IN PROGRESS | DONE | BLOCKED (with one-line reason) | REJECTED (with one-line rationale — finding fixed independently or approach abandoned)
 

@@ -2724,12 +2724,12 @@ fn q_stops(root: std.json.Value) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     match jget(root, "stop") {
         .Some(v) => match v {
-            .Str { value } => out.push(value.clone()),
+            .Str { value } => if value.len() > 0u64 { out.push(value.clone()) },
             .List { items } => {
                 let i: u64 = 0u64
                 while i < std.buf.len(items) {
                     match items[i].clone() {
-                        .Str { value } => out.push(value),
+                        .Str { value } => if value.len() > 0u64 { out.push(value) },
                         _ => (),
                     }
                     i += 1u64
@@ -3247,10 +3247,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         let conv = anthropic_to_openai(root)?
         let prompt = chat_qwen4_root(conv)?
         let ids = lbt.tokenize_text(st, prompt[..], false, true)?
-        let resp = "{\"input_tokens\":"
-        resp.push_u64(ids.len())
-        resp.push("}")
-        q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
+        q_send_json_req(fd, "200", q_count_tokens_body(ids.len()), origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && p_str == "/v1/messages" {
@@ -3610,4 +3607,214 @@ test "stream stop finish reports stop_sequence and flush prefix" {
     let fin2 = q_stream_oai_finish_frames(mut sink2, 8u64)
     assert fin2.contains("hello ") && fin2.contains("\"finish_reason\":\"stop\"")
     assert fin2.contains("[DONE]")
+}
+
+test "stop helpers ignore empty entries and keep earliest duplicate match" {
+    let empty_root = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":[]}")[..])?
+    assert q_stops(empty_root).len() == 0u64
+    let one_empty = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":[\"\"]}")[..])?
+    let se = q_stops(one_empty)
+    assert se.len() == 0u64
+    let (eout, em) = q_apply_stops("hello", se[..])
+    assert eout == "hello" && em == ""
+    assert q_stream_hold(se[..], 11u64) == 11u64
+    let dup_root = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":[\"STOP\",\"STOP\",\"END\"]}")[..])?
+    let ds = q_stops(dup_root)
+    assert ds.len() == 3u64
+    let (out1, m1) = q_apply_stops("a END b STOP", ds[..])
+    assert out1 == "a " && m1 == "END"
+    let (out2, m2) = q_apply_stops("a STOP b END", ds[..])
+    assert out2 == "a " && m2 == "STOP"
+    assert q_stream_hold(ds[..], 4u64) == 4u64
+}
+
+test "tool parser handles multiple adjacent and truncated trailing blocks" {
+    let raw = "<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=b>\n<parameter=y>\n2\n</parameter>\n</function>\n</tool_call>"
+    let (rest, calls) = sr_parse_tool_calls(raw)
+    assert rest == ""
+    assert calls.len() == 2u64
+    assert calls[0].name == "a" && calls[0].arguments == "{\"x\":1}"
+    assert calls[1].name == "b" && calls[1].arguments == "{\"y\":2}"
+    let raw2 = "before <tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call> mid <tool_call>\n<function=bad>"
+    let (rest2, calls2) = sr_parse_tool_calls(raw2)
+    assert calls2.len() == 1u64
+    assert rest2.contains("before ") && rest2.contains(" mid <tool_call>") && rest2.contains("<function=bad>")
+
+    let b = std.bytes.of_str(raw)
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < b.len() { bytes.push(b[i]); i += 1u64 }
+    let sink = QStreamSink {
+        anthropic: false,
+        model: "qwen3.6-35b-a3b",
+        pending: Vec.new(),
+        bytes: bytes,
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: true,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 1u64,
+        prompt_n: 5u64,
+        stops: Vec.new(),
+        stop_seq: "",
+        stopped: false,
+        hold: 11u64,
+    }
+    let step = q_stream_oai_advance(mut sink, 11u64)
+    assert step.contains("tool_call") == false
+    let fin = q_stream_oai_finish_frames(mut sink, 64u64)
+    assert fin.contains("call_0") && fin.contains("call_1")
+    assert fin.contains("\"name\":\"a\"") && fin.contains("\"name\":\"b\"")
+    assert fin.contains("[DONE]")
+
+    let bad_raw = "hi <tool_call>\n<function=bad>"
+    let bb = std.bytes.of_str(bad_raw)
+    let bad_bytes: Vec<u8> = Vec.new()
+    let bi: u64 = 0u64
+    while bi < bb.len() { bad_bytes.push(bb[bi]); bi += 1u64 }
+    let bad_sink = QStreamSink {
+        anthropic: false,
+        model: "qwen3.6-35b-a3b",
+        pending: Vec.new(),
+        bytes: bad_bytes,
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: true,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 1u64,
+        prompt_n: 5u64,
+        stops: Vec.new(),
+        stop_seq: "",
+        stopped: false,
+        hold: 11u64,
+    }
+    let bad_fin = q_stream_oai_finish_frames(mut bad_sink, 64u64)
+    assert bad_fin.contains("hi <tool_call>") && bad_fin.contains("<function=bad>")
+    assert bad_fin.contains("tool_calls") == false
+    assert bad_fin.contains("\"finish_reason\":\"stop\"") && bad_fin.contains("[DONE]")
+}
+
+test "stream stops handle UTF-8 splits, split tokens, and tool holdback" {
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push(97u8); bytes.push(98u8); bytes.push(0xC3u8)
+    let sink = QStreamSink {
+        anthropic: true,
+        model: "m",
+        pending: Vec.new(),
+        bytes: bytes,
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: false,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 0u64,
+        prompt_n: 1u64,
+        stops: Vec.new(),
+        stop_seq: "",
+        stopped: false,
+        hold: 4u64,
+    }
+    let step1 = q_stream_anth_advance(mut sink)
+    assert step1.len() == 0u64
+    sink.bytes.push(0xA9u8); sink.bytes.push(99u8); sink.bytes.push(100u8)
+    sink.bytes.push(101u8); sink.bytes.push(102u8); sink.bytes.push(103u8); sink.bytes.push(104u8)
+    let step2 = q_stream_anth_advance(mut sink)
+    let expected = std.text.from_utf8_lossy([97u8, 98u8, 0xC3u8, 0xA9u8, 99u8, 100u8][..])
+    let replacement = std.text.from_utf8_lossy([0xEFu8, 0xBFu8, 0xBDu8][..])
+    assert step2.contains(expected)
+    assert step2.contains(replacement) == false
+
+    let stops: Vec<str> = Vec.new()
+    stops.push("STOP")
+    let sp: Vec<u8> = Vec.new()
+    let head = std.bytes.of_str("hello ST")
+    let hi: u64 = 0u64
+    while hi < head.len() { sp.push(head[hi]); hi += 1u64 }
+    let split_sink = QStreamSink {
+        anthropic: true,
+        model: "m",
+        pending: Vec.new(),
+        bytes: sp,
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: false,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 0u64,
+        prompt_n: 1u64,
+        stops: stops.clone(),
+        stop_seq: "",
+        stopped: false,
+        hold: 4u64,
+    }
+    assert q_stream_check_stop(mut split_sink) == false
+    let tail = std.bytes.of_str("OP tail")
+    let ti: u64 = 0u64
+    while ti < tail.len() { split_sink.bytes.push(tail[ti]); ti += 1u64 }
+    assert q_stream_check_stop(mut split_sink) == true
+    assert split_sink.stop_seq == "STOP"
+    assert std.text.from_utf8_lossy(split_sink.bytes[..]) == "hello "
+
+    let raw = "hi <tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call> STOP tail"
+    let rb = std.bytes.of_str(raw)
+    let tb: Vec<u8> = Vec.new()
+    let ri: u64 = 0u64
+    while ri < rb.len() { tb.push(rb[ri]); ri += 1u64 }
+    let tool_sink = QStreamSink {
+        anthropic: true,
+        model: "m",
+        pending: Vec.new(),
+        bytes: tb,
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: true,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 1u64,
+        prompt_n: 1u64,
+        stops: stops.clone(),
+        stop_seq: "",
+        stopped: false,
+        hold: q_stream_hold(stops[..], 11u64),
+    }
+    assert q_stream_check_stop(mut tool_sink) == true
+    assert tool_sink.stop_seq == "STOP"
+    let tool_step = q_stream_anth_advance(mut tool_sink)
+    assert tool_step.contains("hi ") && tool_step.contains("tool_call") == false
+    let tool_fin = q_stream_anth_finish_frames(mut tool_sink, 64u64)
+    assert tool_fin.contains("tool_use") && tool_fin.contains("STOP") && tool_fin.contains("message_stop")
+}
+
+test "Anthropic SSE emits ordered blocks and usage totals" {
+    let calls: [ToolCall] = [ToolCall { name: "weather", arguments: "{\"city\":\"Paris\"}" }]
+    let sse = sr_anthropic_sse("think", "hello", calls[..], "model-x", 7u64, 11u64, "tool_use", "")
+    let a = sse.split_once("event: message_start")?
+    assert a.before.len() == 0u64
+    assert a.after.contains("\"input_tokens\":7") && a.after.contains("\"output_tokens\":0")
+    let b = a.after.split_once("event: content_block_start")?
+    assert b.before.contains("\"input_tokens\":7")
+    let c = b.after.split_once("event: content_block_delta")?
+    assert c.before.contains("\"type\":\"thinking\"")
+    let d = c.after.split_once("event: content_block_stop")?
+    assert d.before.contains("thinking_delta") && d.before.contains("think")
+    let e = d.after.split_once("event: content_block_start")?
+    assert e.before.contains("\"index\":0")
+    let f = e.after.split_once("event: content_block_delta")?
+    assert f.before.contains("\"type\":\"text\"")
+    let g = f.after.split_once("event: content_block_stop")?
+    assert g.before.contains("text_delta") && g.before.contains("hello")
+    let h = g.after.split_once("event: content_block_start")?
+    assert h.before.contains("\"index\":1")
+    let i = h.after.split_once("event: content_block_delta")?
+    assert i.before.contains("\"type\":\"tool_use\"") && i.before.contains("weather")
+    let j = i.after.split_once("event: content_block_stop")?
+    assert j.before.contains("input_json_delta") && j.before.contains("Paris")
+    let k = j.after.split_once("event: message_delta")?
+    assert k.before.contains("\"index\":2")
+    assert k.after.contains("\"stop_reason\":\"tool_use\"") && k.after.contains("\"output_tokens\":11")
+    let l = k.after.split_once("event: message_stop")?
+    assert l.before.contains("\"output_tokens\":11")
+    assert l.after.contains("\"type\":\"message_stop\"")
 }

@@ -483,8 +483,14 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
                             ()
                         } else if ty == "tool_use" {
                             let cid = j_get_str(b.clone(), "id")
+                            if cid.len() == 0u64 { fail std.Malformed { at: 519u64 } }
                             let name = j_get_str(b.clone(), "name")
-                            let input = jget(b.clone(), "input") ?? std.json.Value.Null
+                            if name.len() == 0u64 { fail std.Malformed { at: 520u64 } }
+                            let input = match jget(b.clone(), "input") {
+                                .Some(v) => v,
+                                .None => fail std.Malformed { at: 521u64 },
+                            }
+                            if !j_is_object(input.clone()) { fail std.Malformed { at: 522u64 } }
                             let fnv = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
                             fnv.push("name", a_json_str(name))
                             fnv.push("arguments", a_json_str(j_tojson(input)))
@@ -534,6 +540,7 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
                             had_text = true
                         } else if ty == "tool_result" {
                             let cid = j_get_str(b.clone(), "tool_use_id")
+                            if cid.len() == 0u64 { fail std.Malformed { at: 523u64 } }
                             let rc = jget(b.clone(), "content") ?? std.json.Value.Null
                             let rtext = a_text_of(rc)?
                             std.buf.push(mut msgs, a_tool_message(cid, rtext))
@@ -562,8 +569,17 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
 
     let tools_off = false
     if jget(root.clone(), "tool_choice") is .Some(tc) {
-        if j_is_object(tc.clone()) && j_get_str(tc, "type") == "none" {
+        if !j_is_object(tc.clone()) { fail std.Malformed { at: 517u64 } }
+        let tcty = j_get_str(tc.clone(), "type")
+        if tcty == "none" {
             tools_off = true
+        } else if tcty == "auto" || tcty == "any" {
+            ()
+        } else if tcty == "tool" {
+            let tcname = j_get_str(tc, "name")
+            if tcname.len() == 0u64 { fail std.Malformed { at: 518u64 } }
+        } else {
+            fail std.Malformed { at: 517u64 }
         }
     }
     if !tools_off {
