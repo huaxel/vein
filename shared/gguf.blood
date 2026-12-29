@@ -6,6 +6,8 @@
 namespace phase0
 
 const MAX_GGUF_PREFIX: u64 = 33_554_432
+const MAX_GGUF_STR_ARRAY: u64 = 1_048_576
+const MAX_GGUF_INT_ARRAY: u64 = 4_194_304
 
 pub struct ModelGeom {
     pub arch: str,
@@ -117,6 +119,11 @@ pub fn value_at_u64(buf: [u8], at: u64, ty: gguf.ValueType) -> u64 fails { std.M
 
 priv fn kv_u64(buf: [u8], entry: gguf.KvEntry) -> u64 fails { std.Malformed } {
     value_at_u64(buf, entry.value_offset, entry.value_type)?
+}
+
+/// Whether strict GGUF inspection accepts the header, unique keys, and tensor names.
+pub fn strict_inspect_ok(buf: [u8], file_size: u64) -> bool {
+    gguf.inspect_strict(buf, file_size).is_ok()
 }
 
 pub fn parse_geometry(buf: [u8], file_size: u64) -> ModelGeom fails { std.Malformed } {
@@ -268,11 +275,19 @@ pub fn meta_get_strs(buf: [u8], want: str) -> Option<Vec<str>> fails { std.Malfo
             if ai.elem_type != .String {
                 fail std.Malformed { at: entry.value_offset }
             }
+            if ai.count > MAX_GGUF_STR_ARRAY { fail std.Malformed { at: entry.value_offset } }
+            if ai.data_offset > buf.len { fail std.Malformed { at: entry.value_offset } }
+            let avail = buf.len - ai.data_offset
+            if ai.count > avail / 8u64 { fail std.Malformed { at: entry.value_offset } }
             let out: Vec<str> = Vec.new()
             let p: u64 = ai.data_offset
             let i: u64 = 0
             while i < ai.count {
+                if p >= buf.len { fail std.Malformed { at: p } }
                 let sr = gguf.read_str_span(buf, p, gguf.MAX_STR_LEN) ?? fail std.Malformed { at: p }
+                if sr.span.len > gguf.MAX_STR_LEN || sr.span.offset > buf.len || sr.span.len > buf.len - sr.span.offset {
+                    fail std.Malformed { at: p }
+                }
                 let s = sr.span.to_str(buf) ?? fail std.Malformed { at: p }
                 out.push(s)
                 p = sr.next
@@ -295,6 +310,9 @@ pub fn meta_get_ints(buf: [u8], want: str) -> Option<Vec<i64>> fails { std.Malfo
                 return .Some(out)
             }
             let ai = entry.as_array_info(buf) ?? fail std.Malformed { at: entry.value_offset }
+            if ai.count > MAX_GGUF_INT_ARRAY { fail std.Malformed { at: entry.value_offset } }
+            if ai.data_offset > buf.len { fail std.Malformed { at: entry.value_offset } }
+            if ai.count > buf.len - ai.data_offset { fail std.Malformed { at: entry.value_offset } }
             let p: u64 = ai.data_offset
             let i: u64 = 0
             while i < ai.count {

@@ -897,7 +897,8 @@ priv fn bpe_word(st: u64, wlen: u64, out: u64, n: u64, cap: u64) -> u64 needs { 
     let o: u64 = 0
     let i: u64 = 0
     while o < wlen {
-        let l = utf8_len(byte_at(word, o))
+        let l0 = utf8_len(byte_at(word, o))
+        let l = if o + l0 > wlen { wlen - o } else { l0 }
         set_arr_u64(so, i, o)
         set_arr_u64(sl, i, l)
         set_i32(sn, i, if o + l >= wlen { -1i32 } else { (i + 1).to_i32() })

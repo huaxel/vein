@@ -1491,3 +1491,353 @@ test "sr_split_think handles markers at boundaries and trailing newlines" {
     let (r5, c5) = sr_split_think(std.bytes.of_str("</think>\n")[..], true)
     assert r5 == "" && c5 == ""
 }
+
+priv fn t5_gguf_header(mut b: Vec<u8>, tensor_count: u64, kv_count: u64) {
+    gguf_push_u32(mut b, 0x4655_4747u32)
+    gguf_push_u32(mut b, 3u32)
+    gguf_push_u64(mut b, tensor_count)
+    gguf_push_u64(mut b, kv_count)
+}
+
+test "GGUF readers reject oversized arrays, huge counts, and invalid types" {
+    let huge_arr: Vec<u8> = Vec.new()
+    t5_gguf_header(mut huge_arr, 0u64, 1u64)
+    gguf_push_str(mut huge_arr, "tokenizer.ggml.tokens")
+    gguf_push_u32(mut huge_arr, 9u32)
+    gguf_push_u32(mut huge_arr, 8u32)
+    gguf_push_u64(mut huge_arr, 1_048_577u64)
+    let o1 = try {
+        let _ = meta_get_strs(huge_arr[..], "tokenizer.ggml.tokens")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o1 == "malformed"
+
+    let short_arr: Vec<u8> = Vec.new()
+    t5_gguf_header(mut short_arr, 0u64, 1u64)
+    gguf_push_str(mut short_arr, "tokenizer.ggml.tokens")
+    gguf_push_u32(mut short_arr, 9u32)
+    gguf_push_u32(mut short_arr, 8u32)
+    gguf_push_u64(mut short_arr, 100u64)
+    gguf_push_u64(mut short_arr, 1u64)
+    short_arr.push(97u8)
+    let o2 = try {
+        let _ = meta_get_strs(short_arr[..], "tokenizer.ggml.tokens")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o2 == "malformed"
+
+    let huge_str: Vec<u8> = Vec.new()
+    t5_gguf_header(mut huge_str, 0u64, 1u64)
+    gguf_push_str(mut huge_str, "tokenizer.ggml.tokens")
+    gguf_push_u32(mut huge_str, 9u32)
+    gguf_push_u32(mut huge_str, 8u32)
+    gguf_push_u64(mut huge_str, 1u64)
+    gguf_push_u64(mut huge_str, 0xFFFF_FFFF_FFFF_FFFFu64)
+    let o3 = try {
+        let _ = meta_get_strs(huge_str[..], "tokenizer.ggml.tokens")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o3 == "malformed"
+
+    let huge_ints: Vec<u8> = Vec.new()
+    t5_gguf_header(mut huge_ints, 0u64, 1u64)
+    gguf_push_str(mut huge_ints, "tokenizer.ggml.token_type")
+    gguf_push_u32(mut huge_ints, 9u32)
+    gguf_push_u32(mut huge_ints, 5u32)
+    gguf_push_u64(mut huge_ints, 4_194_305u64)
+    let o4 = try {
+        let _ = meta_get_ints(huge_ints[..], "tokenizer.ggml.token_type")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o4 == "malformed"
+
+    let bad_scalar: Vec<u8> = Vec.new()
+    t5_gguf_header(mut bad_scalar, 0u64, 1u64)
+    gguf_push_str(mut bad_scalar, "tokenizer.ggml.token_type")
+    gguf_push_u32(mut bad_scalar, 8u32)
+    gguf_push_str(mut bad_scalar, "not-an-int")
+    let o5 = try {
+        let _ = meta_get_ints(bad_scalar[..], "tokenizer.ggml.token_type")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o5 == "malformed"
+    assert meta_get_strs(bad_scalar[..], "tokenizer.ggml.token_type")? is .None
+
+    let huge_hdr: Vec<u8> = Vec.new()
+    t5_gguf_header(mut huge_hdr, 0u64, 1_000_000u64)
+    let o6 = try {
+        let _ = parse_geometry(huge_hdr[..], 0u64)?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o6 == "malformed"
+
+    let dup_reserved: Vec<u8> = Vec.new()
+    t5_gguf_header(mut dup_reserved, 0u64, 2u64)
+    gguf_push_str(mut dup_reserved, "general.architecture")
+    gguf_push_u32(mut dup_reserved, 8u32)
+    gguf_push_str(mut dup_reserved, "a")
+    gguf_push_str(mut dup_reserved, "general.architecture")
+    gguf_push_u32(mut dup_reserved, 8u32)
+    gguf_push_str(mut dup_reserved, "b")
+    let o7 = try {
+        let _ = parse_geometry(dup_reserved[..], 0u64)?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o7 == "malformed"
+
+    let dup_custom: Vec<u8> = Vec.new()
+    t5_gguf_header(mut dup_custom, 0u64, 2u64)
+    gguf_push_str(mut dup_custom, "custom.k")
+    gguf_push_u32(mut dup_custom, 4u32)
+    gguf_push_u32(mut dup_custom, 1u32)
+    gguf_push_str(mut dup_custom, "custom.k")
+    gguf_push_u32(mut dup_custom, 4u32)
+    gguf_push_u32(mut dup_custom, 2u32)
+    assert strict_inspect_ok(dup_custom[..], 0u64) == false
+}
+
+test "tokenizer_chat_template_prefix handles missing empty and valid metadata" {
+    let missing: Vec<u8> = Vec.new()
+    t5_gguf_header(mut missing, 0u64, 0u64)
+    assert tokenizer_chat_template_prefix(missing[..])? == ""
+
+    let empty: Vec<u8> = Vec.new()
+    t5_gguf_header(mut empty, 0u64, 1u64)
+    gguf_push_str(mut empty, "tokenizer.chat_template")
+    gguf_push_u32(mut empty, 8u32)
+    gguf_push_str(mut empty, "")
+    assert tokenizer_chat_template_prefix(empty[..])? == ""
+
+    let valid: Vec<u8> = Vec.new()
+    t5_gguf_header(mut valid, 0u64, 1u64)
+    gguf_push_str(mut valid, "tokenizer.chat_template")
+    gguf_push_u32(mut valid, 8u32)
+    gguf_push_str(mut valid, "<|im_start|>{{ messages }}")
+    assert tokenizer_chat_template_prefix(valid[..])? == "<|im_start|>{{ messages }}"
+
+    let wrong: Vec<u8> = Vec.new()
+    t5_gguf_header(mut wrong, 0u64, 1u64)
+    gguf_push_str(mut wrong, "tokenizer.chat_template")
+    gguf_push_u32(mut wrong, 4u32)
+    gguf_push_u32(mut wrong, 7u32)
+    assert tokenizer_chat_template_prefix(wrong[..])? == ""
+}
+
+priv fn t5_linear_specials(text: str, specials: [str], ids: [u32]) -> Vec<u32> {
+    let b = std.bytes.of_str(text)[..]
+    let out: Vec<u32> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < b.len {
+        let best_len: u64 = 0u64
+        let best_id: u32 = 0xFFFF_FFFFu32
+        let i: u64 = 0u64
+        while i < specials.len {
+            let sb = std.bytes.of_str(specials[i])[..]
+            if sb.len > best_len && pos + sb.len <= b.len {
+                let ok = true
+                let k: u64 = 0u64
+                while k < sb.len {
+                    if b[pos + k] != sb[k] { ok = false }
+                    k += 1u64
+                }
+                if ok {
+                    best_len = sb.len
+                    best_id = ids[i]
+                }
+            }
+            i += 1u64
+        }
+        if best_len > 0u64 {
+            out.push(best_id)
+            pos += best_len
+        } else {
+            out.push(0xFFFF_FFFFu32)
+            pos += 1u64
+        }
+    }
+    out
+}
+
+@tag("native")
+test "native tokenizer empty input and add/parse special combinations" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["<s>", "</s>", "a"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [3i64, 3i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0u64, 1u64, true, true)?
+        defer lbt.destroy(st)
+        let empty = std.bytes.of_str("")[..]
+        assert lbt.tokenize_text(st, empty, false, false)?.len() == 0u64
+        assert lbt.tokenize_text(st, empty, false, true)?.len() == 0u64
+        let e10 = lbt.tokenize_text(st, empty, true, false)?
+        assert e10.len() == 2u64 && e10[0] == 0u32 && e10[1] == 1u32
+        let e11 = lbt.tokenize_text(st, empty, true, true)?
+        assert e11.len() == 2u64 && e11[0] == 0u32 && e11[1] == 1u32
+        let one = std.bytes.of_str("a")[..]
+        let t00 = lbt.tokenize_text(st, one, false, false)?
+        assert t00.len() == 1u64 && t00[0] == 2u32
+        let t01 = lbt.tokenize_text(st, one, false, true)?
+        assert t01.len() == 1u64 && t01[0] == 2u32
+        let t10 = lbt.tokenize_text(st, one, true, false)?
+        assert t10.len() == 3u64 && t10[0] == 0u32 && t10[1] == 2u32 && t10[2] == 1u32
+        let t11 = lbt.tokenize_text(st, one, true, true)?
+        assert t11.len() == 3u64 && t11[0] == 0u32 && t11[1] == 2u32 && t11[2] == 1u32
+    }
+}
+
+@tag("native")
+test "native tokenizer bitmap matches linear special scan on repeated and overlapping tokens" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["<s>", "<s>x", "[X]", "x", "a"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [3i64, 3i64, 3i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let text = "<s><s>x[X][X]<s>x<s><s>x"
+        let got = lbt.tokenize_text(st, std.bytes.of_str(text)[..], false, true)?
+        let specials = ["<s>", "<s>x", "[X]"]
+        let ids = [0u32, 1u32, 2u32]
+        let want = t5_linear_specials(text, specials[..], ids[..])
+        assert got.len() == want.len()
+        let i: u64 = 0u64
+        while i < want.len() {
+            assert got[i] == want[i]
+            i += 1u64
+        }
+    }
+}
+
+@tag("native")
+test "native tokenizer Gemma byte fallback handles invalid UTF-8 and pieces" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["a", "<0xFF>", "<0xC3>", "<0xA9>", "<0x80>"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [1i64, 1i64, 1i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, false, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        lbt.set_gemma(st)
+        let raw: Vec<u8> = Vec.new()
+        raw.push(0xFFu8)
+        raw.push(0xC3u8)
+        raw.push(0xA9u8)
+        raw.push(0x80u8)
+        let ids = lbt.tokenize_text(st, raw[..], false, true)?
+        assert ids.len() == 4u64
+        assert ids[0] == 1u32 && ids[1] == 2u32 && ids[2] == 3u32 && ids[3] == 4u32
+        let back = lbt.detokenize(st, ids[..], false)
+        assert back.len() == raw.len()
+        let i: u64 = 0u64
+        while i < raw.len() {
+            assert back[i] == raw[i]
+            i += 1u64
+        }
+        let out: Vec<u8> = Vec.new()
+        lbt.token_piece(st, 1u32, mut out, false)
+        lbt.token_piece(st, 1u32, mut out, false)
+        assert out.len() == 2u64 && out[0] == 0xFFu8 && out[1] == 0xFFu8
+    }
+}
+
+@tag("native")
+test "native tokenizer Gemma BOS/EOS specials and detok round trip" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["<s>", "</s>", "a", "b", "▁", "<0x0A>", "<tool_call>"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [3i64, 3i64, 1i64, 1i64, 1i64, 1i64, 3i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, false, 0u64, 1u64, true, true)?
+        defer lbt.destroy(st)
+        lbt.set_gemma(st)
+        let text = "a b\n<tool_call>"
+        let ids = lbt.tokenize_text(st, std.bytes.of_str(text)[..], true, true)?
+        assert ids.len() > 3u64
+        assert ids[0] == 0u32 && ids[ids.len() - 1u64] == 1u32
+        let has_tool = false
+        let i: u64 = 0u64
+        while i < ids.len() {
+            if ids[i] == 6u32 { has_tool = true }
+            i += 1u64
+        }
+        assert has_tool
+        let plain = lbt.detokenize(st, ids[..], true)
+        assert std.bytes.to_str(plain[..])? == "a b\n"
+        let full = lbt.detokenize(st, ids[..], false)
+        assert std.bytes.to_str(full[..])? == "<s>a b\n<tool_call></s>"
+        let chat: Vec<u8> = Vec.new()
+        let ci: u64 = 0u64
+        while ci < ids.len() {
+            lbt.token_piece_chat(st, ids[ci], mut chat, true)
+            ci += 1u64
+        }
+        assert std.bytes.to_str(chat[..])? == "a b\n<tool_call>"
+        let no_bos = lbt.tokenize_text(st, std.bytes.of_str("a")[..], false, true)?
+        assert no_bos.len() == 1u64 && no_bos[0] == 2u32
+    }
+}
+
+@tag("native")
+test "native tokenizer unknown ids and short detokenize outputs" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["a", "b", "c", "d", "e"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [1i64, 1i64, 1i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, false, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let empty: [u32] = []
+        let eb = lbt.detokenize(st, empty[..], false)
+        assert eb.len() == 0u64
+        let ids1 = [0u32]
+        let d1 = lbt.detokenize(st, ids1[..], false)
+        assert d1.len() == 1u64
+        let ids2 = [0u32, 1u32]
+        let d2 = lbt.detokenize(st, ids2[..], false)
+        assert d2.len() == 2u64
+        let ids3 = [0u32, 1u32, 2u32]
+        let d3 = lbt.detokenize(st, ids3[..], false)
+        assert d3.len() == 3u64
+        let ids5 = [0u32, 1u32, 2u32, 3u32, 4u32]
+        let d5 = lbt.detokenize(st, ids5[..], false)
+        assert std.bytes.to_str(d5[..])? == "abcde"
+        let out: Vec<u8> = Vec.new()
+        lbt.token_piece(st, 0xFFFF_FFFFu32, mut out, false)
+        lbt.token_piece_chat(st, 999u32, mut out, true)
+        assert out.len() == 0u64
+        let mixed = [0u32, 999u32, 0xFFFF_FFFFu32, 1u32]
+        let dm = lbt.detokenize(st, mixed[..], false)
+        assert std.bytes.to_str(dm[..])? == "ab"
+    }
+}
+
+@tag("native")
+test "native tokenizer cleanup on zero handle and repeated create cycles" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        lbt.destroy(0u64)
+        let toks = ["a", "b"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [1i64, 1i64]
+        let i: u64 = 0u64
+        while i < 32u64 {
+            let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+            let ids = lbt.tokenize_text(st, std.bytes.of_str("ab")[..], false, false)?
+            assert ids.len() == 2u64
+            lbt.destroy(st)
+            i += 1u64
+        }
+        let bad: Vec<u8> = Vec.new()
+        t5_gguf_header(mut bad, 0u64, 2u64)
+        gguf_push_str(mut bad, "tokenizer.ggml.model")
+        gguf_push_u32(mut bad, 8u32)
+        gguf_push_str(mut bad, "gpt2")
+        gguf_push_str(mut bad, "tokenizer.ggml.pre")
+        gguf_push_u32(mut bad, 8u32)
+        gguf_push_str(mut bad, "qwen4")
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let outcome = try {
+                let _ = tokenizer_open(bad[..])?
+                "ok"
+            } catch { std.Malformed { .. } => "malformed" }
+            assert outcome == "malformed"
+            j += 1u64
+        }
+    }
+}
