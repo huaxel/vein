@@ -708,3 +708,771 @@ priv fn render_tool_calls(tool_calls: std.json.Value, mut o: str) fails { std.Ma
         i += 1
     }
 }
+
+// ---- Gemma 4 canonical tool declaration / call formatting ------------------
+
+priv fn g4_str_lt(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len < bb.len { ab.len } else { bb.len }
+    let i = 0u64
+    while i < n {
+        if ab[i] != bb[i] { return ab[i] < bb[i] }
+        i += 1u64
+    }
+    ab.len < bb.len
+}
+
+priv fn g4_upper(s: str) -> str {
+    let b: [u8] = s
+    let o = ""
+    let i = 0u64
+    while i < b.len {
+        let c = b[i]
+        // Schema type names are ASCII; mask keeps the byte provably < 128.
+        let up = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+        o.push_byte(up & 0x7fu8)
+        i += 1u64
+    }
+    o
+}
+
+priv fn g4_type_repr(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => g4_upper(value),
+        .List { items } => {
+            let o = "["
+            let i = 0u64
+            while i < std.buf.len(items) {
+                if i > 0u64 { o.push(", ") }
+                o.push("'")
+                o.push(g4_upper(j_to_str(items[i].clone())))
+                o.push("'")
+                i += 1u64
+            }
+            o.push("]")
+            o
+        },
+        _ => "",
+    }
+}
+
+priv fn g4_sorted_idx(keys: buf<str>) -> Vec<u64> {
+    let n = std.buf.len(keys)
+    let ord: Vec<u64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        ord.push(i)
+        i += 1u64
+    }
+    let a = 1u64
+    while a < n {
+        let idx = ord[a]
+        let ka = keys[idx].clone()
+        let b = a
+        while b > 0 && g4_str_lt(ka, keys[ord[b - 1]].clone()) {
+            ord[b] = ord[b - 1]
+            b -= 1u64
+        }
+        ord[b] = idx
+        a += 1u64
+    }
+    ord
+}
+
+priv fn g4_arg(v: std.json.Value, escape_keys: bool) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => {
+            let o = "<|\"|>"
+            o.push(value)
+            o.push("<|\"|>")
+            o
+        },
+        .List { items } => {
+            let o = "["
+            let i = 0u64
+            while i < std.buf.len(items) {
+                if i > 0u64 { o.push(",") }
+                o.push(g4_arg(items[i].clone(), escape_keys))
+                i += 1u64
+            }
+            o.push("]")
+            o
+        },
+        .Object { keys, values } => {
+            let o = "{"
+            let ord = g4_sorted_idx(keys)
+            let n = std.buf.len(keys)
+            let m = std.buf.len(values)
+            let lim = if m < n { m } else { n }
+            let k = 0u64
+            while k < lim {
+                if k > 0u64 { o.push(",") }
+                let ki = ord[k]
+                if ki < lim {
+                    if escape_keys { o.push("<|\"|>") }
+                    o.push(keys[ki].clone())
+                    if escape_keys { o.push("<|\"|>") }
+                    o.push(":")
+                    o.push(g4_arg(values[ki].clone(), escape_keys))
+                }
+                k += 1u64
+            }
+            o.push("}")
+            o
+        },
+    }
+}
+
+priv fn g4_required_list(v: std.json.Value) -> str {
+    let o = ""
+    match v {
+        .List { items } => {
+            let i = 0u64
+            while i < std.buf.len(items) {
+                if i > 0u64 { o.push(",") }
+                o.push("<|\"|>")
+                o.push(j_to_str(items[i].clone()))
+                o.push("<|\"|>")
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    o
+}
+
+priv fn g4_is_standard(key: str) -> bool {
+    key == "description" || key == "type" || key == "properties" || key == "required" || key == "nullable"
+}
+
+priv fn g4_fmt_params(props_v: std.json.Value, req_v: std.json.Value, filter_keys: bool) -> str fails { std.Malformed } {
+    let keys = match props_v.clone() {
+        .Object { keys, .. } => keys.clone(),
+        _ => fail std.Malformed { at: 460u64 },
+    }
+    let vals = match props_v {
+        .Object { values, .. } => values.clone(),
+        _ => fail std.Malformed { at: 461u64 },
+    }
+    let ord = g4_sorted_idx(keys)
+    let n = std.buf.len(keys)
+    let m = std.buf.len(vals)
+    let lim = if m < n { m } else { n }
+    let o = ""
+    let first = true
+    let k = 0u64
+    while k < lim {
+        let ki = ord[k]
+        if ki < lim {
+            let key = keys[ki].clone()
+            if !filter_keys || !g4_is_standard(key) {
+                let value = vals[ki].clone()
+                if !first { o.push(",") }
+                first = false
+                o.push(key)
+                o.push(":{")
+                let add = false
+                match jget(value.clone(), "description") {
+                    .Some(dv) => if j_truthy(dv.clone()) {
+                        o.push("description:<|\"|>")
+                        o.push(j_to_str(dv))
+                        o.push("<|\"|>")
+                        add = true
+                    },
+                    .None => (),
+                }
+                let tyup = g4_type_repr(jget(value.clone(), "type") ?? std.json.Value.Null)
+                if tyup == "STRING" {
+                    match jget(value.clone(), "enum") {
+                        .Some(ev) => if j_truthy(ev.clone()) {
+                            if add { o.push(",") }
+                            o.push("enum:")
+                            o.push(g4_arg(ev, true))
+                            add = true
+                        },
+                        .None => (),
+                    }
+                } else if tyup == "ARRAY" {
+                    match jget(value.clone(), "items") {
+                        .Some(iv) => {
+                            if j_is_object(iv.clone()) && j_truthy(iv.clone()) {
+                                if add { o.push(",") }
+                                o.push("items:{")
+                                let ikeys = match iv.clone() {
+                                    .Object { keys, .. } => keys.clone(),
+                                    _ => fail std.Malformed { at: 462u64 },
+                                }
+                                let ivals = match iv.clone() {
+                                    .Object { values, .. } => values.clone(),
+                                    _ => fail std.Malformed { at: 463u64 },
+                                }
+                                let iord = g4_sorted_idx(ikeys)
+                                let in_n = std.buf.len(ikeys)
+                                let in_m = std.buf.len(ivals)
+                                let in_lim = if in_m < in_n { in_m } else { in_n }
+                                let req_items = jget(iv.clone(), "required") ?? std.json.Value.Null
+                                let ifirst = true
+                                let ik = 0u64
+                                while ik < in_lim {
+                                    let iki = iord[ik]
+                                    if iki < in_lim {
+                                        let ivv = ivals[iki].clone()
+                                        if !j_is_null(ivv.clone()) {
+                                            let ikey = ikeys[iki].clone()
+                                            if !ifirst { o.push(",") }
+                                            ifirst = false
+                                            if ikey == "properties" {
+                                                o.push("properties:{")
+                                                if j_is_object(ivv.clone()) {
+                                                    o.push(g4_fmt_params(ivv, req_items, false)?)
+                                                }
+                                                o.push("}")
+                                            } else if ikey == "required" {
+                                                o.push("required:[")
+                                                o.push(g4_required_list(ivv))
+                                                o.push("]")
+                                            } else if ikey == "type" {
+                                                o.push("type:")
+                                                match ivv.clone() {
+                                                    .Str { value } => {
+                                                        let sv: std.json.Value = .Str { value: g4_upper(value) }
+                                                        o.push(g4_arg(sv, true))
+                                                    },
+                                                    .List { items } => {
+                                                        let uv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                                                        let ui = 0u64
+                                                        while ui < std.buf.len(items) {
+                                                            let tv: std.json.Value = .Str { value: g4_upper(j_to_str(items[ui].clone())) }
+                                                            std.buf.push(mut uv, tv)
+                                                            ui += 1u64
+                                                        }
+                                                        let lv: std.json.Value = .List { items: uv }
+                                                        o.push(g4_arg(lv, true))
+                                                    },
+                                                    _ => o.push(g4_arg(ivv, true)),
+                                                }
+                                            } else {
+                                                o.push(ikey)
+                                                o.push(":")
+                                                o.push(g4_arg(ivv, true))
+                                            }
+                                        }
+                                    }
+                                    ik += 1u64
+                                }
+                                o.push("}")
+                                add = true
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                match jget(value.clone(), "nullable") {
+                    .Some(nv) => if j_truthy(nv) {
+                        if add { o.push(",") }
+                        o.push("nullable:true")
+                        add = true
+                    },
+                    .None => (),
+                }
+                if tyup == "OBJECT" {
+                    let own_req = jget(value.clone(), "required") ?? std.json.Value.Null
+                    match jget(value.clone(), "properties") {
+                        .Some(pv) => if j_is_object(pv.clone()) {
+                            if add { o.push(",") }
+                            o.push("properties:{")
+                            o.push(g4_fmt_params(pv, own_req.clone(), false)?)
+                            o.push("}")
+                            add = true
+                        },
+                        .None => {
+                            if j_is_object(value.clone()) {
+                                if add { o.push(",") }
+                                o.push("properties:{")
+                                o.push(g4_fmt_params(value.clone(), own_req.clone(), true)?)
+                                o.push("}")
+                                add = true
+                            }
+                        },
+                    }
+                    if j_truthy(own_req.clone()) {
+                        if add { o.push(",") }
+                        o.push("required:[")
+                        o.push(g4_required_list(own_req.clone()))
+                        o.push("]")
+                        add = true
+                    }
+                }
+                if add { o.push(",") }
+                o.push("type:<|\"|>")
+                o.push(tyup)
+                o.push("<|\"|>}")
+            }
+        }
+        k += 1u64
+    }
+    o
+}
+
+priv fn g4_fmt_decl(tool: std.json.Value) -> str fails { std.Malformed } {
+    let fnv = match jget(tool.clone(), "function") {
+        .Some(f) => if j_is_object(f.clone()) { f } else { tool.clone() },
+        .None => tool.clone(),
+    }
+    let name = j_get_str(fnv.clone(), "name")
+    let desc = j_get_str(fnv.clone(), "description")
+    let o = "declaration:"
+    o.push(name)
+    o.push("{description:<|\"|>")
+    o.push(desc)
+    o.push("<|\"|>")
+    let params = jget(fnv.clone(), "parameters") ?? std.json.Value.Null
+    if j_truthy(params.clone()) {
+        o.push(",parameters:{")
+        let props = jget(params.clone(), "properties") ?? std.json.Value.Null
+        if j_truthy(props.clone()) {
+            o.push("properties:{")
+            let req = jget(params.clone(), "required") ?? std.json.Value.Null
+            o.push(g4_fmt_params(props, req, false)?)
+            o.push("},")
+        }
+        let req = jget(params.clone(), "required") ?? std.json.Value.Null
+        if j_truthy(req.clone()) {
+            o.push("required:[")
+            o.push(g4_required_list(req))
+            o.push("],")
+        }
+        let pty = g4_type_repr(jget(params, "type") ?? std.json.Value.Null)
+        if pty.len() > 0u64 {
+            o.push("type:<|\"|>")
+            o.push(pty)
+            o.push("<|\"|>}")
+        }
+    }
+    if jhas(fnv.clone(), "response") {
+        let rv = jget(fnv, "response") ?? std.json.Value.Null
+        o.push(",response:{")
+        let rdesc = j_get_str(rv.clone(), "description")
+        if rdesc.len() > 0u64 {
+            o.push("description:<|\"|>")
+            o.push(rdesc)
+            o.push("<|\"|>,")
+        }
+        let rty = g4_upper(j_get_str(rv, "type"))
+        if rty == "OBJECT" {
+            o.push("type:<|\"|>OBJECT<|\"|>}")
+        }
+    }
+    o.push("}")
+    o
+}
+
+priv fn g4_fmt_tool_response(name: str, response: std.json.Value) -> str {
+    let o = "<|tool_response>response:"
+    o.push(name)
+    o.push("{")
+    match response.clone() {
+        .Object { keys, values } => {
+            let ord = g4_sorted_idx(keys)
+            let n = std.buf.len(keys)
+            let m = std.buf.len(values)
+            let lim = if m < n { m } else { n }
+            let k = 0u64
+            while k < lim {
+                if k > 0u64 { o.push(",") }
+                let ki = ord[k]
+                if ki < lim {
+                    o.push(keys[ki].clone())
+                    o.push(":")
+                    o.push(g4_arg(values[ki].clone(), false))
+                }
+                k += 1u64
+            }
+        },
+        _ => {
+            o.push("value:")
+            o.push(g4_arg(response, false))
+        },
+    }
+    o.push("}<tool_response|>")
+    o
+}
+
+priv fn g4_fmt_tool_call(call: std.json.Value) -> str {
+    let name = ""
+    let args: Option<std.json.Value> = .None
+    match jget(call, "function") {
+        .Some(fv) => {
+            if j_is_object(fv.clone()) {
+                name = j_get_str(fv.clone(), "name")
+                args = jget(fv, "arguments")
+            }
+        },
+        .None => (),
+    }
+    if name.len() == 0u64 {
+        name = j_get_str(call, "name")
+        args = jget(call, "arguments")
+    }
+    let o = "<|tool_call>call:"
+    o.push(name)
+    o.push("{")
+    match args {
+        .Some(av) => match av.clone() {
+            .Object { keys, values } => {
+                let ord = g4_sorted_idx(keys)
+                let n = std.buf.len(keys)
+                let m = std.buf.len(values)
+                let lim = if m < n { m } else { n }
+                let k = 0u64
+                while k < lim {
+                    if k > 0u64 { o.push(",") }
+                    let ki = ord[k]
+                    if ki < lim {
+                        o.push(keys[ki].clone())
+                        o.push(":")
+                        o.push(g4_arg(values[ki].clone(), false))
+                    }
+                    k += 1u64
+                }
+            },
+            .Str { value } => {
+                let parsed = try {
+                    std.json.Value.parse_bytes(std.bytes.of_str(value)[..])?
+                } catch {
+                    std.json.Bad { .. } => std.json.Value.Null,
+                }
+                match parsed {
+                    .Object { keys, values } => {
+                        let ord = g4_sorted_idx(keys)
+                        let n = std.buf.len(keys)
+                        let m = std.buf.len(values)
+                        let lim = if m < n { m } else { n }
+                        let k = 0u64
+                        while k < lim {
+                            if k > 0u64 { o.push(",") }
+                            let ki = ord[k]
+                            if ki < lim {
+                                o.push(keys[ki].clone())
+                                o.push(":")
+                                o.push(g4_arg(values[ki].clone(), false))
+                            }
+                            k += 1u64
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    o.push("}<tool_call|>")
+    o
+}
+
+priv fn g4_call_name(m: std.json.Value, id: str) -> str {
+    match jget(m, "tool_calls") {
+        .Some(.List { items }) => {
+            let i = 0u64
+            while i < std.buf.len(items) {
+                let call = items[i].clone()
+                let cid = j_get_str(call.clone(), "id")
+                if cid == id {
+                    match jget(call.clone(), "function") {
+                        .Some(f) => return j_get_str(f, "name"),
+                        .None => (),
+                    }
+                }
+                i += 1u64
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+// ---- Gemma 4 canonical chat template (text messages) -----------------------
+
+priv fn gemma_content(m: std.json.Value) -> str {
+    let o = ""
+    match jget(m, "content") {
+        .Some(v) => match v {
+            .Null => (),
+            .Str { value } => o = value,
+            .List { items } => {
+                let i = 0u64
+                while i < std.buf.len(items) {
+                    let item = items[i].clone()
+                    match item.clone() {
+                        .Str { value } => o.push(value),
+                        .Object { .. } => {
+                            let ty = j_get_str(item, "type")
+                            if ty == "text" {
+                                o.push(j_text_default(jget(item, "text")))
+                            } else if ty == "image" || ty == "image_url" {
+                                o.push("<|image|>")
+                            } else if ty == "audio" || ty == "input_audio" {
+                                o.push("<|audio|>")
+                            } else if ty == "video" {
+                                o.push("<|video|>")
+                            }
+                        },
+                        _ => (),
+                    }
+                    i += 1u64
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    o
+}
+
+priv fn gemma_str_field(m: std.json.Value, key: str) -> str {
+    match jget(m, key) {
+        .Some(v) => match v {
+            .Str { value } => value,
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+pub fn chat_gemma4_json(body: [u8]) -> str fails { std.Malformed } {
+    let root = std.json.Value.parse_bytes(body) catch {
+        std.json.Bad { .. } => fail std.Malformed { at: 405u64 },
+    }
+    chat_gemma4_root(root)?
+}
+
+pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
+    if !j_is_object(root) { fail std.Malformed { at: 450u64 } }
+    let msgs = match jget(root.clone(), "messages") {
+        .Some(.List { items }) => items.clone(),
+        .Some(_) => fail std.Malformed { at: 451u64 },
+        .None => fail std.Malformed { at: 452u64 },
+    }
+    let n = std.buf.len(msgs)
+    let et = match jget(root.clone(), "enable_thinking") {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    }
+    let pt = match jget(root.clone(), "preserve_thinking") {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    }
+    let agp = match jget(root.clone(), "add_generation_prompt") {
+        .Some(v) => j_truthy(v),
+        .None => true,
+    }
+    let has_tools = match jget(root.clone(), "tools") {
+        .Some(v) => j_truthy(v),
+        .None => false,
+    }
+    let o = "<bos>"
+    let start = 0u64
+    let first_sys = n > 0u64 && (j_role(msgs[0].clone()) == "system" || j_role(msgs[0].clone()) == "developer")
+    let prev_type = ""
+    if et || has_tools || first_sys {
+        o.push("<|turn>system\n")
+        if et {
+            o.push("<|think|>\n")
+            prev_type = "think"
+        }
+        if first_sys {
+            let cm = gemma_content(msgs[0].clone()).trim()
+            o.push(cm)
+            start = 1u64
+        }
+        if has_tools {
+            match jget(root.clone(), "tools") {
+                .Some(.List { items }) => {
+                    let ti = 0u64
+                    while ti < std.buf.len(items) {
+                        let tool = items[ti].clone()
+                        o.push("<|tool>")
+                        o.push(g4_fmt_decl(tool)?)
+                        o.push("<tool|>")
+                        ti += 1u64
+                    }
+                },
+                _ => (),
+            }
+            prev_type = "tool"
+        }
+        o.push("<turn|>\n")
+    }
+    let last_user: i64 = -1i64
+    let ui = start
+    while ui < n {
+        if j_role(msgs[ui].clone()) == "user" { last_user = ui.to_i64() }
+        ui += 1u64
+    }
+    let prev_role = ""
+    let i = start
+    while i < n {
+        let m = msgs[i].clone()
+        let role = j_role(m.clone())
+        if role != "tool" {
+            prev_type = ""
+            let out_role = if role == "assistant" { "model" } else { role }
+            let cont = out_role == "model" && prev_role == "assistant"
+            if !cont {
+                o.push("<|turn>")
+                o.push(out_role)
+                o.push("\n")
+            }
+            // reasoning content (optional reasoning/reasoning_content string)
+            let th = gemma_str_field(m.clone(), "reasoning_content")
+            if th.len() == 0u64 { th = gemma_str_field(m.clone(), "reasoning") }
+            let gate = i.to_i64() > last_user || (pt && true)
+            if th.len() > 0u64 && gate {
+                o.push("<|channel>thought\n")
+                o.push(th)
+                o.push("\n<channel|>")
+            }
+            let has_tc = false
+            match jget(m.clone(), "tool_calls") {
+                .Some(tcv) => if j_truthy(tcv.clone()) {
+                    has_tc = true
+                    match tcv {
+                        .List { items } => {
+                            let ci = 0u64
+                            while ci < std.buf.len(items) {
+                                o.push(g4_fmt_tool_call(items[ci].clone()))
+                                ci += 1u64
+                            }
+                        },
+                        _ => (),
+                    }
+                    prev_type = "tool_call"
+                },
+                .None => (),
+            }
+            let tr_out = false
+            match jget(m.clone(), "tool_responses") {
+                .Some(trv) => if j_truthy(trv.clone()) {
+                    match trv {
+                        .List { items } => {
+                            let ci = 0u64
+                            while ci < std.buf.len(items) {
+                                let item = items[ci].clone()
+                                let rname = gemma_str_field(item.clone(), "name")
+                                let nm = if rname.len() == 0u64 { "unknown" } else { rname }
+                                let resp = jget(item, "response") ?? std.json.Value.Null
+                                o.push(g4_fmt_tool_response(nm, resp))
+                                ci += 1u64
+                            }
+                        },
+                        _ => (),
+                    }
+                    tr_out = true
+                    prev_type = "tool_response"
+                },
+                .None => (),
+            }
+            if has_tc && !tr_out {
+                let k = i + 1u64
+                let scanning = true
+                while k < n && scanning {
+                    let follow = msgs[k].clone()
+                    if j_role(follow.clone()) != "tool" {
+                        scanning = false
+                    } else {
+                        let cid = gemma_str_field(follow.clone(), "tool_call_id")
+                        let tname = g4_call_name(m, cid)
+                        if tname.len() == 0u64 {
+                            tname = gemma_str_field(follow.clone(), "name")
+                        }
+                        if tname.len() == 0u64 { tname = "unknown" }
+                        match jget(follow.clone(), "content") {
+                            .Some(cv) => match cv.clone() {
+                                .Str { value } => {
+                                    o.push(g4_fmt_tool_response(tname, .Str { value: value }))
+                                },
+                                .List { items } => {
+                                    let txt = ""
+                                    let pi = 0u64
+                                    while pi < std.buf.len(items) {
+                                        let part = items[pi].clone()
+                                        if j_get_str(part.clone(), "type") == "text" {
+                                            txt.push(j_text_default(jget(part, "text")))
+                                        }
+                                        pi += 1u64
+                                    }
+                                    o.push(g4_fmt_tool_response(tname, .Str { value: txt }))
+                                    pi = 0u64
+                                    while pi < std.buf.len(items) {
+                                        let part = items[pi].clone()
+                                        let pty = j_get_str(part, "type")
+                                        if pty == "image" || pty == "image_url" {
+                                            o.push("<|image|>")
+                                        } else if pty == "audio" || pty == "input_audio" {
+                                            o.push("<|audio|>")
+                                        } else if pty == "video" {
+                                            o.push("<|video|>")
+                                        }
+                                        pi += 1u64
+                                    }
+                                },
+                                _ => o.push(g4_fmt_tool_response(tname, cv)),
+                            },
+                            .None => o.push(g4_fmt_tool_response(tname, .Null)),
+                        }
+                        tr_out = true
+                        prev_type = "tool_response"
+                        k += 1u64
+                    }
+                }
+            }
+            let content = gemma_content(m.clone()).trim()
+            o.push(content)
+            let has_content = content.trim().len() > 0u64
+            // next non-tool role
+            let next_role = ""
+            let found = false
+            let j = i + 1u64
+            while j < n && !found {
+                let r = j_role(msgs[j].clone())
+                if r != "tool" {
+                    next_role = r
+                    found = true
+                }
+                j += 1u64
+            }
+            let continues = out_role == "model" && next_role == "assistant" && (!has_tc || tr_out)
+            if prev_type == "tool_call" && !tr_out {
+                o.push("<|tool_response>")
+            } else if continues {
+                ()
+            } else if !(tr_out && !has_content && !found) {
+                o.push("<turn|>\n")
+            }
+            prev_role = role
+        }
+        i += 1u64
+    }
+    if agp {
+        if prev_type != "tool_response" && prev_type != "tool_call" {
+            o.push("<|turn>model\n")
+            if !et {
+                o.push("<|channel>thought\n<channel|>")
+            }
+        } else if prev_type == "tool_response" && et {
+            o.push("<|channel>thought\n")
+        }
+    }
+    o
+}

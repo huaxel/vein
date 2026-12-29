@@ -908,6 +908,32 @@ test "arg helpers report position and malformed_message formats it" {
     assert malformed_message(1234u64) == "malformed input (code 1234)"
 }
 
+test "chat template renders gemma4 prompt and tools" {
+    let body = std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}")
+    let s = chat_gemma4_json(body[..])?
+    assert s == "<bos><|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+
+    // System turn + assistant tool call + tool response + tools declaration.
+    let tools_body = std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Be helpful.\"},{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"unit\":\"c\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"sunny\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"]}}}],\"add_generation_prompt\":false}")
+    let t = chat_gemma4_json(tools_body[..])?
+    let _decl = t.split_once("<|tool>declaration:get_weather{")?
+    let _city = t.split_once("city")?
+    let _close = t.split_once("<tool|>")?
+    let _call = t.split_once("<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,unit:<|\"|>c<|\"|>}<tool_call|>")?
+    let _resp = t.split_once("<|tool_response>response:get_weather{")?
+    let _sunny = t.split_once("sunny")?
+
+    // Invalid messages shape fails as malformed.
+    let bad = std.bytes.of_str("{\"messages\":\"not-a-list\"}")
+    let outcome = try {
+        let _ = chat_gemma4_json(bad[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert outcome == "malformed"
+}
+
 @tag("native")
 test "native tokenizer gemma4 spm split, byte fallback and detok" {
     provide { std.Unsafe, lbt.CAlloc } {
