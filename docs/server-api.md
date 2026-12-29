@@ -22,9 +22,9 @@ Every server binds loopback only and enforces the policy in
 | `/slots` | `GET`, `HEAD` → active slot objects (`[]` when idle) | `GET` → `[]` | `GET` → `[]` |
 | `/slots/unpin` | `POST` `{}` or `{"id":N}` → `{"unpinned":N}`; clears pinned prefix slots | — | — |
 | `/tokenize` | `POST` `{"content":...}` → `{"tokens":[...]}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` |
-| `/v1/completions` | `POST` raw `prompt`, JSON or SSE | `POST` alias for `/completion` | `POST` alias for `/completion` |
-| `/completion` | — | `POST`; non-streaming JSON | `POST`; non-streaming JSON |
-| `/v1/completion` | — | `POST` alias for `/completion` | `POST` alias for `/completion` |
+| `/v1/completions` | `POST` raw `prompt`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
+| `/completion` | — | `POST`; JSON or OpenAI text-completion SSE | `POST`; JSON or OpenAI text-completion SSE |
+| `/v1/completion` | — | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
 | `/v1/chat/completions` | `POST` OpenAI chat, tools, JSON or real-time SSE | `POST` OpenAI chat, tools, stop, JSON or real-time SSE | `POST` OpenAI chat, tools, stop, JSON or real-time SSE |
 | `/chat/completions` | — | `POST` alias for `/v1/chat/completions` | `POST` alias for `/v1/chat/completions` |
 | `/v1/messages` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; buffered SSE; Gemma4 tool parser; `stop_sequences` |

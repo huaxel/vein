@@ -2308,7 +2308,7 @@ pub fn gemma4_generate_text_sampled(mut e: G4Engine, st: u64, text: str, n_gen: 
 }
 
 /// Streaming Gemma4 greedy decode: emits SSE content deltas per token.
-pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample, stops: [str], fd: std.os.Fd, model: str) -> (u64, u64) needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample, stops: [str], completion: bool, fd: std.os.Fd, model: str) -> (u64, u64) needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
     let ids = lbt.tokenize_text(st, text[..], add_special, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 40_300u64 } }
     let N = ids.len()
@@ -2321,7 +2321,7 @@ pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, a
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
     if rc != 0i32 { fail std.Malformed { at: 40_302u64 } }
-    let sink = g4_stream_new(stops)
+    let sink = g4_stream_new(stops, completion)
     if sp.temperature > 0.0f32 {
         let mut_work = lbs.work_new()
         defer lbs.work_free(move mut_work)
@@ -2597,7 +2597,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
             sse_headers(fd, origin, hs.request_id.clone())?
             hs.headers_sent = true
             sse_role(fd, "gemma-4-26b-a4b")?
-            let (p_tok, g_tok) = gemma4_stream_generate(mut e, st, text, n_gen, false, sp, stops[..], fd, "gemma-4-26b-a4b")?
+            let (p_tok, g_tok) = gemma4_stream_generate(mut e, st, text, n_gen, false, sp, stops[..], false, fd, "gemma-4-26b-a4b")?
             let _ = p_tok
             let _ = g_tok
             return ()
@@ -2623,7 +2623,19 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         let mt2 = q_json_u64(root, "max_tokens", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
         let stops = q_stops(root.clone())
+        let streaming = q_json_bool(root.clone(), "stream")
         let sp = q_gen_sample(root)
+        if streaming {
+            let ids = lbt.tokenize_text(st, prompt[..], true, true)?
+            if ids.len() == 0u64 { fail std.Malformed { at: 40_511u64 } }
+            if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_515u64 } }
+            sse_headers(fd, origin, hs.request_id.clone())?
+            hs.headers_sent = true
+            let (p_tok, g_tok) = gemma4_stream_generate(mut e, st, prompt, n_gen, true, sp, stops[..], true, fd, "gemma-4-26b-a4b")?
+            let _ = p_tok
+            let _ = g_tok
+            return ()
+        }
         let r = if sp.temperature > 0.0f32 { gemma4_generate_text_sampled(mut e, st, prompt, n_gen, true, sp)? } else { gemma4_generate_text(mut e, st, prompt, n_gen, true)? }
         let (trimmed, _) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
@@ -2757,9 +2769,9 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         if ids.len() == 0u64 { fail std.Malformed { at: 40_507u64 } }
         if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_508u64 } }
         let r = if sp.temperature > 0.0f32 {
-            gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], false, fd, "")?
+            gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], false, false, fd, "")?
         } else {
-            gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], false, fd, "")?
+            gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], false, false, fd, "")?
         }
         let stream = q_json_bool(conv.clone(), "stream")
         let body = g4_anthropic_result(r, conv, "gemma-4-26b-a4b", n_gen, stream)
@@ -2789,12 +2801,11 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
                 sse_headers(fd, origin, hs.request_id.clone())?
                 hs.headers_sent = true
                 sse_role(fd, "gemma-4-26b-a4b")?
-                let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], true, fd, "gemma-4-26b-a4b")?
+                let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], false, true, fd, "gemma-4-26b-a4b")?
                 if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
-                sse_finish(fd, "gemma-4-26b-a4b")?
                 return ()
             }
-            let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], false, fd, "")?
+            let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], false, false, fd, "")?
             if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
             let (trimmed, _) = q_apply_stops(r.text, stops[..])
             let resp = "{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
@@ -2816,12 +2827,11 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             sse_headers(fd, origin, hs.request_id.clone())?
             hs.headers_sent = true
             sse_role(fd, "gemma-4-26b-a4b")?
-            let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], true, fd, "gemma-4-26b-a4b")?
+            let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], false, true, fd, "gemma-4-26b-a4b")?
             let _ = r
-            sse_finish(fd, "gemma-4-26b-a4b")?
             return ()
         }
-        let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], false, fd, "")?
+        let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], false, false, fd, "")?
         let (trimmed, _) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
         resp.push(jstr(trimmed))
@@ -2842,12 +2852,28 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         let mt2 = q_json_u64(root, "max_tokens", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
         let stops = q_stops(root.clone())
+        let streaming = q_json_bool(root.clone(), "stream")
         let sp = q_gen_sample(root)
+        if streaming {
+            let ids = lbt.tokenize_text(st, prompt[..], true, true)?
+            if ids.len() == 0u64 { fail std.Malformed { at: 40_516u64 } }
+            if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_517u64 } }
+            sse_headers(fd, origin, hs.request_id.clone())?
+            hs.headers_sent = true
+            if sp.temperature > 0.0f32 {
+                let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], true, true, fd, "gemma-4-26b-a4b")?
+                let _ = r
+            } else {
+                let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], true, true, fd, "gemma-4-26b-a4b")?
+                let _ = r
+            }
+            return ()
+        }
         if sp.temperature > 0.0f32 {
             let ids = lbt.tokenize_text(st, prompt[..], true, true)?
             if ids.len() == 0u64 { fail std.Malformed { at: 40_511u64 } }
             if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_515u64 } }
-            let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], false, fd, "")?
+            let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], false, false, fd, "")?
             if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
             let (trimmed, _) = q_apply_stops(r.text, stops[..])
             let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
@@ -2865,7 +2891,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         let ids = lbt.tokenize_text(st, prompt[..], true, true)?
         if ids.len() == 0u64 { fail std.Malformed { at: 40_516u64 } }
         if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_517u64 } }
-        let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], false, fd, "")?
+        let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], false, false, fd, "")?
         let (trimmed, _) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
         resp.push(jstr(trimmed))

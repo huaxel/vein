@@ -333,7 +333,10 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   [max_ctx=1024] [shader]` loads the tokenizer and engine once and serves
   loopback HTTP: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`
   (and `/chat/completions`), and `POST /completion` / `/v1/completions` /
-  `/v1/completion`. Chat requests render the Qwen4 template (OpenAI `messages`
+  `/v1/completion`. Completion routes return JSON by default and, with
+  `"stream": true`, SSE chunks with `choices[0].text` followed by a final
+  `finish_reason: "stop"` chunk and `[DONE]`; stop sequences use the same
+  holdback/trimming as chat streaming. Chat requests render the Qwen4 template (OpenAI `messages`
   with `add_generation_prompt` defaulting to true), use `max_tokens` or
   `n_predict` capped at 512, run greedy MTP/decode, and return JSON with usage
   token counts. `stream: true` switches chat completions to SSE

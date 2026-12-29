@@ -2686,6 +2686,7 @@ pub fn qwen_generate_text_sampled(mut e: QEngine, st: u64, text: str, n_gen: u64
 
 pub struct QStreamSink {
     pub anthropic: bool,
+    pub completion: bool,
     pub model: str,
     pub pending: Vec<u8>,
     pub bytes: Vec<u8>,
@@ -2818,6 +2819,31 @@ fn q_stream_anth_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
     out
 }
 
+fn q_stream_completion_advance(mut sink: QStreamSink) -> str {
+    let hold = if sink.stopped { 0u64 } else { sink.hold }
+    let safe = sr_safe_stream_len(sink.bytes[..], hold)
+    if safe > sink.from {
+        let txt = std.text.from_utf8_lossy(sink.bytes[sink.from..safe])
+        sink.from = safe
+        return sse_frame(sse_completion_chunk(sink.model, txt))
+    }
+    ""
+}
+
+fn q_stream_completion_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
+    let _ = n_gen
+    if sink.dead { return "" }
+    let out = ""
+    if sink.bytes.len() > sink.from {
+        let txt = std.text.from_utf8_lossy(sink.bytes[sink.from..])
+        out.push(sse_frame(sse_completion_chunk(sink.model, txt)))
+        sink.from = sink.bytes.len()
+    }
+    out.push(sse_frame(sse_completion_stop(sink.model)))
+    out.push("data: [DONE]\n\n")
+    out
+}
+
 fn q_has_tools(root: std.json.Value) -> bool {
     match jget(root, "tools") {
         .Some(v) => match v { .List { items } => std.buf.len(items) > 0u64, _ => false },
@@ -2851,7 +2877,7 @@ fn q_stream_oai_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
 
 fn q_stream_emit(st: u64, tok: u32, fd: std.os.Fd, mut sink: QStreamSink) -> () needs { std.Unsafe, std.sys.Net, lbt.CAlloc } fails { std.sys.IoError } {
     if sink.dead { return () }
-    if !sink.anthropic && !sink.has_tools && sink.stops.len() == 0u64 {
+    if !sink.completion && !sink.anthropic && !sink.has_tools && sink.stops.len() == 0u64 {
         let ok = try {
             sse_emit_token(st, tok, fd, sink.model, mut sink.pending)?
             true
@@ -2875,7 +2901,9 @@ fn q_stream_emit(st: u64, tok: u32, fd: std.os.Fd, mut sink: QStreamSink) -> () 
     }
     sink.pending.clear()
     let _ = q_stream_check_stop(mut sink)
-    let out = if sink.anthropic {
+    let out = if sink.completion {
+        q_stream_completion_advance(mut sink)
+    } else if sink.anthropic {
         q_stream_anth_advance(mut sink)
     } else {
         let h = if sink.stopped { 0u64 } else { sink.hold }
@@ -2898,7 +2926,7 @@ fn q_stream_emit(st: u64, tok: u32, fd: std.os.Fd, mut sink: QStreamSink) -> () 
 
 fn q_stream_finish(st: u64, n_gen: u64, fd: std.os.Fd, mut sink: QStreamSink) -> () needs { std.Unsafe, std.sys.Net, lbt.CAlloc } fails { std.sys.IoError } {
     if sink.dead { return () }
-    if !sink.anthropic && !sink.has_tools && sink.stops.len() == 0u64 {
+    if !sink.completion && !sink.anthropic && !sink.has_tools && sink.stops.len() == 0u64 {
         let ok = try {
             sse_emit_pending(fd, sink.model, sink.pending)?
             true
@@ -2911,7 +2939,9 @@ fn q_stream_finish(st: u64, n_gen: u64, fd: std.os.Fd, mut sink: QStreamSink) ->
         }
         return ()
     }
-    let out = if sink.anthropic {
+    let out = if sink.completion {
+        q_stream_completion_finish_frames(mut sink, n_gen)
+    } else if sink.anthropic {
         q_stream_anth_finish_frames(mut sink, n_gen)
     } else {
         q_stream_oai_finish_frames(mut sink, n_gen)
@@ -3309,6 +3339,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
             q_send_raw_str(fd, sr_anth_start_frame("qwen3.6-35b-a3b", ids.len()))?
             let sink = QStreamSink {
                 anthropic: true,
+                completion: false,
                 model: "qwen3.6-35b-a3b",
                 pending: Vec.new(),
                 bytes: Vec.new(),
@@ -3365,6 +3396,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
             sse_role(fd, "qwen3.6-35b-a3b")?
             let sink = QStreamSink {
                 anthropic: false,
+                completion: false,
                 model: "qwen3.6-35b-a3b",
                 pending: Vec.new(),
                 bytes: Vec.new(),
@@ -3427,6 +3459,38 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
         let sp = q_gen_sample(root)
         let stops = q_stops(root)
+        let streaming = q_json_bool(root.clone(), "stream")
+        if streaming {
+            let ids = lbt.tokenize_text(st, prompt[..], false, true)?
+            if ids.len() == 0u64 { fail std.Malformed { at: 52_101u64 } }
+            if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_470u64 } }
+            sse_headers(fd, origin, hs.request_id.clone())?
+            hs.headers_sent = true
+            let sink = QStreamSink {
+                anthropic: false,
+                completion: true,
+                model: "qwen3.6-35b-a3b",
+                pending: Vec.new(),
+                bytes: Vec.new(),
+                from: 0u64,
+                in_think: false,
+                thinking_open: false,
+                has_tools: false,
+                st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+                generated: 0u64,
+                prompt_n: ids.len(),
+                stops: stops.clone(),
+                stop_seq: "",
+                stopped: false,
+                dead: false,
+                hold: q_stream_hold(stops[..], 4u64),
+            }
+            let (p_tok, g_tok, dead) = qwen_stream_generate(mut e, st, prompt, n_gen, sp, fd, mut sink)?
+            let _ = p_tok
+            let _ = g_tok
+            let _ = dead
+            return ()
+        }
         let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)? } else { qwen_generate_text(mut e, st, prompt, n_gen)? }
         if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
         let (trimmed, _stop_seq) = q_apply_stops(r.text, stops[..])
@@ -3457,6 +3521,7 @@ test "q_stream_anth_advance and finish hold back tool calls" {
     }
     let sink = QStreamSink {
         anthropic: true,
+        completion: false,
         model: "qwen3.6-35b-a3b",
         pending: Vec.new(),
         bytes: bytes,
@@ -3493,6 +3558,7 @@ test "q_stream_oai_advance and finish hold back tool calls" {
     }
     let sink = QStreamSink {
         anthropic: false,
+        completion: false,
         model: "qwen3.6-35b-a3b",
         pending: Vec.new(),
         bytes: bytes,
@@ -3529,6 +3595,7 @@ test "q_stream_anth_advance holds a split tool marker" {
     }
     let sink = QStreamSink {
         anthropic: true,
+        completion: false,
         model: "qwen3.6-35b-a3b",
         pending: Vec.new(),
         bytes: bytes,
@@ -3582,6 +3649,7 @@ test "q_stream_check_stop truncates and records stop" {
     stops.push("STOP")
     let sink = QStreamSink {
         anthropic: true,
+        completion: false,
         model: "qwen3.6-35b-a3b",
         pending: Vec.new(),
         bytes: bytes,
@@ -3614,6 +3682,7 @@ test "stream stop finish reports stop_sequence and flush prefix" {
     stops.push("STOP")
     let sink = QStreamSink {
         anthropic: true,
+        completion: false,
         model: "qwen3.6-35b-a3b",
         pending: Vec.new(),
         bytes: bytes.clone(),
@@ -3639,6 +3708,7 @@ test "stream stop finish reports stop_sequence and flush prefix" {
     stops2.push("STOP")
     let sink2 = QStreamSink {
         anthropic: false,
+        completion: false,
         model: "qwen3.6-35b-a3b",
         pending: Vec.new(),
         bytes: bytes,
@@ -3697,6 +3767,7 @@ test "tool parser handles multiple adjacent and truncated trailing blocks" {
     while i < b.len() { bytes.push(b[i]); i += 1u64 }
     let sink = QStreamSink {
         anthropic: false,
+        completion: false,
         model: "qwen3.6-35b-a3b",
         pending: Vec.new(),
         bytes: bytes,
@@ -3727,6 +3798,7 @@ test "tool parser handles multiple adjacent and truncated trailing blocks" {
     while bi < bb.len() { bad_bytes.push(bb[bi]); bi += 1u64 }
     let bad_sink = QStreamSink {
         anthropic: false,
+        completion: false,
         model: "qwen3.6-35b-a3b",
         pending: Vec.new(),
         bytes: bad_bytes,
@@ -3754,6 +3826,7 @@ test "stream stops handle UTF-8 splits, split tokens, and tool holdback" {
     bytes.push(97u8); bytes.push(98u8); bytes.push(0xC3u8)
     let sink = QStreamSink {
         anthropic: true,
+        completion: false,
         model: "m",
         pending: Vec.new(),
         bytes: bytes,
@@ -3788,6 +3861,7 @@ test "stream stops handle UTF-8 splits, split tokens, and tool holdback" {
     while hi < head.len() { sp.push(head[hi]); hi += 1u64 }
     let split_sink = QStreamSink {
         anthropic: true,
+        completion: false,
         model: "m",
         pending: Vec.new(),
         bytes: sp,
@@ -3819,6 +3893,7 @@ test "stream stops handle UTF-8 splits, split tokens, and tool holdback" {
     while ri < rb.len() { tb.push(rb[ri]); ri += 1u64 }
     let tool_sink = QStreamSink {
         anthropic: true,
+        completion: false,
         model: "m",
         pending: Vec.new(),
         bytes: tb,
@@ -3886,6 +3961,7 @@ test "dead stream sink suppresses finish frames and disconnect stops output" {
     }
     let sink = QStreamSink {
         anthropic: true,
+        completion: false,
         model: "qwen3.6-35b-a3b",
         pending: Vec.new(),
         bytes: bytes.clone(),
@@ -3905,6 +3981,7 @@ test "dead stream sink suppresses finish frames and disconnect stops output" {
     assert q_stream_anth_finish_frames(mut sink, 8u64) == ""
     let sink2 = QStreamSink {
         anthropic: false,
+        completion: false,
         model: "qwen3.6-35b-a3b",
         pending: Vec.new(),
         bytes: bytes,
@@ -3922,4 +3999,39 @@ test "dead stream sink suppresses finish frames and disconnect stops output" {
         hold: 4u64,
     }
     assert q_stream_oai_finish_frames(mut sink2, 8u64) == ""
+}
+
+
+test "q_stream_completion_finish_frames flushes text and done" {
+    let bytes: Vec<u8> = Vec.new()
+    let raw = std.bytes.of_str("hello")
+    let i: u64 = 0u64
+    while i < raw.len() {
+        bytes.push(raw[i])
+        i += 1u64
+    }
+    let sink = QStreamSink {
+        anthropic: false,
+        completion: true,
+        model: "m",
+        pending: Vec.new(),
+        bytes: bytes,
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: false,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 1u64,
+        prompt_n: 1u64,
+        stops: Vec.new(),
+        stop_seq: "",
+        stopped: false,
+        dead: false,
+        hold: 4u64,
+    }
+    let fin = q_stream_completion_finish_frames(mut sink, 8u64)
+    assert fin.contains("hello")
+    assert fin.contains("\"object\":\"text_completion\"")
+    assert fin.contains("\"finish_reason\":\"stop\"")
+    assert fin.contains("data: [DONE]\n\n")
 }

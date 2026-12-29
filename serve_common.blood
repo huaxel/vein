@@ -424,6 +424,42 @@ pub fn sse_emit_text(fd: std.os.Fd, model: str, txt: str) needs { std.sys.Net } 
     sse_send(fd, ev)?
 }
 
+/// OpenAI text-completion SSE payload for a non-empty delta.
+pub fn sse_completion_chunk(model: str, txt: str) -> str {
+    let ev = "{\"id\":\"cmpl-vein\",\"object\":\"text_completion\",\"model\":"
+    ev.push(jstr(model))
+    ev.push(",\"choices\":[{\"index\":0,\"text\":")
+    ev.push(jstr(txt))
+    ev.push(",\"finish_reason\":null}]}")
+    ev
+}
+
+/// Final OpenAI text-completion SSE payload before `[DONE]`.
+pub fn sse_completion_stop(model: str) -> str {
+    let ev = "{\"id\":\"cmpl-vein\",\"object\":\"text_completion\",\"model\":"
+    ev.push(jstr(model))
+    ev.push(",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}")
+    ev
+}
+
+/// Wrap one SSE payload with the `data:` framing used by the Mac servers.
+pub fn sse_frame(data: str) -> str {
+    let out = "data: "
+    out.push(data)
+    out.push("\n\n")
+    out
+}
+
+pub fn sse_emit_completion_text(fd: std.os.Fd, model: str, txt: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    if txt.len() == 0u64 { return () }
+    sse_send(fd, sse_completion_chunk(model, txt))?
+}
+
+pub fn sse_finish_completion(fd: std.os.Fd, model: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    sse_send(fd, sse_completion_stop(model))?
+    sse_send(fd, "[DONE]")?
+}
+
 /// Stop-aware OpenAI SSE state for the Mac Gemma4 servers.
 pub struct G4StreamSink {
     pub pending: Vec<u8>,
@@ -433,9 +469,10 @@ pub struct G4StreamSink {
     pub stopped: bool,
     pub hold: u64,
     pub generated: u64,
+    pub completion: bool,
 }
 
-pub fn g4_stream_new(stops: [str]) -> G4StreamSink {
+pub fn g4_stream_new(stops: [str], completion: bool) -> G4StreamSink {
     let copy: Vec<str> = Vec.new()
     let hold: u64 = 4u64
     let i: u64 = 0u64
@@ -447,7 +484,7 @@ pub fn g4_stream_new(stops: [str]) -> G4StreamSink {
     }
     G4StreamSink {
         pending: Vec.new(), bytes: Vec.new(), from: 0u64, stops: copy,
-        stopped: false, hold: hold, generated: 0u64,
+        stopped: false, hold: hold, generated: 0u64, completion: completion,
     }
 }
 
@@ -473,7 +510,11 @@ pub fn g4_stream_emit(
     let safe = sr_safe_stream_len(sink.bytes[..], hold)
     if safe > sink.from {
         let txt = std.text.from_utf8_lossy(sink.bytes[sink.from..safe])
-        sse_emit_text(fd, model, txt)?
+        if sink.completion {
+            sse_emit_completion_text(fd, model, txt)?
+        } else {
+            sse_emit_text(fd, model, txt)?
+        }
         sink.from = safe
     }
     sink.generated += 1u64
@@ -484,9 +525,17 @@ pub fn g4_stream_finish(
 ) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     if sink.bytes.len() > sink.from {
         let txt = std.text.from_utf8_lossy(sink.bytes[sink.from..])
-        sse_emit_text(fd, model, txt)?
+        if sink.completion {
+            sse_emit_completion_text(fd, model, txt)?
+        } else {
+            sse_emit_text(fd, model, txt)?
+        }
     }
-    sse_finish(fd, model)?
+    if sink.completion {
+        sse_finish_completion(fd, model)?
+    } else {
+        sse_finish(fd, model)?
+    }
 }
 
 /// llama.cpp-compatible /props payload for Mac single-slot servers.
