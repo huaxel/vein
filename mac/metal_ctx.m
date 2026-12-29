@@ -191,7 +191,7 @@ void *vm_map_file(const char *path, size_t pathlen, size_t *out_len, char *err, 
     size_t len = (size_t)st.st_size;
     long page = sysconf(_SC_PAGESIZE);
     size_t mapped = (len + (size_t)page - 1) / (size_t)page * (size_t)page;
-    void *ptr = mmap(NULL, mapped, PROT_READ, MAP_SHARED, fd, 0);
+    void *ptr = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     close(fd);
     if (ptr == MAP_FAILED) {
         vm_set_err(err, errlen, "mmap failed");

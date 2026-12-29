@@ -72,6 +72,7 @@ static void dispatch(id<MTLCommandQueue> q, id<MTLComputePipelineState> ps,
 
 struct TileParams { uint32_t n_expert, n_slots, n_assign, pad; };
 struct GroupParams { uint32_t M, K, row_stride, expert_bytes, n_slots, pad; };
+struct MoePackParams { uint32_t M, K, row_stride, expert_bytes, n_expert, pad; };
 
 static int check_moe(id<MTLLibrary> lib, id<MTLCommandQueue> q, char *err, size_t errlen) {
     const uint32_t E = 6, M = 64, K = 64, rs = (K / 32) * 18, eb = M * rs;
@@ -84,20 +85,30 @@ static int check_moe(id<MTLLibrary> lib, id<MTLCommandQueue> q, char *err, size_
     id<MTLComputePipelineState> p_gu32 = make_pipe(lib, @"moe_gu_grouped_tensor", err, errlen);
     id<MTLComputePipelineState> p_dn16 = make_pipe(lib, @"moe_down_grouped_tensor16", err, errlen);
     id<MTLComputePipelineState> p_dn32 = make_pipe(lib, @"moe_down_grouped_tensor", err, errlen);
-    if (!p_tiles || !p_gu16 || !p_gu32 || !p_dn16 || !p_dn32) return 1;
+    id<MTLComputePipelineState> p_pack = make_pipe(lib, @"q4_moe_pack", err, errlen);
+    id<MTLComputePipelineState> p_copy = make_pipe(lib, @"q4_repack_copy", err, errlen);
+    if (!p_tiles || !p_gu16 || !p_gu32 || !p_dn16 || !p_dn32 || !p_pack || !p_copy) return 1;
 
-    id<MTLBuffer> W = buf((size_t)E * eb), X = buf((size_t)(tot + 8) * K * 2);
+    id<MTLBuffer> Wraw = buf((size_t)E * eb), W = buf((size_t)E * eb), Tmp = buf((size_t)E * eb);
+    id<MTLBuffer> X = buf((size_t)(tot + 8) * K * 2);
     id<MTLBuffer> Yg = buf((size_t)(tot + 8) * M * 4), Yd = buf((size_t)(tot + 8) * M * 2);
     id<MTLBuffer> offs = buf((E + 1) * 4), tiles = buf(65536), nt = buf(16);
-    if (!W || !X || !Yg || !Yd || !offs || !tiles || !nt) { snprintf(err, errlen, "allocation failed"); return 1; }
+    if (!Wraw || !W || !Tmp || !X || !Yg || !Yd || !offs || !tiles || !nt) { snprintf(err, errlen, "allocation failed"); return 1; }
 
-    uint8_t *w = W.contents;
+    uint8_t *w = Wraw.contents;
     srand(7);
     for (uint32_t b = 0; b < E * M * (K / 32); ++b) {
         __fp16 s = (__fp16)(0.01f * (1 + rand() % 20));
         memcpy(w + b * 18, &s, 2);
         for (int j = 0; j < 16; ++j) w[b * 18 + 2 + j] = (uint8_t)rand();
     }
+    struct MoePackParams mp = { M, K, rs, eb, E, 0 };
+    const uint32_t gblocks = E * M * (K / 32);
+    dispatch(q, p_pack, @[Wraw, Tmp], &mp, sizeof(mp), (gblocks + 255) / 256, 1, 256, err, errlen);
+    if (err[0]) return 1;
+    uint32_t nwords = E * eb / 16;
+    dispatch(q, p_copy, @[Tmp, W], &nwords, sizeof(nwords), (nwords + 255) / 256, 1, 256, err, errlen);
+    if (err[0]) return 1;
     __fp16 *xp = X.contents;
     for (uint32_t i = 0; i < tot * K; ++i) xp[i] = (__fp16)(((rand() % 2001) - 1000) / 1000.0f);
     uint32_t *o = offs.contents;

@@ -294,6 +294,111 @@ kernel void gemv_q8_0_f32x(
     if (lane == 0u) Y[row] = acc;
 }
 
+
+// ---- repacked MoE Q4_0 layout helpers ------------------------------------
+// Per expert weight matrix M x K (Q4_0, K multiple of 32):
+//   [M rows x (K/2) bytes of qs][M rows x (K/32) half scales]
+// Same total size as the GGUF layout (M * K/32 * 18).
+struct MoePackParams {
+    uint M;
+    uint K;
+    uint row_stride;
+    uint expert_bytes;
+    uint n_expert;
+    uint pad;
+};
+
+inline half q4r_scale(const device uchar* We, uint rows, uint K, uint row, uint b) {
+    const uint nb = K >> 5u;
+    const uint qbytes = K >> 1u;
+    return *((const device half*)(We + (size_t)rows * qbytes) + (size_t)row * nb + b);
+}
+
+inline uint4 q4r_qs(const device uchar* We, uint K, uint row, uint b) {
+    const uint qbytes = K >> 1u;
+    return *((const device uint4*)(We + (size_t)row * qbytes + (size_t)b * 16u));
+}
+
+inline void q4r_dequant_shared(
+    const device uchar* We, uint rows, uint K, uint row, uint b, threadgroup half* srow)
+{
+    const half d = q4r_scale(We, rows, K, row, b);
+    const uint4 q4 = q4r_qs(We, K, row, b);
+    const half2 sc = half2(d, d);
+    const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
+    const uint w[4] = {q4.x, q4.y, q4.z, q4.w};
+    #pragma unroll
+    for (uint wi = 0; wi < 4u; ++wi) {
+        const uint ww = w[wi];
+        #pragma unroll
+        for (uint kk = 0; kk < 2u; ++kk) {
+            const ushort q = ushort((ww >> (kk * 16u)) & 0xFFFFu);
+            const uint i = wi * 2u + kk;
+            const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
+            const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
+            *((threadgroup half2*)(srow + 2u * i)) = p0;
+            *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
+        }
+    }
+}
+
+inline void q4r_zero_shared(threadgroup half* srow) {
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) {
+        *((threadgroup half2*)(srow + 2u * i)) = half2(0.0f);
+        *((threadgroup half2*)(srow + 16u + 2u * i)) = half2(0.0f);
+    }
+}
+
+inline void q4r_unpack(const uint4 q4, ushort qs[8]) {
+    qs[0] = ushort(q4.x);
+    qs[1] = ushort(q4.x >> 16u);
+    qs[2] = ushort(q4.y);
+    qs[3] = ushort(q4.y >> 16u);
+    qs[4] = ushort(q4.z);
+    qs[5] = ushort(q4.z >> 16u);
+    qs[6] = ushort(q4.w);
+    qs[7] = ushort(q4.w >> 16u);
+}
+
+kernel void q4_moe_pack(
+    device const uchar* W [[buffer(0)]],
+    device uchar* D [[buffer(1)]],
+    constant MoePackParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint nb = p.K >> 5u;
+    const uint qbytes = p.K >> 1u;
+    const uint total = p.n_expert * p.M * nb;
+    if (gid >= total) return;
+    const uint b = gid % nb;
+    const uint tmp = gid / nb;
+    const uint m = tmp % p.M;
+    const uint e = tmp / p.M;
+    const device uchar* blk = W + (size_t)e * p.expert_bytes + (size_t)m * p.row_stride + (size_t)b * 18u;
+    const half d = *(const device half*)blk;
+    const device ushort* qs = (const device ushort*)(blk + 2u);
+    uint4 q;
+    q.x = uint(qs[0]) | (uint(qs[1]) << 16u);
+    q.y = uint(qs[2]) | (uint(qs[3]) << 16u);
+    q.z = uint(qs[4]) | (uint(qs[5]) << 16u);
+    q.w = uint(qs[6]) | (uint(qs[7]) << 16u);
+    device uchar* db = D + (size_t)e * p.expert_bytes;
+    *((device uint4*)(db + (size_t)m * qbytes + (size_t)b * 16u)) = q;
+    ((device half*)(db + (size_t)p.M * qbytes))[(size_t)m * nb + b] = d;
+}
+
+kernel void q4_repack_copy(
+    device const uchar* src [[buffer(0)]],
+    device uchar* dst [[buffer(1)]],
+    constant uint& nwords [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < nwords) {
+        ((device uint4*)dst)[gid] = ((const device uint4*)src)[gid];
+    }
+}
+
 // ---- MoE expert GEMV (indirect expert id per slot) ------------------------
 
 struct MoeParams {
@@ -323,12 +428,13 @@ kernel void gemv_q4_0_moe_f32x(
     const uint row = tg.x * 4u + sg;
     if (row >= p.M) return;
     const uint nblocks = p.K >> 5;
-    const device uchar* wrow = W + (size_t)e * p.expert_bytes + (size_t)row * p.row_stride;
+    const device uchar* We = W + (size_t)e * p.expert_bytes;
     float acc = 0.0f;
     for (uint b = lane; b < nblocks; b += 32u) {
-        const device uchar* blk = wrow + (size_t)b * 18u;
-        const half d = *(const device half*)blk;
-        const device ushort* qs = (const device ushort*)(blk + 2u);
+        const half d = q4r_scale(We, p.M, p.K, row, b);
+        const uint4 q4 = q4r_qs(We, p.K, row, b);
+        ushort qs[8];
+        q4r_unpack(q4, qs);
         const device float* xb = X + ((size_t)b << 5);
         float sum = 0.0f;
         #pragma unroll
@@ -366,13 +472,14 @@ kernel void gemv_q4_0_moe_down_f32x(
     const uint row = tg.x * 4u + sg;
     if (row >= p.M) return;
     const uint nblocks = p.K >> 5;
-    const device uchar* wrow = W + (size_t)e * p.expert_bytes + (size_t)row * p.row_stride;
+    const device uchar* We = W + (size_t)e * p.expert_bytes;
     const device float* xs = X + (size_t)slot * p.K;
     float acc = 0.0f;
     for (uint b = lane; b < nblocks; b += 32u) {
-        const device uchar* blk = wrow + (size_t)b * 18u;
-        const half d = *(const device half*)blk;
-        const device ushort* qs = (const device ushort*)(blk + 2u);
+        const half d = q4r_scale(We, p.M, p.K, row, b);
+        const uint4 q4 = q4r_qs(We, p.K, row, b);
+        ushort qs[8];
+        q4r_unpack(q4, qs);
         const device float* xb = xs + ((size_t)b << 5);
         float sum = 0.0f;
         #pragma unroll
@@ -598,16 +705,20 @@ kernel void gemv_q4_0_moe_gate_up_gelu(
     if (row >= p.M) return;
     const uint nblocks = p.K >> 5;
     const device uchar* base = W + (size_t)e * p.expert_bytes;
-    const device uchar* wg = base + (size_t)row * p.row_stride;
-    const device uchar* wu = base + (size_t)(row + p.M) * p.row_stride;
+    const device uchar* qg = base + (size_t)row * (p.K >> 1u);
+    const device uchar* qu = base + (size_t)(row + p.M) * (p.K >> 1u);
+    const device half* sbase = (const device half*)(base + (size_t)(2u * p.M) * (p.K >> 1u));
+    const device half* scg = sbase + (size_t)row * nblocks;
+    const device half* scu = sbase + (size_t)(row + p.M) * nblocks;
     float ag = 0.0f;
     float au = 0.0f;
     for (uint b = lane; b < nblocks; b += 32u) {
         const device float* xb = X + ((size_t)b << 5);
         {
-            const device uchar* blk = wg + (size_t)b * 18u;
-            const half d = *(const device half*)blk;
-            const device ushort* qs = (const device ushort*)(blk + 2u);
+            const half d = scg[b];
+            const uint4 q4 = *((const device uint4*)(qg + (size_t)b * 16u));
+            ushort qs[8];
+            q4r_unpack(q4, qs);
             float sum = 0.0f;
             #pragma unroll
             for (uint j = 0; j < 8u; ++j) {
@@ -623,9 +734,10 @@ kernel void gemv_q4_0_moe_gate_up_gelu(
             ag += sum * float(d);
         }
         {
-            const device uchar* blk = wu + (size_t)b * 18u;
-            const half d = *(const device half*)blk;
-            const device ushort* qs = (const device ushort*)(blk + 2u);
+            const half d = scu[b];
+            const uint4 q4 = *((const device uint4*)(qu + (size_t)b * 16u));
+            ushort qs[8];
+            q4r_unpack(q4, qs);
             float sum = 0.0f;
             #pragma unroll
             for (uint j = 0; j < 8u; ++j) {
@@ -2387,25 +2499,9 @@ kernel void moe_gu_grouped_tensor16(
             const uint m = m0 + row;
             threadgroup half* srow = sa + row * 32u;
             if (m < p.M) {
-                const device uchar* blk = We + (size_t)m * p.row_stride + (size_t)b * 18u;
-                const half d = *(const device half*)blk;
-                const half2 sc = half2(d, d);
-                const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
-                const device ushort* qs = (const device ushort*)(blk + 2u);
-                #pragma unroll
-                for (uint i = 0; i < 8u; ++i) {
-                    const ushort q = qs[i];
-                    const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
-                    const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
-                    *((threadgroup half2*)(srow + 2u * i)) = p0;
-                    *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
-                }
+                q4r_dequant_shared(We, p.M, p.K, m, b, srow);
             } else {
-                #pragma unroll
-                for (uint i = 0; i < 8u; ++i) {
-                    *((threadgroup half2*)(srow + 2u * i)) = half2(0.0f);
-                    *((threadgroup half2*)(srow + 16u + 2u * i)) = half2(0.0f);
-                }
+                q4r_zero_shared(srow);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2455,25 +2551,9 @@ kernel void moe_down_grouped_tensor16(
             const uint m = m0 + row;
             threadgroup half* srow = sa + row * 32u;
             if (m < p.M) {
-                const device uchar* blk = We + (size_t)m * p.row_stride + (size_t)b * 18u;
-                const half d = *(const device half*)blk;
-                const half2 sc = half2(d, d);
-                const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
-                const device ushort* qs = (const device ushort*)(blk + 2u);
-                #pragma unroll
-                for (uint i = 0; i < 8u; ++i) {
-                    const ushort q = qs[i];
-                    const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
-                    const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
-                    *((threadgroup half2*)(srow + 2u * i)) = p0;
-                    *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
-                }
+                q4r_dequant_shared(We, p.M, p.K, m, b, srow);
             } else {
-                #pragma unroll
-                for (uint i = 0; i < 8u; ++i) {
-                    *((threadgroup half2*)(srow + 2u * i)) = half2(0.0f);
-                    *((threadgroup half2*)(srow + 16u + 2u * i)) = half2(0.0f);
-                }
+                q4r_zero_shared(srow);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2526,25 +2606,9 @@ kernel void moe_gu_grouped_tensor(
             const uint m = m0 + row;
             threadgroup half* srow = sa + row * 32u;
             if (m < p.M) {
-                const device uchar* blk = We + (size_t)m * p.row_stride + (size_t)b * 18u;
-                const half d = *(const device half*)blk;
-                const half2 sc = half2(d, d);
-                const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
-                const device ushort* qs = (const device ushort*)(blk + 2u);
-                #pragma unroll
-                for (uint i = 0; i < 8u; ++i) {
-                    const ushort q = qs[i];
-                    const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
-                    const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
-                    *((threadgroup half2*)(srow + 2u * i)) = p0;
-                    *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
-                }
+                q4r_dequant_shared(We, p.M, p.K, m, b, srow);
             } else {
-                #pragma unroll
-                for (uint i = 0; i < 8u; ++i) {
-                    *((threadgroup half2*)(srow + 2u * i)) = half2(0.0f);
-                    *((threadgroup half2*)(srow + 16u + 2u * i)) = half2(0.0f);
-                }
+                q4r_zero_shared(srow);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2595,25 +2659,9 @@ kernel void moe_down_grouped_tensor(
             const uint m = m0 + row;
             threadgroup half* srow = sa + row * 32u;
             if (m < p.M) {
-                const device uchar* blk = We + (size_t)m * p.row_stride + (size_t)b * 18u;
-                const half d = *(const device half*)blk;
-                const half2 sc = half2(d, d);
-                const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
-                const device ushort* qs = (const device ushort*)(blk + 2u);
-                #pragma unroll
-                for (uint i = 0; i < 8u; ++i) {
-                    const ushort q = qs[i];
-                    const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
-                    const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
-                    *((threadgroup half2*)(srow + 2u * i)) = p0;
-                    *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
-                }
+                q4r_dequant_shared(We, p.M, p.K, m, b, srow);
             } else {
-                #pragma unroll
-                for (uint i = 0; i < 8u; ++i) {
-                    *((threadgroup half2*)(srow + 2u * i)) = half2(0.0f);
-                    *((threadgroup half2*)(srow + 16u + 2u * i)) = half2(0.0f);
-                }
+                q4r_zero_shared(srow);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3272,6 +3320,9 @@ inline void moe_gemv_rows4(
     uint M)
 {
     const uint nblocks = p.K >> 5u;
+    const uint qbytes = p.K >> 1u;
+    const device uchar* We = W + (size_t)e * p.expert_bytes;
+    const device half* sc_base = (const device half*)(We + (size_t)p.M * qbytes);
     if (n_tok == 1u) {
         const device half* xr = X + (size_t)start * p.K;
         float acc[4];
@@ -3283,10 +3334,10 @@ inline void moe_gemv_rows4(
             const uint b = t - r * nblocks;
             const uint row = row_base + r;
             if (row < M) {
-                const device uchar* wrow = W + (size_t)e * p.expert_bytes + (size_t)row * p.row_stride;
-                const device uchar* blk = wrow + (size_t)b * 18u;
-                const half d = *(const device half*)blk;
-                const device ushort* qs = (const device ushort*)(blk + 2u);
+                const half d = sc_base[(size_t)row * nblocks + b];
+                const uint4 q4 = *((const device uint4*)(We + (size_t)row * qbytes + (size_t)b * 16u));
+                ushort qs[8];
+                q4r_unpack(q4, qs);
                 const device half2* xh = (const device half2*)(xr + ((size_t)b << 5u));
                 float sum = 0.0f;
                 #pragma unroll
@@ -3318,17 +3369,14 @@ inline void moe_gemv_rows4(
     for (uint rr = 0; rr < 4u; ++rr) {
         const uint row = row_base + rr;
         if (row >= M) continue;
-        const device uchar* wrow = W + (size_t)e * p.expert_bytes + (size_t)row * p.row_stride;
         float acc[16];
         #pragma unroll
         for (uint n = 0; n < 16u; ++n) acc[n] = 0.0f;
         for (uint b = lane; b < nblocks; b += 32u) {
-            const device uchar* blk = wrow + (size_t)b * 18u;
-            const half d = *(const device half*)blk;
-            const device ushort* qs = (const device ushort*)(blk + 2u);
+            const half d = sc_base[(size_t)row * nblocks + b];
+            const uint4 q4 = *((const device uint4*)(We + (size_t)row * qbytes + (size_t)b * 16u));
             ushort q[8];
-            #pragma unroll
-            for (uint j = 0; j < 8u; ++j) q[j] = qs[j];
+            q4r_unpack(q4, q);
             const float df = float(d);
             #pragma unroll
             for (uint n = 0; n < 16u; ++n) {

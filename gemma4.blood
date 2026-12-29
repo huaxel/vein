@@ -518,6 +518,8 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let p_router_b16 = metal_pipe_new(ctx, lib, "router_gemv_batch16")?
     let p_moe_gu_gemv = metal_pipe_new(ctx, lib, "moe_gu_grouped_gemv")?
     let p_moe_down_gemv = metal_pipe_new(ctx, lib, "moe_down_grouped_gemv")?
+    let p_moe_pack = metal_pipe_new(ctx, lib, "q4_moe_pack")?
+    let p_repack_copy = metal_pipe_new(ctx, lib, "q4_repack_copy")?
 
 
     let tok_embd = g4_tensor(tensors, "token_embd.weight")?.offset
@@ -651,6 +653,44 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
         if rcr != 0i32 { fail EngineFail { at: 34_006u64 } }
         ilr += 1u64
     }
+    // Repack Q4_0 MoE expert weights in place: qs rows are contiguous (16-byte
+    // aligned uint4 loads) and scales follow after qs inside each expert.
+    let gu_m = 2u64 * e.cfg.n_ff_exp
+    let gu_k = e.cfg.n_embd
+    let gu_nb = gu_k / 32u64
+    let gu_rs = gu_nb * 18u64
+    let gu_eb = gu_m * gu_rs
+    let dn_m = e.cfg.n_embd
+    let dn_k = e.cfg.n_ff_exp
+    let dn_nb = dn_k / 32u64
+    let dn_rs = dn_nb * 18u64
+    let dn_eb = dn_m * dn_rs
+    let tmp_bytes = std.num.max(gu_eb, dn_eb) * e.cfg.n_expert
+    let repack_tmp = metal_buf_new(e.ctx, tmp_bytes)?
+    defer metal_buf_free(repack_tmp)
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    let ilp: u64 = 0
+    while ilp < e.cfg.n_layer {
+        let Lp = e.layers[ilp]
+        let pg = g4_params([gu_m.to_u32(), gu_k.to_u32(), gu_rs.to_u32(), gu_eb.to_u32(), e.cfg.n_expert.to_u32(), 0u32])
+        let g_blocks = e.cfg.n_expert * gu_m * gu_nb
+        g4_dispatch(mut e, p_moe_pack, [e.wbuf.h, repack_tmp.h], [Lp.gate_up_exps, 0u64], ((g_blocks + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pg[..])?
+        let gw = (e.cfg.n_expert * gu_eb) / 16u64
+        let cg = g4_params([gw.to_u32()])
+        g4_dispatch(mut e, p_repack_copy, [repack_tmp.h, e.wbuf.h], [0u64, Lp.gate_up_exps], ((gw + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cg[..])?
+        let pd = g4_params([dn_m.to_u32(), dn_k.to_u32(), dn_rs.to_u32(), dn_eb.to_u32(), e.cfg.n_expert.to_u32(), 0u32])
+        let d_blocks = e.cfg.n_expert * dn_m * dn_nb
+        g4_dispatch(mut e, p_moe_pack, [e.wbuf.h, repack_tmp.h], [Lp.down_exps, 0u64], ((d_blocks + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pd[..])?
+        let dw = (e.cfg.n_expert * dn_eb) / 16u64
+        let cd = g4_params([dw.to_u32()])
+        g4_dispatch(mut e, p_repack_copy, [repack_tmp.h, e.wbuf.h], [0u64, Lp.down_exps], ((dw + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cd[..])?
+        ilp += 1u64
+    }
+    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+    let rcrp = MetalSys.vm_cmd_wait(e.ctx.h)
+    if rcrp != 0i32 { fail EngineFail { at: 34_007u64 } }
+    metal_pipe_free(p_moe_pack)
+    metal_pipe_free(p_repack_copy)
     e
 }
 
