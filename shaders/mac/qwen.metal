@@ -2873,7 +2873,7 @@ kernel void q_mtp_concat_one(
     const float invh = rsqrt(rh[0] / float(n) + p.eps);
     for (uint i = tid; i < n; i += 256u) {
         out_f[i] = emb[i] * inve * enorm[i];
-        out_f[n + i] = hprev[i] * invh * hnorm[i];
+        out_f[n + i] = ((hr == nullptr) ? 0.0f : hr[i]) * invh * hnorm[i];
     }
 }
 
