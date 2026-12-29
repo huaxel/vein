@@ -106,13 +106,42 @@ pub fn sse_finish(fd: std.os.Fd, model: str, reason: str) -> () needs { std.sys.
     sse_send(fd, "[DONE]")?
 }
 
+priv fn utf8_incomplete_tail_bytes(b: [u8]) -> u64 {
+    let n = b.len
+    if n == 0u64 { return 0u64 }
+    let i = n
+    let cont: u64 = 0
+    while i > 0u64 && cont < 3u64 && (b[i - 1u64] & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+        cont += 1u64
+    }
+    if i == 0u64 { return 0u64 }
+    let lead = b[i - 1u64]
+    let need: u64 = if (lead & 0x80u8) == 0u8 { 1u64 } else if (lead & 0xE0u8) == 0xC0u8 { 2u64 } else if (lead & 0xF0u8) == 0xE0u8 { 3u64 } else if (lead & 0xF8u8) == 0xF0u8 { 4u64 } else { 0u64 }
+    if need == 0u64 { return 0u64 }
+    let have = n - (i - 1u64)
+    if have < need { have } else { 0u64 }
+}
+
 pub fn sse_emit_token(st: u64, tok: u32, fd: std.os.Fd, model: str, mut pending: Vec<u8>) needs { std.Unsafe, std.sys.Net, lbt.CAlloc } fails { std.sys.IoError } {
     lbt.token_piece(st, tok, mut pending, false)
-    let txt = std.text.from_utf8_slice(pending[..]) ?? ""
-    if txt.len() > 0u64 {
-        let ev = oa_chat_chunk("chatcmpl-vein", model, oa_delta_text("content", txt), "null", .None, "")
-        sse_send(fd, ev)?
-        pending.clear()
+    let n = pending.len()
+    if n == 0u64 { return () }
+    let tail = utf8_incomplete_tail_bytes(pending[..])
+    let keep = if tail > 0u64 && std.bytes.is_valid_utf8_range(pending[..], 0u64, n - tail) { tail } else { 0u64 }
+    let body = n - keep
+    if body > 0u64 {
+        let slice = std.Vec.view_range(pending, 0u64, body)
+        let txt = try {
+            std.text.from_utf8_slice(slice)?
+        } catch {
+            std.Malformed { .. } => std.text.from_utf8_lossy(slice),
+        }
+        if txt.len() > 0u64 {
+            let ev = oa_chat_chunk("chatcmpl-vein", model, oa_delta_text("content", txt), "null", .None, "")
+            sse_send(fd, ev)?
+        }
+        pending.consume(body)
     }
 }
 
