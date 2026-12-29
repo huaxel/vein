@@ -810,7 +810,7 @@ load the longest matching prefix instead of re-prefilling it. Saves write a
 `.tmp` file and rename it into place, then prune oldest `.bin` snapshots so the
 directory stays under `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk
 saves). Each file ends with an FNV-1a checksum trailer; corrupt or mismatched
-files are ignored and fall back to normal prefill. Verified live on
+files are removed and the request falls back to normal prefill. Verified live on
 Qwen4-35B-A3B Q4_K_XL + DFlash2 (4-slot build): a 286-token pinned prompt wrote
 a 74.7 MB cache file, a fresh server loaded it for a 287-token extension
 (`cache_n=286`, `prompt_n=1`, 30.7 ms prefill vs 250.6 ms cold), and exact-prompt

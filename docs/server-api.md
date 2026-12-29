@@ -72,7 +72,8 @@ Set `VEIN_PROMPT_CACHE_DIR=<dir>` on the Linux server to persist pinned-prefix
 snapshots to disk and reload the longest matching prefix after a restart. Saves
 rename a temporary file into place and prune oldest snapshots above
 `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk saves). A trailing
-FNV-1a checksum is verified before a snapshot is loaded.
+FNV-1a checksum is verified before a snapshot is loaded; invalid files are
+removed so they cannot shadow valid snapshots.
 
 ## Error shapes
 

@@ -515,9 +515,10 @@ priv fn m_disk_max_from_mb(raw: str) -> u64 {
     mb * 1024u64 * 1024u64
 }
 
-priv fn m_disk_tmp_path(path: str) -> str {
+priv fn m_disk_tmp_path(path: str, stamp: u64) -> str {
     let t = path.clone()
     t.push(".tmp")
+    t.push_u64(stamp)
     t
 }
 
@@ -669,7 +670,7 @@ priv fn m_disk_find(dir: str, pids: [u32]) -> (u64, str) needs { std.sys.Fs } {
     (best_cp, best_path)
 }
 
-priv fn m_disk_save(si: u64, sts_all: [LState], slots: Vec<MSlot>) needs { std.Unsafe, Hip, std.sys.Fs } {
+priv fn m_disk_save(si: u64, sts_all: [LState], slots: Vec<MSlot>) needs { std.Unsafe, Hip, std.sys.Fs, std.sys.Clock } {
     let dir = slots[si].disk_dir.clone()
     if dir.len() == 0u64 || slots[si].disk_max == 0u64 { return () }
     let n = slots[si].n_prompt
@@ -714,7 +715,7 @@ priv fn m_disk_save(si: u64, sts_all: [LState], slots: Vec<MSlot>) needs { std.U
     ptrs.push(slots[si].snap_logits)
     sizes.push(VOCAB * 4u64)
     let path = m_disk_path(dir.clone(), m_prompt_hash(slots[si].pcache[..]))
-    let tmp = m_disk_tmp_path(path.clone())
+    let tmp = m_disk_tmp_path(path.clone(), std.sys.Clock.now())
     let pb = std.bytes.of_str(tmp.clone())
     let rc = Hip.write_device_segments(pb[..], header[..], ptrs[..], sizes[..])
     if rc == 0i32 {
@@ -1360,6 +1361,12 @@ priv fn m_handle_request(
                 D2.truncate(d2_here, cached_n)
             }
         } else {
+            let _ = try {
+                std.sys.Fs.remove(disk_path.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
             base = 0u64
             pf_exact = false
             sr_reset_states(st_slice)?
@@ -2980,8 +2987,9 @@ test "m_disk_max_from_mb defaults clamps and parses" {
     assert m_disk_max_from_mb("1000001") == 1_000_000u64 * 1024u64 * 1024u64
 }
 
-test "m_disk_tmp_path appends suffix" {
-    assert m_disk_tmp_path("/tmp/cache/p42.bin") == "/tmp/cache/p42.bin.tmp"
+test "m_disk_tmp_path appends unique suffix" {
+    assert m_disk_tmp_path("/tmp/cache/p42.bin", 123u64) == "/tmp/cache/p42.bin.tmp123"
+    assert m_disk_tmp_path("/tmp/cache/p42.bin", 124u64) != m_disk_tmp_path("/tmp/cache/p42.bin", 123u64)
 }
 
 
