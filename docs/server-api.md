@@ -40,7 +40,7 @@ Wrong methods on known routes return `405` with `Allow`; unknown paths return
 | Capability | Linux ROCm | macOS Qwen | macOS Gemma4 |
 |---|---|---|---|
 | Concurrent slots | up to 8, shared batched decode tick | 1 connection at a time | 1 connection at a time |
-| OpenAI chat tools (`tool_calls`) | JSON and real-time SSE | JSON and real-time SSE | JSON and real-time SSE |
+| OpenAI chat tools (`tool_calls`) | JSON and real-time SSE; `tool_choice: none` hides tools | JSON and real-time SSE; `tool_choice: none` hides tools | JSON and real-time SSE; `tool_choice: none` hides tools |
 | Anthropic tools (`tool_use`) | JSON and real-time SSE | JSON and real-time SSE | JSON and real-time SSE |
 | Anthropic thinking blocks | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` |
 | Stop sequences | `stop` and `stop_sequences` | `stop` and `stop_sequences` | `stop` and `stop_sequences` |

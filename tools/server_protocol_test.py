@@ -320,6 +320,12 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertEqual(st, 400)
         self.assertIn('invalid request', json.loads(body)['error']['message'])
 
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'user', 'content': 'Hi'}],
+            'tool_choice': 'bogus'})
+        self.assertEqual(st, 400)
+        self.assertIn('invalid request', json.loads(body)['error']['message'])
+
         raw = self.raw_request(
             b'GET /tokenize HTTP/1.1\r\nHost: ' + self.host_header() + b'\r\n\r\n')
         self.assertTrue(raw.startswith(b'HTTP/1.1 405 Method Not Allowed'), raw[:80])

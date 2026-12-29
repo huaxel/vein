@@ -2435,6 +2435,7 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
 }
 
 priv fn g4_has_tools(root: std.json.Value) -> bool {
+    if chat_tool_choice_none(root.clone()) { return false }
     match jget(root, "tools") {
         .Some(v) => match v { .List { items } => std.buf.len(items) > 0u64, _ => false },
         .None => false,

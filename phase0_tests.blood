@@ -744,6 +744,32 @@ test "chat template renders qwen4 prompt and rejects conflicting thinking" {
     assert outcome == "malformed"
 }
 
+test "openai tool_choice none hides tools and invalid shapes fail" {
+    let with_tools = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\"}}}],\"add_generation_prompt\":true}"
+    let plain = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"add_generation_prompt\":true}"
+    let none = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\"}}}],\"tool_choice\":\"none\",\"add_generation_prompt\":true}"
+    let pt = chat_qwen4_json(std.bytes.of_str(plain)[..])?
+    let wt = chat_qwen4_json(std.bytes.of_str(with_tools)[..])?
+    let nt = chat_qwen4_json(std.bytes.of_str(none)[..])?
+    assert wt.contains("<tools>")
+    assert nt == pt
+    let named = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"weather\"}}}"
+    let _ = chat_qwen4_json(std.bytes.of_str(named)[..])?
+    let bad = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tool_choice\":\"bogus\"}"
+    let outcome = try {
+        let _ = chat_qwen4_json(std.bytes.of_str(bad)[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert outcome == "malformed"
+    let gnone = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\"}}],\"tool_choice\":\"none\"}"
+    let gplain = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+    let gr0 = chat_gemma4_root(std.json.Value.parse_bytes(std.bytes.of_str(gnone)[..])?)?
+    let gr1 = chat_gemma4_root(std.json.Value.parse_bytes(std.bytes.of_str(gplain)[..])?)?
+    assert gr0 == gr1
+}
+
 test "anthropic request translates to the same qwen prompt as openai" {
     let anth_body = "{\"model\":\"qwen4\",\"max_tokens\":64,\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Weather?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":[{\"type\":\"text\",\"text\":\"sunny\"}]}]}],\"tools\":[{\"name\":\"get_weather\",\"description\":\"Get weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"low\"},\"stop_sequences\":[\"END\"],\"stream\":true}"
     let anth = std.json.Value.parse_bytes(std.bytes.of_str(anth_body)[..])?

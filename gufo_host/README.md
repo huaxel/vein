@@ -491,8 +491,9 @@ an explicit HIP stream with prefetch disabled during capture:
 - `POST /v1/chat/completions` (alias `/chat/completions`; Qwen4 chat template rendered in Blood by
   `chat_template.blood`, then tokenized with `tokenizer.blood`; supports
   `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `tools`; with
-  `tools`, generated `<tool_call>` blocks become OpenAI `tool_calls` with
-  `finish_reason: "tool_calls"`, in JSON responses and as SSE deltas with
+  `tools` (`tool_choice: "none"` hides the tools; `auto`/`required` and named
+  function objects are accepted), generated `<tool_call>` blocks become OpenAI
+  `tool_calls` with `finish_reason: "tool_calls"`, in JSON responses and as SSE deltas with
   `stream: true`. Streaming tool requests stay real-time: reasoning/content
   deltas stream as produced while a `<tool_call>` marker is held back and
   parsed into a complete `tool_calls` delta at finish)

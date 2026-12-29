@@ -258,6 +258,42 @@ pub fn chat_qwen4(
     o
 }
 
+/// True when an OpenAI-style request disables tools with `tool_choice: "none"`.
+pub fn chat_tool_choice_none(root: std.json.Value) -> bool {
+    match jget(root, "tool_choice") {
+        .Some(v) => match v {
+            .Str { value } => value == "none",
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Validate OpenAI `tool_choice` strings and named-function objects.
+pub fn chat_validate_tool_choice(root: std.json.Value) -> bool fails { std.Malformed } {
+    match jget(root, "tool_choice") {
+        .Some(v) => match v {
+            .Null => true,
+            .Str { value } => {
+                if value == "none" || value == "auto" || value == "required" { true }
+                else { fail std.Malformed { at: 519u64 } }
+            },
+            _ => {
+                if !j_is_object(v.clone()) { fail std.Malformed { at: 519u64 } }
+                if j_get_str(v.clone(), "type") != "function" { fail std.Malformed { at: 519u64 } }
+                let fnv = match jget(v, "function") {
+                    .Some(f) => f,
+                    .None => fail std.Malformed { at: 519u64 },
+                }
+                if !j_is_object(fnv.clone()) { fail std.Malformed { at: 519u64 } }
+                if j_get_str(fnv, "name").len() == 0u64 { fail std.Malformed { at: 519u64 } }
+                true
+            },
+        },
+        .None => true,
+    }
+}
+
 /// Parse an OpenAI-style JSON request body (messages, tools, and the template's
 /// thinking options) and render it.
 pub fn chat_qwen4_json(body: [u8]) -> str fails { std.Malformed } {
@@ -285,9 +321,14 @@ pub fn chat_qwen4_request(root: std.json.Value) -> (str, bool) fails { std.Malfo
         .Some(v) => v,
         .None => fail std.Malformed { at: 408u64 },
     }
-    let tools = match jget(root, "tools") {
-        .Some(v) => v,
-        .None => std.json.Value.Null,
+    let _ = chat_validate_tool_choice(root.clone())?
+    let tools = if chat_tool_choice_none(root.clone()) {
+        std.json.Value.Null
+    } else {
+        match jget(root, "tools") {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
     }
     let kwargs = match jget(root, "chat_template_kwargs") {
         .Some(v) => if j_is_object(v) { v } else { std.json.Value.Null },
@@ -1572,6 +1613,7 @@ pub fn chat_gemma4_json(body: [u8]) -> str fails { std.Malformed } {
 /// message lists render a system turn; empty content arrays contribute no text.
 pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
     if !j_is_object(root) { fail std.Malformed { at: 450u64 } }
+    let _ = chat_validate_tool_choice(root.clone())?
     let msgs = match jget(root.clone(), "messages") {
         .Some(.List { items }) => items.clone(),
         .Some(_) => fail std.Malformed { at: 451u64 },
@@ -1596,9 +1638,13 @@ pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
         .Some(v) => j_truthy(v),
         .None => true,
     }
-    let has_tools = match jget(root.clone(), "tools") {
-        .Some(v) => j_truthy(v),
-        .None => false,
+    let has_tools = if chat_tool_choice_none(root.clone()) {
+        false
+    } else {
+        match jget(root.clone(), "tools") {
+            .Some(v) => j_truthy(v),
+            .None => false,
+        }
     }
     let o = "<bos>"
     let start = 0u64

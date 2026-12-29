@@ -2845,6 +2845,7 @@ fn q_stream_completion_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
 }
 
 fn q_has_tools(root: std.json.Value) -> bool {
+    if chat_tool_choice_none(root.clone()) { return false }
     match jget(root, "tools") {
         .Some(v) => match v { .List { items } => std.buf.len(items) > 0u64, _ => false },
         .None => false,

@@ -1354,7 +1354,7 @@ priv fn m_handle_request(
         stop_bytes.push(std.bytes.of_str(stops[sb_i]))
         sb_i += 1u64
     }
-    let has_tools = if is_chat {
+    let has_tools = if is_chat && !chat_tool_choice_none(req_root.clone()) {
         match jget(req_root.clone(), "tools") {
             .Some(v) => match v {
                 .List { items } => std.buf.len(items) > 0u64,
