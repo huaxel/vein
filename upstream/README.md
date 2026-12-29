@@ -2,8 +2,8 @@
 
 Target machine: AMD Strix Halo (`gfx1151`), Vulkan/RADV and ROCm/HIP.
 A GPU-complete compiler implementation is on the public fork
-`huaxel/blood:feat/cli-cpu-flag` (tip `ca2718f66`, 27 commits ahead of
-`origin/dev` base `87bb2d62`, cherry-picking `#11844` and adding `--cpu`,
+`huaxel/blood:feat/cli-cpu-flag` (tip `fe37a0971`, 30 commits ahead of
+`origin/dev` base `87bb2d62f`, cherry-picking `#11844` and adding `--cpu`,
 AMDGCN/HSACO, Vulkan SPIR-V, and `@kernel` support). No PR was opened because
 `.github/PULL_REQUEST_TEMPLATE.md` says the repo is **not taking outside pull
 requests** ("please open an issue instead").
@@ -19,7 +19,7 @@ requests** ("please open an issue instead").
   OPEN, filed 2026-12-29T15:35Z. Covers logical addressing/slices, checked arithmetic,
   `fptosi.sat`/`fcmp uno`, trap failure channel, `NoContraction`, and exact f32 div/sqrt.
 
-## New issue drafts (ordered by value to vein)
+## Prepared drafts (01 is posted as #11938; 00 is posted on #267; 02–07 are supplemental scope drafts)
 
 1. [issues/01-spirv-vulkan-target.md](issues/01-spirv-vulkan-target.md) — Vulkan SPIR-V compute target.
 2. [issues/02-spirv-kernel-lowering.md](issues/02-spirv-kernel-lowering.md) — slices + checked arithmetic lowering for SPIR-V.
@@ -47,9 +47,9 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
 
 ## Implementation status (2026-12-29)
 
-- Fork `huaxel/blood:feat/cli-cpu-flag` (`ca2718f66`): NVPTX64 (`#11844`) + AMDGCN
-  (`amdgcn-amd-amdhsa`, `gfx1151` HSACO) + Vulkan SPIR-V + `--cpu`; 27 commits ahead of
-  `origin/dev` base `87bb2d62`.
+- Fork `huaxel/blood:feat/cli-cpu-flag` (`fe37a0971`): NVPTX64 (`#11844`) + AMDGCN
+  (`amdgcn-amd-amdhsa`, `gfx1151` HSACO) + Vulkan SPIR-V + `--cpu`; 30 commits ahead of
+  `origin/dev` base `87bb2d62f`.
 - Vein `feat/pure-blood-kernels`: all 36 production kernels ported to pure Blood
   (`@kernel`/`@device`, `std.gpu`), `package.lock` pins Blood `v0.0.26`.
 - Verified with the rebuilt toolchain (`blood 0.0.26`, 392-file std-store): all 36
