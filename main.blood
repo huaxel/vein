@@ -512,7 +512,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             let what = args[1].clone()
             if what == "logits" && args.len() >= 5 {
                 let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
-                let max_ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
+                let max_ctx = arg_u64(args[..], 6, 512u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } {
                         gemma4_logits(args[2].clone(), args[3].clone(), args[4].clone(), shader, max_ctx)?
@@ -534,8 +534,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "gemm-tensor" && args.len() >= 4 {
-                let n_tokens = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 32u64 } else { 32u64 }
-                let reps = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 5u64 } else { 5u64 }
+                let n_tokens = arg_u64(args[..], 4, 32u64)?
+                let reps = arg_u64(args[..], 5, 5u64)?
                 let shader = if args.len() >= 7 { args[6].clone() } else { "shaders/mac/gemma4.metal" }
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_gemm_tensor(args[2].clone(), args[3].clone(), shader, n_tokens, reps)? }
@@ -556,8 +556,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "gemm-test" && args.len() >= 3 {
-                let n_tokens = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 64u64 } else { 64u64 }
-                let reps = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 20u64 } else { 20u64 }
+                let n_tokens = arg_u64(args[..], 3, 64u64)?
+                let reps = arg_u64(args[..], 4, 20u64)?
                 let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_gemm_test(args[2].clone(), shader, n_tokens, reps)? }
@@ -578,7 +578,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "bench-kernels" && args.len() >= 3 {
-                let reps = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 100u64 } else { 100u64 }
+                let reps = arg_u64(args[..], 3, 100u64)?
                 let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal" }
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_bench_kernels(args[2].clone(), shader, reps)? }
@@ -619,7 +619,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "bench" && args.len() >= 3 {
-                let reps = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 32u64 } else { 32u64 }
+                let reps = arg_u64(args[..], 3, 32u64)?
                 let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal" }
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_bench(args[2].clone(), reps, shader)? }
@@ -641,8 +641,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "prefill" && args.len() >= 5 {
                 let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
-                let max_ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
-                let max_layers = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 0u64 } else { 0u64 }
+                let max_ctx = arg_u64(args[..], 6, 512u64)?
+                let max_layers = arg_u64(args[..], 7, 0u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_prefill(args[2].clone(), args[3].clone(), args[4].clone(), shader, max_ctx, max_layers)? }
                 } catch {
@@ -663,8 +663,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "prefill-bench" && args.len() >= 4 {
                 let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal" }
-                let max_layers = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 0u64 } else { 0u64 }
-                let reps = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 10u64 } else { 10u64 }
+                let max_layers = arg_u64(args[..], 5, 0u64)?
+                let reps = arg_u64(args[..], 6, 10u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_prefill_bench(args[2].clone(), args[3].clone(), shader, max_layers, reps)? }
                 } catch {
@@ -685,7 +685,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "prefill-profile" && args.len() >= 4 {
                 let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal" }
-                let max_layers = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 0u64 } else { 0u64 }
+                let max_layers = arg_u64(args[..], 5, 0u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_prefill_profile(args[2].clone(), args[3].clone(), shader, max_layers)? }
                 } catch {
@@ -706,7 +706,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "prefill-debug" && args.len() >= 5 {
                 let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
-                let max_layers = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 0u64 } else { 0u64 }
+                let max_layers = arg_u64(args[..], 6, 0u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } { gemma4_prefill_debug(args[2].clone(), args[3].clone(), args[4].clone(), shader, max_layers)? }
                 } catch {
@@ -727,7 +727,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "gen" && args.len() >= 5 {
                 let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
-                let n_gen = std.num.parse_u64(args[4].clone()) ?? 16u64
+                let n_gen = arg_u64(args[..], 4, 16u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } {
                         gemma4_gen(args[2].clone(), args[3].clone(), n_gen, shader)?
@@ -749,10 +749,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "spec" && args.len() >= 6 {
-                let n_draft = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 3u64 } else { 3u64 }
+                let n_draft = arg_u64(args[..], 6, 3u64)?
                 let shader = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/gemma4.metal" }
                 let dshader = if args.len() >= 9 { args[8].clone() } else { "shaders/mac/dflash.metal" }
-                let n_gen = std.num.parse_u64(args[5].clone()) ?? 16u64
+                let n_gen = arg_u64(args[..], 5, 16u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } {
                         gemma4_spec(args[2].clone(), args[3].clone(), args[4].clone(), n_gen, n_draft, shader, dshader)?
@@ -775,8 +775,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "text" && args.len() >= 5 {
                 let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
-                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
-                let n_gen = std.num.parse_u64(args[4].clone()) ?? 128u64
+                let ctx = arg_u64(args[..], 6, 512u64)?
+                let n_gen = arg_u64(args[..], 4, 128u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe, lbt.CAlloc } { gemma4_text(args[2].clone(), args[3].clone(), n_gen, sh, ctx)? }
                 } catch {
@@ -797,8 +797,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "chat" && args.len() >= 5 {
                 let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
-                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
-                let n_gen = std.num.parse_u64(args[4].clone()) ?? 128u64
+                let ctx = arg_u64(args[..], 6, 512u64)?
+                let n_gen = arg_u64(args[..], 4, 128u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe, lbt.CAlloc } { gemma4_chat(args[2].clone(), args[3].clone(), n_gen, sh, ctx)? }
                 } catch {
@@ -818,8 +818,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "spec-text" && args.len() >= 6 {
-                let n_gen = std.num.parse_u64(args[5].clone()) ?? 128u64
-                let nd = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 3u64 } else { 3u64 }
+                let n_gen = arg_u64(args[..], 5, 128u64)?
+                let nd = arg_u64(args[..], 6, 3u64)?
                 let sh = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/gemma4.metal" }
                 let ds = if args.len() >= 9 { args[8].clone() } else { "shaders/mac/dflash.metal" }
                 let raw = std.sys.Fs.read(args[4].clone())?
@@ -843,8 +843,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "spec-chat" && args.len() >= 6 {
-                let n_gen = std.num.parse_u64(args[5].clone()) ?? 128u64
-                let nd = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 3u64 } else { 3u64 }
+                let n_gen = arg_u64(args[..], 5, 128u64)?
+                let nd = arg_u64(args[..], 6, 3u64)?
                 let sh = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/gemma4.metal" }
                 let ds = if args.len() >= 9 { args[8].clone() } else { "shaders/mac/dflash.metal" }
                 let res = try {
@@ -865,19 +865,19 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 std.sys.Stdio.write_out(res)?
                 return 0u8
             }
-            if what == "format" && args.len() >= 4 {
-                let body = std.sys.Fs.read(args[3].clone())?
+            if what == "format" && args.len() >= 3 {
+                let body = std.sys.Fs.read(args[2].clone())?
                 let text = chat_gemma4_json(body[..])?
                 std.sys.Stdio.write_out(text)?
                 return 0u8
             }
             if what == "serve" && args.len() >= 3 {
-                let port = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 8080u64 } else { 8080u64 }
-                let ctx = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 1024u64 } else { 1024u64 }
+                let port = arg_u64(args[..], 3, 8080u64)?
+                let ctx = arg_u64(args[..], 4, 1024u64)?
                 let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
                 let draft = if args.len() >= 7 { args[6].clone() } else { "" }
                 let ds = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/dflash.metal" }
-                let nd = if args.len() >= 9 { std.num.parse_u64(args[8].clone()) ?? 3u64 } else { 3u64 }
+                let nd = arg_u64(args[..], 8, 3u64)?
                 let _res = try {
                     provide { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net.Live, lbs.CAlloc, lbs.LibM } { gemma4_serve(args[2].clone(), port, sh, ctx, draft, ds, nd)? }
                 } catch {
@@ -914,7 +914,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             let what = args[1].clone()
             if what == "logits" && args.len() >= 5 {
                 let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
-                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
+                let ctx = arg_u64(args[..], 6, 512u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } { qwen_logits(args[2].clone(), args[3].clone(), args[4].clone(), sh, ctx)? }
                 } catch {
@@ -935,8 +935,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "gen" && args.len() >= 5 {
                 let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
-                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
-                let n_gen = std.num.parse_u64(args[4].clone()) ?? 16u64
+                let ctx = arg_u64(args[..], 6, 512u64)?
+                let n_gen = arg_u64(args[..], 4, 16u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } { qwen_gen(args[2].clone(), args[3].clone(), n_gen, sh, ctx)? }
                 } catch {
@@ -957,8 +957,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "chat" && args.len() >= 5 {
                 let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
-                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
-                let n_gen = std.num.parse_u64(args[4].clone()) ?? 256u64
+                let ctx = arg_u64(args[..], 6, 512u64)?
+                let n_gen = arg_u64(args[..], 4, 256u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe, lbt.CAlloc } { qwen_chat(args[2].clone(), args[3].clone(), n_gen, sh, ctx)? }
                 } catch {
@@ -979,8 +979,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "text" && args.len() >= 5 {
                 let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
-                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
-                let n_gen = std.num.parse_u64(args[4].clone()) ?? 256u64
+                let ctx = arg_u64(args[..], 6, 512u64)?
+                let n_gen = arg_u64(args[..], 4, 256u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe, lbt.CAlloc } { qwen_text(args[2].clone(), args[3].clone(), n_gen, sh, ctx)? }
                 } catch {
@@ -1000,8 +1000,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "serve" && args.len() >= 3 {
-                let port = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 8080u64 } else { 8080u64 }
-                let ctx = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 1024u64 } else { 1024u64 }
+                let port = arg_u64(args[..], 3, 8080u64)?
+                let ctx = arg_u64(args[..], 4, 1024u64)?
                 let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
                 let _res = try {
                     provide { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net.Live, lbs.CAlloc, lbs.LibM } { qwen_serve(args[2].clone(), port, sh, ctx)? }
@@ -1021,9 +1021,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "bench" && args.len() >= 3 {
-                let reps = if args.len() >= 4 { std.num.parse_u64(args[3].clone()) ?? 32u64 } else { 32u64 }
+                let reps = arg_u64(args[..], 3, 32u64)?
                 let sh = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/qwen.metal" }
-                let ctx = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 512u64 } else { 512u64 }
+                let ctx = arg_u64(args[..], 5, 512u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } { qwen_bench(args[2].clone(), reps, sh, ctx)? }
                 } catch {
@@ -1043,9 +1043,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return 0u8
             }
             if what == "prefill-bench" && args.len() >= 4 {
-                let reps = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 4u64 } else { 4u64 }
+                let reps = arg_u64(args[..], 4, 4u64)?
                 let sh = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/qwen.metal" }
-                let ctx = if args.len() >= 7 { std.num.parse_u64(args[6].clone()) ?? 512u64 } else { 512u64 }
+                let ctx = arg_u64(args[..], 6, 512u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } { qwen_prefill_bench(args[2].clone(), args[3].clone(), reps, sh, ctx)? }
                 } catch {
@@ -1066,7 +1066,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "prefill-profile" && args.len() >= 4 {
                 let sh = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/qwen.metal" }
-                let ctx = if args.len() >= 6 { std.num.parse_u64(args[5].clone()) ?? 512u64 } else { 512u64 }
+                let ctx = arg_u64(args[..], 5, 512u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } { qwen_prefill_profile(args[2].clone(), args[3].clone(), sh, ctx)? }
                 } catch {
@@ -1087,7 +1087,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "profile" && args.len() >= 3 {
                 let sh = if args.len() >= 4 { args[3].clone() } else { "shaders/mac/qwen.metal" }
-                let ctx = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 512u64 } else { 512u64 }
+                let ctx = arg_u64(args[..], 4, 512u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } { qwen_profile(args[2].clone(), sh, ctx)? }
                 } catch {
@@ -1108,8 +1108,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "debug" && args.len() >= 6 {
                 let sh = if args.len() >= 7 { args[6].clone() } else { "shaders/mac/qwen.metal" }
-                let ctx = if args.len() >= 8 { std.num.parse_u64(args[7].clone()) ?? 512u64 } else { 512u64 }
-                let layer = std.num.parse_u64(args[5].clone()) ?? 0u64
+                let ctx = arg_u64(args[..], 7, 512u64)?
+                let layer = arg_u64(args[..], 5, 0u64)?
                 let res = try {
                     provide { MetalSys, std.Unsafe } { qwen_debug(args[2].clone(), args[3].clone(), args[4].clone(), sh, ctx, layer)? }
                 } catch {
@@ -1145,7 +1145,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             return 0u8
         }
         if what == "gemv" && args.len() >= 4 {
-            let reps = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 50u64 } else { 50u64 }
+            let reps = arg_u64(args[..], 4, 50u64)?
             let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemv.metal" }
             let variant = if args.len() >= 7 { args[6].clone() } else { "" }
             let res = try {
@@ -1169,7 +1169,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             return 0u8
         }
         if what == "gemv-repacked" && args.len() >= 4 {
-            let reps = if args.len() >= 5 { std.num.parse_u64(args[4].clone()) ?? 1000u64 } else { 1000u64 }
+            let reps = arg_u64(args[..], 4, 1000u64)?
             let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemv.metal" }
             let res = try {
                 provide { MetalSys, std.Unsafe } {
@@ -1430,6 +1430,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     if args.len() == 0 {
         std.sys.Stdio.write_out(cli_usage())?
         return 0u8
+    }
+    if args[0] == "geom" || args[0] == "tensors" || args[0] == "chat-format" || args[0] == "tokenize" || args[0] == "detokenize" || args[0] == "q4k-check" || args[0] == "prefill-geom" || args[0] == "gen-logits" || args[0] == "topk-bench" || args[0] == "sampler-bench" || args[0] == "metal-probe" || args[0] == "gemma4" || args[0] == "qwen" || args[0] == "routed-probe" || args[0] == "isa-stats" || args[0] == "vk-compile" || args[0] == "blood-saxpy" || args[0] == "blood-q8" || args[0] == "blood-escape8" || args[0] == "blood-simd8" || args[0] == "blood-i8gemm" || args[0] == "blood-rmsnorm" || args[0] == "blood-f32gemm" || args[0] == "blood-f32sum" || args[0] == "blood-blocksum" {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(cli_usage())[..])?
+        return 2u8
     }
     let exp_dir = args[0].clone()
     let repo_root = arg_str(args[..], 1, "/home/juan/projects/ai-inference-bench")
