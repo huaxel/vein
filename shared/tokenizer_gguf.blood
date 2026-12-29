@@ -5,7 +5,7 @@ namespace phase0
 
 /// Handle to the tokenizer built from `prefix`, or 0 when the file is not a
 /// supported `gpt2` vocab with `tokenizer.ggml.pre` = "qwen4" / "qwen35".
-pub fn tokenizer_open(prefix: [u8]) -> u64 needs { std.Unsafe, lbt.CAlloc } fails { std.Malformed } {
+pub fn tokenizer_open(prefix: [u8]) -> u64 needs { std.Unsafe, lbt.CAlloc } fails { std.Malformed, lbt.OutOfMemory } {
     let mut_model = ""
     if meta_get_str(prefix, "tokenizer.ggml.model")? is .Some(model) {
         mut_model = model
@@ -69,7 +69,7 @@ pub fn tokenizer_open(prefix: [u8]) -> u64 needs { std.Unsafe, lbt.CAlloc } fail
 }
 
 /// Same as `tokenizer_open`, reading the first shard's metadata from disk.
-pub fn tokenizer_open_file(path: str) -> u64 needs { std.sys.Fs, std.Unsafe, lbt.CAlloc } fails { std.sys.IoError, std.Malformed } {
+pub fn tokenizer_open_file(path: str) -> u64 needs { std.sys.Fs, std.Unsafe, lbt.CAlloc } fails { std.sys.IoError, std.Malformed, lbt.OutOfMemory } {
     let prefix = read_prefix(path)?
     tokenizer_open(prefix)?
 }

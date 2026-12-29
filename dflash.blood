@@ -873,7 +873,7 @@ pub fn gemma4_spec_run_sampled(
     stream: bool,
     fd: std.os.Fd,
     model: str,
-) -> QGenText needs { MetalSys, std.Unsafe, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
+) -> QGenText needs { MetalSys, std.Unsafe, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     if ids.len() == 0u64 { fail std.Malformed { at: 50_350u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 50_362u64 } }
     let max_ctx = e.max_ctx
@@ -927,7 +927,11 @@ pub fn gemma4_spec_run_sampled(
     let n_vocab = e.cfg.n_vocab
     let qall = lbs.CAlloc.malloc(block_drafts * n_vocab * 4u64)
     let pcur = lbs.CAlloc.malloc(n_vocab * 4u64)
-    if qall == 0u64 || pcur == 0u64 { fail EngineFail { at: 50_353u64 } }
+    if qall == 0u64 || pcur == 0u64 {
+        if qall != 0u64 { lbs.CAlloc.free(qall) }
+        if pcur != 0u64 { lbs.CAlloc.free(pcur) }
+        fail lbt.OutOfMemory { at: 50_353u64 }
+    }
     defer lbs.CAlloc.free(qall)
     defer lbs.CAlloc.free(pcur)
     let id_last0: u32 = ids[n_prompt]
@@ -1053,7 +1057,7 @@ pub fn gemma4_spec_run_sampled(
     QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: stats, finish: if stop_hit { "stop" } else { "length" } }
 }
 
-pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64, n_draft: u64, add_special: bool, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail } {
+pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64, n_draft: u64, add_special: bool, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 50_310u64 } }
@@ -1070,7 +1074,7 @@ pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64,
     out
 }
 
-pub fn gemma4_spec_chat(model_path: str, draft_path: str, request_path: str, n_gen: u64, n_draft: u64, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail } {
+pub fn gemma4_spec_chat(model_path: str, draft_path: str, request_path: str, n_gen: u64, n_draft: u64, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let body = std.sys.Fs.read(request_path)?
     let text = chat_gemma4_json(body[..])?
     gemma4_spec_text(model_path, draft_path, text, n_gen, n_draft, false, max_ctx, shader_path, dshader_path)?

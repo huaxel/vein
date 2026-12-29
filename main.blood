@@ -1660,6 +1660,19 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             let _ = ok
             1u8
         },
+        lbt.OutOfMemory { at } => {
+            let msg = "vein: out of memory (code "
+            msg.push_u64(at)
+            msg.push(")\n")
+            let ok = try {
+                std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(msg)[..])?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = ok
+            1u8
+        },
         EngineFail { at } => {
             let msg = "vein: engine error (code "
             msg.push_u64(at)

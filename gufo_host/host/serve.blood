@@ -287,7 +287,7 @@ priv fn sr_stop_at_from(text: [u8], stops_b: [Vec<u8>], from: u64) -> i64 {
 }
 
 /// Sample one token from a host f32 logits row.
-priv fn sr_sample(mut sw: lbs.Work, logits_host: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { lbs.CAlloc, std.Unsafe, lbs.LibM } fails { std.Malformed } {
+priv fn sr_sample(mut sw: lbs.Work, logits_host: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { lbs.CAlloc, std.Unsafe, lbs.LibM } fails { std.Malformed, lbt.OutOfMemory } {
     lbs.sample_raw_ws(mut sw, logits_host, VOCAB, temp, top_k, top_p, min_p, rng)?
 }
 

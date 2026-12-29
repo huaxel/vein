@@ -71,7 +71,7 @@ pub fn q_residual_sample(p_ptr: u64, q_ptr: u64, out_ptr: u64, n: u64, rng: u64)
     last.to_u32()
 }
 
-pub fn q_sample_next(mut w: lbs.Work, ptr: u64, n: u64, sp: GenSample, rng: u64) -> u32 needs { lbs.CAlloc, lbs.LibM, std.Unsafe } fails { std.Malformed } {
+pub fn q_sample_next(mut w: lbs.Work, ptr: u64, n: u64, sp: GenSample, rng: u64) -> u32 needs { lbs.CAlloc, lbs.LibM, std.Unsafe } fails { std.Malformed, lbt.OutOfMemory } {
     lbs.sample_raw_ws(mut w, ptr, n, sp.temperature, sp.top_k, sp.top_p, sp.min_p, rng)?
 }
 

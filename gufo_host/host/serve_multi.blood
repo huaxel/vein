@@ -402,7 +402,7 @@ priv fn m_apply_penalties(logits_host: u64, seq: [u8], rep: f32, pres: f32, freq
 }
 
 /// Apply penalties to one host logits row and sample a token from it.
-priv fn m_sample_row(mut sw: lbs.Work, logits_host: u64, seq: [u8], rep: f32, pres: f32, freq: f32, last_n: i64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>) -> u32 needs { lbs.CAlloc, std.Unsafe, lbs.LibM } fails { std.Malformed } {
+priv fn m_sample_row(mut sw: lbs.Work, logits_host: u64, seq: [u8], rep: f32, pres: f32, freq: f32, last_n: i64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>) -> u32 needs { lbs.CAlloc, std.Unsafe, lbs.LibM } fails { std.Malformed, lbt.OutOfMemory } {
     m_apply_penalties(logits_host, seq, rep, pres, freq, last_n, mut pen_counts, mut pen_touched)
     sr_sample(mut sw, logits_host, temp, top_k, top_p, min_p, rng)?
 }
@@ -631,6 +631,11 @@ priv fn m_handle_conn(
                 m_close_raw(raw)
                 return false
             },
+            lbt.OutOfMemory { .. } => {
+                let _ = sr_http_raw(raw, 500u64, "application/json", sr_err_body("out of memory"))
+                m_close_raw(raw)
+                return false
+            },
         }
         let tb = "{\"tokens\":["
         let ti: u64 = 0
@@ -696,6 +701,11 @@ priv fn m_handle_conn(
     } catch {
         std.Malformed { .. } => {
             let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_body("tokenization failed"))
+            m_close_raw(raw)
+            return false
+        },
+        lbt.OutOfMemory { .. } => {
+            let _ = sr_http_raw(raw, 500u64, "application/json", sr_err_body("out of memory"))
             m_close_raw(raw)
             return false
         },
@@ -870,13 +880,35 @@ priv fn m_handle_conn(
 priv fn m_prefill_finalize(
     tok: u64, si: u64, eos: u64, think_end_id: u64, model_id: str, logits_host: u64,
     sts_all: [LState], mut slots: Vec<MSlot>, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>, mut sw: lbs.Work
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let ub = slots[si].seq.clone()
     m_capture_prompt_state(si, sts_all, mut slots, logits_host)?
     slots[si].pcache = ub.clone()
     slots[si].pcache_valid = true
-    let rng = lbs.rng_new(slots[si].pf_seed.to_u32())?
-    let id0 = m_sample_row(mut sw, logits_host, ub[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, rng, mut pen_counts, mut pen_touched)?
+    let rng = try {
+        lbs.rng_new(slots[si].pf_seed.to_u32())?
+    } catch {
+        lbt.OutOfMemory { .. } => {
+            m_prefill_error(mut slots, si, 500u64, "out of memory")
+            return false
+        },
+        std.Malformed { .. } => {
+            m_prefill_error(mut slots, si, 500u64, "sampler failure")
+            return false
+        },
+    }
+    let id0 = try {
+        m_sample_row(mut sw, logits_host, ub[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, rng, mut pen_counts, mut pen_touched)?
+    } catch {
+        lbt.OutOfMemory { .. } => {
+            m_prefill_error(mut slots, si, 500u64, "out of memory")
+            return false
+        },
+        std.Malformed { .. } => {
+            m_prefill_error(mut slots, si, 500u64, "sampler failure")
+            return false
+        },
+    }
     slots[si].produced = 0u64
     slots[si].rng = rng
     slots[si].active = true
@@ -945,7 +977,7 @@ priv fn m_admit_pending(
     pack_logits_dev: u64, pack_res_dev: u64, pack_pos_dev: u64,
     mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>,
     mut sw: lbs.Work, allow_pack: bool
-) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     if allow_pack {
         let si0: u64 = 0
         while si0 < MSLOTS {
@@ -1203,18 +1235,29 @@ priv fn m_on_events(
 
 /// Report a failed prefill to the client, close its socket, and return the
 /// slot to the free state.
-priv fn m_prefill_error(mut slots: Vec<MSlot>, si: u64, status: u64, msg: str, free_feats: bool) needs { std.Unsafe, Hip, std.sys.Net } {
-    if free_feats && slots[si].pf_feats != 0u64 {
+priv fn m_prefill_error(mut slots: Vec<MSlot>, si: u64, status: u64, msg: str) needs { std.Unsafe, Hip, std.sys.Net } {
+    if slots[si].pf_feats != 0u64 {
         let _ = Hip.hipFree(slots[si].pf_feats)
         slots[si].pf_feats = 0u64
     }
     let raw = slots[si].raw
     if raw >= 0i32 {
-        let _ = sr_http_raw(raw, status, "application/json", sr_err_body(msg))
+        if slots[si].realtime {
+            let body = "data: "
+            body.push(oa_error_json(msg))
+            body.push("\n\ndata: [DONE]\n\n")
+            let _ = sr_send_raw(raw, body)
+        } else {
+            let _ = sr_http_raw(raw, status, "application/json", sr_err_body(msg))
+        }
         m_close_raw(raw)
     }
     slots[si].raw = -1i32
+    slots[si].pending = false
     slots[si].prefilling = false
+    slots[si].active = false
+    slots[si].cache_valid = false
+    slots[si].pcache_valid = false
 }
 
 /// Advance one prefilling slot by one chunk and return whether work was done.
@@ -1225,7 +1268,7 @@ priv fn m_prefill_step(
     sts_all: Vec<LState>, h: Head, src: SpecSrc, mut d: Dec, hq: u64,
     plogits_dev: u64, logits_host: u64, mut pbuf: Bufs, mut pbuf_rows: u64,
     mut slots: Vec<MSlot>, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>, mut sw: lbs.Work, start: u64
-) -> (u64, bool) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+) -> (u64, bool) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let si = MSLOTS
     let i: u64 = 0
     while i < MSLOTS {
@@ -1285,7 +1328,7 @@ priv fn m_prefill_step(
             alloc_bufs(need_rows)?
         } catch {
             std.Malformed { .. } => {
-                m_prefill_error(mut slots, si, 503u64, "out of memory growing prefill buffers", false)
+                m_prefill_error(mut slots, si, 503u64, "out of memory growing prefill buffers")
                 return (next_rr, true)
             },
         }
@@ -1298,7 +1341,7 @@ priv fn m_prefill_step(
             dev(need_rows * 5 * HID * 2)?
         } catch {
             std.Malformed { .. } => {
-                m_prefill_error(mut slots, si, 503u64, "out of memory allocating DFlash features", false)
+                m_prefill_error(mut slots, si, 503u64, "out of memory allocating DFlash features")
                 return (next_rr, true)
             },
         }
@@ -1314,7 +1357,7 @@ priv fn m_prefill_step(
         }
     }
     if !found {
-        m_prefill_error(mut slots, si, 500u64, "prefill pass mismatch", true)
+        m_prefill_error(mut slots, si, 500u64, "prefill pass mismatch")
         return (next_rr, true)
     }
     if slots[si].pf_use_d2 {
@@ -1343,7 +1386,7 @@ priv fn m_prefill_step(
     (next_rr, true)
 }
 
-pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let sw = lbs.work_new()
     defer lbs.work_free(move sw)
     let bm = load_batch_model(path0, path1)?

@@ -2461,7 +2461,7 @@ pub fn qwen_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str, ma
 
 /// Tokenize `text` with an open tokenizer, run generation on an engine, and
 /// detokenize the generated tokens (stopping at EOS, excluding EOS).
-pub fn qwen_generate_text(mut e: QEngine, st: u64, text: str, n_gen: u64) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail } {
+pub fn qwen_generate_text(mut e: QEngine, st: u64, text: str, n_gen: u64) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
     let ids = lbt.tokenize_text(st, text[..], false, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 52_101u64 } }
@@ -2480,7 +2480,7 @@ pub fn qwen_generate_text(mut e: QEngine, st: u64, text: str, n_gen: u64) -> QGe
 
 /// Tokenize `text`, generate up to `n_gen` tokens up to EOS (greedy), and
 /// detokenize the generated tokens (excluding EOS) into UTF-8 text.
-pub fn qwen_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail } {
+pub fn qwen_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 52_100u64 } }
@@ -2496,14 +2496,14 @@ pub fn qwen_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, m
 
 /// Render an OpenAI-style request JSON with the Qwen4 chat template, then
 /// tokenize and generate greedy text (up to EOS or `n_gen` tokens).
-pub fn qwen_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail } {
+pub fn qwen_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let body = std.sys.Fs.read(request_path)?
     let text = chat_qwen4_json(body[..])?
     qwen_text_gen(model_path, text, n_gen, shader_path, max_ctx)?
 }
 
 /// Tokenize a raw prompt file and generate greedy text (up to EOS or `n_gen`).
-pub fn qwen_text(model_path: str, prompt_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail } {
+pub fn qwen_text(model_path: str, prompt_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let raw = std.sys.Fs.read(prompt_path)?
     let text = std.text.from_utf8_lossy(raw[..])
     qwen_text_gen(model_path, text, n_gen, shader_path, max_ctx)?
@@ -2633,7 +2633,7 @@ pub fn qwen_prefill_profile(model_path: str, ids_path: str, shader_path: str, ma
 }
 
 /// Sampled generation with probabilistic MTP speculative decoding.
-pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, stop_id: u32, sp: GenSample) -> QGenResult needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail } {
+pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, stop_id: u32, sp: GenSample) -> QGenResult needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     if ids.len() == 0u64 { fail std.Malformed { at: 52_468u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_469u64 } }
     let out_ids: Vec<u32> = Vec.new()
@@ -2788,7 +2788,7 @@ pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos
 }
 
 /// Plain greedy-decode path with temperature/top-k/top-p/min-p sampling.
-pub fn qwen_generate_text_sampled(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail } {
+pub fn qwen_generate_text_sampled(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
     let stop_id = eos.to_u32()
     let ids = lbt.tokenize_text(st, text[..], false, true)?
@@ -2806,7 +2806,7 @@ pub fn qwen_generate_text_sampled(mut e: QEngine, st: u64, text: str, n_gen: u64
 }
 
 /// Streaming MTP/decode: emits one SSE content event per generated token delta.
-pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample, fd: std.os.Fd, model: str) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail } {
+pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample, fd: std.os.Fd, model: str) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
     let stop_id = eos.to_u32()
     let ids = lbt.tokenize_text(st, text[..], false, true)?
@@ -3030,7 +3030,7 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
     QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" } }
 }
 
-pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail } {
+pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 52_200u64 } }
@@ -3097,6 +3097,19 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64) -> ()
             }
             true
         },
+        lbt.OutOfMemory { .. } => {
+            let _ = try {
+                if !hs.headers_sent {
+                    http_send_error(fd, "500", "out of memory")?
+                } else {
+                    sse_error(fd, "out of memory")?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            true
+        },
         EngineFail { at } => {
             let msg = "qwen engine failed at "
             msg.push_u64(at)
@@ -3117,7 +3130,7 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64) -> ()
     }
 }
 
-priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail } {
+priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let m_str = req.method
     let p_str = req.path
     let body = req.body[..]

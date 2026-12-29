@@ -418,31 +418,6 @@ priv fn dist_apply(a: u64, rnd: f64) needs { std.Unsafe, LibM } {
 
 // ---- C ABI ----
 
-pub fn impl_lbs_greedy(cur_p: u64) needs { std.Unsafe } {
-     greedy(cur_p) 
-}
-
-pub fn impl_lbs_top_k(cur_p: u64, k: i32) needs { std.Unsafe } {
-     top_k_apply(cur_p, k) 
-}
-
-pub fn impl_lbs_top_p(cur_p: u64, p: f32, min_keep: u64) needs { std.Unsafe, LibM } {
-     top_p_apply(cur_p, p, min_keep) 
-}
-
-pub fn impl_lbs_min_p(cur_p: u64, p: f32, min_keep: u64) needs { std.Unsafe, LibM } {
-     min_p_apply(cur_p, p, min_keep) 
-}
-
-pub fn impl_lbs_temp(cur_p: u64, t: f32) needs { std.Unsafe } {
-     temp_apply(cur_p, t) 
-}
-
-pub fn impl_lbs_dist(cur_p: u64, rnd: f64) needs { std.Unsafe, LibM } {
-     dist_apply(cur_p, rnd) 
-}
-
-
 // ---- MT19937 (std::mt19937) and the uniform draws libstdc++ makes from it ----
 //
 // State, shared with the C++ wrapper `lbs_mt19937`: u32 mt[624] @0,
@@ -507,30 +482,6 @@ priv fn mt_uniform01(s: u64) -> f64 needs { std.Unsafe } {
     }
 }
 
-pub fn impl_lbs_mt_seed(state: u64, seed: u32) needs { std.Unsafe } {
-     mt_seed(state, seed) 
-}
-
-pub fn impl_lbs_mt_next(state: u64) -> u32 needs { std.Unsafe } {
-     mt_next(state) 
-}
-
-pub fn impl_lbs_mt_uniform01(state: u64) -> f64 needs { std.Unsafe } {
-    mt_uniform01(state)
-}
-
-/// llama_sampler_dist_apply with the draw taken from the Blood MT19937 at
-/// `state`: one uniform per call with size >= 1, as the C++ code draws.
-pub fn impl_lbs_dist_rng(cur_p: u64, state: u64) needs { std.Unsafe, LibM } {
-    
-        if arr_size(cur_p) == 0 {
-            set_selected(cur_p, -1i64)
-        } else {
-            dist_apply(cur_p, mt_uniform01(state))
-        }
-    
-}
-
 // ---- Blood-native API: MT19937 state and a logits-row sampler ----
 
 pub extern service CAlloc {
@@ -539,10 +490,10 @@ pub extern service CAlloc {
 }
 
 /// Allocate a seeded MT19937 state (2504 bytes) for `sample`/`rng_next`.
-pub fn rng_new(seed: u32) -> u64 needs { CAlloc, std.Unsafe } fails { std.Malformed } {
+pub fn rng_new(seed: u32) -> u64 needs { CAlloc, std.Unsafe } fails { std.Malformed, lbt.OutOfMemory } {
     let p = CAlloc.malloc(2504u64)
     if p == 0u64 {
-        fail std.Malformed { at: 9100u64 }
+        fail lbt.OutOfMemory { at: 9100u64 }
     }
     mt_seed(p, seed)
     p
@@ -629,7 +580,7 @@ priv fn argmax_raw(logits_ptr: u64, n: u64) -> u32 needs { std.Unsafe } {
 /// top_k, top_p, min_p, temperature, then dist (one MT19937 uniform draw).
 /// `top_k <= 0` or `top_p >= 1` or `min_p <= 0` disable that stage;
 /// `temp == 0` makes the draw deterministic (argmax).
-pub fn sample(logits: [f32], temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed } {
+pub fn sample(logits: [f32], temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed, lbt.OutOfMemory } {
     let n = logits.len
     if n == 0u64 {
         return 0u32
@@ -646,7 +597,7 @@ pub fn sample(logits: [f32], temp: f32, top_k: i32, top_p: f32, min_p: f32, rng:
         if hdr != 0u64 {
             CAlloc.free(hdr)
         }
-        fail std.Malformed { at: 9101u64 }
+        fail lbt.OutOfMemory { at: 9101u64 }
     }
     let i: u64 = 0
     while i < n {
@@ -682,18 +633,18 @@ pub fn work_free(move w: Work) needs { CAlloc } {
     }
 }
 
-priv fn work_reserve(mut w: Work, n: u64) needs { CAlloc } fails { std.Malformed } {
+priv fn work_reserve(mut w: Work, n: u64) needs { CAlloc } fails { std.Malformed, lbt.OutOfMemory } {
     if w.hdr == 0u64 {
         let h = CAlloc.malloc(32u64)
         if h == 0u64 {
-            fail std.Malformed { at: 9101u64 }
+            fail lbt.OutOfMemory { at: 9101u64 }
         }
         w.hdr = h
     }
     if n > w.cap {
         let fresh = CAlloc.malloc(n * 12u64)
         if fresh == 0u64 {
-            fail std.Malformed { at: 9101u64 }
+            fail lbt.OutOfMemory { at: 9101u64 }
         }
         if w.data != 0u64 {
             CAlloc.free(w.data)
@@ -745,7 +696,7 @@ priv fn sample_temp_dist_raw(logits_ptr: u64, n: u64, temp: f32, rnd: f64, scrat
 }
 
 /// Like `sample_raw`, but reuses the caller's Work buffers.
-pub fn sample_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed } {
+pub fn sample_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed, lbt.OutOfMemory } {
     if n == 0u64 {
         return 0u32
     }
@@ -771,7 +722,7 @@ pub fn sample_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32
 /// Write the normalized sampling distribution for `logits` (after the same
 /// top-k/top-p/min-p/temperature stages as `sample`) into `out_ptr` (n floats).
 /// Entries outside the stage support are zero. Used for speculative sampling.
-pub fn probs_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, out_ptr: u64) -> () needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed } {
+pub fn probs_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, out_ptr: u64) -> () needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed, lbt.OutOfMemory } {
     if n == 0u64 {
         return ()
     }
@@ -847,7 +798,7 @@ pub fn probs_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32,
 
 /// Like `sample`, but reads the logits row from a raw host pointer (`*const f32`)
 /// and avoids the intermediate `Vec<f32>` copy.
-pub fn sample_raw(logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed } {
+pub fn sample_raw(logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { CAlloc, std.Unsafe, LibM } fails { std.Malformed, lbt.OutOfMemory } {
     let w = work_new()
     defer work_free(move w)
     sample_raw_ws(mut w, logits_ptr, n, temp, top_k, top_p, min_p, rng)?
