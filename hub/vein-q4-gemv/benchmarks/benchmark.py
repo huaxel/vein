@@ -19,7 +19,14 @@ def main():
 
     M, K, reps = 4096, 2816, 200
     if len(sys.argv) > 1:
-        M, K, reps = [int(v) for v in sys.argv[1:4]]
+        if len(sys.argv) != 4:
+            raise SystemExit("usage: benchmark.py [M K reps]")
+        try:
+            M, K, reps = [int(v) for v in sys.argv[1:4]]
+        except ValueError:
+            raise SystemExit("M, K and reps must be integers") from None
+    if M <= 0 or K <= 0 or K % 32 != 0 or reps <= 0:
+        raise SystemExit("M and reps must be positive and K a positive multiple of 32")
     repo = os.environ.get("VEIN_Q4_GEMV_REPO", "huaxel/vein-q4-gemv")
     k = get_kernel(repo, version=1, trust_remote_code=True)
 

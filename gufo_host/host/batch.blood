@@ -1137,9 +1137,9 @@ struct BatchRates {
 /// Shared timing summary for batched speculative benchmarks.
 priv fn batch_rates(timed_tokens: u64, passes: u64, total_accepted: u64, b: u64, verify_ns: u64, draft_ns: u64, wall_ns: u64) -> BatchRates {
     let wall_ms = wall_ns.to_f64() / 1.0e6
-    let agg_tps = timed_tokens.to_f64() * 1000.0 / wall_ms
-    let per_sess_tps = agg_tps / b.to_f64()
-    let tp_pass = (total_accepted + passes * b).to_f64() / (passes * b).to_f64()
+    let agg_tps = if wall_ms > 0.0 { timed_tokens.to_f64() * 1000.0 / wall_ms } else { 0.0 }
+    let per_sess_tps = if b > 0 { agg_tps / b.to_f64() } else { 0.0 }
+    let tp_pass = if passes > 0 && b > 0 { (total_accepted + passes * b).to_f64() / (passes * b).to_f64() } else { 0.0 }
     let tp = if passes > 1 { (passes - 1).to_f64() } else { 1.0 }
     let vms = verify_ns.to_f64() / tp / 1.0e6
     let dms = draft_ns.to_f64() / tp / 1.0e6
@@ -1183,6 +1183,31 @@ test "choose_dflash_widths keeps copy rows and skips drafting when all copy" {
     assert w.len() == 2u64
     assert w[0] == 2u64
     assert w[1] == 3u64
+}
+
+test "improvement batch_rates handles zero denominators" {
+    let r = batch_rates(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    assert r.agg_tps == 0.0
+    assert r.per_sess_tps == 0.0
+    assert r.tp_pass == 0.0
+    assert r.vms == 0.0 && r.dms == 0.0
+}
+
+test "improvement choose_dflash_widths falls back to prior for unseen bins" {
+    let confs: Vec<f32> = [0.99f32]
+    let seen: Vec<f64> = Vec.with_capacity(14u64)
+    let hit: Vec<f64> = Vec.with_capacity(14u64)
+    let i: u64 = 0
+    while i < 14u64 {
+        seen.push(0.0f64)
+        hit.push(0.0f64)
+        i += 1u64
+    }
+    let copy: Vec<bool> = [false]
+    let lens: Vec<u64> = [0u64]
+    let w = choose_dflash_widths(1u64, 1u64, confs[..], seen[..], hit[..], copy[..], lens[..], 4096u64)
+    assert w.len() == 1u64
+    assert w[0] == 1u64
 }
 
 test "choose_dflash_widths respects depth and ROWS budget" {
@@ -1605,7 +1630,8 @@ priv fn choose_dflash_widths(b: u64, depth: u64, confs: [f32], cal_seen: [f64], 
             if !is_copy[si] && a < depth && rows + 1u64 <= ROWS {
                 let p = confs[si * depth + a]
                 let bin = d2_bin(p)
-                let est = cal_hit[si * 14u64 + bin] / cal_seen[si * 14u64 + bin]
+                let idx = si * 14u64 + bin
+                let est = if cal_seen[idx] > 0.0 { cal_hit[idx] / cal_seen[idx] } else { d2_prior(bin) }
                 let g = survive[si] * est
                 if pick < 0 || g > gain {
                     pick = si.to_i64()
@@ -1621,7 +1647,8 @@ priv fn choose_dflash_widths(b: u64, depth: u64, confs: [f32], cal_seen: [f64], 
             let a = at[pk]
             let p = confs[pk * depth + a]
             let bin = d2_bin(p)
-            let est = cal_hit[pk * 14u64 + bin] / cal_seen[pk * 14u64 + bin]
+            let idx = pk * 14u64 + bin
+            let est = if cal_seen[idx] > 0.0 { cal_hit[idx] / cal_seen[idx] } else { d2_prior(bin) }
             survive[pk] = survive[pk] * est
             at[pk] = a + 1u64
             order.push(pk)

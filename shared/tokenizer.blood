@@ -1656,6 +1656,9 @@ pub fn token_piece(st: u64, id: u32, mut out: Vec<u8>, skip_special: bool) needs
 /// `skip_special=true`, but keeps the special `<tool_call>` / `</tool_call>`
 /// boundary tokens so clients see the full tool-call block.
 pub fn token_piece_chat(st: u64, id: u32, mut out: Vec<u8>, skip_special: bool) needs { std.Unsafe } {
+    if id.to_u64() >= get_u64(st, S_NTOK) {
+        return ()
+    }
     if skip_special && is_special_id(st, id) {
         let off = u64_at(get_u64(st, S_TOK_OFF), id.to_u64())
         let len = u32_at(get_u64(st, S_TOK_LEN), id.to_u64()).to_u64()

@@ -78,7 +78,8 @@ priv fn d2_width_at_rate(p: [f32], depth: u64, seen: [f64], hit: [f64], rate: f6
     let w: u64 = 1
     while w <= depth {
         let b = d2_bin(p[w - 1])
-        let est = hit[b] / seen[b]
+        let sv = seen[b]
+        let est = if sv > 0.0 { hit[b] / sv } else { d2_prior(b) }
         survive = survive * est
         let rows = w + 1
         let dcost = d2_verify_ms(rows, ctx) - d2_verify_ms(rows - 1, ctx)
@@ -414,4 +415,30 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     }
     o.push("\n")
     std.sys.Stdio.write_out(o)?
+}
+
+test "improvement d2_bin and d2_prior handle edge probabilities" {
+    assert d2_bin(0.0f32) == 0u64
+    assert d2_bin(-0.5f32) == 0u64
+    assert d2_bin(0.8999f32) == 8u64
+    assert d2_bin(0.9f32) == 9u64
+    assert d2_bin(0.95f32) == 10u64
+    assert d2_bin(0.98f32) == 11u64
+    assert d2_bin(0.99f32) == 12u64
+    assert d2_bin(0.998f32) == 13u64
+    assert d2_bin(1.0f32) == 13u64
+    assert d2_prior(0u64) > 0.0 && d2_prior(13u64) <= 1.0
+}
+
+test "improvement d2_width_at_rate falls back to the prior for unseen bins" {
+    let p: Vec<f32> = [0.99f32]
+    let seen: Vec<f64> = Vec.with_capacity(14u64)
+    let hit: Vec<f64> = Vec.with_capacity(14u64)
+    let i: u64 = 0
+    while i < 14u64 {
+        seen.push(0.0f64)
+        hit.push(0.0f64)
+        i += 1u64
+    }
+    assert d2_width_at_rate(p[..], 1u64, seen[..], hit[..], 0.0f64, 4096u64) == 1u64
 }

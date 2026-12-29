@@ -243,7 +243,7 @@ alternatively set `VEIN_GDN_ROCM_LOCAL=/path/to/staged-dir` to load a staged
 - The layer does not handle speculative `record_past` or multiple conv states
   natively (falls back to transformers for those paths); Atlas handles them.
 - The other 12 required ROCm torch variants have not been built locally yet.
-- Not published; root `LICENSE` choice, commit, and explicit upload authorization
-  are pending. Because transformers 5.27.1 already maps gfx1151 to Atlas, using
+- Not published; explicit commit/upload authorization is pending (the repo root
+  now has an MIT `LICENSE`). Because transformers 5.27.1 already maps gfx1151 to Atlas, using
   this kernel by default would need an upstream mapping change; otherwise users
   select it with the mapping override above.

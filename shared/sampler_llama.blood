@@ -204,6 +204,9 @@ priv fn top_k_apply(a: u64, k: i32) needs { std.Unsafe } {
 priv fn softmax_nosort(a: u64) needs { std.Unsafe, LibM } {
     let d = arr_data(a)
     let n = arr_size(a)
+    if n == 0u64 {
+        return ()
+    }
     let max_l = logit_at(d, 0)
     if !arr_sorted(a) {
         let i: u64 = 1
@@ -229,7 +232,7 @@ priv fn softmax_nosort(a: u64) needs { std.Unsafe, LibM } {
 }
 
 priv fn top_p_apply(a: u64, p: f32, min_keep: u64) needs { std.Unsafe, LibM } {
-    if p >= 1.0f32 {
+    if p >= 1.0f32 || arr_size(a) == 0u64 {
         return ()
     }
     softmax_nosort(a)
@@ -838,7 +841,7 @@ pub fn probs_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32,
     while j < sz {
         let td = td_at(d, j)
         let pv = td.p / sum
-        if td.id >= 0i32 {
+        if td.id >= 0i32 && td.id.to_u64() < n {
             outp.write_at(td.id.to_u64(), pv)
         }
         j += 1u64

@@ -52,6 +52,7 @@ template <typename T> static std::vector<T> Host(const void* p, std::size_t n) {
 }
 static std::vector<u8> Load(const char* path, const char* off, std::size_t n) {
   std::vector<u8> v(n); std::ifstream f(path, std::ios::binary);
+  Ok(bool(f), "open weights");
   f.seekg(static_cast<std::streamoff>(std::strtoull(off, nullptr, 10)));
   Ok(bool(f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n))), "read weights"); return v;
 }

@@ -9,7 +9,20 @@ if [ "$#" -ne 1 ]; then
   echo "usage: blood_gpu/verify_pure.sh OUT_DIR" >&2; exit 2
 fi
 out=$(realpath -m "$1")
+if [ ! -d "$out" ]; then
+  echo "error: kernel output directory not found: $out" >&2
+  exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd)
+for k in blocksum blocksum_wave i8gemm f32sum f32gemm rmsnorm bf16gemm_wmma \
+  i8gemm_wmma q8gemm_wmma q4kgemm_wmma q6kgemm_wmma q8f16gemm_wmma q8f16reg_wmma \
+  q8q8gemm_wmma w8a8gemm_wmma q4kf16gemm_wmma q5kf16gemm_wmma q6kf16gemm_wmma \
+  q4kf16gemm_wmma_h q5kf16gemm_wmma_h q6kf16gemm_wmma_h; do
+  if [ ! -f "$out/$k.hsaco" ]; then
+    echo "error: missing kernel $out/$k.hsaco (run blood_gpu/build_pure.sh first)" >&2
+    exit 2
+  fi
+done
 CLR=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.clr^out")
 RUNTIME=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.rocm-runtime^out")
 DEVLIBS=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.rocm-device-libs^out")

@@ -3,10 +3,18 @@
 # the Blood host and the C++ control against the same shared library.
 # Usage: gufo_host/build.sh OUT      env: GUFO (checkout), BLOOD_CC
 set -euo pipefail
+if [ "$#" -ne 1 ]; then
+  echo "usage: gufo_host/build.sh OUT" >&2
+  exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd); out=$(mkdir -p "$1" && cd "$1" && pwd)
 source "$here/pins.sh"
 export PATH="${BLOOD_BIN_DIR:-$HOME/.blood/bin}:$PATH"
 repo=${GUFO:-$here/../../gufo}; pin=$GUFO_PIN
+if [ ! -d "$repo" ]; then
+  echo "error: Gufo checkout not found at $repo (set GUFO)" >&2
+  exit 1
+fi
 # Build exactly the pinned Gufo qwen sources. If the checkout moved on (or has
 # local edits in those paths), use a temporary detached worktree at the pin so
 # the caller's checkout is never modified.

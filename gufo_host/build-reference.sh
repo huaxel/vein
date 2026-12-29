@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
 # Builds layer-ref and model-ref (CPU only) from Gufo's scalar reference. Usage: build-reference.sh OUT
 set -euo pipefail
+if [ "$#" -ne 1 ]; then
+  echo "usage: gufo_host/build-reference.sh OUT" >&2
+  exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd); out=$(mkdir -p "$1/ref" && cd "$1" && pwd)
 source "$here/pins.sh"
 rm -f "$out"/ref/*.o
 repo=${GUFO:-$here/../../gufo}
+if [ ! -d "$repo" ]; then
+  echo "error: Gufo checkout not found at $repo (set GUFO)" >&2
+  exit 1
+fi
 g=$repo
 pin=$GUFO_REFERENCE_PIN
 tmp_root=""

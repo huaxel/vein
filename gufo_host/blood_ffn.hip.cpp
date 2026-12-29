@@ -317,6 +317,9 @@ bool EnsureCapacity(BloodFfnState& s, std::size_t rows) {
   if (rows <= s.cap_rows) {
     return true;
   }
+  if (rows > static_cast<std::size_t>(-1) / (kInter * sizeof(__half))) {
+    return false;
+  }
   if (s.uppad) {
     (void)hipFree(s.uppad);
     s.uppad = nullptr;
@@ -430,7 +433,7 @@ std::int32_t blood_moe_gated(void* ctx, const void* gate, const void* up, std::u
     return -1;
   }
   const std::size_t n_cap = static_cast<std::size_t>(n_tiles) * 128u;
-  if (!EnsureCapacity(*s, n_cap)) {
+  if (n_cap > 0x7fffffffu || !EnsureCapacity(*s, n_cap)) {
     return -1;
   }
 

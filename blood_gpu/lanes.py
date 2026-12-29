@@ -54,7 +54,11 @@ def fail(msg, line=''):
 
 
 def main():
-    src, key, out_name = open(sys.argv[1]).read(), sys.argv[2], sys.argv[3]
+    if len(sys.argv) != 4:
+        sys.exit('usage: lanes.py IN.ll FUNC_SUBSTRING OUT_NAME')
+    with open(sys.argv[1]) as f:
+        src = f.read()
+    key, out_name = sys.argv[2], sys.argv[3]
     m = re.search(r'^(define [^\n]*@"?blood\$[^"(]*' + re.escape(key) + r'\$[^\n]*)\{\n(.*?)\n\}', src, re.S | re.M)
     if not m:
         fail('function not found', key)

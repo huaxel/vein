@@ -8,7 +8,11 @@ check:
     PATH="$HOME/.blood/bin:$PATH" blood lint shared
     PATH="$HOME/.blood/bin:$PATH" blood lint gufo_host/host
     gufo_host/check.sh
-    python3 -m py_compile tools/*.py blood_gpu/*.py
+    python3 -m py_compile tools/*.py blood_gpu/*.py \
+      hub/vein-q4-gemv/tests/*.py hub/vein-q4-gemv/benchmarks/*.py \
+      hub/vein-q4-gemv/torch-ext/vein_q4_gemv/*.py \
+      hub/vein-gdn-rocm/tests/*.py hub/vein-gdn-rocm/benchmarks/*.py \
+      hub/vein-gdn-rocm/torch-ext/vein_gdn_rocm/*.py
     python3 -m unittest discover -s tools -p 'test_*.py'
     bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh shaders/build.sh
     git diff --check

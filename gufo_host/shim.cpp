@@ -475,7 +475,10 @@ void* gk_gdn_item(const F* qkv, const F* z, const F* alpha_beta, F* conv_state, 
   item.n_tokens = n;
   void* dev_item = nullptr;
   if (hipMalloc(&dev_item, sizeof(item)) != hipSuccess) return nullptr;
-  if (hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) != hipSuccess) return nullptr;
+  if (hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) != hipSuccess) {
+    (void)hipFree(dev_item);
+    return nullptr;
+  }
   return dev_item;
 }
 static q::RollbackRows state_rows(F* base);
@@ -527,6 +530,7 @@ void gk_gdn_batch_set_host(void* dst, std::uint32_t idx, const F* qkv, const F* 
 std::int32_t gk_gdn_batch_fused(const void* items, std::uint32_t count, std::uint32_t max_tokens,
                                 const F* conv_w, const F* a, const F* dt, const F* norm_w, F eps,
                                 const F* out_base, void* out_q8_1, void* fused_state) {
+  if (count == 0 || count >= 32) return -1;
   const std::uint32_t active = (1U << count) - 1U;
   return q::GatedDeltaNetBatch(static_cast<const q::GdnBatchItem*>(items), count, max_tokens,
                                active, 12288, 12288, conv_w, a, dt, norm_w, 16, 32, eps, g_stream,
@@ -817,7 +821,8 @@ std::uint64_t gk_toktab_upload(const std::uint8_t* iq4, std::uint64_t iq4_bytes,
                                          1,    13,   25,   38,   53,   69,   89,   113};
   const std::uint64_t blocks = cols / 32;
   const std::size_t src_row = blocks * 18, dst_row = blocks * 34;
-  if (blocks == 0 || iq4_bytes != rows * src_row) return 0;
+  if (blocks == 0 || rows == 0 || iq4_bytes != rows * src_row) return 0;
+  if (rows > SIZE_MAX / dst_row) return 0;
   const std::size_t bytes = rows * dst_row;
   std::vector<std::uint8_t> out(bytes);
   for (std::uint64_t r = 0; r < rows; ++r) {
@@ -863,6 +868,12 @@ thread_local qwen4exp_mmq_screen_entry* g_screen_kept_host = nullptr;
 thread_local qwen4exp_mmq_screen_entry* g_screen_kept_dev = nullptr;
 int gk_head_planarize(const void* w, int M, int K) {
   if (w == nullptr || qwen4exp_mmq_q6_Kp_convertible(w, M, K) != 1) return 0;
+  if (g_head_sketch != nullptr) {
+    (void)hipFree(g_head_sketch);
+    g_head_sketch = nullptr;
+    g_head_planar = false;
+    g_head_w = nullptr;
+  }
   if (qwen4exp_mmq_q6_Kp_convert(const_cast<void*>(w), M, K, g_stream) != 0) return -1;
   const std::size_t bytes = qwen4exp_mmq_head_sketch_bytes(M, K);
   if (bytes == 0) return -1;

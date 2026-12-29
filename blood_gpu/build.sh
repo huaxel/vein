@@ -4,6 +4,10 @@
 #   OUT/blood.hsaco       gfx1151 code object (ROCm LLVM 22 amdgcn backend)
 # usage: blood_gpu/build.sh OUT_DIR   env: BLOOD_GPU_JOBS (default: nproc)
 set -euo pipefail
+if [ "$#" -ne 1 ]; then
+  echo "usage: blood_gpu/build.sh OUT_DIR" >&2
+  exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(realpath -m "$1"); mkdir -p "$out"
 # Resolve all Nix tools in one call (outputs print in argument order).
@@ -19,6 +23,9 @@ fi
 LLVM22=${nix_outs[0]}/bin
 SPIRV_TOOLS=${nix_outs[1]}/bin
 ROCM=${BLOOD_GPU_ROCM:-${nix_outs[2]}/bin}
+if [ ! -x "$ROCM/clang" ] || [ ! -x "$ROCM/clang++" ]; then
+  echo "error: ROCm clang toolchain not found under $ROCM" >&2; exit 1
+fi
 LLVM22_DEV=${nix_outs[3]}
 LLVM22_LIB=${nix_outs[4]}
 export PATH="$HOME/.blood/bin:$SPIRV_TOOLS:$PATH" BLOOD_CC=$ROCM/clang
@@ -29,7 +36,10 @@ RETARGET="$work/retarget_llvm"
   -L"$LLVM22_LIB/lib" -lLLVM-22 -Wl,-rpath,"$LLVM22_LIB/lib" -o "$RETARGET"
 cp "$here/kern/package.blood" "$here/kern/kern.blood" "$work/"
 (cd "$work" && blood check >/dev/null && blood build kern.main --release --emit ir -o ir >/dev/null)
-shard=$(grep -l 'kern_kern\.k_saxpy\$' "$work"/ir/*.ll | sed -n '1p')
+shard=$(grep -l 'kern_kern\.k_saxpy\$' "$work"/ir/*.ll 2>/dev/null | sed -n '1p' || true)
+if [ -z "$shard" ]; then
+  echo "error: k_saxpy IR not found in $work/ir" >&2; exit 1
+fi
 # Vulkan
 # Keep llc -O2: llc -O3 produced byte-identical SPIR-V for coop kernels, and
 # opt -O3 before llc crashes LLVM 22's SPIR-V backend on them. opt -O3 on the

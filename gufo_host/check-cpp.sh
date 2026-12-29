@@ -7,6 +7,9 @@ root=$(cd "$here/.." && pwd)
 source "$here/pins.sh"
 cd "$root"
 clr=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.clr^out")
+if [ ! -x "$clr/bin/hipcc" ]; then
+  echo "check-cpp: hipcc not found under $clr" >&2; exit 1
+fi
 repo=${GUFO:-$here/../../gufo}
 tmp_root=""
 cleanup() {

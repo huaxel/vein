@@ -202,6 +202,8 @@ extern "C" {
 
 std::int32_t gk_d2_capture_feat(const float* mixed, std::uint16_t* feats, std::uint32_t n,
                                 std::uint32_t slot) {
+  if (n == 0U) return 0;
+  if (n > 0xFFFFFFFFU / 2048U) return -1;
   const std::uint32_t total = n * 2048U;
   const std::uint32_t threads = 256U;
   const std::uint32_t blocks = (total + threads - 1U) / threads;
@@ -316,14 +318,26 @@ std::uint64_t gk_d2_open(const char* path_ptr, std::uint64_t path_len, std::uint
     }
     for (std::uint32_t j = 0; j < nd; ++j) {
       std::uint64_t dim = 1;
-      read_u64(f, &dim);
+      if (!read_u64(f, &dim)) {
+        std::fclose(f);
+        delete D;
+        return 0;
+      }
       ne *= dim;
     }
-    read_u32(f, &ty);
-    read_u64(f, &off);
+    if (!read_u32(f, &ty) || !read_u64(f, &off)) {
+      std::fclose(f);
+      delete D;
+      return 0;
+    }
     recs[name] = TensorRec{ne, ty, off, tensor_bytes(ty, ne)};
   }
   const long pos_now = std::ftell(f);
+  if (pos_now < 0) {
+    std::fclose(f);
+    delete D;
+    return 0;
+  }
   const std::uint64_t data_base =
       (static_cast<std::uint64_t>(pos_now) + align - 1) / align * align;
 
@@ -480,6 +494,7 @@ std::int32_t gk_d2_inject(std::uint64_t handle, const std::uint16_t* feats_u16,
                           std::uint64_t pos0, std::uint32_t n) {
   auto* D = reinterpret_cast<D2Handle*>(handle);
   if (!D || n == 0) return 0;
+  if (pos0 > 0x7fffffffu) return -1;
   hipStream_t s = gk_curr_hip_stream();
   const d2::Shape& sh = D->sh;
   const int E = sh.embd;
@@ -532,6 +547,7 @@ std::int32_t gk_d2_propose(std::uint64_t handle, std::int32_t anchor, std::uint6
                            std::uint32_t n_draft, std::int32_t* out_tokens, float* out_conf) {
   auto* D = reinterpret_cast<D2Handle*>(handle);
   if (!D) return -1;
+  if (pos > 0x7fffffffu) return -1;
   const int nd = std::clamp(static_cast<int>(n_draft), 1, kMaxDraft);
   hipStream_t s = gk_curr_hip_stream();
   const d2::Shape& sh = D->sh;
@@ -689,7 +705,7 @@ std::int32_t gk_d2_propose_batch(const std::uint64_t* handles, std::uint32_t b,
   int* dev_pos = D->h_in + d2::kMaxSelect;
   for (int g = 0; g < B; ++g) {
     S[g] = reinterpret_cast<D2Handle*>(handles[g]);
-    if (!S[g]) return -1;
+    if (!S[g] || positions[g] > 0x7fffffffu) return -1;
     dev_anchor[g] = anchors[g];
     const int pos_i = static_cast<int>(positions[g]);
     dev_pos[g] = pos_i;

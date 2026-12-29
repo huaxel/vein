@@ -53,6 +53,8 @@ pub fn malformed_message(at: u64) -> str {
     } else if at >= 9_005_000u64 && at < 9_006_000u64 {
         msg.push("u16 argument out of range at position ")
         msg.push_u64(at - 9_005_000u64)
+    } else if at == 20_300u64 {
+        msg.push("detokenize input size is not a multiple of 4")
     } else if at == 9001u64 {
         msg.push("no usable op-probe peak in the input logs")
     } else if at == 0u64 {

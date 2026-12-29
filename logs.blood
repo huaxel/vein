@@ -127,7 +127,13 @@ priv fn parse_u64_prefix(s: str) -> u64 fails { std.Malformed } {
 }
 
 pub fn parse_bench_text(text: str, kind: str) -> BenchValue fails { std.Malformed } {
-    let target = if kind == "decode" { "tg128" } else { "pp4096" }
+    let target = if kind == "decode" {
+        "tg128"
+    } else if kind == "prefill" {
+        "pp4096"
+    } else {
+        fail std.Malformed { at: 0 }
+    }
     for raw in text.lines() {
         if !raw.contains("|") || !raw.contains(target) {
             continue
@@ -166,7 +172,7 @@ pub fn parse_memcpy_text(text: str) -> Vec<MemcpySize> fails { std.Malformed } {
             if split_owned(line, "=== ") is .Some(pair) {
                 let rest = pair.1
                 if split_owned(rest, " MiB") is .Some(p) {
-                    cur_size = .Some(std.num.parse_u64(p.0.trim()) ?? 0)
+                    cur_size = .Some(std.num.parse_u64(p.0.trim()) ?? fail std.Malformed { at: 0 })
                 }
             }
         } else if line.starts_with("median_effective_copy_gbps=") {
@@ -401,6 +407,9 @@ priv fn parse_op_metrics(metrics: str) -> Option<(u64, f64, f64, str, f64, str)>
             parse_f64_prefix(t0[0].clone())?
         } catch {
             std.Malformed { .. } => return .None,
+        }
+        if us <= 0.0 {
+            return .None
         }
         let flops = try {
             parse_f64_prefix(t1[0].clone())?

@@ -17,6 +17,11 @@ if [[ -z "${GLSLC:-}" || -z "${SPIRV_VAL:-}" ]]; then
   GLSLC=${GLSLC:-"${nix_outs[0]}/bin/glslc"}
   SPIRV_VAL=${SPIRV_VAL:-"${nix_outs[1]}/bin/spirv-val"}
 fi
+for tool in "$GLSLC" "$SPIRV_VAL"; do
+  if [ ! -x "$tool" ]; then
+    echo "error: shader tool not executable: $tool" >&2; exit 1
+  fi
+done
 
 cd "$here"
 build() {

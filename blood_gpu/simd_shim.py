@@ -289,16 +289,6 @@ attributes #92 = {{ "amdgpu-flat-work-group-size"="64,64" "target-features"="+wa
 '''
 
 
-if __name__ == '__main__' and sys.argv[1] != 'vulkan:q8':
-    # simd_shim.py vulkan|amdgcn[:KIND] LANES.ll [DATALAYOUT] OUT.ll
-    mode, _, kind = sys.argv[1].partition(':')
-    lanes = open(sys.argv[2]).read()
-    if mode == 'vulkan':
-        open(sys.argv[3], 'w').write(vulkan(lanes, kind or 'norm'))
-    else:
-        open(sys.argv[4], 'w').write(amdgcn(lanes, sys.argv[3], kind or 'norm'))
-
-
 # ---- q8_0 quantise: one ggml block (32 values) per 8-lane group ----
 # X: blocks*32 floats; lane i of block b gets X[b*32 + 8k + i] for k = 0..3.
 # Y: one i32 per lane (its 4 int8 codes, value k in byte k), stored as bits.
@@ -378,5 +368,37 @@ attributes #90 = {{ "hlsl.numthreads"="64,1,1" "hlsl.shader"="compute" }}
 '''
 
 
-if __name__ == '__main__' and sys.argv[1] == 'vulkan:q8':
-    open(sys.argv[3], 'w').write(q8_vulkan(open(sys.argv[2]).read()))
+def main():
+    if len(sys.argv) < 2:
+        sys.exit('usage: simd_shim.py vulkan[:KIND]|amdgcn[:KIND] LANES.ll [DATALAYOUT] OUT.ll')
+    target = sys.argv[1]
+    if target == 'vulkan:q8':
+        if len(sys.argv) != 4:
+            sys.exit('usage: simd_shim.py vulkan:q8 LANES.ll OUT.ll')
+        with open(sys.argv[2]) as f:
+            lanes = f.read()
+        with open(sys.argv[3], 'w') as f:
+            f.write(q8_vulkan(lanes))
+        return
+    mode, _, kind = target.partition(':')
+    kind = kind or 'norm'
+    if kind not in BODIES:
+        sys.exit(f'simd_shim.py: unknown kernel kind {kind!r}')
+    if mode == 'vulkan' and len(sys.argv) != 4:
+        sys.exit('usage: simd_shim.py vulkan[:KIND] LANES.ll OUT.ll')
+    if mode == 'amdgcn' and len(sys.argv) != 5:
+        sys.exit('usage: simd_shim.py amdgcn[:KIND] LANES.ll DATALAYOUT OUT.ll')
+    if mode not in ('vulkan', 'amdgcn'):
+        sys.exit(f'simd_shim.py: unknown mode {mode!r}')
+    with open(sys.argv[2]) as f:
+        lanes = f.read()
+    if mode == 'vulkan':
+        with open(sys.argv[3], 'w') as f:
+            f.write(vulkan(lanes, kind))
+    else:
+        with open(sys.argv[4], 'w') as f:
+            f.write(amdgcn(lanes, sys.argv[3], kind))
+
+
+if __name__ == '__main__':
+    main()

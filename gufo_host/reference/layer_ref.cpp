@@ -36,11 +36,18 @@ int main(int argc, char** argv) {
   auto weights = q::ModelWeights::Bind(*reader, &error);
   if (!weights) Fail(error);
   std::ifstream f(argv[3], std::ios::binary | std::ios::ate);
-  std::vector<std::int32_t> tokens(static_cast<std::size_t>(f.tellg()) / 4);
+  if (!f) Fail("cannot open tokens");
+  const auto end = f.tellg();
+  if (end < 0 || end % 4 != 0) Fail("tokens size is not a multiple of 4");
+  std::vector<std::int32_t> tokens(static_cast<std::size_t>(end) / 4);
+  if (tokens.empty()) Fail("no tokens");
   f.seekg(0);
   if (!f.read(reinterpret_cast<char*>(tokens.data()), static_cast<std::streamsize>(tokens.size() * 4)))
     Fail("tokens");
-  const auto layers = static_cast<std::uint32_t>(std::atoi(argv[2]));
+  char* layers_end = nullptr;
+  const unsigned long layers_value = std::strtoul(argv[2], &layers_end, 10);
+  if (layers_end == argv[2] || *layers_end != '\0') Fail("invalid layer count");
+  const auto layers = static_cast<std::uint32_t>(layers_value);
   auto& c = weights->config;
   std::printf("eps=%.9g hidden=%u hc=%u rank=%u kheads=%u vheads=%u dim=%u experts=%u/%u ff=%u ple_layer=%d linear0=%d\n",
               static_cast<double>(c.rms_eps), c.hidden_size, c.hc_count, c.hc_low_rank,

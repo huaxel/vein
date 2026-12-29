@@ -93,13 +93,20 @@ def foreign():
     return out
 
 
+def _read_int_file(path):
+    try:
+        with open(path) as f:
+            return int(f.read())
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f'cannot read {path}: {e}') from e
+
+
 def quiet(limit=6 * 3600):
     end, ok = time.time() + limit, 0
     while time.time() < end:
         with open('/proc/meminfo') as f:
             avail = int(re.search(r'MemAvailable:\s+(\d+)', f.read())[1]) >> 20
-        with open('/sys/class/drm/card1/device/gpu_busy_percent') as f:
-            busy = int(f.read())
+        busy = _read_int_file('/sys/class/drm/card1/device/gpu_busy_percent')
         with open('/proc/loadavg') as f:
             load = float(f.read().split()[0])
         ok = ok + 1 if avail >= 34 and busy <= 5 and load < 10 and not foreign() else 0
@@ -120,7 +127,7 @@ def vein_bin():
 
 def vocab():
     def decode(ids):
-        with tempfile.NamedTemporaryFile(suffix='.i32') as f:
+        with tempfile.NamedTemporaryFile(suffix='.i32', mode='wb') as f:
             f.write(struct.pack(f'<{len(ids)}I', *ids))
             f.flush()
             r = subprocess.run([vein_bin(), 'detokenize', S1, f.name],
@@ -130,6 +137,9 @@ def vocab():
 
 
 def ids(name):
-    with open(os.path.join(P, f'{name}.i32'), 'rb') as f:
+    path = os.path.join(P, f'{name}.i32')
+    with open(path, 'rb') as f:
         b = f.read()
+    if len(b) % 4 != 0:
+        raise ValueError(f'{path}: size {len(b)} is not a multiple of 4')
     return struct.unpack(f'<{len(b) // 4}i', b)

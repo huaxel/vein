@@ -204,7 +204,7 @@ Takeaways:
    (`use_kernel_mapping` + `kernelize`, or `KernelConfig(..., inherit_mapping=False)`);
    making it the default would require an upstream mapping change. Two ROCm variants
    (`torch214-rocm72`, `torch212-rocm72`) build with `kernel-builder` and pass op
-   tests on gfx1151. Keep MIT attribution to Gufo and `ggml-gated-delta-net`; see
+   tests on gfx1151. The repo carries a root MIT `LICENSE`; keep MIT attribution to Gufo and `ggml-gated-delta-net`; see
    `docs/hf-kernel-hub.md` and `hub/vein-gdn-rocm/README.md`.
 
 ## Immediate next steps

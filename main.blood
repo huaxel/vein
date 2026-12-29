@@ -359,6 +359,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     if args.len() >= 3 && args[0] == "detokenize" {
         // detokenize MODEL IDS.i32: raw bytes of a u32 LE token list
         let raw = std.sys.Fs.read(args[2].clone())?
+        if raw.len() % 4 != 0 {
+            fail std.Malformed { at: 20_300u64 }
+        }
         let v = provide { std.Unsafe, lbt.CAlloc } {
             let st = tokenizer_open_file(args[1].clone())?
             defer lbt.destroy(st)

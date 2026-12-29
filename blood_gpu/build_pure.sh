@@ -6,6 +6,10 @@
 # usage: blood_gpu/build_pure.sh OUT_DIR
 # env: BLOOD_PURE (compiler path; default: blood-pr, ~/.blood/pr-gpu/bin/blood, or blood)
 set -euo pipefail
+if [ "$#" -ne 1 ]; then
+  echo "usage: blood_gpu/build_pure.sh OUT_DIR" >&2
+  exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(realpath -m "$1"); mkdir -p "$out"
 
@@ -16,6 +20,9 @@ if [[ -z "$BLOOD" ]]; then
   elif command -v blood >/dev/null 2>&1; then BLOOD=$(command -v blood)
   else echo "error: no Blood compiler found (set BLOOD_PURE)" >&2; exit 1
   fi
+fi
+if [ ! -x "$BLOOD" ]; then
+  echo "error: Blood compiler is not executable: $BLOOD" >&2; exit 1
 fi
 if ! "$BLOOD" --version >/dev/null 2>&1; then
   echo "error: cannot run Blood compiler: $BLOOD" >&2; exit 1

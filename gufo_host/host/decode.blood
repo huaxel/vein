@@ -1267,8 +1267,14 @@ priv fn ngram_ctx(cat: Catalog) -> Ngram needs { std.sys.Fs } fails { std.sys.Io
     let mul = meta_ints(head, "qwen4exp.ple.layer_multipliers")?
     let offs = meta_ints(head, "qwen4exp.ple.head_offsets")?
     let vocab = meta_ints(head, "qwen4exp.ple.head_vocab_sizes")?
-    let eos = meta_ints(head, "qwen4exp.ple.eos_token_id")?[0]
-    if mul.len() != 3 || offs.len() != 16 || meta_ints(head, "qwen4exp.rope.freq_base")?[0] != 0x4B18_9680u64 || meta_ints(head, "qwen4exp.attention.indexer.top_k")?[0] != 2048 {
+    let eos_ids = meta_ints(head, "qwen4exp.ple.eos_token_id")?
+    let rope = meta_ints(head, "qwen4exp.rope.freq_base")?
+    let top_k = meta_ints(head, "qwen4exp.attention.indexer.top_k")?
+    if eos_ids.len() == 0 || rope.len() == 0 || top_k.len() == 0 {
+        fail std.Malformed { at: 44u64 }
+    }
+    let eos = eos_ids[0]
+    if mul.len() != 3 || offs.len() != 16 || vocab.len() != 16 || rope[0] != 0x4B18_9680u64 || top_k[0] != 2048 {
         fail std.Malformed { at: 44u64 }
     }
     let table_path = if shard == 0 { cat.path0.clone() } else { cat.path1.clone() }
@@ -1324,4 +1330,35 @@ priv fn ngram_row(ng: Ngram, t0: u64, t1: u64, t2: u64, out: u64) needs { std.Un
         iq4nl_row(std.sys.Fs.read_exact_at(table, ng.base + r * 72, 72)?, book, p, g * 128)?
         g += 1
     }
+}
+
+test "improvement segments partition every wide pass" {
+    assert segments(0u64).len() == 0u64
+    for n in [1u64, 7, 8, 9, 15, 16, 17, 63, 64] {
+        let segs = segments(n)
+        let at: u64 = 0
+        for (off, cnt) in segs.view_of() {
+            assert off == at
+            assert cnt > 0u64 && cnt <= SEG
+            at += cnt
+        }
+        assert at == n
+    }
+}
+
+test "improvement prefill_rows is the widest pass" {
+    assert prefill_rows(96u64) == 96u64
+    assert prefill_rows(4097u64) == 3072u64
+    assert prefill_rows(4500u64) == 3476u64
+    assert prefill_rows(12288u64) == 4096u64
+}
+
+test "improvement d2_slot maps only the five dflash layers" {
+    assert d2_slot(20u64) == 0i32
+    assert d2_slot(24u64) == 1i32
+    assert d2_slot(28u64) == 2i32
+    assert d2_slot(32u64) == 3i32
+    assert d2_slot(36u64) == 4i32
+    assert d2_slot(0u64) == -1i32
+    assert d2_slot(40u64) == -1i32
 }

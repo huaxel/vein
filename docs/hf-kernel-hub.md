@@ -17,7 +17,7 @@ Measured evidence lives in `docs/mac.md` and `blood_gpu/README.md`.
 | Candidate | Where | Measured result | Packaging fit |
 |---|---|---|---|
 | Q4_0 GEMV (original + repacked), Metal | `shaders/mac/gemv.metal`, `mac/metal_ctx.m` | M5: 135.9 GB/s original layout; **153.2 GB/s repacked** (42.3 us/dispatch on `4096x2816`) vs 150.7 GB/s measured cache-resident read ceiling | Small, model-independent, self-contained Metal shader. Draft scaffold in `hub/vein-q4-gemv/`. |
-| Qwen3.5 Gated DeltaNet ops, ROCm/gfx1151 | `hub/vein-gdn-rocm/` (built with `kernel-builder` for `torch214-rocm72-x86_64-linux` and `torch212-rocm72-x86_64-linux`) | End-to-end Qwen3.5-0.8B via official transformers 5.27.1 `kernelize` on gfx1151 (bf16 medians, greedy match vs native; measured before fused decode op): 81 tok prefill 38.0 -> **27.3 ms (1.39x)**, decode 39.3 -> **48.9 tok/s (1.24x)**, 64/64 tokens; 241 tok 62.2 -> **43.5 ms (1.43x)**, 39.9 -> **48.5 tok/s (1.22x)**; 1001 tok 181.2 -> **134.9 ms (1.34x)**, decode 47.4 tok/s. Atlas default prefill 30.7/51.9/138.2 ms at 81/241/1001 tok. Op level: `gated_delta_net` 4.4 us T=1 / 8.3 us T=8 / 12.3 us T=16 / 20.3 us T=32 / 34.5 us T=64 / 125.5 us T=256 (adaptive 32/16/8 lanes, 1.26-1.53x over 4 lanes plus ~6-14% short-T retune gain); fused decode conv+SiLU+q/k norm 3.5-4.0 us vs 13.4-14.9 us separate; full layer bf16 cached decode 244.9 us fused vs 258.6 us unfused (5.3%; native 488.8 in same A/B), prefill 791 -> 425 us (1.86x); 24/24 op tests on both rebuilt kernel-builder artifacts; all 29 tests incl. `DynamicCache` layer and GQA-ratio parity on direct build. | **Not an open slot**: transformers 5.27.1 already maps gfx1151 to the public `Atlas-Inference/gdn` kernel (AGPL-3.0-only, branch `v1` rev `296e5199...`). Ours is an independent MIT alternative, slightly faster than Atlas at 81/241/1001 tokens in our run, needs a capability-115 mapping override (or upstream mapping change); two ROCm variants built, 12 still pending; upload awaiting auth/license.
+| Qwen3.5 Gated DeltaNet ops, ROCm/gfx1151 | `hub/vein-gdn-rocm/` (built with `kernel-builder` for `torch214-rocm72-x86_64-linux` and `torch212-rocm72-x86_64-linux`) | End-to-end Qwen3.5-0.8B via official transformers 5.27.1 `kernelize` on gfx1151 (bf16 medians, greedy match vs native; measured before fused decode op): 81 tok prefill 38.0 -> **27.3 ms (1.39x)**, decode 39.3 -> **48.9 tok/s (1.24x)**, 64/64 tokens; 241 tok 62.2 -> **43.5 ms (1.43x)**, 39.9 -> **48.5 tok/s (1.22x)**; 1001 tok 181.2 -> **134.9 ms (1.34x)**, decode 47.4 tok/s. Atlas default prefill 30.7/51.9/138.2 ms at 81/241/1001 tok. Op level: `gated_delta_net` 4.4 us T=1 / 8.3 us T=8 / 12.3 us T=16 / 20.3 us T=32 / 34.5 us T=64 / 125.5 us T=256 (adaptive 32/16/8 lanes, 1.26-1.53x over 4 lanes plus ~6-14% short-T retune gain); fused decode conv+SiLU+q/k norm 3.5-4.0 us vs 13.4-14.9 us separate; full layer bf16 cached decode 244.9 us fused vs 258.6 us unfused (5.3%; native 488.8 in same A/B), prefill 791 -> 425 us (1.86x); 24/24 op tests on both rebuilt kernel-builder artifacts; all 29 tests incl. `DynamicCache` layer and GQA-ratio parity on direct build. | **Not an open slot**: transformers 5.27.1 already maps gfx1151 to the public `Atlas-Inference/gdn` kernel (AGPL-3.0-only, branch `v1` rev `296e5199...`). Ours is an independent MIT alternative, slightly faster than Atlas at 81/241/1001 tokens in our run, needs a capability-115 mapping override (or upstream mapping change); two ROCm variants built, 12 still pending; upload awaiting auth (root MIT `LICENSE` is in the repo).
 | Q8_0xQ8_0 / Q8_0xF16 / Q4_K/Q5_K/Q6_K x F16 WMMA prefill, gfx1151 | `blood_gpu/kern/shims`, `blood_gpu/README.md` | `k_q8f16reg_wmma` beats Gufo `DenseF16Gemm` on 4 of 8 Qwen4 prefill shapes (+7.8% on `2048x4096x512`, +30% on `4096^3`, +12% on `2048x1024x4096`), parity elsewhere; W8A8 matches Gufo bit-exactly | Strong kernels, but packaged as HSACO/LLVM-IR with a C ABI. Needs a HIP/torch binding and compliance builds across all ROCm torch variants before it is Hub-loadable. |
 | GDN kernels (Qwen3.5/Qwen4 family), Qwen4 path | Gufo's `kernels_gdn.hip.cpp` called through `gufo_host/shim.cpp` | Fused HIP decode/prefill/batch path; ~1.5 ms of ~23 ms verify pass on Qwen4-35B-A3B | Upstream Gufo is MIT; keep attribution. The new draft in `hub/vein-gdn-rocm/` is an independent Qwen3.5-contract implementation inspired by it. |
 
@@ -49,8 +49,8 @@ Verified against `huggingface/kernels` docs (`kernel-requirements.md`,
 - `kernels` only loads from trusted publishers by default; other publishers need
   `trust_remote_code=True` or an allowlist. `kernels-community` push access needs an org
   invitation/permissions (Aritra's offer) or publishing under one's own namespace.
-- A license is required. `vein` has no root `LICENSE` today; Blood and Gufo are both
-  MIT. Pick and add a license (MIT matches the dependencies) before publishing.
+- A license is required. The repo now carries a root MIT `LICENSE` (matching
+  Blood and Gufo); the Hub draft manifests already declare MIT.
 
 Existing community work worth reading before duplicating effort:
 
@@ -143,8 +143,8 @@ kernel-builder build-and-upload --repo-id <owner>/vein-q4-gemv hub/vein-q4-gemv
 # optional: ask for kernels-community / trusted publisher access
 ```
 
-No upload was attempted. Publishing needs explicit user authorization and a root
-license decision.
+No upload was attempted. Publishing still needs explicit user authorization;
+the root MIT license decision is recorded in `LICENSE`.
 
 ## Short write-up / post draft
 
@@ -167,8 +167,8 @@ license decision.
 
 ## Next steps
 
-1. Decide the license and add a root `LICENSE` (MIT unless a different choice is
-   preferred); update `hub/vein-q4-gemv/build.toml` and `CARD.md`.
+1. Keep the root MIT `LICENSE` and the Hub draft `build.toml`/`CARD.md` license
+   fields in sync (both already declare MIT).
 2. Build `hub/vein-q4-gemv/` on the Mac with Xcode 26 + kernel-builder; run tests and
    `kernels benchmark`; fix wrapper/ABI issues and record numbers in `docs/mac.md`.
 3. Authenticate `hf` and upload under the user's namespace (explicit approval), then

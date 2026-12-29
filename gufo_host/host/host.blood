@@ -150,9 +150,22 @@ priv fn load(path: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.s
 }
 
 priv fn median(xs: Vec<u64>) -> f64 {
+    if xs.len() == 0u64 {
+        return 0.0
+    }
     let v = xs.clone()
     v.sort()
     v[v.len() / 2].to_f64()
+}
+
+test "improvement host median and half conversion helpers" {
+    let empty: Vec<u64> = Vec.new()
+    assert median(empty) == 0.0
+    assert median([5u64]) == 5.0
+    assert median([3u64, 1u64, 2u64]) == 2.0
+    assert half_to_f32_bits(0x3C00u16) == 0x3F80_0000u32
+    assert half_to_f32_bits(0x3800u16) == 0x3F00_0000u32
+    assert half_to_f32_bits(0x4000u16) == 0x4000_0000u32
 }
 
 /// (sync median ns, batched ns per launch, enqueue-only ns per launch)

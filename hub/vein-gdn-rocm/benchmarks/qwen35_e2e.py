@@ -140,11 +140,18 @@ def main():
         "--backends", default="native,vein", help="comma-separated: native,atlas,vein"
     )
     args = parser.parse_args()
+    if args.prompt_repeat < 0 or args.decode_tokens < 1 or args.repeats < 1:
+        parser.error("prompt-repeat must be >= 0; decode-tokens and repeats must be >= 1")
 
     if not torch.cuda.is_available() or torch.version.hip is None:
         raise SystemExit("benchmark needs a ROCm PyTorch build with a GPU")
 
     backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+    if not backends:
+        parser.error("--backends must list at least one backend")
+    unknown = [b for b in backends if b not in ("native", "atlas", "vein")]
+    if unknown:
+        parser.error(f"unknown backend(s): {', '.join(unknown)}")
     prompt = "The quick brown fox jumps over the lazy dog. " * args.prompt_repeat
 
     results = {}

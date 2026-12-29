@@ -37,16 +37,15 @@ kernel-builder build .
 python benchmarks/benchmark.py
 ```
 
-Upload (after adding a license file and authenticating `hf`; explicit approval
-required):
+Upload (after authenticating `hf`; explicit approval required):
 
 ```sh
 kernel-builder build-and-upload --repo-id <owner>/vein-q4-gemv .
 ```
 
 The repo id in `build.toml` is set to `huaxel/vein-q4-gemv`; change it if the
-Hub account differs. `license = "MIT"` matches Blood/Gufo; the root vein repo
-does not yet have a LICENSE file.
+Hub account differs. `license = "MIT"` matches Blood/Gufo and the root vein
+`LICENSE`.
 
 ## Known draft issues to fix on first build
 

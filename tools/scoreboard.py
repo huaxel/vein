@@ -70,6 +70,8 @@ def together(model, prompts, n):
     ts = [threading.Thread(target=one, args=(i,)) for i in range(len(prompts))]
     [t.start() for t in ts]; [t.join() for t in ts]
     if err: raise err[0]
+    if any(not r[0] for r in res):
+        raise RuntimeError('empty streaming response while timing concurrent requests')
     lo, hi = max(r[0][0][0] for r in res), min(r[0][-1][0] for r in res)
     tok = sum(n * sum(c for t, c in r[0] if lo < t <= hi) / sum(c for _, c in r[0]) for r in res)
     return dict(tps=tok / (hi - lo) if hi > lo else None, window_s=hi - lo, last_first_token_s=lo - t0,
@@ -114,8 +116,11 @@ def vein(host, mode, emit):
         with Watch() as w: r = subprocess.run([host + '/blood-host', *map(str, a)], env=env, capture_output=True, text=True, timeout=400)
         o = r.stdout + r.stderr
         if r.returncode or resets(t0): sys.exit(f'vein {case} rc={r.returncode} resets={resets(t0)}\n{o[-600:]}')
+        m = re.search(r'= ([\d.]+) aggregate', o) or re.search(r'aggregate = ([\d.]+)', o) or re.search(r'= ([\d.]+) tokens/s', o)
+        if not m:
+            sys.exit(f'vein {case}: could not parse throughput\n{o[-600:]}')
         emit(case=case, foreign=sorted(w.seen), raw=o, agree=re.findall(r'agrees (?:on )?(\d+/\d+)', o),
-             tps=float((re.search(r'= ([\d.]+) aggregate', o) or re.search(r'aggregate = ([\d.]+)', o) or re.search(r'= ([\d.]+) tokens/s', o))[1]))
+             tps=float(m[1]))
     for f in SOLO:
         n = len(ids(f))
         if mode == 'spec': run(f, 'spec-gen', S1, S2, f'{P}/{f}.i32', n, SOLO_K, 5, 75, 1)
@@ -130,8 +135,11 @@ def vein(host, mode, emit):
 
 
 def report(out):
-    with open(out + '/runs.jsonl') as f:
-        rows = [json.loads(l) for l in f]
+    path = out + '/runs.jsonl'
+    if not os.path.isfile(path):
+        raise SystemExit(f'no runs file at {path}')
+    with open(path) as f:
+        rows = [json.loads(l) for l in f if l.strip()]
     cols = [c for c in ('gufo off', 'vein off', 'gufo mtp', 'vein spec', 'gufo dflash2', 'vein dflash') if any(r['engine'] == c for r in rows)]
     print('median tok/s [range] over clean runs'); print('%-8s' % 'case', *['%-22s' % c for c in cols])
     for case in (*SOLO, 'users4', 'users8'):
@@ -157,11 +165,19 @@ def main():
         return report(args.outdir)
     if args.hostdir is None:
         ap.error('HOSTDIR is required unless --report is used')
+    if args.rounds < 1:
+        ap.error('rounds must be >= 1')
     text = vocab()
     order = [('gufo', 'off'), ('vein', 'off'), ('gufo', 'mtp'), ('vein', 'spec'), ('gufo', 'dflash2'), ('vein', 'dflash')]
     if args.engines is not None:
-        wanted = args.engines.split(',')
+        wanted = [w.strip() for w in args.engines.split(',') if w.strip()]
+        known = {f'{e[0]} {e[1]}' for e in order}
+        unknown = [w for w in wanted if w not in known]
+        if unknown:
+            ap.error(f'unknown engine(s): {", ".join(unknown)}')
         order = [e for e in order if f'{e[0]} {e[1]}' in wanted]
+        if not order:
+            ap.error('no engines selected')
     with open(args.outdir + '/runs.jsonl', 'a') as log:
         for r in range(args.rounds):
             for eng, mode in order if r % 2 == 0 else order[::-1]:

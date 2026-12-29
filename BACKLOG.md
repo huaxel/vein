@@ -414,7 +414,7 @@ Open items from the Mac engine work; measurements and architecture are in
 - **HF Kernel Hub:** draft source repo for the Metal Q4_0 GEMV at
   `hub/vein-q4-gemv/`; plan, format requirements, existing community kernels
   and open blockers (license, macOS/Xcode build, Hub auth) in
-  `docs/hf-kernel-hub.md`. Build on the Mac, add a root LICENSE, then upload
+  `docs/hf-kernel-hub.md`. Build on the Mac, keep the root MIT LICENSE, then upload
   with explicit approval; a `cpp-rocm` GDN package is now drafted at
   `hub/vein-gdn-rocm/`.
 - **Qwen3.5 GDN/Metal gap:** the Dec 2026 Holiday Kernels thread's Metal GDN
@@ -457,4 +457,4 @@ Open items from the Mac engine work; measurements and architecture are in
   beyond 1024, `has_backward=False` (adopted). Because the default mapping points
   at Atlas, select ours with a ROCm capability-115 `use_kernel_mapping` override
   (snippet in README) or an upstream mapping change. Remaining: build the other
-  12 ROCm variants, root LICENSE and commit authorization, and Hub upload.
+  12 ROCm variants, commit/upload authorization (root MIT LICENSE is present), and Hub upload.

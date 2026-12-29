@@ -27,6 +27,8 @@ def _kernel():
 
 
 def bench(fn, warmup=30, reps=100):
+    if warmup < 0 or reps <= 0:
+        raise ValueError("warmup must be >= 0 and reps must be > 0")
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()

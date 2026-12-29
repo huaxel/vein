@@ -79,9 +79,13 @@ pub fn q4k_dequant(block: [u8], k: u64) -> f64 fails { std.Malformed } {
 /// Dot product of one Q4_K weight row (`k_dim / 256` consecutive blocks) with
 /// activations given as f16 bits.
 pub fn q4k_row_dot(row: [u8], x_bits: [u16], k_dim: u64) -> f64 fails { std.Malformed } {
+    let blocks = k_dim / Q4K_BLOCK_ELEMS
+    if k_dim % Q4K_BLOCK_ELEMS != 0 || blocks > row.len / Q4K_BLOCK_BYTES || blocks > x_bits.len / Q4K_BLOCK_ELEMS {
+        fail std.Malformed { at: k_dim }
+    }
     let acc = 0.0
     let b: u64 = 0
-    while b < k_dim / Q4K_BLOCK_ELEMS {
+    while b < blocks {
         let blk = row[b * Q4K_BLOCK_BYTES..(b + 1) * Q4K_BLOCK_BYTES]
         let k: u64 = 0
         while k < Q4K_BLOCK_ELEMS {
@@ -98,10 +102,14 @@ pub fn q4k_row_dot(row: [u8], x_bits: [u16], k_dim: u64) -> f64 fails { std.Malf
 /// Like `q4k_row_dot`, also returning sum |w * x| (scale for the tolerance).
 /// `row` starts at `row_at` inside `weights`; `x_bits` at `x_at`.
 pub fn q4k_row_dot_abs(weights: [u8], row_at: u64, x_bits: [u16], x_at: u64, k_dim: u64) -> (f64, f64) fails { std.Malformed } {
+    let blocks = k_dim / Q4K_BLOCK_ELEMS
+    if k_dim % Q4K_BLOCK_ELEMS != 0 || row_at > weights.len || blocks > (weights.len - row_at) / Q4K_BLOCK_BYTES || x_at > x_bits.len || blocks > (x_bits.len - x_at) / Q4K_BLOCK_ELEMS {
+        fail std.Malformed { at: k_dim }
+    }
     let acc = 0.0
     let mag = 0.0
     let b: u64 = 0
-    while b < k_dim / Q4K_BLOCK_ELEMS {
+    while b < blocks {
         let start = row_at + b * Q4K_BLOCK_BYTES
         let blk = weights[start..start + Q4K_BLOCK_BYTES]
         let k: u64 = 0
@@ -158,6 +166,9 @@ pub struct RouteLayout {
 /// Picks `top_k` distinct experts per token from a fixed seed, then compacts
 /// rows by expert into `tile`-row tiles (an expert's last tile is padded).
 pub fn make_routes(n_tokens: u64, n_experts: u64, top_k: u64, seed: u64, tile: u64) -> RouteLayout {
+    if n_experts == 0 || top_k > n_experts || tile == 0 {
+        return RouteLayout { tile_expert: Vec.new(), rows_in: Vec.new(), tile, real_rows: 0 }
+    }
     let buckets: Vec<Vec<i32>> = Vec.new()
     let e: u64 = 0
     while e < n_experts {
@@ -302,10 +313,14 @@ pub fn q8_0_dequant(block: [u8], k: u64) -> f64 fails { std.Malformed } {
 /// Reference dot of one Q8_0 row (original GGUF layout) with f16 activations,
 /// also returning sum |w x|.
 pub fn q8_0_row_dot_abs(weights: [u8], row_at: u64, x_bits: [u16], x_at: u64, k_dim: u64) -> (f64, f64) fails { std.Malformed } {
+    let blocks = k_dim / Q8_0_BLOCK_ELEMS
+    if k_dim % Q8_0_BLOCK_ELEMS != 0 || row_at > weights.len || blocks > (weights.len - row_at) / Q8_0_BLOCK_BYTES || x_at > x_bits.len || blocks > (x_bits.len - x_at) / Q8_0_BLOCK_ELEMS {
+        fail std.Malformed { at: k_dim }
+    }
     let acc = 0.0
     let mag = 0.0
     let b: u64 = 0
-    while b < k_dim / Q8_0_BLOCK_ELEMS {
+    while b < blocks {
         let start = row_at + b * Q8_0_BLOCK_BYTES
         let blk = weights[start..start + Q8_0_BLOCK_BYTES]
         let k: u64 = 0

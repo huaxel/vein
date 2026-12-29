@@ -26,7 +26,11 @@ inline int ReadKernargSize(const std::string& path) {
     }
     buf.insert(buf.end(), chunk, chunk + got);
   }
+  const bool read_error = std::ferror(f) != 0;
   std::fclose(f);
+  if (read_error) {
+    return -1;
+  }
   const std::size_t n = buf.size();
   if (n == 0) {
     return -1;
@@ -57,11 +61,16 @@ inline int ReadKernargSize(const std::string& path) {
     }
     if (b == 0xcdu && v + 2 < n) {
       // msgpack integers are big-endian.
-      return (static_cast<int>(buf[v + 1]) << 8) | static_cast<int>(buf[v + 2]);
+      const unsigned value = (static_cast<unsigned>(buf[v + 1]) << 8) |
+                             static_cast<unsigned>(buf[v + 2]);
+      return static_cast<int>(value);
     }
     if (b == 0xceu && v + 4 < n) {
-      return (static_cast<int>(buf[v + 1]) << 24) | (static_cast<int>(buf[v + 2]) << 16) |
-             (static_cast<int>(buf[v + 3]) << 8) | static_cast<int>(buf[v + 4]);
+      const unsigned value = (static_cast<unsigned>(buf[v + 1]) << 24) |
+                             (static_cast<unsigned>(buf[v + 2]) << 16) |
+                             (static_cast<unsigned>(buf[v + 3]) << 8) |
+                             static_cast<unsigned>(buf[v + 4]);
+      return static_cast<int>(value);
     }
     return -1;
   }

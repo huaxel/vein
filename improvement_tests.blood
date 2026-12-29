@@ -1,0 +1,338 @@
+namespace phase0
+
+priv fn imp_ids_bytes(xs: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for x in xs {
+        out.push((x & 255u32).to_u8())
+        out.push(((x >> 8) & 255u32).to_u8())
+        out.push(((x >> 16) & 255u32).to_u8())
+        out.push((x >> 24).to_u8())
+    }
+    out
+}
+
+priv fn imp_zero_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(0u8)
+        i += 1
+    }
+    out
+}
+
+test "improvement arg helpers and malformed message boundaries" {
+    assert arg_str(["app", "value"][..], 1, "def") == "value"
+    assert arg_str(["app"][..], 2, "def") == "def"
+    assert arg_u16(["app", "12"][..], 1, 0u16)? == 12u16
+    assert arg_u16(["app"][..], 1, 9u16)? == 9u16
+    assert malformed_message(9_002_000u64) == "invalid u64 argument at position 0"
+    assert malformed_message(9_002_123u64) == "invalid u64 argument at position 123"
+    assert malformed_message(9_003_000u64) == "u64 argument out of range at position 0"
+    assert malformed_message(9_004_000u64) == "invalid u16 argument at position 0"
+    assert malformed_message(9_005_000u64) == "u16 argument out of range at position 0"
+    assert malformed_message(9_006_000u64) == "malformed input (code 9006000)"
+    assert malformed_message(20_300u64) == "detokenize input size is not a multiple of 4"
+}
+
+test "improvement prefill_passes covers small and exact-multiple prompts" {
+    for n in [0u64, 1, 95, 96, 1023, 1024, 1025, 2047, 2048, 4095, 4096, 4098, 8193, 12289, 16385] {
+        let ps = prefill_passes(n)
+        let at: u64 = 0
+        for (start, len) in ps.view_of() {
+            assert start == at
+            assert start % 4 == 0
+            assert len <= 4096
+            at += len
+        }
+        assert at == n
+        if n > 1024 {
+            assert ps[ps.len() - 1].1 >= 1024
+        }
+    }
+}
+
+test "improvement need and merge_geometry metadata fallback" {
+    assert need([1u8, 2u8, 3u8][..], 1u64, 2u64)? == 1u64
+    let past = try {
+        let _ = need([1u8, 2u8][..], 2u64, 1u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert past
+    let too_long = try {
+        let _ = need([1u8, 2u8][..], 1u64, 2u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert too_long
+    let a = ModelGeom { arch: "", block_count: 0, expert_count: .None, expert_used_count: .None, total_params_B: 1.0, active_params_B: 2.0, total_bytes_GB: 3.0, active_bytes_GB: 4.0, file_size: 5 }
+    let b = ModelGeom { arch: "qwen4exp", block_count: 40, expert_count: .Some(256), expert_used_count: .Some(8), total_params_B: 10.0, active_params_B: 20.0, total_bytes_GB: 30.0, active_bytes_GB: 40.0, file_size: 50 }
+    let m = merge_geometry(a, b)
+    assert m.arch == "qwen4exp"
+    assert m.block_count == 40u64
+    assert m.expert_count == .Some(256u64)
+    assert m.expert_used_count == .Some(8u64)
+    assert m.total_params_B == 11.0
+    assert m.active_params_B == 22.0
+    assert m.total_bytes_GB == 33.0
+    assert m.active_bytes_GB == 44.0
+    assert m.file_size == 55u64
+}
+
+test "improvement log parsers handle multiple memcpy sizes and ops dedup" {
+    let text = "=== 128 MiB ===\nmedian_effective_copy_gbps=200.0 min=190.0 max=210.0\n=== 512 MiB ===\nmedian_effective_copy_gbps=222.7 min=220.3 max=224.3\n"
+    let sizes = parse_memcpy_text(text)?
+    assert sizes.len() == 2u64
+    assert sizes[0].size_mib == 128u64 && sizes[0].median == 200.0
+    assert sizes[1].size_mib == 512u64 && sizes[1].max == 224.3
+    let row = "  MUL_MAT(type_a=q5_K,type_b=f32,m=17408,n=1,k=5120,bs=[1,1]): 3927 runs - 270.43 us/run - 178.26 MFLOP/run - 659.17 GFLOPS\n"
+    let both = row.clone()
+    both.push(row)
+    let rows = parse_ops_text(both)
+    assert rows.len() == 1u64
+    assert rows[0].weight_gbps > 220.0 && rows[0].weight_gbps < 230.0
+    let missing = try {
+        let _ = parse_read_probe_text("nothing here")?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert missing
+}
+
+test "improvement neumaier and JSON escaping helpers" {
+    let acc = neumaier_new()
+    acc = neumaier_add(acc, 1.0e16)
+    acc = neumaier_add(acc, 1.0)
+    acc = neumaier_add(acc, -1.0e16)
+    assert neumaier_value(acc) == 1.0
+    assert jstr("a\nb") == "\"a\\nb\""
+    assert jstr("\"x\"") == "\"\\\"x\\\"\""
+    assert jopt_u64(.None) == "null"
+    assert jopt_u64(.Some(0u64)) == "0"
+}
+
+test "improvement q4k row dot bounds and zero block" {
+    let row = imp_zero_bytes(144u64)
+    let x: Vec<u16> = Vec.with_capacity(256u64)
+    let i: u64 = 0
+    while i < 256 {
+        x.push(0x3C00u16)
+        i += 1
+    }
+    assert q4k_row_dot(row[..], x[..], 256u64)? == 0.0
+    let (acc, mag) = q4k_row_dot_abs(row[..], 0u64, x[..], 0u64, 256u64)?
+    assert acc == 0.0 && mag == 0.0
+    let short_k = try {
+        let _ = q4k_row_dot(row[..], x[..], 255u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert short_k
+    let short_row = try {
+        let _ = q4k_row_dot(row[0..143], x[..], 256u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert short_row
+    let short_x = try {
+        let _ = q4k_row_dot_abs(row[..], 0u64, x[0..255], 0u64, 256u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert short_x
+    let out_of_bounds = try {
+        let _ = q4k_row_dot_abs(row[..], 1u64, x[..], 0u64, 256u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert out_of_bounds
+}
+
+test "improvement q8 row dot bounds and zero block" {
+    let row = imp_zero_bytes(34u64)
+    let x: Vec<u16> = Vec.with_capacity(32u64)
+    let i: u64 = 0
+    while i < 32 {
+        x.push(0x3C00u16)
+        i += 1
+    }
+    let (acc, mag) = q8_0_row_dot_abs(row[..], 0u64, x[..], 0u64, 32u64)?
+    assert acc == 0.0 && mag == 0.0
+    let bad_k = try {
+        let _ = q8_0_row_dot_abs(row[..], 0u64, x[..], 0u64, 31u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert bad_k
+    let bad_row = try {
+        let _ = q8_0_row_dot_abs(row[0..33], 0u64, x[..], 0u64, 32u64)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert bad_row
+}
+
+test "improvement make_routes rejects impossible arguments without hanging" {
+    let zero_experts = make_routes(4u64, 0u64, 1u64, 1u64, 64u64)
+    assert zero_experts.real_rows == 0 && zero_experts.tile_expert.len() == 0
+    let too_many = make_routes(4u64, 2u64, 3u64, 1u64, 64u64)
+    assert too_many.real_rows == 0 && too_many.rows_in.len() == 0
+    let zero_tile = make_routes(4u64, 2u64, 1u64, 1u64, 0u64)
+    assert zero_tile.real_rows == 0 && zero_tile.rows_in.len() == 0
+    let ok = make_routes(4u64, 2u64, 2u64, 7u64, 4u64)
+    assert ok.real_rows == 8u64
+    assert ok.tile_expert.len() == 2u64
+    assert ok.rows_in.len() == 8u64
+}
+
+test "improvement f16_value rejects non-finite halves" {
+    let inf = try {
+        let _ = f16_value(0x7C00u32)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert inf
+    let neg_inf = try {
+        let _ = f16_value(0xFC00u32)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert neg_inf
+    let nan = try {
+        let _ = f16_value(0x7E00u32)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert nan
+    assert f16_value(0x8000u32)? == 0.0
+    assert f16_value(0x7BFFu32)? == 65504.0
+}
+
+test "improvement q4k_scan flags non-finite blocks and ignores tail" {
+    let data = imp_zero_bytes(288u64 + 143u64)
+    data[144] = 0x00u8
+    data[145] = 0x7Cu8
+    let (blocks, bad, max_d, max_m) = q4k_scan(data[..])
+    assert blocks == 2u64
+    assert bad == 1u64
+    assert max_d == 0.0 && max_m == 0.0
+}
+
+test "improvement log parsers reject malformed inputs and skip zero-time rows" {
+    let bad_bench = try {
+        let _ = parse_bench_text("", "bogus")?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert bad_bench
+    let bad_memcpy = try {
+        let _ = parse_memcpy_text("=== 512 MiB ===\nmedian_effective_copy_gbps=oops min=1 max=2\n")?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert bad_memcpy
+    let zero_us = "  MUL_MAT(type_a=q5_K,type_b=f32,m=1,n=1,k=5120,bs=[1,1]): 1 runs - 0.00 us/run - 1.00 MFLOP/run - 1.00 GFLOPS\n"
+    assert parse_ops_text(zero_us).len() == 0u64
+    let tr = parse_trace_text("")?
+    assert tr.blocks.len() == 0u64
+    assert tr.calls_per_token == 0u64 && tr.total_us == 0.0
+}
+
+test "improvement json list helpers and shared fraction edges" {
+    let nums: Vec<f64> = [1.5f64, 2.0f64]
+    assert jnum_list(nums) == "[1.5,2.0]"
+    let opts: Vec<Option<f64>> = [.Some(1.0f64), .None, .Some(0.25f64)]
+    assert jnum_list_opt(opts) == "[1.0,null,0.25]"
+    let ids: Vec<u64> = [1u64, 2u64, 3u64]
+    assert ju_list(ids) == "[1,2,3]"
+    assert shared_fraction(0u64, 1u64, 2u64, 3u64) == 0.0
+    assert shared_fraction(2u64, 1u64, 2u64, 0u64) == 0.0
+    let f = shared_fraction(4u64, 10u64, 5u64, 20u64)
+    assert f > 0.624 && f < 0.626
+}
+
+test "improvement q4k row dot reads a constant block" {
+    let row = imp_zero_bytes(144u64)
+    row[0] = 0x00u8
+    row[1] = 0x3Cu8 // d = 1.0
+    let s: u64 = 0
+    while s < 12 {
+        row[4 + s] = 1u8
+        s += 1
+    }
+    let q: u64 = 0
+    while q < 128 {
+        row[16 + q] = 0x11u8
+        q += 1
+    }
+    let x: Vec<u16> = Vec.with_capacity(256u64)
+    let i: u64 = 0
+    while i < 256 {
+        x.push(0x3C00u16)
+        i += 1
+    }
+    assert q4k_row_dot(row[..], x[..], 256u64)? == 256.0
+    let (acc, mag) = q4k_row_dot_abs(row[..], 0u64, x[..], 0u64, 256u64)?
+    assert acc == 256.0 && mag == 256.0
+}
+
+test "improvement probe helpers handle boundaries" {
+    assert f16_bits_of(0.0f64) == 0u16
+    assert f16_bits_of(1.0f64) == 0x3C00u16
+    assert f16_bits_of(0.5f64) == 0x3800u16
+    assert f16_bits_of(0.000000059604644775390625f64) == 1u16
+    assert median_f64([1.0f64, 3.0f64, 2.0f64]) == 2.0
+    assert median_f64([4.0f64, 1.0f64]) == 2.5
+    let empty: Vec<f64> = Vec.new()
+    assert median_f64(empty) == 0.0
+}
+
+@tag("native")
+test "improvement sampler handles empty input" {
+    provide { std.Unsafe, lbs.CAlloc, lbs.LibM } {
+        let empty: Vec<f32> = Vec.new()
+        assert lbs.sample(empty[..], 1.0f32, 0i32, 1.0f32, 0.0f32, 0u64)? == 0u32
+        assert lbs.sample_raw(0u64, 0u64, 1.0f32, 0i32, 1.0f32, 0.0f32, 0u64)? == 0u32
+    }
+}
+
+test "improvement find_copy handles empty and stricter match thresholds" {
+    let empty: Vec<u8> = Vec.new()
+    let (f0, m0) = find_copy(empty[..], 0u64, NO_RESUME)
+    assert f0 == 0u64 && m0 == 0u64
+    let one = imp_ids_bytes([7u32])
+    let (f1, m1) = find_copy(one[..], 0u64, NO_RESUME)
+    assert f1 == 0u64 && m1 == 0u64
+
+    let xs: Vec<u32> = Vec.new()
+    let i: u32 = 0u32
+    while i < 40u32 {
+        xs.push(100u32 + i)
+        i += 1u32
+    }
+    let j: u32 = 5u32
+    while j < 17u32 {
+        xs.push(100u32 + j)
+        j += 1u32
+    }
+    let b = imp_ids_bytes(xs)
+    let (_, m12) = find_copy(b[..], 40u64, NO_RESUME)
+    assert m12 == 12u64
+    let (_, strict) = find_copy_min(b[..], 40u64, NO_RESUME, 13u64)
+    assert strict == 0u64
+}
