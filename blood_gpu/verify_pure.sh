@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Verify the pure-Blood kernels in OUT_DIR on a gfx1151 GPU.
+#   OUT_DIR is the output of build_pure.sh (or a cached build directory).
+# Builds the repo native runners with the Nix ROCm toolchain and runs their
+# bit-exact verify modes over the dense, WMMA, and MoE kernels.
+# usage: blood_gpu/verify_pure.sh OUT_DIR
+set -euo pipefail
+if [ "$#" -ne 1 ]; then
+  echo "usage: blood_gpu/verify_pure.sh OUT_DIR" >&2; exit 2
+fi
+out=$(realpath -m "$1")
+here=$(cd "$(dirname "$0")" && pwd)
+CLR=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.clr^out")
+RUNTIME=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.rocm-runtime^out")
+DEVLIBS=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.rocm-device-libs^out")
+export HIP_PATH="$CLR" ROCM_PATH="$CLR" HIP_DEVICE_LIB_PATH="$DEVLIBS/amdgcn/bitcode"
+export LD_LIBRARY_PATH="$CLR/lib:$RUNTIME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+"$CLR/bin/hipcc" -O2 -ffp-contract=off "$here/native/run_native.cpp" -o "$out/run_native"
+"$CLR/bin/hipcc" -O2 -ffp-contract=off "$here/native/moe_group_bench.cpp" -o "$out/moe_group_bench"
+"$CLR/bin/hipcc" -O2 -ffp-contract=off "$here/../gufo_host/blood_dense.hip.cpp" \
+  "$here/native/dense_host_test.cpp" -o "$out/dense_host_test"
+"$CLR/bin/hipcc" -O2 -ffp-contract=off "$here/../gufo_host/blood_ffn.hip.cpp" \
+  "$here/native/ffn_host_test.cpp" -o "$out/ffn_host_test"
+
+run() {
+  local hsaco=$1; shift
+  "$out/run_native" "$out/$hsaco" "$@"
+}
+run blocksum.hsaco blocksum 1024
+run blocksum_wave.hsaco wave 1024
+run i8gemm.hsaco gemm 64 64 64
+run f32sum.hsaco f32sum 1024
+run f32gemm.hsaco f32gemm 64 64 64
+run rmsnorm.hsaco rmsnorm 64
+run bf16gemm_wmma.hsaco wmma 64 64 64
+run i8gemm_wmma.hsaco i8wmma 64 64 64
+run q8gemm_wmma.hsaco q8wmma 64 64 64
+run q4kgemm_wmma.hsaco q4kwmma 64 64 256
+run q6kgemm_wmma.hsaco q6kwmma 64 64 512
+run q8f16gemm_wmma.hsaco q8f16wmma 256 64 256
+run q8f16reg_wmma.hsaco q8f16regwmma 256 128 256
+run q8f16reg_wmma.hsaco q8f16regwmma 271 77 512
+run q8q8gemm_wmma.hsaco q8q8wmma 256 64 256
+run w8a8gemm_wmma.hsaco w8a8wmma 128 128 64
+run q4kf16gemm_wmma.hsaco q4kf16wmma 256 64 256
+run q5kf16gemm_wmma.hsaco q5kf16wmma 256 64 256
+run q6kf16gemm_wmma.hsaco q6kf16wmma 128 128 256
+run q4kf16gemm_wmma_h.hsaco q4kf16hwmma 256 64 256
+run q5kf16gemm_wmma_h.hsaco q5kf16hwmma 256 64 256
+run q6kf16gemm_wmma_h.hsaco q6kf16hwmma 128 128 256
+"$out/dense_host_test" "$out"
+mapped=$(mktemp -d -t vein-ffn-mapped.XXXXXX)
+trap 'rm -rf "$mapped"' EXIT
+for k in q4kf16_moe_gate_up_swiglu_h q5kf16_moe_wmma_h q6kf16_moe_wmma_h; do
+  ln -s "$out/$k.hsaco" "$mapped/$k.hsaco"
+done
+"$out/ffn_host_test" "$mapped" "$out"
+"$out/moe_group_bench" "$out" verify

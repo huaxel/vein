@@ -1,10 +1,45 @@
-# Blood functions as GPU kernels (prototype)
+# Pure-Blood GPU kernels (`pure/`, `build_pure.sh`)
 
-Blood has no GPU target (`blood build --target amdgcn-amd-amdhsa` or
-`spirv64-unknown-unknown` fail with `cannot resolve native inputs`), but it
-compiles through LLVM, and its internal function bodies come out of
-`blood build --emit ir` as plain LLVM IR. This directory turns them into
-GPU kernels without hand-editing the Blood code:
+`blood_gpu/pure/<kernel>/` holds every production kernel from
+`kernels.manifest` as a self-contained Blood package (`app.blood` +
+`package.blood`) using `@gpu_kernel`, `std.gpu`, `std.simd` and WMMA/wave
+primitives. No Python IR rewrites, hand-written shims or C++ tile bodies are
+involved; the compiler emits gfx1151 HSACO and Vulkan SPIR-V directly.
+
+Requires a Blood compiler with the GPU targets (`--target amdgcn-amd-amdhsa`,
+`--target spirv-vulkan`), e.g. `~/.blood/pr-gpu/bin/blood` (`blood-pr`), or set
+`BLOOD_PURE` to another GPU-capable compiler:
+
+```sh
+source ~/.blood/pr-gpu/env.sh
+blood_gpu/build_pure.sh OUT_DIR
+# or: just kernels
+# verify on gfx1151: just kernels-verify (kernels, dense/FFN host glue, MoE)
+# verify the SPIR-V kernels on lavapipe or RADV:
+#   just test-lavapipe
+#   LAVAPIPE_ICD=<mesa>/share/vulkan/icd.d/radeon_icd.x86_64.json just test-lavapipe
+```
+
+`build_pure.sh` builds every manifest kernel to `OUT_DIR/<name>.hsaco` (gfx1151)
+and the `coop` kernels additionally to `OUT_DIR/<name>.spv` (validated with
+`spirv-val --target-env vulkan1.3`), then runs the same spill gate as
+`build.sh`. The `.hsaco` filenames and kernel symbols match the legacy build,
+so the host can load the output directory unchanged (`VEIN_BLOOD_FFN_DIR`,
+`VEIN_BLOOD_DENSE_DIR`, `moe_gu`/`synth_panel`, etc.).
+
+`vkctx.blood` reads the entry-point name from each SPIR-V module (legacy shims
+use `main`, pure-Blood kernels use `k_*_kernel`), so the same launchers run
+both.
+
+# Legacy shim pipeline (historical)
+
+Before Blood had native GPU targets, kernels were retargeted from
+`blood build --emit ir` LLVM IR (`retarget_llvm.cpp`, `build.sh`, `shims/`).
+The current pure-Blood path is above (`pure/`, `build_pure.sh`); the legacy
+shims remain for A/B comparison (`just kernels-legacy`, `just test-lavapipe-legacy`).
+
+The legacy pipeline starts from `blood build --emit ir` plain LLVM IR and turns
+it into GPU kernels without hand-editing the Blood code:
 
 1. `kern/kern.blood`: the Blood source (`k_saxpy`: `a * x + y`; `k_dot`: a
    bounds-checked loop over two slices).
@@ -888,9 +923,19 @@ same-process old-vs-new runs on gfx1151 gave **+3.6-5.2%** on
 `12288x4096x2048`, **+1.6-2.5%** on `4096x4096x4096`, **+1%** on
 `12288x1024x2048`, and neutral (±2%) elsewhere, with bit-identical outputs
 (`bad=0`, `diff_old_new=0`).
-The earlier 256x64 `k_q8f16gemm_wmma` remains as the transposed `[m,n]`
-variant; `gufo_host/blood_dense.hip.cpp` routes stride-0 Q8_0xF16 prefill
-calls to `k_q8f16reg_wmma` when `VEIN_BLOOD_DENSE_DIR` points at its `.hsaco`.
+The pure-Blood `k_q8f16reg_wmma` stores each prefetched activation vector into
+the next LDS double buffer immediately after loading it, keeping the global
+loads at the loop head instead of sinking them to the barrier (193 VGPRs,
+26 SGPRs, 0 spills; ~26-31 TF on `1024x4096x2048`, `bad=0` on all verify
+shapes). It also takes an activation row stride (`stride` i32; 0 means `k`),
+so the padded `ssm_out` rows (`k + 32` for batch >= 1024) run in pure Blood
+too: on gfx1151 the 40-byte ABI matches Gufo `SsmOutGemm` at
+`2048x4096x4096` (~36.7 vs 36.5 TF) and is faster at `1024x4096x4096`
+(~35.7 vs 33.3 TF), with `bad=0` against Gufo. The earlier 256x64
+`k_q8f16gemm_wmma` remains as the transposed `[m,n]` variant;
+`gufo_host/blood_dense.hip.cpp` routes both contiguous and padded Q8_0xF16
+prefill calls to `k_q8f16reg_wmma` when `VEIN_BLOOD_DENSE_DIR` points at its
+`.hsaco` (36-byte contiguous ABI is still accepted for legacy builds).
 
 Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
 scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
@@ -939,3 +984,9 @@ plain `DenseF16Gemm` was 7.452 ms (27.7 TF). Splitting fused `ssm_in` into
 Blood dense + `gdn_unconv` therefore gives no single-prefill win; the packed
 prefill server path keeps the split projection because it shares weights
 across requests.
+
+**RADV verification (gfx1151)**: `just test-lavapipe` also passes with
+`LAVAPIPE_ICD=<mesa>/share/vulkan/icd.d/radeon_icd.x86_64.json` for all six
+cooperative SPIR-V kernels (`blocksum`, `blocksum_wave`, `i8gemm`, `rmsnorm`,
+`f32gemm`, `f32sum`), including partial/non-square shapes (`n=1000`,
+`96x80x128`, `rows=17`) with `bad=0`.

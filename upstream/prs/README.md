@@ -1,9 +1,10 @@
 # Proposed PR sequence and test plan
 
-Nothing here is opened or committed. Each PR should be small, land in order, and keep host builds
-unchanged.
+Nothing here is opened or pushed. PR 1–8 are local commits on `feat/cli-cpu-flag` in
+`~/worktrees/blood/feat-cli-cpu-flag`; each PR should remain small, land in order, and keep
+host builds unchanged.
 
-## PR 1 — `--cpu` CLI flag (implemented locally, uncommitted)
+## PR 1 — `--cpu` CLI flag (implemented locally)
 
 - Branch/worktree: `feat/cli-cpu-flag`.
 - Files: `compiler/drive/cli_parse.blood`, `compiler/drive_core/link_policy.blood`
@@ -23,7 +24,7 @@ unchanged.
   --include-advice` clean. `blood-dev kaizen --strict` fails only on pre-existing missing
   `docs/guide/examples.blood` and `compiler/drive/guide_data.blood` on `dev`.
 
-## PR 2 — AMDGCN target row (implemented locally, uncommitted; stacked on PR 1)
+## PR 2 — AMDGCN target row (implemented locally; stacked on PR 1)
 
 - Branch/worktree: same `feat/cli-cpu-flag`.
 - Files: `compiler/codegen/target_profile.blood` (`AmdgcnAmdhsa`, `TargetArch.Amdgcn`,
@@ -45,7 +46,7 @@ unchanged.
   --include-advice` clean; `blood build --dev blood.drive.main` self-builds.
   Clang-judge tests that require `ir_judge_cc` (LLVM 23) remain environment-skipped/unresolved.
 
-## PR 3 — `@gpu_kernel` + `std.gpu` on AMDGCN (implemented locally, uncommitted; stacked on PR 2)
+## PR 3 — `@gpu_kernel` + `std.gpu` on AMDGCN (implemented locally; stacked on PR 2)
 
 - Branch/worktree: same `feat/cli-cpu-flag`.
 - Files: `compiler/def.blood` (`DefFn.gpu_kernel`), `compiler/resolve/items_more.blood`
@@ -72,7 +73,7 @@ unchanged.
   are not inlined and carry the backend `s_trap` guard; use the default Release build for GPU
   execution.
 
-## PR 4 — SPIR-V target row + scalar/shared-memory kernel output (implemented locally, uncommitted; stacked on PR 3)
+## PR 4 — SPIR-V target row + scalar/shared-memory kernel output (implemented locally; stacked on PR 3)
 
 - Branch/worktree: same `feat/cli-cpu-flag`.
 - Files: `compiler/codegen/target_profile.blood` (`Spirv64Vulkan`, `TargetArch.Spirv`,
@@ -102,7 +103,7 @@ unchanged.
 - Remaining: lavapipe runtime execution (bit-identical saxpy) is not yet wired in this environment;
   slices/checked arithmetic and exact IEEE remain PR 5/6.
 
-## PR 5 — SPIR-V slice + checked-arith lowering (implemented locally, uncommitted; stacked on PR 4)
+## PR 5 — SPIR-V slice + checked-arith lowering (implemented locally; stacked on PR 4)
 
 - Branch/worktree: same `feat/cli-cpu-flag` at `~/worktrees/blood/feat-cli-cpu-flag`.
 - Files: `compiler/llvm/abi.blood` (wrapped-array StorageBuffer slice types and LLVM
@@ -126,7 +127,7 @@ unchanged.
 - Remaining: lavapipe runtime execution (bit-identical slice/arith) is not wired in this
   environment; `k_q8` full SIMD-lane lowering remains PR 7; exact IEEE remains PR 6.
 
-## PR 6 — SPIR-V IEEE exactness (implemented locally, uncommitted; stacked on PR 5)
+## PR 6 — SPIR-V IEEE exactness (implemented locally; stacked on PR 5)
 
 - Branch/worktree: same `feat/cli-cpu-flag` at `~/worktrees/blood/feat-cli-cpu-flag`.
 - Files: `compiler/llvm/ir.blood` (`gpu_exact_math_defs`, `spirv_lower_exact_math`),
@@ -150,7 +151,7 @@ unchanged.
 - Remaining: subnormal inputs on drivers that flush denormals (e.g. lavapipe without denormal
   preservation) still differ; `simd<T,N>` GPU-lane lowering remains PR 7.
 
-## PR 7 — `simd<T,N>` GPU-lane lowering (implemented locally, uncommitted; stacked on PR 6)
+## PR 7 — `simd<T,N>` GPU-lane lowering (implemented locally; stacked on PR 6)
 
 - Branch/worktree: same `feat/cli-cpu-flag` at `~/worktrees/blood/feat-cli-cpu-flag`.
 - Files: `compiler/llvm/gpu_simd.blood` (new), `compiler/llvm/gpu_simd_tests.blood` (new),
@@ -178,13 +179,16 @@ unchanged.
   `@gpu_kernel("k_i8gemm_kernel")` + `std.gpu` (shared memory, `sync`, `ld_byte`, `st_i32`)
   builds directly to gfx1151 HSACO and SPIR-V, passes `spirv-val`, and matches the CPU
   reference on gfx1151 and lavapipe (m/n/k 16/16/16, 64/64/64, 96/80/128; 0 bad).
-- Remaining: AMDGCN SIMD lane lowering is not wired into the AMDGCN pipeline (PR 8/later);
-  RADV runtime verification not run in this environment (lavapipe only).
+- RADV runtime verification: `just test-lavapipe` passes with the Radeon ICD for all six
+  cooperative SPIR-V kernels (`blocksum`, `blocksum_wave`, `i8gemm`, `rmsnorm`, `f32gemm`,
+  `f32sum`), including partial/non-square shapes (`n=1000`, `96x80x128`, `rows=17`), 0 bad;
+  lavapipe also passes.
+- Remaining: AMDGCN SIMD lane lowering is not wired into the AMDGCN pipeline (PR 8/later).
 
 ## PR 8 — WMMA + wave intrinsics
 
-Status: implemented locally in `~/worktrees/blood/feat-cli-cpu-flag` (stacked on PR 1–7,
-uncommitted).
+Status: implemented locally in `~/worktrees/blood/feat-cli-cpu-flag` (stacked on PR 1–7;
+local commits, not pushed).
 
 - Files: `std/gpu`, `std/simd`, `compiler/llvm`, `compiler/ir/intrinsics.blood`,
   `compiler/check/sig/node/{ty,export}.blood`, `compiler/drive/qv2/artifacts.blood`,
@@ -286,6 +290,33 @@ uncommitted).
   kernel from 232 to 177 VGPRs (4 resident workgroups/CU). Compiler fix: the SPIR-V GPU
   SIMD lowering strips ABI roundtrip bitcasts (`T -> U -> T`) left by SROA before its
   width scan, so `@repr(transparent)` vector wrappers lower and validate.
+- **All remaining vein production kernels ported to pure Blood** (sources under
+  `~/.blood/pr-gpu/kernels/<kernel>/`):
+  - F16-output dense GEMMs: `k_q4kf16gemm_wmma_h`, `k_q5kf16gemm_wmma_h`,
+    `k_q6kf16gemm_wmma_h` (bit-for-bit identical to shims on gfx1151; 0 spills).
+  - `k_q5kf16_gate_up_swiglu_h` (bit-exact vs shim; passes `moe_gu verify`).
+  - MoE direct wrappers: `k_q4kf16_moe_wmma`, `k_q4kf16_moe_wmma_h`,
+    `k_q5kf16_moe_wmma`, `k_q5kf16_moe_wmma_h`, `k_q6kf16_moe_wmma`,
+    `k_q6kf16_moe_wmma_h` (all pass `moe_gu verify`).
+  - Mapped MoE gate+up SwiGLU: `k_q4kf16_moe_gate_up_swiglu_h`,
+    `k_q5kf16_moe_gate_up_swiglu_h` (pass `moe_gu verify` including ffn chains).
+  - Panel variants: `k_q4kf16_moe_gate_up_panel_h`, `k_q5kf16_moe_gate_up_panel_h`,
+    `k_q5kf16_moe_panel_h`, `k_q6kf16_moe_panel_h` (verified bit-for-bit against the
+    mapped chain by a synthetic panel-vs-mapped harness across all q4/q5 x q5/q6 combos,
+    partial tiles, multi-tile buckets, skew, and HID/FF 256/512).
+  - Utility kernels: `k_blocksum`, `k_blocksum_wave`, `k_f32sum`, `k_f32gemm`,
+    `k_rmsnorm`, `k_moe_combine_slots_f32` (pass `run_native` on gfx1151 and SPIR-V
+    validation).
+  - Additional compiler fixes from these ports:
+    - `spirv_fold_chained_gep` materializes constant `addrspace(3)` GEP expressions into
+      `i32` GEP instructions (LLVM 22 `SPIRVLegalizePointerCast` crashes on constant
+      shared-memory GEP expressions; fixes `rmsnorm` SPIR-V build).
+    - SPIR-V `llc` adds `-disable-machine-cse` because LLVM 22 MachineCSE hoists shared
+      expressions between `OpSelectionMerge` and the conditional branch, producing
+      invalid SPIR-V for `rmsnorm`.
+    - SPIR-V shared-memory runtime helpers for all three tiers (4/16/32 KiB) now use `i32`
+      access chains on the `[N x i32]` Workgroup arrays with word bitcasts/combines for
+      f32/u64/half/byte-offset helpers, keeping every emitted `OpAccessChain` valid.
 
 ## Verification commands (vein side)
 
@@ -301,3 +332,86 @@ cd ../vein && ./vein blood-saxpy OUT/saxpy_blood.spv
 ./vein blood-simd8 OUT/simd8.spv
 ./vein blood-escape8 OUT/escape8.spv
 ```
+
+## Rebased onto Blood `dev` `2bbdfd235` (2026-12-29)
+
+PR 1–8 were rebased onto current `origin/dev` (`2bbdfd235`); conflict fixes were committed as
+`e98a6bcc3` (line breaks from `--cpu` resolution) and `70f30f9e0` (`LpInspect` return type for
+SPIR-V link input inspection). The custom toolchain was rebuilt (`blood 0.0.26 #8d2368c2`) and
+re-verified: all 36 pure-Blood kernels rebuild on gfx1151, `moe_gu verify` / `synth_panel` report
+`fails=0`, SPIR-V utilities validate, and lavapipe SIMD kernels have 0 mismatches.
+
+## Post-rebase fixes and vein pure-Blood kernel build (2026-12-29)
+
+- `7065d0a38` — SPIR-V pipeline drops `slp-vectorizer` before `gpu_simd_lower` (SLP could
+  create 2-wide vectors from scalar code that the SIMD lowering treated as lane vectors).
+- `q4kgemm_wmma` port loops its 8 sub-blocks: 150 VGPRs, 0 spills, steady-state near the shim.
+- `vein/blood_gpu/pure/` now holds all 36 pure-Blood kernels, built by
+  `vein/blood_gpu/build_pure.sh OUT_DIR` / `just kernels`; `vkctx.blood` reads the
+  SPIR-V entry point name so legacy (`main`) and pure-Blood (`k_*_kernel`) modules share
+  launchers.
+- Verified: `just check`, `just kernels` (spill gate clean), `moe_gu verify` fails=0,
+  `synth_panel` fails=0, and the vein lavapipe kernel commands pass.
+
+## q8f16reg epilogue unroll (2026-12-29)
+
+- Unrolled the 8 `q8f16reg_epi_f` fragment calls (constant accumulator indices): private
+  stack 528 B -> 16 B, 0 spills in the K loop, 11 epilogue VGPR spills, throughput
+  ~13.8 -> ~24 TF on 2048x4096x4096 (within ~5% of the shim).
+- After the std.gpu overflow-wrap fix below, q8f16reg compiles with 196 VGPRs, 24 SGPRs,
+  0 spills and 0 private bytes; `check_spills.py` is strict (0 spills/private) for all kernels.
+
+## smem16 vector helpers (2026-12-29)
+
+- `smem16_ld_u32x4`/`smem16_st_u32x4` now use direct `<4 x i32>` AMDGCN LDS helpers;
+  `q8f16gemm_wmma` drops 154 -> 140 VGPRs and rises 19.2 -> 23.1 TF on 512x1024x2048
+  (shim 27.6 TF), with `ds_load_b128` 14 -> 20.
+
+## std.gpu index wrappers overflow-wrap (2026-12-29)
+
+- `std.gpu.ld_u32x4_at`, `ld_u32x4_at2`, `ld_u32x8_at`, `st_f32x4`,
+  `smem32_ld_f32x4`, and `smem32_ld_f32x8` are `@inline(always) @overflow(wrap)`.
+  Their index arithmetic (`byte_idx + 8`, etc.) no longer emits checked-overflow traps.
+- `q8f16gemm_wmma`: 6 trap calls removed, 70 -> 44 SGPRs, 140 -> 137 VGPRs, kernel
+  2102 -> 1683 lines, ~23.9 -> ~25.7 TF on 512x1024x2048 (shim ~27.6 TF).
+- `q8f16reg_wmma`: 256 -> 196 VGPRs, 72 -> 24 SGPRs, 16 B private / 11 spills -> 0.
+- `just kernels` passes the strict zero-spill gate; `just kernels-verify` passes.
+
+## q8f16reg early LDS store (2026-12-29)
+
+- Storing the four prefetched activation vectors into the next LDS double buffer
+  immediately after loading them (instead of at the loop tail) prevents LLVM from
+  sinking all four `global_load_b128` prefetches to the end of the loop, where their
+  latency is exposed before the barrier.
+- `k_q8f16reg_wmma`: 193 VGPRs / 26 SGPRs / 0 spills (was 196/24/0); gfx1151
+  `1024x4096x2048` ~20.9-23.1 TF -> ~26.4-31.0 TF (shim ~31.6-32.7 TF), `bad=0` on all
+  verify shapes.
+- Verified the host glue for both pure dense kernels with synthetic inputs:
+  `blood_dense_f16` and `blood_w8a8_gemm` match CPU references (`bad=0`).
+
+## blood_ffn host glue (2026-12-29)
+
+- `blood_moe_gated` + `blood_moe_down` verified through `gufo_host/blood_ffn.hip.cpp`
+  with synthetic Q4_K gate/up + Q6_K down weights: mapped path vs panel path outputs
+  identical (`slots=40 bad=0 PASS`), covering ABI checks, `uppad` handoff, and
+  mapped/panel dispatch.
+
+**RADV verification (gfx1151)**: `just test-lavapipe` also passes with
+`LAVAPIPE_ICD=<mesa>/share/vulkan/icd.d/radeon_icd.x86_64.json` for all six
+cooperative SPIR-V kernels (`blocksum`, `blocksum_wave`, `i8gemm`, `rmsnorm`,
+`f32gemm`, `f32sum`), including partial/non-square shapes (`n=1000`,
+`96x80x128`, `rows=17`) with `bad=0`.
+
+**Qwen4 dense shape tuning (2026-12-29)**: actual dense_f16 shapes are `2048x4096x4096`
+(`ssm_out`), `2048x4096x512` (`sh_down`), and `8192x4096x256` (`attn_up`). Current pure
+`k_q8f16reg_wmma` beats the shim on the dominant `2048x4096x4096` shape, is near parity on
+`2048x4096x512`, and is ~8-12% slower on `8192x4096x256`. Grouped raster + row pairing
+helps large-m shapes but regresses `2048x4096x4096` by ~20%; extra barrier/load-pinning
+regresses long-K; `max-memory-clause` scheduling helps short-K ~3-7% but needs a hidden
+LLVM flag. The row-fast grid remains the production choice.
+
+**Padded dense rows (2026-12-29)**: `k_q8f16reg_wmma` now takes a trailing
+`stride: i32` (40-byte kernarg ABI; 0 = contiguous). Vein's dense host glue
+accepts 36-byte contiguous or 40-byte strided HSACOs, so padded `ssm_out`
+(`2048x4096x4096`, stride 4128 at batch >= 1024) runs in pure Blood; gfx1151
+benchmark matches/beats Gufo `SsmOutGemm` at 1024/2048 batch with `bad=0`.

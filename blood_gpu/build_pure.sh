@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Build the pure-Blood GPU kernels (blood_gpu/pure/<kernel>/) with a
+# GPU-capable Blood compiler:
+#   OUT/<name>.hsaco   gfx1151 code object (amdgcn-amd-amdhsa, --cpu gfx1151)
+#   OUT/<name>.spv     Vulkan SPIR-V for the cooperative kernels (kernels.manifest kind coop)
+# usage: blood_gpu/build_pure.sh OUT_DIR
+# env: BLOOD_PURE (compiler path; default: blood-pr, ~/.blood/pr-gpu/bin/blood, or blood)
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=$(realpath -m "$1"); mkdir -p "$out"
+
+BLOOD=${BLOOD_PURE:-}
+if [[ -z "$BLOOD" ]]; then
+  if command -v blood-pr >/dev/null 2>&1; then BLOOD=$(command -v blood-pr)
+  elif [[ -x "$HOME/.blood/pr-gpu/bin/blood" ]]; then BLOOD="$HOME/.blood/pr-gpu/bin/blood"
+  elif command -v blood >/dev/null 2>&1; then BLOOD=$(command -v blood)
+  else echo "error: no Blood compiler found (set BLOOD_PURE)" >&2; exit 1
+  fi
+fi
+if ! "$BLOOD" --version >/dev/null 2>&1; then
+  echo "error: cannot run Blood compiler: $BLOOD" >&2; exit 1
+fi
+
+mapfile -t nix_outs < <(nix build --no-link --print-out-paths \
+  "nixpkgs#llvmPackages_22.llvm^out" \
+  "nixpkgs#spirv-tools^out" \
+  "nixpkgs#rocmPackages.rocm-toolchain^out")
+if [ "${#nix_outs[@]}" -ne 3 ]; then
+  echo "expected 3 Nix outputs, got ${#nix_outs[@]}" >&2; exit 1
+fi
+LLVM22=${nix_outs[0]}/bin
+SPIRV_TOOLS=${nix_outs[1]}/bin
+ROCM=${nix_outs[2]}/bin
+
+COOP_NAMES=(); HSACO=(); BUILT=()
+while read -r kind name; do
+  [[ -z "${kind:-}" || "$kind" == \#* ]] && continue
+  outname=${name#k_}
+  src="$here/pure/$outname"
+  if [[ ! -d "$src" ]]; then
+    echo "error: missing pure-Blood kernel source: $src" >&2; exit 1
+  fi
+  ( cd "$src"
+    BLOOD_CC="$ROCM/clang" "$BLOOD" build --target amdgcn-amd-amdhsa --cpu gfx1151 \
+      --release app.main -o "$out/${outname}.hsaco" >/dev/null )
+  HSACO+=("$out/${outname}.hsaco")
+  BUILT+=("$out/${outname}.hsaco")
+  case "$kind" in
+    coop)
+      COOP_NAMES+=("$outname")
+      ( cd "$src"
+        env -u BLOOD_CC PATH="$LLVM22:$SPIRV_TOOLS:$PATH" "$BLOOD" build --target spirv-vulkan \
+          --release app.main -o "$out/${outname}.spv" >/dev/null )
+      "$SPIRV_TOOLS/spirv-val" --target-env vulkan1.3 "$out/${outname}.spv"
+      BUILT+=("$out/${outname}.spv")
+      ;;
+    wmma) ;;
+    *) echo "unknown kernel kind '$kind' in kernels.manifest" >&2; exit 1 ;;
+  esac
+done < "$here/kernels.manifest"
+
+python3 -I "$here/check_spills.py" "$ROCM/llvm-readobj" "${HSACO[@]}"
+echo "built ${BUILT[*]}"

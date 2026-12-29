@@ -31,7 +31,7 @@ static float FromF16(uint16_t h) {
   float f; std::memcpy(&f, &u, 4); return f;
 }
 
-struct Args { uint8_t* a; uint16_t* b; float* y; int32_t m; int32_t n; int32_t k; };
+struct Args { uint8_t* a; uint16_t* b; float* y; int32_t m; int32_t n; int32_t k; int32_t stride; };
 
 static int RunCase(hipModule_t mod, hipFunction_t fn, size_t m, size_t n, size_t k, int reps, bool verbose) {
   if (k % 64 != 0) { std::fprintf(stderr, "k must be multiple of 64\n"); return 2; }
@@ -68,7 +68,7 @@ static int RunCase(hipModule_t mod, hipFunction_t fn, size_t m, size_t n, size_t
 
   bool ok_gufo = q::DenseF16Gemm(da, reinterpret_cast<const __half*>(db), dref, n, m, k, nullptr, 0);
   if (!ok_gufo) { std::fprintf(stderr, "Gufo DenseF16Gemm returned false for m=%zu n=%zu k=%zu\n", m, n, k); return 3; }
-  Args args{da, db, dours, int32_t(m), int32_t(n), int32_t(k)};
+  Args args{da, db, dours, int32_t(m), int32_t(n), int32_t(k), 0};
   size_t sz = sizeof args;
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz, HIP_LAUNCH_PARAM_END};
   unsigned gx = unsigned((m + 255) / 256), gy = unsigned((n + 127) / 128);

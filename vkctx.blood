@@ -355,6 +355,48 @@ pub fn vk_buf_free(ctx: VkCtx, b: VkBuf) needs { VkSys, VkCompute } {
     VkSys.vkFreeMemory(ctx.device, b.memory, 0u64)
 }
 
+/// First `OpEntryPoint` name in a SPIR-V module (the legacy shims name it
+/// `main`; pure-Blood kernels use their `k_*_kernel` symbol). Fails on a
+/// malformed module instead of silently falling back to `main`.
+priv fn spirv_entry_point(view: [u8], n: u64) -> str fails { std.Malformed } {
+    if n < 20u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    if std.bytes.load_u32_le(view, 0u64) != 0x07230203u32 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let off: u64 = 20u64
+    while off + 4u64 <= n {
+        let w0 = std.bytes.load_u32_le(view, off)
+        let wc = (w0 >> 16).to_u64()
+        if wc == 0u64 || off + wc * 4u64 > n {
+            fail std.Malformed { at: off }
+        }
+        if (w0 & 0xFFFFu32) == 15u32 && wc >= 4u64 {
+            let name: str = ""
+            let p: u64 = off + 12u64
+            let end = off + wc * 4u64
+            while p < end {
+                let b = view[p]
+                if b == 0u8 {
+                    if name.len() == 0u64 {
+                        fail std.Malformed { at: p }
+                    }
+                    return name
+                }
+                if b >= 128u8 {
+                    fail std.Malformed { at: p }
+                }
+                std.text.push_byte(mut name, b)
+                p += 1
+            }
+            fail std.Malformed { at: end }
+        }
+        off += wc * 4u64
+    }
+    fail std.Malformed { at: n }
+}
+
 /// Compute pipeline over `n_bindings` storage buffers (bindings 0..n-1) with a
 /// `push_size`-byte push-constant block. `spec` is a VkSpecializationInfo blob
 /// or 0; `required_sg` 0 keeps the driver's subgroup size, else pins it.
@@ -403,6 +445,7 @@ pub fn vk_pipe(ctx: VkCtx, spv: str, n_bindings: u64, push_size: u32, spec: u64,
     let code_blob = blob(n)?
     let cw = std.ffi.MutPtr<u8>.from_raw(code_blob)
     let view = code.view_of()
+    let entry_name = spirv_entry_point(view, n)?
     let ci: u64 = 0
     while ci < n {
         cw.write_at(ci, view[ci])
@@ -420,7 +463,7 @@ pub fn vk_pipe(ctx: VkCtx, spv: str, n_bindings: u64, push_size: u32, spec: u64,
     let rsg = blob(24)?
     put32(rsg, 0, 1_000_225_001u32)
     put32(rsg, 16, required_sg)
-    let entry = cstr("main")?
+    let entry = cstr(entry_name)?
     // VkComputePipelineCreateInfo: sType@0 pNext@8 flags@16 stage@24..72 layout@72 base@80 baseIdx@88 (96)
     // embedded VkPipelineShaderStageCreateInfo: sType@0 pNext@8 flags@16 stage@20 module@24 pName@32 pSpec@40 (48)
     let cpi = blob(96)?
@@ -534,4 +577,81 @@ pub fn vk_pipe_free(ctx: VkCtx, pipe: VkPipe) needs { std.Unsafe, CRt, VkCompute
     VkCompute.vkDestroyDescriptorSetLayout(ctx.device, pipe.dsl, 0u64)
     free_blob(pipe.dsl_arr)
     free_blob(pipe.set_arr)
+}
+
+
+priv fn spirv_entry_test_result(m: std.bytes.Bytes) -> str {
+    let v = m.view_of()
+    try {
+        spirv_entry_point(v, v.len())?
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+}
+
+test "spirv_entry_point finds the entry name and rejects malformed modules" {
+    let good = std.bytes.Bytes.new()
+    good.push_u32_le(0x07230203u32)
+    good.push_u32_le(0x00010600u32)
+    good.push_u32_le(0u32)
+    good.push_u32_le(1u32)
+    good.push_u32_le(0u32)
+    good.push_u32_le((5u32 << 16) | 15u32)
+    good.push_u32_le(5u32)
+    good.push_u32_le(1u32)
+    good.push_u32_le(0x6e69616du32) // "main"
+    good.push_u32_le(0u32)
+    assert spirv_entry_test_result(good) == "main"
+
+    let bad_magic = std.bytes.Bytes.new()
+    bad_magic.push_u32_le(0u32)
+    bad_magic.push_u32_le(0x00010600u32)
+    bad_magic.push_u32_le(0u32)
+    bad_magic.push_u32_le(1u32)
+    bad_magic.push_u32_le(0u32)
+    assert spirv_entry_test_result(bad_magic) == "malformed"
+
+    let no_entry = std.bytes.Bytes.new()
+    no_entry.push_u32_le(0x07230203u32)
+    no_entry.push_u32_le(0x00010600u32)
+    no_entry.push_u32_le(0u32)
+    no_entry.push_u32_le(1u32)
+    no_entry.push_u32_le(0u32)
+    assert spirv_entry_test_result(no_entry) == "malformed"
+
+    let empty_name = std.bytes.Bytes.new()
+    empty_name.push_u32_le(0x07230203u32)
+    empty_name.push_u32_le(0x00010600u32)
+    empty_name.push_u32_le(0u32)
+    empty_name.push_u32_le(1u32)
+    empty_name.push_u32_le(0u32)
+    empty_name.push_u32_le((4u32 << 16) | 15u32)
+    empty_name.push_u32_le(5u32)
+    empty_name.push_u32_le(1u32)
+    empty_name.push_u32_le(0u32)
+    assert spirv_entry_test_result(empty_name) == "malformed"
+
+    let bad_name = std.bytes.Bytes.new()
+    bad_name.push_u32_le(0x07230203u32)
+    bad_name.push_u32_le(0x00010600u32)
+    bad_name.push_u32_le(0u32)
+    bad_name.push_u32_le(1u32)
+    bad_name.push_u32_le(0u32)
+    bad_name.push_u32_le((5u32 << 16) | 15u32)
+    bad_name.push_u32_le(5u32)
+    bad_name.push_u32_le(1u32)
+    bad_name.push_u32_le(0x000000ffu32)
+    bad_name.push_u32_le(0u32)
+    assert spirv_entry_test_result(bad_name) == "malformed"
+
+    let truncated = std.bytes.Bytes.new()
+    truncated.push_u32_le(0x07230203u32)
+    truncated.push_u32_le(0x00010600u32)
+    truncated.push_u32_le(0u32)
+    truncated.push_u32_le(1u32)
+    truncated.push_u32_le(0u32)
+    truncated.push_u32_le((5u32 << 16) | 15u32)
+    truncated.push_u32_le(5u32)
+    truncated.push_u32_le(1u32)
+    assert spirv_entry_test_result(truncated) == "malformed"
 }

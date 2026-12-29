@@ -1,0 +1,40 @@
+namespace app;
+
+@overflow(wrap)
+@gpu_kernel("k_f32gemm_kernel")
+pub fn k_f32gemm(a: u64, w: u64, y: u64, m: i32, n: i32, k: i32) {
+    std.gpu.launch_bounds(256, 1)
+    let t = std.gpu.tid()
+    let tr = t >> 4
+    let tc = t & 15
+    let row = std.gpu.bid_y() * 16 + tr
+    let col = std.gpu.bid_x() * 16 + tc
+    let acc = 0.0f32
+    let kt = 0i32
+    while kt < k {
+        let wrow = std.gpu.bid_x() * 16 + tr
+        let alk: f32 = if row < m && kt + tc < k { std.gpu.ld_f32(a, (row * k + kt + tc).to_u64()) } else { 0.0f32 }
+        let wlk: f32 = if wrow < n && kt + tc < k { std.gpu.ld_f32(w, (wrow * k + kt + tc).to_u64()) } else { 0.0f32 }
+        std.gpu.smem_st_f32(t, alk)
+        std.gpu.smem_st_f32(256 + t, wlk)
+        std.gpu.sync()
+        if row < m && col < n {
+            let kk = 0i32
+            while kk < 16 {
+                let av = std.gpu.smem_ld_f32(tr * 16 + kk)
+                let bv = std.gpu.smem_ld_f32(256 + tc * 16 + kk)
+                acc = acc + av * bv
+                kk += 1
+            }
+        }
+        std.gpu.sync()
+        kt += 16
+    }
+    if row < m && col < n {
+        std.gpu.st_f32(y, (row * n + col).to_u64(), acc)
+    }
+}
+
+pub fn main() {
+    k_f32gemm(0u64, 0u64, 0u64, 0i32, 0i32, 0i32)
+}

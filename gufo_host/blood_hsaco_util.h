@@ -56,11 +56,12 @@ inline int ReadKernargSize(const std::string& path) {
       return static_cast<int>(buf[v + 1]);
     }
     if (b == 0xcdu && v + 2 < n) {
-      return static_cast<int>(buf[v + 1]) | (static_cast<int>(buf[v + 2]) << 8);
+      // msgpack integers are big-endian.
+      return (static_cast<int>(buf[v + 1]) << 8) | static_cast<int>(buf[v + 2]);
     }
     if (b == 0xceu && v + 4 < n) {
-      return static_cast<int>(buf[v + 1]) | (static_cast<int>(buf[v + 2]) << 8) |
-             (static_cast<int>(buf[v + 3]) << 16) | (static_cast<int>(buf[v + 4]) << 24);
+      return (static_cast<int>(buf[v + 1]) << 24) | (static_cast<int>(buf[v + 2]) << 16) |
+             (static_cast<int>(buf[v + 3]) << 8) | static_cast<int>(buf[v + 4]);
     }
     return -1;
   }

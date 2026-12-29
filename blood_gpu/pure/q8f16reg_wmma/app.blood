@@ -1,0 +1,394 @@
+namespace app;
+
+const MAGIC2: u32 = 0xe480e480u32
+const X80: u32 = 0x80808080u32
+const PERM_A: u32 = 0x64646464u32
+const PERM_B0: u32 = 0x01050004u32
+const PERM_B1: u32 = 0x03070206u32
+
+@inline(always) @overflow(wrap) priv fn q8f16reg_ld4(byte_off: i32) -> simd<i32, 4> {
+    std.gpu.smem32_ld_u32x4(byte_off >> 2)
+}
+
+@inline(always) @overflow(wrap) priv fn q8f16reg_st4(byte_off: i32, v: simd<i32, 4>) {
+    std.gpu.smem32_st_u32x4(byte_off >> 2, v)
+}
+
+@inline(always) @overflow(wrap) priv fn q8f16reg_decode(d: u32, q: simd<i32, 4>) -> (simd<i32, 8>, simd<i32, 8>) {
+    let magic = std.gpu.f16x2_from_bits_u32(MAGIC2)
+    let sc = std.simd.f16x2.splat(std.f16.from_bits(d.to_u16()))
+    let w0 = q.lane(0u64).to_u32() ^ X80
+    let w1 = q.lane(1u64).to_u32() ^ X80
+    let w2 = q.lane(2u64).to_u32() ^ X80
+    let w3 = q.lane(3u64).to_u32() ^ X80
+    let u00 = std.gpu.f16x2_to_bits_u32((std.gpu.f16x2_from_bits_u32(std.gpu.wave_perm_u32(w0, PERM_A, PERM_B0)) + magic) * sc)
+    let u01 = std.gpu.f16x2_to_bits_u32((std.gpu.f16x2_from_bits_u32(std.gpu.wave_perm_u32(w0, PERM_A, PERM_B1)) + magic) * sc)
+    let u10 = std.gpu.f16x2_to_bits_u32((std.gpu.f16x2_from_bits_u32(std.gpu.wave_perm_u32(w1, PERM_A, PERM_B0)) + magic) * sc)
+    let u11 = std.gpu.f16x2_to_bits_u32((std.gpu.f16x2_from_bits_u32(std.gpu.wave_perm_u32(w1, PERM_A, PERM_B1)) + magic) * sc)
+    let u20 = std.gpu.f16x2_to_bits_u32((std.gpu.f16x2_from_bits_u32(std.gpu.wave_perm_u32(w2, PERM_A, PERM_B0)) + magic) * sc)
+    let u21 = std.gpu.f16x2_to_bits_u32((std.gpu.f16x2_from_bits_u32(std.gpu.wave_perm_u32(w2, PERM_A, PERM_B1)) + magic) * sc)
+    let u30 = std.gpu.f16x2_to_bits_u32((std.gpu.f16x2_from_bits_u32(std.gpu.wave_perm_u32(w3, PERM_A, PERM_B0)) + magic) * sc)
+    let u31 = std.gpu.f16x2_to_bits_u32((std.gpu.f16x2_from_bits_u32(std.gpu.wave_perm_u32(w3, PERM_A, PERM_B1)) + magic) * sc)
+    let pu00 = std.gpu.wave_permlanex16_u32(u00)
+    let pu01 = std.gpu.wave_permlanex16_u32(u01)
+    let pu10 = std.gpu.wave_permlanex16_u32(u10)
+    let pu11 = std.gpu.wave_permlanex16_u32(u11)
+    let pu20 = std.gpu.wave_permlanex16_u32(u20)
+    let pu21 = std.gpu.wave_permlanex16_u32(u21)
+    let pu30 = std.gpu.wave_permlanex16_u32(u30)
+    let pu31 = std.gpu.wave_permlanex16_u32(u31)
+    let own = std.simd.i32x8.from_array([
+        u00.to_i32(), u01.to_i32(), u10.to_i32(), u11.to_i32(),
+        u20.to_i32(), u21.to_i32(), u30.to_i32(), u31.to_i32(),
+    ])
+    let peer = std.simd.i32x8.from_array([
+        pu00.to_i32(), pu01.to_i32(), pu10.to_i32(), pu11.to_i32(),
+        pu20.to_i32(), pu21.to_i32(), pu30.to_i32(), pu31.to_i32(),
+    ])
+    (own, peer)
+}
+
+@inline(always) @overflow(wrap) priv fn q8f16reg_part(
+    w_own: simd<f16, 16>, w_peer: simd<f16, 16>,
+    mut acc0: [simd<f32, 8>], mut acc1: [simd<f32, 8>],
+    chunk: i32, cur_buf_off: i32, sub_lane: i32,
+) {
+    let sw = sub_lane & 7
+    let row8 = sub_lane << 3
+    let idx16_0 = (row8 + (sw ^ chunk)) << 4
+    let idx16_1 = (row8 + (sw ^ (chunk + 1))) << 4
+    let bv0_0 = q8f16reg_ld4(idx16_0 + 0 + cur_buf_off)
+    let bv1_0 = q8f16reg_ld4(idx16_1 + 0 + cur_buf_off)
+    let act_0 = std.simd.i32x8.bitcast_f16x16(std.simd.i32x8.from_array([
+        bv0_0.lane(0u64), bv0_0.lane(1u64), bv0_0.lane(2u64), bv0_0.lane(3u64),
+        bv1_0.lane(0u64), bv1_0.lane(1u64), bv1_0.lane(2u64), bv1_0.lane(3u64),
+    ]))
+    acc0[0] = std.gpu.wmma_f16_f32(act_0, w_own, acc0[0])
+    acc1[0] = std.gpu.wmma_f16_f32(act_0, w_peer, acc1[0])
+    let bv0_1 = q8f16reg_ld4(idx16_0 + 2048 + cur_buf_off)
+    let bv1_1 = q8f16reg_ld4(idx16_1 + 2048 + cur_buf_off)
+    let act_1 = std.simd.i32x8.bitcast_f16x16(std.simd.i32x8.from_array([
+        bv0_1.lane(0u64), bv0_1.lane(1u64), bv0_1.lane(2u64), bv0_1.lane(3u64),
+        bv1_1.lane(0u64), bv1_1.lane(1u64), bv1_1.lane(2u64), bv1_1.lane(3u64),
+    ]))
+    acc0[1] = std.gpu.wmma_f16_f32(act_1, w_own, acc0[1])
+    acc1[1] = std.gpu.wmma_f16_f32(act_1, w_peer, acc1[1])
+    let bv0_2 = q8f16reg_ld4(idx16_0 + 4096 + cur_buf_off)
+    let bv1_2 = q8f16reg_ld4(idx16_1 + 4096 + cur_buf_off)
+    let act_2 = std.simd.i32x8.bitcast_f16x16(std.simd.i32x8.from_array([
+        bv0_2.lane(0u64), bv0_2.lane(1u64), bv0_2.lane(2u64), bv0_2.lane(3u64),
+        bv1_2.lane(0u64), bv1_2.lane(1u64), bv1_2.lane(2u64), bv1_2.lane(3u64),
+    ]))
+    acc0[2] = std.gpu.wmma_f16_f32(act_2, w_own, acc0[2])
+    acc1[2] = std.gpu.wmma_f16_f32(act_2, w_peer, acc1[2])
+    let bv0_3 = q8f16reg_ld4(idx16_0 + 6144 + cur_buf_off)
+    let bv1_3 = q8f16reg_ld4(idx16_1 + 6144 + cur_buf_off)
+    let act_3 = std.simd.i32x8.bitcast_f16x16(std.simd.i32x8.from_array([
+        bv0_3.lane(0u64), bv0_3.lane(1u64), bv0_3.lane(2u64), bv0_3.lane(3u64),
+        bv1_3.lane(0u64), bv1_3.lane(1u64), bv1_3.lane(2u64), bv1_3.lane(3u64),
+    ]))
+    acc0[3] = std.gpu.wmma_f16_f32(act_3, w_own, acc0[3])
+    acc1[3] = std.gpu.wmma_f16_f32(act_3, w_peer, acc1[3])
+    let bv0_4 = q8f16reg_ld4(idx16_0 + 8192 + cur_buf_off)
+    let bv1_4 = q8f16reg_ld4(idx16_1 + 8192 + cur_buf_off)
+    let act_4 = std.simd.i32x8.bitcast_f16x16(std.simd.i32x8.from_array([
+        bv0_4.lane(0u64), bv0_4.lane(1u64), bv0_4.lane(2u64), bv0_4.lane(3u64),
+        bv1_4.lane(0u64), bv1_4.lane(1u64), bv1_4.lane(2u64), bv1_4.lane(3u64),
+    ]))
+    acc0[4] = std.gpu.wmma_f16_f32(act_4, w_own, acc0[4])
+    acc1[4] = std.gpu.wmma_f16_f32(act_4, w_peer, acc1[4])
+    let bv0_5 = q8f16reg_ld4(idx16_0 + 10240 + cur_buf_off)
+    let bv1_5 = q8f16reg_ld4(idx16_1 + 10240 + cur_buf_off)
+    let act_5 = std.simd.i32x8.bitcast_f16x16(std.simd.i32x8.from_array([
+        bv0_5.lane(0u64), bv0_5.lane(1u64), bv0_5.lane(2u64), bv0_5.lane(3u64),
+        bv1_5.lane(0u64), bv1_5.lane(1u64), bv1_5.lane(2u64), bv1_5.lane(3u64),
+    ]))
+    acc0[5] = std.gpu.wmma_f16_f32(act_5, w_own, acc0[5])
+    acc1[5] = std.gpu.wmma_f16_f32(act_5, w_peer, acc1[5])
+    let bv0_6 = q8f16reg_ld4(idx16_0 + 12288 + cur_buf_off)
+    let bv1_6 = q8f16reg_ld4(idx16_1 + 12288 + cur_buf_off)
+    let act_6 = std.simd.i32x8.bitcast_f16x16(std.simd.i32x8.from_array([
+        bv0_6.lane(0u64), bv0_6.lane(1u64), bv0_6.lane(2u64), bv0_6.lane(3u64),
+        bv1_6.lane(0u64), bv1_6.lane(1u64), bv1_6.lane(2u64), bv1_6.lane(3u64),
+    ]))
+    acc0[6] = std.gpu.wmma_f16_f32(act_6, w_own, acc0[6])
+    acc1[6] = std.gpu.wmma_f16_f32(act_6, w_peer, acc1[6])
+    let bv0_7 = q8f16reg_ld4(idx16_0 + 14336 + cur_buf_off)
+    let bv1_7 = q8f16reg_ld4(idx16_1 + 14336 + cur_buf_off)
+    let act_7 = std.simd.i32x8.bitcast_f16x16(std.simd.i32x8.from_array([
+        bv0_7.lane(0u64), bv0_7.lane(1u64), bv0_7.lane(2u64), bv0_7.lane(3u64),
+        bv1_7.lane(0u64), bv1_7.lane(1u64), bv1_7.lane(2u64), bv1_7.lane(3u64),
+    ]))
+    acc0[7] = std.gpu.wmma_f16_f32(act_7, w_own, acc0[7])
+    acc1[7] = std.gpu.wmma_f16_f32(act_7, w_peer, acc1[7])
+}
+
+@inline(always) @overflow(wrap) priv fn q8f16reg_epi_f(
+    v0: simd<f32, 8>, v1: simd<f32, 8>, half_b: bool,
+    y: u64, m64: u64, col0: i32, ch64: u64, n: i32, whole: bool, ch_live: bool, f: i32,
+) {
+    let own_0 = v0.lane(0u64)
+    let sent_0 = v1.lane(0u64)
+    let other_0 = std.f32.from_bits(std.gpu.wave_permlanex16_u32(sent_0.to_bits()))
+    let r_0 = if half_b { other_0 } else { own_0 }
+    let r_1 = if half_b { own_0 } else { other_0 }
+    let own_1 = v0.lane(1u64)
+    let sent_1 = v1.lane(1u64)
+    let other_1 = std.f32.from_bits(std.gpu.wave_permlanex16_u32(sent_1.to_bits()))
+    let r_2 = if half_b { other_1 } else { own_1 }
+    let r_3 = if half_b { own_1 } else { other_1 }
+    let own_2 = v0.lane(2u64)
+    let sent_2 = v1.lane(2u64)
+    let other_2 = std.f32.from_bits(std.gpu.wave_permlanex16_u32(sent_2.to_bits()))
+    let r_4 = if half_b { other_2 } else { own_2 }
+    let r_5 = if half_b { own_2 } else { other_2 }
+    let own_3 = v0.lane(3u64)
+    let sent_3 = v1.lane(3u64)
+    let other_3 = std.f32.from_bits(std.gpu.wave_permlanex16_u32(sent_3.to_bits()))
+    let r_6 = if half_b { other_3 } else { own_3 }
+    let r_7 = if half_b { own_3 } else { other_3 }
+    let own_4 = v0.lane(4u64)
+    let sent_4 = v1.lane(4u64)
+    let other_4 = std.f32.from_bits(std.gpu.wave_permlanex16_u32(sent_4.to_bits()))
+    let r_8 = if half_b { other_4 } else { own_4 }
+    let r_9 = if half_b { own_4 } else { other_4 }
+    let own_5 = v0.lane(5u64)
+    let sent_5 = v1.lane(5u64)
+    let other_5 = std.f32.from_bits(std.gpu.wave_permlanex16_u32(sent_5.to_bits()))
+    let r_10 = if half_b { other_5 } else { own_5 }
+    let r_11 = if half_b { own_5 } else { other_5 }
+    let own_6 = v0.lane(6u64)
+    let sent_6 = v1.lane(6u64)
+    let other_6 = std.f32.from_bits(std.gpu.wave_permlanex16_u32(sent_6.to_bits()))
+    let r_12 = if half_b { other_6 } else { own_6 }
+    let r_13 = if half_b { own_6 } else { other_6 }
+    let own_7 = v0.lane(7u64)
+    let sent_7 = v1.lane(7u64)
+    let other_7 = std.f32.from_bits(std.gpu.wave_permlanex16_u32(sent_7.to_bits()))
+    let r_14 = if half_b { other_7 } else { own_7 }
+    let r_15 = if half_b { own_7 } else { other_7 }
+    let vf0 = std.simd.f32x8.from_array([
+        r_0, r_1, r_2, r_3, r_4, r_5, r_6, r_7,
+    ])
+    let vf1 = std.simd.f32x8.from_array([
+        r_8, r_9, r_10, r_11, r_12, r_13, r_14, r_15,
+    ])
+    let base = col0 + f * 16
+    if whole {
+        let i: u64 = 0u64
+        while i < 8u64 {
+            std.gpu.st_f32(y, (base + i.to_i32()).to_u64() * m64 + ch64, vf0.lane(i))
+            std.gpu.st_f32(y, (base + 8 + i.to_i32()).to_u64() * m64 + ch64, vf1.lane(i))
+            i += 1u64
+        }
+    } else if ch_live {
+        let i: u64 = 0u64
+        while i < 8u64 {
+            let t0 = base + i.to_i32()
+            if t0 < n { std.gpu.st_f32(y, t0.to_u64() * m64 + ch64, vf0.lane(i)) }
+            let t1 = base + 8 + i.to_i32()
+            if t1 < n { std.gpu.st_f32(y, t1.to_u64() * m64 + ch64, vf1.lane(i)) }
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+@gpu_kernel("k_q8f16reg_wmma_kernel")
+pub fn k_q8f16reg_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32, stride: i32) {
+    std.gpu.launch_bounds(256, 1)
+    let tid = std.gpu.tid()
+    let bx = std.gpu.bid_x()
+    let by = std.gpu.bid_y()
+    if m <= 0 || n <= 0 { return }
+    let lane = tid & 31
+    let sub_lane = lane & 15
+    let half_id = lane >> 4
+    let half_b = half_id != 0
+    let row0 = bx * 256
+    let col0 = by * 128
+    let channel = row0 + tid
+    let n_rem = n - col0
+    let nstage = k >> 6
+    let k64 = k.to_u64()
+    let x_stride = if stride > 0 { stride.to_u64() } else { k64 }
+    let brow = x_stride << 1
+    let num_kb = k >> 5
+    let num_kb64 = num_kb.to_u64()
+    let row_bytes = num_kb64 * 34u64
+    let ch_live = channel < m
+    let ch_safe = if ch_live { channel } else { 0 }
+    let ch_safe64 = ch_safe.to_u64()
+    let row_off = ch_safe64 * row_bytes
+    let wrow = a + row_off
+    let count_lt = n_rem < 128
+    let count = if count_lt { n_rem } else { 128 }
+    let count_m1 = count - 1
+    let count_m1_64 = count_m1.to_u64()
+    let unit0 = tid + 0
+    let tok0 = unit0 >> 3
+    let chk0 = unit0 & 7
+    let tok64_0 = tok0.to_u64()
+    let tok_gt_0 = tok64_0 > count_m1_64
+    let tokc64_0 = if tok_gt_0 { count_m1_64 } else { tok64_0 }
+    let tokc_0 = tokc64_0.to_i32()
+    let tg0 = col0 + tokc_0
+    let tg64_0 = tg0.to_u64()
+    let xrow0 = tg64_0 * brow
+    let xchk16_0 = chk0 << 4
+    let xchk64_0 = xchk16_0.to_u64()
+    let xoff0 = xrow0 + xchk64_0
+    let swz0 = tok0 & 7
+    let slotchk0 = chk0 ^ swz0
+    let tok8_0 = tok0 << 3
+    let slot0 = tok8_0 + slotchk0
+    let slot16_0 = slot0 << 4
+    let unit1 = tid + 256
+    let tok1 = unit1 >> 3
+    let chk1 = unit1 & 7
+    let tok64_1 = tok1.to_u64()
+    let tok_gt_1 = tok64_1 > count_m1_64
+    let tokc64_1 = if tok_gt_1 { count_m1_64 } else { tok64_1 }
+    let tokc_1 = tokc64_1.to_i32()
+    let tg1 = col0 + tokc_1
+    let tg64_1 = tg1.to_u64()
+    let xrow1 = tg64_1 * brow
+    let xchk16_1 = chk1 << 4
+    let xchk64_1 = xchk16_1.to_u64()
+    let xoff1 = xrow1 + xchk64_1
+    let swz1 = tok1 & 7
+    let slotchk1 = chk1 ^ swz1
+    let tok8_1 = tok1 << 3
+    let slot1 = tok8_1 + slotchk1
+    let slot16_1 = slot1 << 4
+    let unit2 = tid + 512
+    let tok2 = unit2 >> 3
+    let chk2 = unit2 & 7
+    let tok64_2 = tok2.to_u64()
+    let tok_gt_2 = tok64_2 > count_m1_64
+    let tokc64_2 = if tok_gt_2 { count_m1_64 } else { tok64_2 }
+    let tokc_2 = tokc64_2.to_i32()
+    let tg2 = col0 + tokc_2
+    let tg64_2 = tg2.to_u64()
+    let xrow2 = tg64_2 * brow
+    let xchk16_2 = chk2 << 4
+    let xchk64_2 = xchk16_2.to_u64()
+    let xoff2 = xrow2 + xchk64_2
+    let swz2 = tok2 & 7
+    let slotchk2 = chk2 ^ swz2
+    let tok8_2 = tok2 << 3
+    let slot2 = tok8_2 + slotchk2
+    let slot16_2 = slot2 << 4
+    let unit3 = tid + 768
+    let tok3 = unit3 >> 3
+    let chk3 = unit3 & 7
+    let tok64_3 = tok3.to_u64()
+    let tok_gt_3 = tok64_3 > count_m1_64
+    let tokc64_3 = if tok_gt_3 { count_m1_64 } else { tok64_3 }
+    let tokc_3 = tokc64_3.to_i32()
+    let tg3 = col0 + tokc_3
+    let tg64_3 = tg3.to_u64()
+    let xrow3 = tg64_3 * brow
+    let xchk16_3 = chk3 << 4
+    let xchk64_3 = xchk16_3.to_u64()
+    let xoff3 = xrow3 + xchk64_3
+    let swz3 = tok3 & 7
+    let slotchk3 = chk3 ^ swz3
+    let tok8_3 = tok3 << 3
+    let slot3 = tok8_3 + slotchk3
+    let slot16_3 = slot3 << 4
+    let d0 = std.gpu.ld_u16_at(wrow, 0u64)
+    let q0a = std.gpu.ld_u32x4_at2(wrow, 2u64)
+    let q0b = std.gpu.ld_u32x4_at2(wrow, 18u64)
+    let d1 = std.gpu.ld_u16_at(wrow, 34u64)
+    let q1a = std.gpu.ld_u32x4_at2(wrow, 36u64)
+    let q1b = std.gpu.ld_u32x4_at2(wrow, 52u64)
+    let xv0_0 = std.gpu.ld_u32x4_at(b, xoff0)
+    q8f16reg_st4(slot16_0, xv0_0)
+    let xv0_1 = std.gpu.ld_u32x4_at(b, xoff1)
+    q8f16reg_st4(slot16_1, xv0_1)
+    let xv0_2 = std.gpu.ld_u32x4_at(b, xoff2)
+    q8f16reg_st4(slot16_2, xv0_2)
+    let xv0_3 = std.gpu.ld_u32x4_at(b, xoff3)
+    q8f16reg_st4(slot16_3, xv0_3)
+    std.gpu.sync()
+    let stage = 0
+    let cur_d0 = d0
+    let cur_q0a = q0a
+    let cur_q0b = q0b
+    let cur_d1 = d1
+    let cur_q1a = q1a
+    let cur_q1b = q1b
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let acc0: [simd<f32, 8>; 8] = [zero8, zero8, zero8, zero8, zero8, zero8, zero8, zero8]
+    let acc1: [simd<f32, 8>; 8] = [zero8, zero8, zero8, zero8, zero8, zero8, zero8, zero8]
+    while stage < nstage {
+        let stage1 = stage + 1
+        let has_next = stage1 < nstage
+        let pf_stage = if has_next { stage1 } else { stage }
+        let pf_stage64 = pf_stage.to_u64()
+        let pf_act_off = pf_stage64 << 7
+        let pf_boff = pf_stage64 * 68u64
+        let pf_w = wrow + pf_boff
+        let cur_buf = stage & 1
+        let cur_buf_off = cur_buf << 14
+        let next_buf = stage1 & 1
+        let next_buf_off = next_buf << 14
+        let xv0 = std.gpu.ld_u32x4_at(b, xoff0 + pf_act_off)
+        let xv1 = std.gpu.ld_u32x4_at(b, xoff1 + pf_act_off)
+        let xv2 = std.gpu.ld_u32x4_at(b, xoff2 + pf_act_off)
+        let xv3 = std.gpu.ld_u32x4_at(b, xoff3 + pf_act_off)
+        q8f16reg_st4(next_buf_off + slot16_0, xv0)
+        q8f16reg_st4(next_buf_off + slot16_1, xv1)
+        q8f16reg_st4(next_buf_off + slot16_2, xv2)
+        q8f16reg_st4(next_buf_off + slot16_3, xv3)
+        let (own0, peer0) = q8f16reg_decode(cur_d0, cur_q0a)
+        let w_own0 = std.simd.i32x8.bitcast_f16x16(own0)
+        let w_peer0 = std.simd.i32x8.bitcast_f16x16(peer0)
+        q8f16reg_part(w_own0, w_peer0, mut acc0, mut acc1, 0, cur_buf_off, sub_lane)
+        let nd0 = std.gpu.ld_u16_at(pf_w, 0u64)
+        let nq0a = std.gpu.ld_u32x4_at2(pf_w, 2u64)
+        let nq0b = std.gpu.ld_u32x4_at2(pf_w, 18u64)
+        let (own1, peer1) = q8f16reg_decode(cur_d0, cur_q0b)
+        let w_own1 = std.simd.i32x8.bitcast_f16x16(own1)
+        let w_peer1 = std.simd.i32x8.bitcast_f16x16(peer1)
+        q8f16reg_part(w_own1, w_peer1, mut acc0, mut acc1, 2, cur_buf_off, sub_lane)
+        let nd1 = std.gpu.ld_u16_at(pf_w, 34u64)
+        let nq1a = std.gpu.ld_u32x4_at2(pf_w, 36u64)
+        let nq1b = std.gpu.ld_u32x4_at2(pf_w, 52u64)
+        let (own2, peer2) = q8f16reg_decode(cur_d1, cur_q1a)
+        let w_own2 = std.simd.i32x8.bitcast_f16x16(own2)
+        let w_peer2 = std.simd.i32x8.bitcast_f16x16(peer2)
+        q8f16reg_part(w_own2, w_peer2, mut acc0, mut acc1, 4, cur_buf_off, sub_lane)
+        let (own3, peer3) = q8f16reg_decode(cur_d1, cur_q1b)
+        let w_own3 = std.simd.i32x8.bitcast_f16x16(own3)
+        let w_peer3 = std.simd.i32x8.bitcast_f16x16(peer3)
+        q8f16reg_part(w_own3, w_peer3, mut acc0, mut acc1, 6, cur_buf_off, sub_lane)
+        std.gpu.sync()
+        stage = stage1
+        cur_d0 = nd0
+        cur_q0a = nq0a
+        cur_q0b = nq0b
+        cur_d1 = nd1
+        cur_q1a = nq1a
+        cur_q1b = nq1b
+    }
+    let m64 = m.to_u64()
+    let row_rem = m - row0
+    let whole_n = n_rem >= 128
+    let whole_m = row_rem >= 256
+    let whole = whole_n && whole_m
+    let ch64 = channel.to_u64()
+    q8f16reg_epi_f(acc0[0], acc1[0], half_b, y, m64, col0, ch64, n, whole, ch_live, 0)
+    q8f16reg_epi_f(acc0[1], acc1[1], half_b, y, m64, col0, ch64, n, whole, ch_live, 1)
+    q8f16reg_epi_f(acc0[2], acc1[2], half_b, y, m64, col0, ch64, n, whole, ch_live, 2)
+    q8f16reg_epi_f(acc0[3], acc1[3], half_b, y, m64, col0, ch64, n, whole, ch_live, 3)
+    q8f16reg_epi_f(acc0[4], acc1[4], half_b, y, m64, col0, ch64, n, whole, ch_live, 4)
+    q8f16reg_epi_f(acc0[5], acc1[5], half_b, y, m64, col0, ch64, n, whole, ch_live, 5)
+    q8f16reg_epi_f(acc0[6], acc1[6], half_b, y, m64, col0, ch64, n, whole, ch_live, 6)
+    q8f16reg_epi_f(acc0[7], acc1[7], half_b, y, m64, col0, ch64, n, whole, ch_live, 7)
+}
+
+pub fn main() {
+    k_q8f16reg_wmma(0u64, 0u64, 0u64, 0i32, 0i32, 0i32, 0i32)
+}

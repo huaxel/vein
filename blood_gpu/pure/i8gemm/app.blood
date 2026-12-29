@@ -1,0 +1,70 @@
+namespace app;
+
+/// Loads a 4-byte little-endian chunk of an i8 matrix row into one u32 word: byte `c` of the row
+/// occupies bits 8*c..8*c+7. Reads outside `rows` x `width` are zero.
+@overflow(wrap)
+fn load_pack(base: u64, row_base: i32, rows: i32, width: i32, col_base: i32) -> u32 {
+    let out: u32 = 0u32
+    let i: i32 = 0
+    while i < 4 {
+        let c = col_base + i
+        let v: u32 = if row_base < rows && c < width {
+            std.gpu.ld_byte(base, (row_base * width + c).to_u64())
+        } else {
+            0u32
+        }
+        out |= v << (i.to_u32() * 8u32)
+        i += 1
+    }
+    out
+}
+
+/// Tiled scalar INT8 GEMM: y[m, n] = sum_k a[m, k] * w[n, k], with i8 operands (sign-extended from
+/// bytes) and i32 accumulation. 16x16 output tile per 256-thread workgroup; each k step stages a
+/// 16x16 A tile (64 packed u32 words at smem[0..64]) and a 16x16 W tile (smem[64..128]) with a
+/// barrier, then each thread accumulates its output element from shared memory.
+@overflow(wrap)
+@gpu_kernel("k_i8gemm_kernel")
+pub fn k_i8gemm(a: u64, w: u64, y: u64, m: i32, n: i32, k: i32) {
+    std.gpu.launch_bounds(256, 1)
+    let t = std.gpu.tid()
+    let tr = t >> 4
+    let tc = t & 15
+    let row = std.gpu.bid_y() * 16 + tr
+    let col = std.gpu.bid_x() * 16 + tc
+    let acc: i32 = 0
+    let kt: i32 = 0
+    while kt < k {
+        if t < 64 {
+            let r = t >> 2
+            let chunk = t & 3
+            let c0 = kt + chunk * 4
+            std.gpu.smem_st_u32(t, load_pack(a, std.gpu.bid_y() * 16 + r, m, k, c0))
+            std.gpu.smem_st_u32(64 + t, load_pack(w, std.gpu.bid_x() * 16 + r, n, k, c0))
+        }
+        std.gpu.sync()
+        if row < m && col < n {
+            let kk: i32 = 0
+            while kk < 16 {
+                let aw = std.gpu.smem_ld_u32(tr * 4 + (kk >> 2))
+                let bw = std.gpu.smem_ld_u32(64 + tc * 4 + (kk >> 2))
+                let sh = (kk & 3).to_u32() * 8u32
+                let av = ((aw >> sh) & 255u32).to_i32()
+                let bv = ((bw >> sh) & 255u32).to_i32()
+                let sa = (av << 24) >> 24
+                let sb = (bv << 24) >> 24
+                acc += sa * sb
+                kk += 1
+            }
+        }
+        std.gpu.sync()
+        kt += 16
+    }
+    if row < m && col < n {
+        std.gpu.st_i32(y, (row * n + col).to_u64(), acc)
+    }
+}
+
+pub fn main() {
+    k_i8gemm(1u64, 2u64, 3u64, 4, 5, 6)
+}

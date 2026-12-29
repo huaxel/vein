@@ -1,7 +1,8 @@
 // Optional Blood GPU dense prefill paths (env-gated by VEIN_BLOOD_DENSE_DIR).
-// Loads q8f16reg_wmma.hsaco (Q8_0 x F16 dense, k multiple of 64, stride 0)
-// and w8a8gemm_wmma.hsaco (Q8_0 x Gufo tiled-Q8, k multiple of 32) from that
-// directory. Falls back to Gufo's DenseF16Gemm / W8A8Gemm otherwise.
+// Loads q8f16reg_wmma.hsaco (Q8_0 x F16 dense, k multiple of 64, contiguous or
+// padded F16 rows) and w8a8gemm_wmma.hsaco (Q8_0 x Gufo tiled-Q8, k multiple
+// of 32) from that directory. Falls back to Gufo's DenseF16Gemm / W8A8Gemm
+// otherwise.
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
@@ -16,6 +17,7 @@ namespace {
 
 struct BloodDenseState {
   int init_state = 0;  // 0 = uninitialized, 1 = ready, -1 = disabled/failed
+  int arg_size = 0;    // 36 (contiguous-only) or 40 (strided ABI)
   hipModule_t mod = nullptr;
   hipFunction_t fn = nullptr;
 };
@@ -34,6 +36,7 @@ void CleanupDense() {
   }
   g_dense.fn = nullptr;
   g_w8a8.fn = nullptr;
+  g_dense.arg_size = 0;
 }
 
 bool EnsureInit() {
@@ -47,10 +50,10 @@ bool EnsureInit() {
   }
   const std::string path = std::string(dir) + "/q8f16reg_wmma.hsaco";
   const int ksize = vein_blood::ReadKernargSize(path);
-  if (ksize != 36) {
+  if (ksize != 36 && ksize != 40) {
     std::fprintf(stderr,
-                 "blood_dense: %s has kernarg size %d, expected 36 (incompatible Blood kernel "
-                 "ABI; rebuild with blood_gpu/build.sh); disabling Blood dense\n",
+                 "blood_dense: %s has kernarg size %d, expected 36 or 40 (incompatible Blood "
+                 "kernel ABI; rebuild with blood_gpu/build_pure.sh); disabling Blood dense\n",
                  path.c_str(), ksize);
     g_dense.init_state = -1;
     return false;
@@ -73,6 +76,7 @@ bool EnsureInit() {
     g_dense.init_state = -1;
     return false;
   }
+  g_dense.arg_size = ksize;
   g_dense.init_state = 1;
   std::atexit(CleanupDense);
   return true;
@@ -93,7 +97,7 @@ bool EnsureW8A8Init() {
     if (ksize >= 0) {
       std::fprintf(stderr,
                    "blood_w8a8: %s has kernarg size %d, expected 36 (incompatible Blood kernel "
-                   "ABI; rebuild with blood_gpu/build.sh); disabling Blood W8A8\n",
+                   "ABI; rebuild with blood_gpu/build_pure.sh); disabling Blood W8A8\n",
                    path.c_str(), ksize);
     }
     g_w8a8.init_state = -1;
@@ -131,28 +135,51 @@ struct DenseArgs {
   std::int32_t k;
 };
 
+struct DenseArgsStrided {
+  const void* a;
+  const void* b;
+  void* y;
+  std::int32_t m;
+  std::int32_t n;
+  std::int32_t k;
+  std::int32_t stride;
+};
+
 }  // namespace
 
 // Returns 1 if handled, 0 if unsupported/disabled (fall back to Gufo), -1 on error.
 extern "C" int blood_dense_f16(const void* w, const void* x, void* out, std::uint64_t n,
                                std::uint64_t m, std::uint64_t k, std::uint64_t stride,
                                hipStream_t stream) {
-  if (stride != 0 || (k & 63u) != 0 || m == 0 || n == 0 || k == 0 || m > 0x7fffffffu ||
-      n > 0x7fffffffu || k > 0x7fffffffu) {
+  if ((k & 63u) != 0 || m == 0 || n == 0 || k == 0 || m > 0x7fffffffu ||
+      n > 0x7fffffffu || k > 0x7fffffffu || stride > 0x7fffffffu ||
+      (stride != 0 && stride < k)) {
     return 0;
   }
   if (!EnsureInit()) {
     return 0;
   }
-  DenseArgs args{w, x, out, static_cast<std::int32_t>(m), static_cast<std::int32_t>(n),
-                 static_cast<std::int32_t>(k)};
-  std::size_t arg_sz = 36;  // 3 pointers + 3 int32
-  void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_sz,
-                 HIP_LAUNCH_PARAM_END};
+  if (stride != 0 && g_dense.arg_size != 40) {
+    return 0;
+  }
   const unsigned gx = static_cast<unsigned>((m + 255u) / 256u);
   const unsigned gy = static_cast<unsigned>((n + 127u) / 128u);
-  const hipError_t e =
-      hipModuleLaunchKernel(g_dense.fn, gx, gy, 1, 256, 1, 1, 0, stream, nullptr, cfg);
+  hipError_t e;
+  if (g_dense.arg_size == 40) {
+    DenseArgsStrided args{w, x, out, static_cast<std::int32_t>(m), static_cast<std::int32_t>(n),
+                          static_cast<std::int32_t>(k), static_cast<std::int32_t>(stride)};
+    std::size_t arg_sz = 40;  // 3 pointers + 4 int32
+    void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_sz,
+                   HIP_LAUNCH_PARAM_END};
+    e = hipModuleLaunchKernel(g_dense.fn, gx, gy, 1, 256, 1, 1, 0, stream, nullptr, cfg);
+  } else {
+    DenseArgs args{w, x, out, static_cast<std::int32_t>(m), static_cast<std::int32_t>(n),
+                   static_cast<std::int32_t>(k)};
+    std::size_t arg_sz = 36;  // 3 pointers + 3 int32
+    void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_sz,
+                   HIP_LAUNCH_PARAM_END};
+    e = hipModuleLaunchKernel(g_dense.fn, gx, gy, 1, 256, 1, 1, 0, stream, nullptr, cfg);
+  }
   if (e != hipSuccess) {
     std::fprintf(stderr, "blood_dense: launch failed: %s\n", hipGetErrorString(e));
     return -1;

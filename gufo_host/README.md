@@ -27,8 +27,9 @@ LD_LIBRARY_PATH=... /tmp/gh/blood-host MOE_SHARD DENSE_SHARD 2048 300
 
 Checks (4,096 samples per kernel, on real Qwen4 weights): MoE gate+up+SwiGLU
 against the Q4_K reference (this standalone check uses a Gufo-only FFN context;
-when `VEIN_BLOOD_FFN_DIR` is set, the Blood FFN panel path is verified by
-`blood_gpu/native/moe_group_bench.cpp` and the model/server suites); dense Q8_0
+when `VEIN_BLOOD_FFN_DIR` and `VEIN_BLOOD_DENSE_DIR` are set, the Blood FFN
+panel and dense paths are verified by `blood_gpu/native/moe_group_bench.cpp`
+and the model/server suites); dense Q8_0
 against the exact int8 codes Gufo wrote,
 within 1e-5 of sum|wx|, with each code at most half a step from its input. A
 wrong-row reference must be rejected. Output hashes must match the control.
@@ -687,7 +688,7 @@ hash `81748c389a` (`cache_n=0`, `prompt_n=50`).
 Blood GPU MoE FFN prefill (2026-12-27): setting `VEIN_BLOOD_FFN_DIR=<dir>`
 routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written
 gfx1151 WMMA `.hsaco` kernels instead of Gufo's `RoutedGatedF16Gemm` /
-`RoutedF16Gemm` (built by `blood_gpu/build.sh`):
+`RoutedF16Gemm` (built by `blood_gpu/build_pure.sh`):
 - `q4kf16_moe_gate_up_swiglu_h.hsaco` — Q4_K gate+up+SwiGLU, inline
   `rows_token` gather and `rows_slot` scatter;
 - `q5kf16_moe_gate_up_swiglu_h.hsaco` — Q5_K gate+up+SwiGLU (optional; Q5_K
@@ -797,12 +798,14 @@ between engines are the existing near-tie splits; see DECODE_PLAN.md for
 details and the dense/loop-unroll kernel experiments that were measured and
 not kept.
 
-Blood dense prefill path (`VEIN_BLOOD_DENSE_DIR`, 2026-12-27): optional
+Blood dense prefill path (`VEIN_BLOOD_DENSE_DIR`): optional
 `gufo_host/blood_dense.hip.cpp` launcher loads `q8f16reg_wmma.hsaco`
-(`k_q8f16reg_wmma_kernel`, kernarg ABI 36 B) from the directory and routes
-`gk_dense_f16` calls with `stride == 0` and `k % 64 == 0` through it, falling
-back to Gufo's `DenseF16Gemm` otherwise (and validating the kernarg size before
-launch). Full-model checks with Qwen4-35B-A3B UD-Q4_K_XL: `decode-check N=1024`
+(`k_q8f16reg_wmma_kernel`, kernarg ABI 36 B contiguous or 40 B with row
+stride) from the directory and routes `gk_dense_f16` calls with `k % 64 == 0`
+and either contiguous or padded F16 rows through it, falling back to Gufo's
+`DenseF16Gemm` otherwise (and validating the kernarg size before launch). The
+40-byte ABI supports the padded `ssm_out` stride (`k + 32` for batch >= 1024)
+so the dominant Qwen4 dense projection also runs in pure Blood. Full-model checks with Qwen4-35B-A3B UD-Q4_K_XL: `decode-check N=1024`
 identical top1 43771 and mean KL 0.001842; `decode-gen N=1024 K=16` identical
 generated tokens; `model resident N=1024` identical logits hash
 `15180568559663681135` and 322.2/327.5 -> 319.1/321.5 ms (~1-2% faster);
@@ -817,7 +820,7 @@ most Qwen4 shapes; see `blood_gpu/README.md` and `native/dense_regw_bench.cpp`.
 ### W8A8 prefill kernel (`w8a8gemm_wmma`)
 
 `VEIN_BLOOD_DENSE_DIR` can also contain `w8a8gemm_wmma.hsaco` (built by
-`blood_gpu/build.sh`). The launcher validates the 36-byte kernarg ABI and
+`blood_gpu/build_pure.sh`). The launcher validates the 36-byte kernarg ABI and
 routes `gk_dense_q8` to the Blood W8A8 kernel when:
 `m >= 512`, `batch >= 96`, `k >= 64`, and `k % 32 == 0` — the wider
 projections and the shared-expert `m=512` gate/up shape, where it matches

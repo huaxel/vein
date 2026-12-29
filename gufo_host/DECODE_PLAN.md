@@ -1291,3 +1291,13 @@ that touch a kernel pointer must stay inside the buffer it replaces.
   against eager runs — all 15 checks pass, 0 kernel events. Host builds,
   32/32 VM tests pass and the full-model GPU runs above completed without
   kernel events.
+
+- Blood dense padded-stride ABI (2026-12-29): `k_q8f16reg_wmma` now takes a
+  trailing `stride: i32` (40-byte kernarg ABI; 0 means `k`), and
+  `blood_dense.hip.cpp` accepts both 36-byte contiguous and 40-byte strided
+  modules. `ssm_out` (`2048x4096x4096`, padded stride 4128 at batch >= 1024)
+  now runs in pure Blood instead of falling back to Gufo `SsmOutGemm`.
+  Same-window gfx1151 benchmark: `1024x4096x4096` 35.7 vs 33.3 TF,
+  `2048x4096x4096` 36.7 vs 36.5 TF, `4096x4096x4096` 30.4 vs 31.4 TF;
+  `bad=0` vs Gufo. Host glue verified with synthetic padded inputs at
+  `256x4096` and full `2048x4096x4096` (`bad=0`).

@@ -383,8 +383,11 @@ conflicting thinking settings).
 ```sh
 just ci                    # GPU-free gate: checks, VM + native tests, syntax, whitespace
 just test-native           # native tokenizer and sampler tests (CAlloc + host linker)
-just test-lavapipe         # optional Blood SPIR-V probes on Mesa lavapipe
-just test-server           # optional live HTTP/SSE server tests with Blood FFN kernels
+just kernels               # build pure-Blood gfx1151 HSACO + coop SPIR-V
+just kernels-verify        # verify pure-Blood kernels on gfx1151
+just test-lavapipe         # optional pure-Blood SPIR-V kernels on Mesa lavapipe
+# same kernels on RADV: LAVAPIPE_ICD=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vulkan/icd.d/radeon_icd.x86_64.json just test-lavapipe
+just test-server           # optional live HTTP/SSE server tests with Blood FFN + dense kernels
 blood test --engine vm --skip-tag native   # pure logic tests
 blood check                # types, ownership, effects
 blood lint

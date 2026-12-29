@@ -1,0 +1,6 @@
+Package {
+    name: "q5kf16_moe_gate_up_swiglu_h"
+    version: "0.1.0"
+    entry: "app.main"
+    ffi: Ffi { symbols: ["__blood_gpu_*"] }
+}

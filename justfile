@@ -10,7 +10,7 @@ check:
     gufo_host/check.sh
     python3 -m py_compile tools/*.py blood_gpu/*.py
     python3 -m unittest discover -s tools -p 'test_*.py'
-    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh shaders/build.sh
+    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh shaders/build.sh
     git diff --check
 
 # GPU-free C++/HIP syntax check for standalone shims/kernels, plus the Gufo-
@@ -28,9 +28,30 @@ test-native:
     lib=${LIBRARY_PATH:-$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib}; \
     BLOOD_CC="$cc" LIBRARY_PATH="$lib" PATH="$HOME/.blood/bin:$PATH" blood test --engine native --tag native
 
-# Optional: run Blood SPIR-V probes on Mesa lavapipe (software Vulkan).
+# Optional: run pure-Blood SPIR-V kernels on Mesa lavapipe (software Vulkan).
 test-lavapipe:
     out=$(mktemp -d -t vein-lavapipe.XXXXXX) && trap 'rm -rf "$out"' EXIT && \
+    cc=${BLOOD_CC:-$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang}; \
+    lib=${LIBRARY_PATH:-$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib}; \
+    icd=${LAVAPIPE_ICD:-$(nix build --no-link --print-out-paths "nixpkgs#mesa^out")/share/vulkan/icd.d/lvp_icd.x86_64.json}; \
+    blood_gpu/build_pure.sh "$out" >/dev/null; \
+    BLOOD_CC="$cc" LIBRARY_PATH="$lib" PATH="$HOME/.blood/bin:$PATH" blood build --release -o "$out/vein" >/dev/null; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-blocksum "$out/blocksum.spv" 1024; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-blocksum "$out/blocksum_wave.spv" 1024; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-i8gemm "$out/i8gemm.spv" 64 64 64; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-rmsnorm "$out/rmsnorm.spv" 64; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-f32gemm "$out/f32gemm.spv" 64 64 64; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-f32sum "$out/f32sum.spv" 1024; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-blocksum "$out/blocksum.spv" 1000; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-blocksum "$out/blocksum_wave.spv" 1000; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-i8gemm "$out/i8gemm.spv" 96 80 128; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-rmsnorm "$out/rmsnorm.spv" 17; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-f32gemm "$out/f32gemm.spv" 96 80 128; \
+    VK_ICD_FILENAMES="$icd" "$out/vein" blood-f32sum "$out/f32sum.spv" 1000
+
+# Optional: legacy prototype probes on Mesa lavapipe (comparison only).
+test-lavapipe-legacy:
+    out=$(mktemp -d -t vein-lavapipe-legacy.XXXXXX) && trap 'rm -rf "$out"' EXIT && \
     cc=${BLOOD_CC:-$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang}; \
     lib=${LIBRARY_PATH:-$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib}; \
     icd=${LAVAPIPE_ICD:-$(nix build --no-link --print-out-paths "nixpkgs#mesa^out")/share/vulkan/icd.d/lvp_icd.x86_64.json}; \
@@ -46,13 +67,22 @@ test-server:
     cc=${BLOOD_CC:-$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang}; \
     clr=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.clr^out"); \
     BLOOD_CC="$cc" gufo_host/build.sh "$out" >/dev/null; \
-    BLOOD_CC="$cc" blood_gpu/build.sh "$out/kernels" >/dev/null; \
+    blood_gpu/build_pure.sh "$out/kernels" >/dev/null; \
     VEIN_TEST_HOST="$out/blood-host" VEIN_TEST_LD_LIBRARY_PATH="$out:$clr/lib" \
-    VEIN_BLOOD_FFN_DIR="$out/kernels" python3 tools/server_protocol_test.py
+    VEIN_BLOOD_FFN_DIR="$out/kernels" VEIN_BLOOD_DENSE_DIR="$out/kernels" \
+    python3 tools/server_protocol_test.py
 
-# Rebuild every GPU kernel GPU-free: SPIR-V validation, launcher sync, spill gate.
+# Rebuild every production kernel (pure Blood): gfx1151 HSACO, coop SPIR-V, strict spill gate.
 kernels:
-    out=$(mktemp -d -t vein-kernels.XXXXXX) && trap 'rm -rf "$out"' EXIT && blood_gpu/build.sh "$out" >/dev/null
+    out=$(mktemp -d -t vein-kernels.XXXXXX) && trap 'rm -rf "$out"' EXIT && blood_gpu/build_pure.sh "$out" >/dev/null
+
+# Rebuild the legacy shim kernels (comparison only).
+kernels-legacy:
+    out=$(mktemp -d -t vein-kernels-legacy.XXXXXX) && trap 'rm -rf "$out"' EXIT && blood_gpu/build.sh "$out" >/dev/null
+
+# Build and verify the pure-Blood kernels on gfx1151 (needs ROCm/HIP GPU + Nix).
+kernels-verify:
+    out=$(mktemp -d -t vein-kernels-verify.XXXXXX) && trap 'rm -rf "$out"' EXIT && blood_gpu/build_pure.sh "$out" >/dev/null && blood_gpu/verify_pure.sh "$out"
 
 # Rebuild every checked-in GLSL compute shader and fail if any checked-in SPIR-V drifted.
 shaders:

@@ -750,8 +750,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 return 0u8
-||||||| parent of 028b950 (fix: repair Metal CLI return types after pulled code)
-                return ()
             }
             fail std.Malformed { at: 35_900u64 }
         }

@@ -230,7 +230,7 @@ bool CheckAbi(const std::string& path, int want, const char* what) {
   if (got != want) {
     std::fprintf(stderr,
                  "blood_ffn: %s has kernarg size %d, expected %d (incompatible Blood kernel ABI; "
-                 "rebuild with blood_gpu/build.sh); disabling Blood FFN\n",
+                 "rebuild with blood_gpu/build_pure.sh); disabling Blood FFN\n",
                  what, got, want);
     return false;
   }
@@ -283,7 +283,7 @@ bool EnsureInit(BloodFfnState& s) {
   } else {
     std::fprintf(stderr,
                  "blood_ffn: q5kf16_moe_gate_up_swiglu_h.hsaco has kernarg size %d, expected 76 "
-                 "(incompatible Blood kernel ABI; rebuild with blood_gpu/build.sh); Q5_K gate "
+                 "(incompatible Blood kernel ABI; rebuild with blood_gpu/build_pure.sh); Q5_K gate "
                  "layers fall back to Gufo\n",
                  q5_gate_abi);
   }

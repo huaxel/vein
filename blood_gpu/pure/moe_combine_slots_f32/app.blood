@@ -1,0 +1,25 @@
+namespace app;
+
+@overflow(wrap)
+@gpu_kernel("k_moe_combine_slots_f32_kernel")
+pub fn k_moe_combine_slots_f32(down: u64, weights: u64, out: u64, tokens: i32, topk: i32, hidden: i32) {
+    std.gpu.launch_bounds(256, 1)
+    let t = std.gpu.tid()
+    let col = std.gpu.bid_x() * 256 + t
+    let token = std.gpu.bid_y()
+    if token < tokens && col < hidden {
+        let acc = 0.0f32
+        let k = 0i32
+        while k < topk {
+            let w = std.gpu.ld_f32(weights, (token * topk + k).to_u64())
+            let v = std.gpu.ld_half_f32(down, ((token * topk + k) * hidden + col).to_u64())
+            acc = acc + w * v
+            k += 1
+        }
+        std.gpu.st_f32(out, (token * hidden + col).to_u64(), acc)
+    }
+}
+
+pub fn main() {
+    k_moe_combine_slots_f32(0u64, 0u64, 0u64, 0i32, 0i32, 0i32)
+}
