@@ -817,9 +817,18 @@ std::int32_t gk_write_device_segments(const char* path, std::uint64_t path_len,
   FILE* f = std::fopen(path_str.c_str(), "wb");
   if (!f) return -1;
   bool ok = true;
-  if (header_len > 0U &&
-      std::fwrite(header, 1U, static_cast<std::size_t>(header_len), f) != header_len) {
-    ok = false;
+  std::uint64_t hash = 14695981039346656037ULL;
+  auto mix = [&](const std::uint8_t* bytes, std::size_t n) {
+    for (std::size_t j = 0; j < n; ++j) {
+      hash ^= bytes[j];
+      hash *= 1099511628211ULL;
+    }
+  };
+  if (header_len > 0U) {
+    mix(header, static_cast<std::size_t>(header_len));
+    if (std::fwrite(header, 1U, static_cast<std::size_t>(header_len), f) != header_len) {
+      ok = false;
+    }
   }
   const std::size_t chunk = 4U * 1024U * 1024U;
   std::uint8_t* host = ok ? static_cast<std::uint8_t*>(std::malloc(chunk)) : nullptr;
@@ -830,8 +839,12 @@ std::int32_t gk_write_device_segments(const char* path, std::uint64_t path_len,
       const std::uint64_t left = sizes[i] - off;
       const std::size_t n = left < chunk ? static_cast<std::size_t>(left) : chunk;
       if (hipMemcpy(host, reinterpret_cast<const void*>(ptrs[i] + off), n,
-                    hipMemcpyDeviceToHost) != hipSuccess ||
-          std::fwrite(host, 1U, n, f) != n) {
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        ok = false;
+        break;
+      }
+      mix(host, n);
+      if (std::fwrite(host, 1U, n, f) != n) {
         ok = false;
         break;
       }
@@ -839,6 +852,11 @@ std::int32_t gk_write_device_segments(const char* path, std::uint64_t path_len,
     }
   }
   if (host) std::free(host);
+  if (ok) {
+    std::uint8_t tail[8];
+    for (int j = 0; j < 8; ++j) tail[j] = static_cast<std::uint8_t>(hash >> (8 * j));
+    if (std::fwrite(tail, 1U, 8U, f) != 8U) ok = false;
+  }
   if (std::fclose(f) != 0) ok = false;
   return ok ? 0 : -1;
 }

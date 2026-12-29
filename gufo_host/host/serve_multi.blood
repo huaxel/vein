@@ -567,7 +567,7 @@ priv fn m_disk_path(dir: str, hash: u64) -> str {
 
 priv fn m_disk_header(prompt_bytes: [u8], n_prompt: u64) -> Vec<u8> {
     let h: Vec<u8> = Vec.new()
-    let magic = std.bytes.of_str("VEINPC01")
+    let magic = std.bytes.of_str("VEINPC02")
     let i: u64 = 0u64
     while i < 8u64 {
         h.push(magic[i])
@@ -588,7 +588,7 @@ priv fn m_disk_header(prompt_bytes: [u8], n_prompt: u64) -> Vec<u8> {
 }
 
 priv fn m_disk_geometry_ok(head: [u8]) -> bool {
-    let magic = std.bytes.of_str("VEINPC01")
+    let magic = std.bytes.of_str("VEINPC02")
     let i: u64 = 0u64
     while i < 8u64 {
         if head[i] != magic[i] { return false }
@@ -632,7 +632,7 @@ priv fn m_disk_probe(path: str, pids: [u32]) -> u64 needs { std.sys.Fs } {
         return 0u64
     }
     let n = std.bytes.load_u64_le(head[..], 8u64)
-    if n == 0u64 || n > RING.to_u64() || st.len < 56u64 + n * 4u64 {
+    if n == 0u64 || n > RING.to_u64() || st.len < 64u64 + n * 4u64 {
         std.sys.Fs.close_quiet(move fd)
         return 0u64
     }
@@ -775,7 +775,9 @@ priv fn m_disk_load(
         l += 1u64
     }
     expected += VOCAB * 4u64
-    if data.len() != expected { return false }
+    if data.len() != expected + 8u64 { return false }
+    let payload = data[0..expected]
+    if std.hash.fnv1a(payload) != std.bytes.load_u64_le(data[expected..data.len()], 0u64) { return false }
     let off = toks_end
     l = 0u64
     while l < LAYERS {
@@ -2980,4 +2982,10 @@ test "m_disk_max_from_mb defaults clamps and parses" {
 
 test "m_disk_tmp_path appends suffix" {
     assert m_disk_tmp_path("/tmp/cache/p42.bin") == "/tmp/cache/p42.bin.tmp"
+}
+
+
+test "m_disk checksum uses standard fnv1a" {
+    let b = std.bytes.of_str("hello")
+    assert std.hash.fnv1a(b[..]) == 0xa430d84680aabd0bu64
 }

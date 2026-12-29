@@ -122,8 +122,9 @@ wrapper count keeps growing.
   `VEIN_PROMPT_CACHE_DIR` persists pinned-prefix snapshots (recurrent state,
   prefix KV/ring/block rows, and prompt logits) to disk and reloads the longest
   matching prefix after a restart; corrupt files fall back to normal prefill.
-  Saves use temp-file rename and prune oldest snapshots above
-  `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk saves).
+  Saves use temp-file rename, an FNV-1a payload checksum trailer, and prune
+  oldest snapshots above `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables
+  disk saves).
   Still open: full shared-prefix multi-agent branching at a shorter shared
   system prefix (needs per-block prefix snapshots).
 ### 13. macOS Metal engine follow-ups
