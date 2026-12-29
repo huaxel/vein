@@ -1193,7 +1193,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             spv.push(".spv")
             variants.push(CoopVariant { name: name.clone(), spv, in_bytes: 0, acc_bytes: 0 })
         }
-        let results = provide { std.Unsafe, VkSys, VkCompute, CRt } {
+        let results = provide { std.Unsafe, VkSys, VkCompute, VkPush, CRt } {
             coopmat_probe(variants, wgs.to_u32(), ls.to_u32(), iters.to_u32(), sg.to_u32(), reps)?
         }
         std.sys.Stdio.write_out(coop_results_text(results))?

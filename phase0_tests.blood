@@ -394,10 +394,16 @@ test "memory placement picks device-local UMA or host-only types as specified" {
     let radv: Vec<u32> = [0x1u32, 0x1u32, 0x6u32, 0x7u32, 0x7u32, 0xEu32, 0xEu32, 0xC1u32, 0xC6u32, 0xC7u32, 0xCEu32]
     assert (pick_mem_type(radv[..], MEM_DEVICE) ?? 99u64) == 3
     assert (pick_mem_type(radv[..], MEM_HOST) ?? 99u64) == 2
+    assert (pick_mem_type(radv[..], MEM_DEVICE_LOCAL) ?? 99u64) == 0
     // lavapipe: a single all-flags type; no host-only type exists
     let lvp: Vec<u32> = [0xFu32]
     assert (pick_mem_type(lvp[..], MEM_DEVICE) ?? 99u64) == 0
+    assert (pick_mem_type(lvp[..], MEM_DEVICE_LOCAL) ?? 99u64) == 0
     assert pick_mem_type(lvp[..], MEM_HOST).is_none()
+    // discrete GPU without host-visible VRAM: MEM_DEVICE fails, MEM_DEVICE_LOCAL still picks VRAM
+    let dgpu: Vec<u32> = [0x1u32, 0x6u32]
+    assert pick_mem_type(dgpu[..], MEM_DEVICE).is_none()
+    assert (pick_mem_type(dgpu[..], MEM_DEVICE_LOCAL) ?? 99u64) == 0
 }
 
 test "f16_bits_of round-trips every positive finite half" {
