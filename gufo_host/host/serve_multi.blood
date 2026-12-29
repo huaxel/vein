@@ -806,7 +806,7 @@ priv fn m_handle_conn(
         k += 1
     }
     if si == MSLOTS {
-        let _ = sr_http_raw(raw, 503u64, "application/json", "{\"error\":{\"message\":\"busy: all slots in use\"}}")
+        let _ = sr_http_raw(raw, 503u64, "application/json", sr_err_body("busy: all slots in use"))
         m_close_raw(raw)
         return false
     }
