@@ -66,7 +66,7 @@ pub extern service D2 {
     fn inject(handle: u64, feats: u64, pos0: u64, n: u32) -> i32 = "gk_d2_inject";
     fn propose(handle: u64, anchor: i32, pos: u64, n_draft: u32, out_tokens: u64, out_conf: u64) -> i32 = "gk_d2_propose";
     fn propose_batch(handles: u64, b: u32, anchors: u64, positions: u64, n_draft: u32, out_tokens: u64, out_conf: u64) -> i32 = "gk_d2_propose_batch";
-    fn truncate(handle: u64, pos: u64) = "gk_d2_truncate";
+    fn truncate(handle: u64, pos: u64) -> i32 = "gk_d2_truncate";
     fn close(handle: u64) = "gk_d2_close";
 }
 

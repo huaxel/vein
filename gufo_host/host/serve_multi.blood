@@ -789,21 +789,27 @@ priv fn m_handle_conn(
         m_close_raw(raw)
         return false
     }
-    let cached_n = best_cached
-    let pbase = if best_mode == 2u64 { cached_n } else if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
+    let sel_mode = best_mode
+    let sel_cached = best_cached
+    if sel_mode == 2u64 && d2_here != 0u64 {
+        if D2.truncate(d2_here, sel_cached) != 0i32 {
+            // The DFlash2 KV ring can no longer rewind to the cached prompt
+            // boundary; discard the prompt snapshot and prefill from zero.
+            sel_mode = 0u64
+            sel_cached = 0u64
+        }
+    }
+    let pbase = if sel_mode == 2u64 { sel_cached } else if sel_cached > 1u64 { sel_cached - 1u64 } else { 0u64 }
     // Resume even when the uncached suffix is under 96 tokens: that tail runs
     // through the 8-row decode path from the cached state instead of
     // re-prefilling the whole conversation (the cached and fresh paths differ
     // only by decode vs prefill kernel rounding).
     let base = pbase
-    let pf_exact = best_mode == 2u64 && cached_n == n_prompt
+    let pf_exact = sel_mode == 2u64 && sel_cached == n_prompt
     let st_lo = si * LAYERS
     let st_slice = sts_all[st_lo..st_lo + LAYERS]
-    if best_mode == 2u64 {
+    if sel_mode == 2u64 {
         m_restore_prompt_state(si, sts_all[..], slots)?
-        if d2_here != 0u64 {
-            D2.truncate(d2_here, cached_n)
-        }
     } else if base == 0u64 {
         sr_reset_states(st_slice)?
     }

@@ -133,9 +133,11 @@ struct D2Handle {
   _Float16* st_ctx = nullptr;
   std::size_t st_first = 0, st_valid = 0;
 
-  // Captured propose graphs keyed by (n_draft, first, nsplits) or (b, nd, packed_nsplits)
+  // Captured propose graphs keyed by (n_draft, first, nsplits) or
+  // (b, nd, session handles, nsplits).
   using GraphKey = std::tuple<int, int, int>;
-  using BatchGraphKey = std::tuple<int, int, std::uint64_t>;
+  using BatchGraphKey = std::tuple<int, int, std::array<std::uintptr_t, d2::kMaxSelect>,
+                                   std::array<int, d2::kMaxSelect>>;
   std::map<GraphKey, hipGraphExec_t> graphs;
   std::map<BatchGraphKey, hipGraphExec_t> batch_graphs;
 
@@ -683,13 +685,15 @@ std::int32_t gk_d2_propose_batch(const std::uint64_t* handles, std::uint32_t b,
   D2Handle* S[d2::kMaxSelect];
   int first_i[d2::kMaxSelect];
   int nsplits[d2::kMaxSelect];
-  std::uint64_t split_key = 0;
+  std::array<std::uintptr_t, d2::kMaxSelect> sess_key{};
+  std::array<int, d2::kMaxSelect> ns_key{};
   bool any_first = false;
   int* dev_anchor = D->h_in;
   int* dev_pos = D->h_in + d2::kMaxSelect;
   for (int g = 0; g < B; ++g) {
     S[g] = reinterpret_cast<D2Handle*>(handles[g]);
     if (!S[g]) return -1;
+    sess_key[g] = reinterpret_cast<std::uintptr_t>(S[g]);
     dev_anchor[g] = anchors[g];
     const int pos_i = static_cast<int>(positions[g]);
     dev_pos[g] = pos_i;
@@ -697,7 +701,7 @@ std::int32_t gk_d2_propose_batch(const std::uint64_t* handles, std::uint32_t b,
     if (first_i[g] != 0) any_first = true;
     const int lo = std::max(first_i[g], std::max(0, pos_i - (static_cast<int>(kWindow) - 1)));
     nsplits[g] = d2::AttnSplits(std::max(0, pos_i - lo) + kBlock);
-    split_key |= (static_cast<std::uint64_t>(nsplits[g] & 0x3f) << (g * 6));
+    ns_key[g] = nsplits[g];
   }
 
   auto run_body = [&]() {
@@ -774,7 +778,7 @@ std::int32_t gk_d2_propose_batch(const std::uint64_t* handles, std::uint32_t b,
   };
 
   if (!any_first && s != nullptr) {
-    const D2Handle::BatchGraphKey key{B, nd, split_key};
+    const D2Handle::BatchGraphKey key{B, nd, sess_key, ns_key};
     auto it = D->batch_graphs.find(key);
     if (it == D->batch_graphs.end()) {
       if (D->batch_graphs.size() >= 32) {
@@ -837,11 +841,23 @@ std::int32_t gk_d2_propose_batch(const std::uint64_t* handles, std::uint32_t b,
   return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
-void gk_d2_truncate(std::uint64_t handle, std::uint64_t pos) {
+std::int32_t gk_d2_truncate(std::uint64_t handle, std::uint64_t pos) {
   auto* D = reinterpret_cast<D2Handle*>(handle);
-  if (!D) return;
-  if (pos < D->st_valid) D->st_valid = pos;
-  if (pos < D->st_first) D->st_first = pos;
+  if (!D) return -1;
+  if (pos < D->st_valid) {
+    const std::uint64_t oldest = D->st_valid > kRingRows ? D->st_valid - kRingRows : 0;
+    const std::uint64_t earliest = D->st_first > oldest ? D->st_first : oldest;
+    const std::uint64_t keep_start = pos > kWindow - 1 ? pos - (kWindow - 1) : 0;
+    // Future attention at `pos` needs the contiguous window
+    // [keep_start, pos); reject the rewind unless the ring still holds it.
+    if (pos < earliest || earliest > keep_start) {
+      D->st_valid = 0;
+      D->st_first = 0;
+      return -1;
+    }
+    D->st_valid = pos;
+  }
+  return 0;
 }
 
 std::uint64_t gk_d2_clone_session(std::uint64_t handle) {
