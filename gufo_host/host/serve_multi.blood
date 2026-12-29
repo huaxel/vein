@@ -945,10 +945,11 @@ priv fn m_pack_eligible(base: u64, n_prompt: u64, total: u64) -> bool {
     base == 0u64 && n_prompt >= 96u64 && n_prompt <= MAX_TOKENS && total + n_prompt <= MAX_TOKENS
 }
 
-/// Prefill pending completions. When the server is idle, fresh prompts of
-/// 96..4096 tokens are packed into shared prefill passes (weights read once
-/// across requests) until the 4096-token pass budget. Cached, short, long, or
-/// busy-server pending slots are promoted to the chunked per-slot prefill path.
+/// Prefill pending completions. Fresh prompts of 96..4096 tokens are packed
+/// into shared prefill passes (weights read once across requests) until the
+/// 4096-token pass budget. Idle servers require a pair of prompts; busy
+/// servers can pack a single prompt while decode is active. Cached, short, or
+/// long pending slots are promoted to the chunked per-slot prefill path.
 priv fn m_admit_pending(
     sts_all: Vec<LState>, src: SpecSrc, mut pbuf: Bufs, mut pbuf_rows: u64,
     mut slots: Vec<MSlot>, d2_slots: [u64], pack_pos_dev: u64,

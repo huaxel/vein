@@ -1173,6 +1173,53 @@ test "batch_rates computes per-pass and per-session rates" {
     assert r.dms == 0.25
 }
 
+test "choose_dflash_widths keeps copy rows and skips drafting when all copy" {
+    let confs: Vec<f32> = Vec.new()
+    let seen: Vec<f64> = Vec.new()
+    let hit: Vec<f64> = Vec.new()
+    let copy: Vec<bool> = [true, true]
+    let lens: Vec<u64> = [2u64, 3u64]
+    let w = choose_dflash_widths(2u64, 4u64, confs[..], seen[..], hit[..], copy[..], lens[..], 4096u64)
+    assert w.len() == 2u64
+    assert w[0] == 2u64
+    assert w[1] == 3u64
+}
+
+test "choose_dflash_widths respects depth and ROWS budget" {
+    let confs: Vec<f32> = Vec.new()
+    let seen: Vec<f64> = Vec.new()
+    let hit: Vec<f64> = Vec.new()
+    let copy: Vec<bool> = Vec.new()
+    let lens: Vec<u64> = Vec.new()
+    let s: u64 = 0
+    while s < 5u64 {
+        copy.push(false)
+        lens.push(0u64)
+        let c: u64 = 0
+        while c < 7u64 {
+            confs.push(0.99f32)
+            c += 1u64
+        }
+        let k: u64 = 0
+        while k < 14u64 {
+            seen.push(16.0f64)
+            hit.push(15.0f64)
+            k += 1u64
+        }
+        s += 1u64
+    }
+    let w = choose_dflash_widths(5u64, 7u64, confs[..], seen[..], hit[..], copy[..], lens[..], 4096u64)
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < 5u64 {
+        assert w[i] <= 7u64
+        total += w[i]
+        i += 1u64
+    }
+    assert total <= ROWS
+    assert total >= 5u64
+}
+
 /// Multi-stream speculative MTP decode: `b` independent sessions (`1 <= b <= 8`),
 /// each verifying `1 + depth` tokens per step inside one captured HIP graph.
 pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k: u64, depth: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
