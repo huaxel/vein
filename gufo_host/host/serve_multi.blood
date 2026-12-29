@@ -1058,7 +1058,7 @@ priv fn m_handle_request(
     if (req.method == "GET" || req.method == "HEAD") && req.path == "/v1/models" {
         let body = "{\"object\":\"list\",\"data\":[{\"id\":"
         body.push(sr_json_str(model_id))
-        body.push(",\"object\":\"model\",\"owned_by\":\"vein\"}]}")
+        body.push(",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"vein\"}]}")
         let _ = if req.method == "HEAD" {
             sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
         } else {
@@ -1091,18 +1091,38 @@ priv fn m_handle_request(
         let parsed = try {
             std.json.Value.parse_bytes(req.body[..])?
         } catch {
-            std.json.Bad { .. } => std.json.Value.Null,
-        }
-        let content = match jget(parsed, "content") {
-            .Some(v) => match v {
-                .Str { value } => value,
-                _ => "",
+            std.json.Bad { .. } => {
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: malformed JSON body"), req.origin, rid.clone())
+                m_close_raw(raw)
+                return false
             },
-            .None => "",
         }
+        let content = ""
+        let have_content = false
+        match jget(parsed.clone(), "content") {
+            .Some(v) => match v {
+                .Str { value } => {
+                    content = value
+                    have_content = true
+                },
+                _ => {
+                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: content must be a string"), req.origin, rid.clone())
+                    m_close_raw(raw)
+                    return false
+                },
+            },
+            .None => (),
+        }
+        if !have_content {
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: missing content"), req.origin, rid.clone())
+            m_close_raw(raw)
+            return false
+        }
+        let add_special = sr_get_bool(parsed.clone(), "add_special", true)
+        let parse_special = sr_get_bool(parsed, "parse_special", true)
         let cb = std.bytes.of_str(content)
         let ids = try {
-            lbt.tokenize_text(tok, cb[..], true, true)?
+            lbt.tokenize_text(tok, cb[..], add_special, parse_special)?
         } catch {
             std.Malformed { .. } => {
                 let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid.clone())

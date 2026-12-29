@@ -168,6 +168,8 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertEqual(st, 200)
         models = json.loads(body)
         self.assertEqual(models['data'][0]['id'], 'qwen4')
+        self.assertIn('created', models['data'][0])
+        self.assertEqual(models['data'][0]['owned_by'], 'vein')
 
         st, _, body = self.request('GET', '/props')
         self.assertEqual(st, 200)
@@ -184,6 +186,26 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertEqual(st, 200)
         toks = json.loads(body)['tokens']
         self.assertTrue(toks and all(isinstance(t, int) for t in toks))
+
+        st, _, body = self.post_json('/tokenize', {'content': '<|im_start|>hello'})
+        self.assertEqual(st, 200)
+        toks_special = json.loads(body)['tokens']
+        st, _, body = self.post_json('/tokenize', {'content': '<|im_start|>hello',
+                                                   'parse_special': False})
+        self.assertEqual(st, 200)
+        toks_plain = json.loads(body)['tokens']
+        self.assertNotEqual(toks_special, toks_plain)
+
+        for bad, message in (({}, 'missing content'),
+                             ({'content': 123}, 'must be a string')):
+            st, _, body = self.post_json('/tokenize', bad)
+            self.assertEqual(st, 400)
+            self.assertIn(message, json.loads(body)['error']['message'])
+        st, _, body = self.request('POST', '/tokenize', b'not json',
+                                   {'Content-Type': 'application/json',
+                                    'Content-Length': '8'})
+        self.assertEqual(st, 400)
+        self.assertIn('malformed JSON', json.loads(body)['error']['message'])
 
     def test_access_controls(self):
         # DNS-rebinding Host values are refused, even on static endpoints.

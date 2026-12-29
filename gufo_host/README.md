@@ -481,8 +481,8 @@ an explicit HIP stream with prefetch disabled during capture:
 - `GET /v1/models`
 - `GET /props` (llama.cpp-compatible Web UI props: context size, default
   sampling params, chat template, modalities, role/model)
-- `GET /slots` (empty list), `POST /tokenize` (`{"content":...}` →
-  `{"tokens":[...]}`)
+- `GET /slots` (empty list), `POST /tokenize` (`{"content":...,"add_special":true,"parse_special":true}`
+  → `{"tokens":[...]}`; missing/non-string content and malformed JSON return 400)
 - static llama.cpp Web UI when `WEBUI_DIR` is passed (e.g. `gufo_host/webui`,
   a copied llama.cpp UI build, MIT): `/` serves its `index.html` and assets
 - `POST /v1/completions` (raw `prompt` text; `/completion` and

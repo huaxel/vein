@@ -17,11 +17,11 @@ Every server binds loopback only and enforces the policy in
 | Endpoint | Linux ROCm | macOS Qwen | macOS Gemma4 |
 |---|---|---|---|
 | `/health` | `GET`, `HEAD` → `{"status":"ok"}` | `GET`, `HEAD` | `GET`, `HEAD` |
-| `/v1/models` | `GET`, `HEAD` → OpenAI model list | `GET`, `HEAD`; includes `created`, `owned_by` | `GET`, `HEAD`; includes `created`, `owned_by` |
+| `/v1/models` | `GET`, `HEAD` → OpenAI model list; includes `created`, `owned_by` | `GET`, `HEAD`; includes `created`, `owned_by` | `GET`, `HEAD`; includes `created`, `owned_by` |
 | `/props` | `GET`, `HEAD`; `total_slots: 8`, `n_ctx: 32768`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template |
 | `/slots` | `GET`, `HEAD` → active slot objects (`[]` when idle) | `GET` → `[]` | `GET` → `[]` |
 | `/slots/unpin` | `POST` `{}` or `{"id":N}` → `{"unpinned":N}`; clears pinned prefix slots | — | — |
-| `/tokenize` | `POST` `{"content":...}` → `{"tokens":[...]}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` |
+| `/tokenize` | `POST` `{"content":...,"add_special":true,"parse_special":true}` → `{"tokens":[...]}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` |
 | `/v1/completions` | `POST` raw `prompt`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
 | `/completion` | `POST` alias for `/v1/completions`, JSON or SSE | `POST`; JSON or OpenAI text-completion SSE | `POST`; JSON or OpenAI text-completion SSE |
 | `/v1/completion` | `POST` alias for `/v1/completions`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
