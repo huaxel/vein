@@ -144,11 +144,22 @@ Open items from the Mac engine work; measurements and architecture are in
 - **Serving completeness:** Mac servers are loopback-only, single-connection,
   and non-streaming on `/completion`; add streaming completions or concurrency
   only if needed for a concrete workload.
-- **Hardening pending landing:** advisor worktrees contain prompt-`max_ctx`
-  guards and JSON HTTP error responses for the Mac servers; land them before
-  further server work.
 
 ## Already addressed in the cleanup batches
+
+- Strix multi-slot server request reads: accepted sockets are nonblocking and
+  held in the poller (bounded head/body, 5 s deadline, 64 pending) so an
+  incomplete request cannot block active decode slots; host VM tests cover
+  the incremental request parser and framing rejection.
+- Mac server hardening and HTTP correctness: the Mac servers use the stdlib
+  `http` parser (bounded head/body, exact header names, oversized
+  `Content-Length` returns 400 instead of trapping), GPU failures raise
+  `EngineFail` and return 500 while bad input stays 400, `finish_reason`
+  reports `stop`/`length`, `max_completion_tokens` and `stop` are honored,
+  Qwen stops cleanly at `max_ctx`, DFlash speculative rounds are capped at the
+  requested token limit, DFlash request buffers are deferred across errors, the Mac CLI prints usage and failing paths, and unused Gemma4/Qwen
+  pipelines and Metal kernels are removed. `just check-metal` compiles every
+  shader and checks the grouped MoE kernels against a CPU reference.
 
 - Tokenizer allocation cleanup (`defer` in `tokenize_text`, `destroy`,
   partial-state cleanup on create failure).
