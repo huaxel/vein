@@ -16,10 +16,10 @@ Every server binds loopback only and enforces the policy in
 
 | Endpoint | Linux ROCm | macOS Qwen | macOS Gemma4 |
 |---|---|---|---|
-| `/health` | `GET` → `{"status":"ok"}` | `GET`, `HEAD` | `GET`, `HEAD` |
-| `/v1/models` | `GET` → OpenAI model list | `GET`, `HEAD`; includes `created`, `owned_by` | `GET`, `HEAD`; includes `created`, `owned_by` |
-| `/props` | `GET`; `total_slots: 8`, `n_ctx: 32768`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template |
-| `/slots` | `GET` → `[]` | `GET` → `[]` | `GET` → `[]` |
+| `/health` | `GET`, `HEAD` → `{"status":"ok"}` | `GET`, `HEAD` | `GET`, `HEAD` |
+| `/v1/models` | `GET`, `HEAD` → OpenAI model list | `GET`, `HEAD`; includes `created`, `owned_by` | `GET`, `HEAD`; includes `created`, `owned_by` |
+| `/props` | `GET`, `HEAD`; `total_slots: 8`, `n_ctx: 32768`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template |
+| `/slots` | `GET`, `HEAD` → `[]` | `GET` → `[]` | `GET` → `[]` |
 | `/tokenize` | `POST` `{"content":...}` → `{"tokens":[...]}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` |
 | `/v1/completions` | `POST` raw `prompt`, JSON or SSE | `POST` alias for `/completion` | `POST` alias for `/completion` |
 | `/completion` | — | `POST`; non-streaming JSON | `POST`; non-streaming JSON |
@@ -30,7 +30,7 @@ Every server binds loopback only and enforces the policy in
 | `/v1/messages/count_tokens` | `POST` → `{"input_tokens":N}` | `POST` → `{"input_tokens":N}` | `POST` → `{"input_tokens":N}` |
 | `/` | `GET` static WebUI index (`index.html` and assets) when `WEBUI_DIR` is set | — | — |
 
-`OPTIONS` preflight is supported on all API paths above except static files.
+`OPTIONS` preflight is supported on all API paths above except static files. Linux and Mac JSON/SSE responses include `Cache-Control: no-store`; static WebUI files keep `Cache-Control: no-cache`.
 Wrong methods on known Mac routes return `405` with `Allow`; unknown paths
 return `404`. Linux returns `404` for unknown paths and wrong methods.
 
@@ -44,9 +44,9 @@ return `404`. Linux returns `404` for unknown paths and wrong methods.
 | Anthropic thinking blocks | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` |
 | Stop sequences | `stop` and `stop_sequences` | `stop` and `stop_sequences` | `stop` and `stop_sequences` |
 | Prompt cache reuse | cross-request prefix reuse in GPU state | per-request reset | per-request reset |
-| `HEAD` for health/models/props | — | yes, headers and matching `Content-Length` | yes, headers and matching `Content-Length` |
-| `Cache-Control: no-store` | JSON responses | JSON responses | JSON responses |
-| `X-Request-Id` echo | — | printable value up to 128 bytes | printable value up to 128 bytes |
+| `HEAD` for health/models/props/slots | health/models/props/slots | health/models/props | health/models/props |
+| `Cache-Control: no-store` | JSON and SSE responses; static files remain `no-cache` | JSON and SSE responses | JSON and SSE responses |
+| `X-Request-Id` echo | JSON, SSE, preflight headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes |
 
 ## Error shapes
 

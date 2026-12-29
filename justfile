@@ -26,6 +26,9 @@ check-cpp:
 test:
     PATH="$HOME/.blood/bin:$PATH" blood test --engine vm --skip-tag native
 
+# Fast GPU-free subset: static checks plus VM tests (no native/kernels/shaders).
+ci-fast: check test
+
 # Native tokenizer edge cases need CAlloc and the host linker.
 test-native:
     cc=${BLOOD_CC:-$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang}; \

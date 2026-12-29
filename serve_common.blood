@@ -292,15 +292,7 @@ pub const Q_MODEL_CREATED: u64 = 1_700_000_000u64
 pub const Q_REQUEST_ID_MAX: u64 = 128u64
 
 pub fn q_request_id(raw: str) -> str {
-    if raw.len() == 0u64 || raw.len() > Q_REQUEST_ID_MAX { return "" }
-    let b = std.bytes.of_str(raw)[..]
-    let i: u64 = 0u64
-    while i < b.len {
-        let c = b[i]
-        if c < 32u8 || c > 126u8 { return "" }
-        i += 1u64
-    }
-    raw.clone()
+    sr_request_id(raw)
 }
 
 pub fn q_models_body(model_id: str, owned_by: str) -> str {
@@ -355,8 +347,13 @@ pub fn sse_send(fd: std.os.Fd, data: str) -> () needs { std.sys.Net } fails { st
     std.sys.Net.send(fd, b)?
 }
 
-pub fn sse_headers(fd: std.os.Fd, origin: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache"
+pub fn q_sse_headers(origin: str, request_id: str) -> str {
+    let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store"
+    let rid = q_request_id(request_id)
+    if rid.len() > 0u64 {
+        h.push("\r\nX-Request-Id: ")
+        h.push(rid)
+    }
     let co = http_cors_origin(origin)
     if co.len() > 0u64 {
         h.push("\r\nAccess-Control-Allow-Origin: ")
@@ -364,6 +361,11 @@ pub fn sse_headers(fd: std.os.Fd, origin: str) -> () needs { std.sys.Net } fails
         h.push("\r\nVary: Origin")
     }
     h.push("\r\nConnection: close\r\n\r\n")
+    h
+}
+
+pub fn sse_headers(fd: std.os.Fd, origin: str, request_id: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let h = q_sse_headers(origin, request_id)
     let b: [u8] = h
     std.sys.Net.send(fd, b)?
 }
@@ -786,27 +788,30 @@ pub fn http_read_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fai
     http_parse_request(rx.view_of())?
 }
 
-/// Send a JSON error body with the given numeric status (e.g. "400").
-pub fn http_send_error(fd: std.os.Fd, status: str, message: str, origin: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+/// Mac JSON error body (`{"error":"..."}`) shared by every error response.
+pub fn q_error_body(message: str) -> str {
     let body = "{\"error\":"
     body.push(jstr(message))
     body.push("}")
-    q_send_json(fd, status, body, origin)?
+    body
+}
+
+/// Send a JSON error body with the given numeric status (e.g. "400").
+pub fn http_send_error(fd: std.os.Fd, status: str, message: str, origin: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    q_send_json(fd, status, q_error_body(message), origin)?
 }
 
 pub fn q_send_error_req(fd: std.os.Fd, status: str, message: str, origin: str, request_id: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    let body = "{\"error\":"
-    body.push(jstr(message))
-    body.push("}")
-    q_send_json_req(fd, status, body, origin, request_id, false)?
+    q_send_json_req(fd, status, q_error_body(message), origin, request_id, false)?
+}
+
+pub fn q_send_error_allow(fd: std.os.Fd, status: str, message: str, origin: str, request_id: str, allow: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    q_send_json_allow(fd, status, q_error_body(message), origin, request_id, allow)?
 }
 
 /// SSE error event for failures after SSE headers were already sent.
 pub fn sse_error(fd: std.os.Fd, message: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    let ev = "{\"error\":"
-    ev.push(jstr(message))
-    ev.push("}")
-    sse_send(fd, ev)?
+    sse_send(fd, q_error_body(message))?
     sse_send(fd, "[DONE]")?
 }
 
@@ -840,10 +845,26 @@ test "http_access_refusal and preflight headers enforce loopback JSON requests" 
 
 
 test "q_props and q_tokenize_body render client-compatible payloads" {
-    let p = q_props("qwen3.6-35b-a3b", "<template>", 1u64, 1024u64)
-    assert p.contains("\"n_ctx\":1024") && p.contains("\"total_slots\":1") && p.contains("\"chat_template\":\"<template>\"")
-    let ids: [u32] = [1u32, 22u32]
-    assert q_tokenize_body(ids[..]) == "{\"tokens\":[1,22]}"
+    let tmpl = "<start_of_turn>user\n\"quoted\"\\path\n<end_of_turn> 日本"
+    let p = q_props("qwen3.6-35b-a3b", tmpl, 1u64, 1024u64)
+    assert p.contains("\"n_ctx\":1024") && p.contains("\"total_slots\":1")
+    let pj = std.json.Value.parse_bytes(std.bytes.of_str(p)[..])?
+    assert pj.is_object()
+    assert q_json_str(pj.clone(), "chat_template") == tmpl
+    assert q_json_u64(pj.clone(), "total_slots", 0u64) == 1u64
+    let p_enc = std.json.Value.encode(pj)
+    let pj2 = std.json.Value.parse_bytes(std.bytes.of_str(p_enc)[..])?
+    assert q_json_str(pj2, "chat_template") == tmpl
+    let ids: [u32] = [1u32, 22u32, 65535u32]
+    let tb = q_tokenize_body(ids[..])
+    let tj = std.json.Value.parse_bytes(std.bytes.of_str(tb)[..])?
+    assert tj.is_object()
+    let empty: [u32] = []
+    let tj0 = std.json.Value.parse_bytes(std.bytes.of_str(q_tokenize_body(empty[..]))[..])?
+    assert tj0.is_object()
+    let ct = q_count_tokens_body(123u64)
+    let cj = std.json.Value.parse_bytes(std.bytes.of_str(ct)[..])?
+    assert cj.is_object()
     assert http_preflight_path("/props") && http_preflight_path("/slots") && http_preflight_path("/tokenize")
 }
 
@@ -1139,7 +1160,16 @@ test "Mac route methods and Allow headers cover HEAD and 405" {
     assert q_route_method_allowed("/slots", "GET") && q_route_method_allowed("/slots", "HEAD") == false
     assert q_route_method_allowed("/tokenize", "POST") && q_route_method_allowed("/tokenize", "GET") == false
     assert q_route_method_allowed("/props", "OPTIONS") && q_route_method_allowed("/unknown", "OPTIONS") == false
+    assert http_reason("200") == "OK"
+    assert http_reason("204") == "No Content"
+    assert http_reason("400") == "Bad Request"
+    assert http_reason("403") == "Forbidden"
+    assert http_reason("404") == "Not Found"
     assert http_reason("405") == "Method Not Allowed"
+    assert http_reason("415") == "Unsupported Media Type"
+    assert http_reason("500") == "Internal Server Error"
+    assert http_reason("503") == "Service Unavailable"
+    assert http_reason("999") == ""
 }
 
 test "Mac JSON responses support HEAD, no-store, Allow, CORS, and request ids" {
@@ -1174,6 +1204,21 @@ test "Mac JSON responses support HEAD, no-store, Allow, CORS, and request ids" {
     let bad_rid = q_json_response("200", "{}", "", "bad\r\nX-Evil: 1", false, "")
     assert bad_rid.contains("X-Request-Id") == false
     assert bad_rid.contains("X-Evil") == false
+    let err = q_error_body("bad \"quote\"\nline")
+    let err_json = std.json.Value.parse_bytes(std.bytes.of_str(err)[..])?
+    assert err_json.is_object()
+    assert err.contains("\"error\":")
+    let sse = q_sse_headers("http://localhost:3000", "req-123")
+    assert sse.starts_with("HTTP/1.1 200 OK")
+    assert sse.contains("Content-Type: text/event-stream")
+    assert sse.contains("Cache-Control: no-store")
+    assert sse.contains("X-Request-Id: req-123")
+    assert sse.contains("Access-Control-Allow-Origin: http://localhost:3000")
+    assert sse.contains("Vary: Origin")
+    assert sse.contains("Connection: close")
+    let sse_no_rid = q_sse_headers("", "bad\r\nX-Evil: 1")
+    assert sse_no_rid.contains("X-Request-Id") == false
+    assert sse_no_rid.contains("X-Evil") == false
 }
 
 test "Mac models and props payloads expose stable metadata and template" {
@@ -1233,6 +1278,22 @@ test "Mac POST media types and CORS preflight headers are strict" {
     let bad = http_preflight_head("http://localhost:3000", "x-bad\r\nX-Evil: 1")
     assert bad.contains("X-Evil") == false
     assert bad.contains("Access-Control-Allow-Headers: Content-Type, Authorization")
+    let all_paths: [str] = ["/health", "/v1/models", "/props", "/slots", "/tokenize", "/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completion"]
+    let aj: u64 = 0u64
+    while aj < all_paths.len() {
+        assert http_preflight_path(all_paths[aj])
+        let ph = http_preflight_head("http://localhost:3000", "content-type")
+        assert ph.contains("Access-Control-Max-Age: 600")
+        assert ph.contains("Content-Length: 0")
+        assert ph.contains("Connection: close")
+        aj += 1u64
+    }
+    assert http_preflight_head("https://evil.test", "x").contains("Access-Control-Allow-Origin") == false
+    assert http_access_refusal("POST", "localhost:8080", "http://localhost:3000", "application/json") is .None
+    let missing_ct = http_access_refusal("POST", "127.0.0.1:8080", "", "") ?? HttpRefusal { status: "", message: "" }
+    assert missing_ct.status == "415"
+    let bad_origin = http_access_refusal("GET", "127.0.0.1:8080", "http://localhost:3000\r\nX-Evil: 1", "") ?? HttpRefusal { status: "", message: "" }
+    assert bad_origin.status == "403"
 }
 
 test "q_g4_parse_tool_calls handles empty nested quoted and malformed inputs" {

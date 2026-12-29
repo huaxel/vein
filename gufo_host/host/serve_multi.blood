@@ -12,6 +12,7 @@ struct MSlot {
     is_chat: bool,
     anthropic: bool,
     origin: str,
+    request_id: str,
     has_tools: bool,
     thinking_open: bool,
     n_prompt: u64,
@@ -75,7 +76,7 @@ struct MSlot {
 
 priv fn m_slot_new() -> MSlot {
     MSlot {
-        active: false, pending: false, raw: -1i32, is_chat: false, anthropic: false, origin: "", has_tools: false, thinking_open: false,
+        active: false, pending: false, raw: -1i32, is_chat: false, anthropic: false, origin: "", request_id: "", has_tools: false, thinking_open: false,
         n_prompt: 0u64, base: 0u64, seq: Vec.new(), max_tokens: 0u64,
         temp: 0.0f32, top_k: 0i32, top_p: 1.0f32, min_p: 0.0f32,
         ignore_eos: false, stops: Vec.new(), stop_bytes: Vec.new(), realtime: false, stream: false,
@@ -95,18 +96,11 @@ priv fn m_slot_new() -> MSlot {
     }
 }
 
-priv fn sr_err_body(msg: str) -> str {
-    let body = "{\"error\":{\"message\":"
-    body.push(sr_json_str(msg))
-    body.push(",\"type\":\"invalid_request_error\"}}")
-    body
-}
-
 priv fn sr_err_for(anthropic: bool, status: u64, msg: str) -> str {
     if anthropic {
         sr_anthropic_err_body(status, msg)
     } else {
-        sr_err_body(msg)
+        sr_json_error_body(msg)
     }
 }
 
@@ -159,7 +153,7 @@ priv fn m_send_final(
     model_id: str, n_prompt: u64, base: u64, n_comp: u64,
     prompt_ns: u64, decode_ns: u64, realtime: bool, stream: bool,
     alive: bool, sent_bytes: u64, in_think: bool, has_tools: bool, anthropic: bool,
-    anth: AnthStream, origin: str
+    anth: AnthStream, origin: str, request_id: str
 ) needs { std.sys.Net } {
     if raw < 0i32 {
         return ()
@@ -185,11 +179,11 @@ priv fn m_send_final(
         } else if stream {
             if alive {
                 let sse = sr_anthropic_sse(reasoning, shown, calls[..], model_id, n_prompt, n_comp, stop_reason, stop_seq.clone())
-                let _ = sr_http_raw(raw, 200u64, "text/event-stream", sse, origin)
+                let _ = sr_http_raw_rid(raw, 200u64, "text/event-stream", sse, origin, request_id.clone())
             }
         } else {
             let body = sr_anthropic_message(reasoning, shown, calls[..], model_id, n_prompt, n_comp, stop_reason, stop_seq.clone())
-            let _ = sr_http_raw(raw, 200u64, "application/json", body, origin)
+            let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, origin, request_id.clone())
         }
         m_close_raw(raw)
         return ()
@@ -239,7 +233,7 @@ priv fn m_send_final(
             st.push(sr_json_str(finish))
             st.push(",\"logprobs\":null}]}\n\ndata: [DONE]\n\n")
         }
-        let _ = sr_http_raw(raw, 200u64, "text/event-stream", st, origin)
+        let _ = sr_http_raw_rid(raw, 200u64, "text/event-stream", st, origin, request_id.clone())
     } else {
         let body = "{"
         if is_chat {
@@ -286,7 +280,7 @@ priv fn m_send_final(
         body.push(",\"predicted_per_second\":")
         sr_push_rate(mut body, n_comp, decode_ns)
         body.push("}}")
-        let _ = sr_http_raw(raw, 200u64, "application/json", body, origin)
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, origin, request_id.clone())
     }
     m_close_raw(raw)
 }
@@ -331,7 +325,7 @@ priv fn m_snapshot_cache(mut slots: Vec<MSlot>, si: u64) {
 
 /// Send the slot's final response, release its RNG, and deactivate it.
 priv fn m_finish_slot(mut slots: Vec<MSlot>, si: u64, model_id: str, decode_ns: u64) needs { std.sys.Net, lbs.CAlloc } {
-    m_send_final(slots[si].raw, slots[si].is_chat, slots[si].thinking_open, slots[si].out_bytes[..], slots[si].finish, slots[si].stop_seq.clone(), model_id, slots[si].n_prompt, slots[si].base, slots[si].produced, slots[si].prompt_ns, decode_ns, slots[si].realtime, slots[si].stream, slots[si].alive, slots[si].sent_bytes, slots[si].in_think, slots[si].has_tools, slots[si].anthropic, slots[si].anth, slots[si].origin)
+    m_send_final(slots[si].raw, slots[si].is_chat, slots[si].thinking_open, slots[si].out_bytes[..], slots[si].finish, slots[si].stop_seq.clone(), model_id, slots[si].n_prompt, slots[si].base, slots[si].produced, slots[si].prompt_ns, decode_ns, slots[si].realtime, slots[si].stream, slots[si].alive, slots[si].sent_bytes, slots[si].in_think, slots[si].has_tools, slots[si].anthropic, slots[si].anth, slots[si].origin, slots[si].request_id.clone())
     lbs.rng_free(slots[si].rng)
     if slots[si].alive && slots[si].produced > 0u64 {
         m_snapshot_cache(mut slots, si)
@@ -522,37 +516,56 @@ priv fn m_handle_request(
 ) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let is_count = req.path == "/v1/messages/count_tokens"
     let is_anthropic = is_count || req.path == "/v1/messages"
+    let rid = req.request_id.clone()
     if sr_access_refusal(req.method, req.host, req.origin, req.content_type) is .Some(refused) {
-        let _ = sr_http_raw(raw, refused.status, "application/json", sr_err_for(is_anthropic, refused.status, refused.message), "")
+        let _ = sr_http_raw_rid(raw, refused.status, "application/json", sr_err_for(is_anthropic, refused.status, refused.message), "", rid.clone())
         m_close_raw(raw)
         return false
     }
     if req.method == "OPTIONS" && sr_preflight_path(req.path) {
-        let _ = sr_preflight_raw(raw, req.origin, req.acrh)
+        let _ = sr_preflight_raw_rid(raw, req.origin, req.acrh, rid.clone())
         m_close_raw(raw)
         return false
     }
-    if req.path == "/health" {
-        let _ = sr_http_raw(raw, 200u64, "application/json", "{\"status\":\"ok\"}", req.origin)
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/health" {
+        let body = "{\"status\":\"ok\"}"
+        let _ = if req.method == "HEAD" {
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+        } else {
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+        }
         m_close_raw(raw)
         return false
     }
-    if req.path == "/v1/models" {
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/v1/models" {
         let body = "{\"object\":\"list\",\"data\":[{\"id\":"
         body.push(sr_json_str(model_id))
         body.push(",\"object\":\"model\",\"owned_by\":\"vein\"}]}")
-        let _ = sr_http_raw(raw, 200u64, "application/json", body, req.origin)
+        let _ = if req.method == "HEAD" {
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+        } else {
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+        }
         m_close_raw(raw)
         return false
     }
-    if req.method == "GET" && req.path == "/props" {
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/props" {
         let body = sr_props(model_id, chat_tmpl, MSLOTS)
-        let _ = sr_http_raw(raw, 200u64, "application/json", body, req.origin)
+        let _ = if req.method == "HEAD" {
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+        } else {
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+        }
         m_close_raw(raw)
         return false
     }
-    if req.method == "GET" && req.path == "/slots" {
-        let _ = sr_http_raw(raw, 200u64, "application/json", "[]", req.origin)
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/slots" {
+        let body = "[]"
+        let _ = if req.method == "HEAD" {
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+        } else {
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+        }
         m_close_raw(raw)
         return false
     }
@@ -574,7 +587,7 @@ priv fn m_handle_request(
             lbt.tokenize_text(tok, cb[..], true, true)?
         } catch {
             std.Malformed { .. } => {
-                let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin)
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid.clone())
                 m_close_raw(raw)
                 return false
             },
@@ -587,14 +600,14 @@ priv fn m_handle_request(
             ti += 1
         }
         tb.push("]}")
-        let _ = sr_http_raw(raw, 200u64, "application/json", tb, req.origin)
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", tb, req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
     if req.method != "POST" || (req.path != "/v1/completions" && req.path != "/v1/chat/completions" && !is_anthropic) {
         if req.method == "GET" && webui_path.len() > 0u64 {
             if sr_find(std.bytes.of_str(req.path)[..], "..") >= 0 {
-                let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin)
+                let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin, rid.clone())
             } else {
                 let rp = if req.path == "/" { "/index.html" } else { req.path.clone() }
                 let fp = webui_path.clone()
@@ -609,7 +622,7 @@ priv fn m_handle_request(
                 let _ = std.os.into_raw(move fd)
             }
         } else {
-            let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin)
+            let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin, rid.clone())
         }
         m_close_raw(raw)
         return false
@@ -622,7 +635,7 @@ priv fn m_handle_request(
     }
     let ok_obj = parsed.is_object()
     if !ok_obj {
-        let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "request body must be a JSON object"), req.origin)
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "request body must be a JSON object"), req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
@@ -631,7 +644,7 @@ priv fn m_handle_request(
             anthropic_to_openai(parsed.clone())?
         } catch {
             std.Malformed { .. } => {
-                let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid Anthropic request"), req.origin)
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid Anthropic request"), req.origin, rid.clone())
                 m_close_raw(raw)
                 return false
             },
@@ -643,7 +656,7 @@ priv fn m_handle_request(
         m_prompt_text(req_root.clone(), is_chat)?
     } catch {
         std.Malformed { .. } => {
-            let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid request"), req.origin)
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid request"), req.origin, rid.clone())
             m_close_raw(raw)
             return false
         },
@@ -652,7 +665,7 @@ priv fn m_handle_request(
     let thinking_open = pt.1
     let pb = std.bytes.of_str(prompt_text)
     if pb.len() > SR_MAX_PROMPT_BYTES {
-        let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt too large"), req.origin)
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt too large"), req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
@@ -660,19 +673,19 @@ priv fn m_handle_request(
         lbt.tokenize_text(tok, pb[..], true, true)?
     } catch {
         std.Malformed { .. } => {
-            let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin)
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid.clone())
             m_close_raw(raw)
             return false
         },
     }
     let n_prompt = pids.len()
     if n_prompt == 0u64 {
-        let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt must not be empty"), req.origin)
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt must not be empty"), req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
     if n_prompt >= 32768u64 {
-        let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt too long for the 32768-token context"), req.origin)
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt too long for the 32768-token context"), req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
@@ -680,7 +693,7 @@ priv fn m_handle_request(
         let tb = "{\"input_tokens\":"
         tb.push_u64(n_prompt)
         tb.push("}")
-        let _ = sr_http_raw(raw, 200u64, "application/json", tb, req.origin)
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", tb, req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
@@ -728,7 +741,7 @@ priv fn m_handle_request(
     }
     if mt == 0u64 {
         let empty: Vec<u8> = Vec.new()
-        m_send_final(raw, is_chat, thinking_open, empty[..], "length", "", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false, has_tools, is_anthropic, AnthStream { open: false, kind: 0u64, idx: 0u64 }, req.origin)
+        m_send_final(raw, is_chat, thinking_open, empty[..], "length", "", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false, has_tools, is_anthropic, AnthStream { open: false, kind: 0u64, idx: 0u64 }, req.origin, rid.clone())
         return false
     }
     let si = MSLOTS
@@ -750,7 +763,7 @@ priv fn m_handle_request(
         k += 1
     }
     if si == MSLOTS {
-        let _ = sr_http_raw(raw, 503u64, "application/json", sr_err_for(is_anthropic, 503u64, "busy: all slots in use"), req.origin)
+        let _ = sr_http_raw_rid(raw, 503u64, "application/json", sr_err_for(is_anthropic, 503u64, "busy: all slots in use"), req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
@@ -758,7 +771,7 @@ priv fn m_handle_request(
     let use_d2_prompt = d2_here != 0u64
     let realtime = stream && mt > 0u64 && n_prompt > 0u64
     if realtime {
-        if !sr_sse_headers_raw(raw, req.origin) {
+        if !sr_sse_headers_raw_rid(raw, req.origin, rid.clone()) {
             m_close_raw(raw)
             return false
         }
@@ -803,6 +816,7 @@ priv fn m_handle_request(
     slots[si].is_chat = is_chat
     slots[si].anthropic = is_anthropic
     slots[si].origin = req.origin.clone()
+    slots[si].request_id = rid.clone()
     slots[si].has_tools = has_tools
     slots[si].thinking_open = thinking_open
     slots[si].n_prompt = n_prompt
@@ -889,7 +903,7 @@ priv fn m_prefill_finalize(
 priv fn m_reject_pending(mut slots: Vec<MSlot>, si: u64, msg: str) needs { std.sys.Net } {
     let raw = slots[si].raw
     if raw >= 0i32 {
-        let _ = sr_http_raw(raw, 503u64, "application/json", sr_err_for(slots[si].anthropic, 503u64, msg), slots[si].origin)
+        let _ = sr_http_raw_rid(raw, 503u64, "application/json", sr_err_for(slots[si].anthropic, 503u64, msg), slots[si].origin, slots[si].request_id.clone())
         m_close_raw(raw)
     }
     slots[si].pending = false
@@ -1237,7 +1251,7 @@ priv fn m_step_conns(
                     std.sys.IoError { .. } => false,
                 }
                 sr_prepare_write(c.raw)
-                let _ = sr_http_raw(c.raw, 400u64, "application/json", sr_err_body("malformed request"), "")
+                let _ = sr_http_raw(c.raw, 400u64, "application/json", sr_json_error_body("malformed request"), "")
                 m_close_raw(c.raw)
                 did = true
             },
@@ -1259,7 +1273,7 @@ priv fn m_prefill_error(mut slots: Vec<MSlot>, si: u64, status: u64, msg: str, f
     }
     let raw = slots[si].raw
     if raw >= 0i32 {
-        let _ = sr_http_raw(raw, status, "application/json", sr_err_for(slots[si].anthropic, status, msg), slots[si].origin)
+        let _ = sr_http_raw_rid(raw, status, "application/json", sr_err_for(slots[si].anthropic, status, msg), slots[si].origin, slots[si].request_id.clone())
         m_close_raw(raw)
     }
     slots[si].raw = -1i32

@@ -23,6 +23,7 @@ class CliTests(unittest.TestCase):
         for recipe, needles in (
             ('check', ('blood check', 'blood lint', 'python3 -m py_compile', 'bash -n', 'gufo_host/check.sh')),
             ('test', ('blood test --engine vm --skip-tag native',)),
+            ('ci-fast', ('blood check', 'blood test --engine vm --skip-tag native')),
         ):
             result = subprocess.run([just, '--dry-run', recipe], cwd=ROOT,
                                     capture_output=True, text=True)
@@ -32,7 +33,7 @@ class CliTests(unittest.TestCase):
                 self.assertIn(needle, shown)
         listed = subprocess.run([just, '--list'], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(listed.returncode, 0, listed.stderr)
-        for recipe in ('check', 'test', 'test-native'):
+        for recipe in ('check', 'test', 'test-native', 'ci-fast'):
             self.assertIn(recipe, listed.stdout)
 
     def test_cli_smoke_with_built_binaries(self):

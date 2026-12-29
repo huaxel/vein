@@ -2530,7 +2530,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
     let p_str = req.path
     let body = req.body[..]
     if allow.len() > 0u64 && !q_route_method_allowed(p_str, m_str) {
-        q_send_json_allow(fd, "405", "{\"error\":\"method not allowed\"}", origin, hs.request_id, allow)?
+        q_send_error_allow(fd, "405", "method not allowed", origin, hs.request_id, allow)?
         return ()
     }
     if (m_str == "GET" || m_str == "HEAD") && p_str == "/health" {
@@ -2575,7 +2575,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         let stream = q_json_bool(conv.clone(), "stream")
         let body = g4_anthropic_result(r, conv, "gemma-4-26b-a4b", n_gen, stream)
         if stream {
-            sse_headers(fd, origin)?
+            sse_headers(fd, origin, hs.request_id.clone())?
             hs.headers_sent = true
             q_send_raw_str(fd, body)?
         } else {
@@ -2593,7 +2593,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         if q_json_bool(root, "stream") {
             let ids = lbt.tokenize_text(st, text[..], false, true)?
             if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 40_104u64 } }
-            sse_headers(fd, origin)?
+            sse_headers(fd, origin, hs.request_id.clone())?
             hs.headers_sent = true
             sse_role(fd, "gemma-4-26b-a4b")?
             let (p_tok, g_tok) = gemma4_stream_generate(mut e, st, text, n_gen, false, sp, fd, "gemma-4-26b-a4b")?
@@ -2708,7 +2708,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
     let p_str = req.path
     let body = req.body[..]
     if allow.len() > 0u64 && !q_route_method_allowed(p_str, m_str) {
-        q_send_json_allow(fd, "405", "{\"error\":\"method not allowed\"}", origin, hs.request_id, allow)?
+        q_send_error_allow(fd, "405", "method not allowed", origin, hs.request_id, allow)?
         return ()
     }
     if (m_str == "GET" || m_str == "HEAD") && p_str == "/health" {
@@ -2760,7 +2760,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         let stream = q_json_bool(conv.clone(), "stream")
         let body = g4_anthropic_result(r, conv, "gemma-4-26b-a4b", n_gen, stream)
         if stream {
-            sse_headers(fd, origin)?
+            sse_headers(fd, origin, hs.request_id.clone())?
             hs.headers_sent = true
             q_send_raw_str(fd, body)?
         } else {
@@ -2781,7 +2781,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             if ids.len() == 0u64 { fail std.Malformed { at: 40_510u64 } }
             if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_512u64 } }
             if streaming {
-                sse_headers(fd, origin)?
+                sse_headers(fd, origin, hs.request_id.clone())?
                 hs.headers_sent = true
                 sse_role(fd, "gemma-4-26b-a4b")?
                 let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, true, fd, "gemma-4-26b-a4b")?
@@ -2807,7 +2807,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         if ids.len() == 0u64 { fail std.Malformed { at: 40_513u64 } }
         if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_514u64 } }
         if streaming {
-            sse_headers(fd, origin)?
+            sse_headers(fd, origin, hs.request_id.clone())?
             hs.headers_sent = true
             sse_role(fd, "gemma-4-26b-a4b")?
             let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, true, fd, "gemma-4-26b-a4b")?

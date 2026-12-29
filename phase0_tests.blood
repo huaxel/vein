@@ -2221,3 +2221,32 @@ test "need bounds and merge_geometry partial finite metadata" {
     assert z.arch == "" && z.block_count == 0u64 && z.expert_count is .None && z.expert_used_count is .None
     assert z.file_size == 0u64 && t6_finite(z.total_params_B)
 }
+
+
+test "sse headers and finish frames agree across Linux and Mac" {
+    let linux_h = sr_sse_head_rid("http://localhost:3000", "req-1")
+    let mac_h = q_sse_headers("http://localhost:3000", "req-1")
+    for h in [linux_h, mac_h] {
+        assert h.starts_with("HTTP/1.1 200 OK")
+        assert h.contains("Content-Type: text/event-stream")
+        assert h.contains("Cache-Control: no-store")
+        assert h.contains("X-Request-Id: req-1")
+        assert h.contains("Access-Control-Allow-Origin: http://localhost:3000")
+        assert h.contains("Vary: Origin")
+        assert h.contains("Connection: close")
+    }
+    let oai = sr_sse_final_frame(true, "m", "stop", 1u64, 0u64, 1u64, 0u64, 0u64)
+    assert oai.ends_with("data: [DONE]\n\n")
+    let anth = sr_anthropic_sse("", "hi", [], "m", 1u64, 1u64, "end_turn", "")
+    assert anth.ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    let linux_json = sr_http_head_rid(200u64, "application/json", 2u64, "http://localhost:3000", "req-2")
+    let mac_json = q_json_response_head("200", 2u64, "http://localhost:3000", "req-2", "")
+    for h in [linux_json, mac_json] {
+        assert h.contains("Content-Type: application/json")
+        assert h.contains("Cache-Control: no-store")
+        assert h.contains("Content-Length: 2")
+        assert h.contains("X-Request-Id: req-2")
+        assert h.contains("Vary: Origin")
+        assert h.contains("Connection: close")
+    }
+}

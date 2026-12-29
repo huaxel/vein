@@ -9,6 +9,7 @@ pub struct ServeRequest {
     pub origin: str,
     pub content_type: str,
     pub acrh: str,
+    pub request_id: str,
 }
 
 pub struct SrRefusal {
@@ -64,6 +65,26 @@ pub fn sr_printable_header(s: str) -> bool {
     true
 }
 
+/// Sanitized request id echoed in response headers (printable ASCII, <= 128 bytes).
+pub fn sr_request_id(raw: str) -> str {
+    if raw.len() == 0u64 || raw.len() > 128u64 { return "" }
+    if !sr_printable_header(raw) { return "" }
+    raw.clone()
+}
+
+/// Paths served by Linux static JSON endpoints that also accept HEAD.
+pub fn sr_head_route(path: str) -> bool {
+    path == "/health" || path == "/v1/models" || path == "/props" || path == "/slots"
+}
+
+/// Linux/OpenAI JSON error envelope shared by server and tests.
+pub fn sr_json_error_body(msg: str) -> str {
+    let body = "{\"error\":{\"message\":"
+    body.push(sr_json_str(msg))
+    body.push(",\"type\":\"invalid_request_error\"}}")
+    body
+}
+
 /// Paths that accept browser CORS preflight requests.
 pub fn sr_preflight_path(path: str) -> bool {
     path == "/health" || path == "/v1/models" || path == "/props" ||
@@ -73,7 +94,17 @@ pub fn sr_preflight_path(path: str) -> bool {
 }
 
 pub fn sr_preflight_head(origin: str, acrh: str) -> str {
+    sr_preflight_head_rid(origin, acrh, "")
+}
+
+pub fn sr_preflight_head_rid(origin: str, acrh: str, request_id: str) -> str {
     let head = "HTTP/1.1 204 No Content\r\n"
+    let rid = sr_request_id(request_id)
+    if rid.len() > 0u64 {
+        head.push("X-Request-Id: ")
+        head.push(rid)
+        head.push("\r\n")
+    }
     let co = sr_cors_origin(origin)
     if co.len() > 0u64 {
         head.push("Access-Control-Allow-Origin: ")
@@ -140,18 +171,43 @@ pub fn sr_find(hay: [u8], needle: [u8]) -> i64 {
 }
 
 pub fn sr_status_text(code: u64) -> str {
-    if code == 200u64 { "OK" } else if code == 204u64 { "No Content" } else if code == 400u64 { "Bad Request" } else if code == 403u64 { "Forbidden" } else if code == 404u64 { "Not Found" } else if code == 415u64 { "Unsupported Media Type" } else if code == 500u64 { "Internal Server Error" } else if code == 503u64 { "Service Unavailable" } else { "OK" }
+    if code == 200u64 { "OK" } else if code == 204u64 { "No Content" } else if code == 400u64 { "Bad Request" } else if code == 403u64 { "Forbidden" } else if code == 404u64 { "Not Found" } else if code == 405u64 { "Method Not Allowed" } else if code == 415u64 { "Unsupported Media Type" } else if code == 500u64 { "Internal Server Error" } else if code == 503u64 { "Service Unavailable" } else { "OK" }
 }
 
 pub fn sr_http_head(code: u64, ctype: str, body_len: u64, origin: str) -> str {
+    sr_http_head_rid(code, ctype, body_len, origin, "")
+}
+
+pub fn sr_http_head_rid(code: u64, ctype: str, body_len: u64, origin: str, request_id: str) -> str {
     let head = "HTTP/1.1 "
     head.push_u64(code)
     head.push(" ")
     head.push(sr_status_text(code))
     head.push("\r\nContent-Type: ")
     head.push(ctype)
+    head.push("\r\nCache-Control: no-store\r\nContent-Length: ")
+    head.push_u64(body_len)
+    let rid = sr_request_id(request_id)
+    if rid.len() > 0u64 {
+        head.push("\r\nX-Request-Id: ")
+        head.push(rid)
+    }
+    let co = sr_cors_origin(origin)
+    if co.len() > 0u64 {
+        head.push("\r\nAccess-Control-Allow-Origin: ")
+        head.push(co)
+        head.push("\r\nVary: Origin")
+    }
+    head.push("\r\nConnection: close\r\n\r\n")
+    head
+}
+
+pub fn sr_static_head(ctype: str, body_len: u64, origin: str) -> str {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: "
+    head.push(ctype)
     head.push("\r\nContent-Length: ")
     head.push_u64(body_len)
+    head.push("\r\nCache-Control: no-cache")
     let co = sr_cors_origin(origin)
     if co.len() > 0u64 {
         head.push("\r\nAccess-Control-Allow-Origin: ")
@@ -163,7 +219,16 @@ pub fn sr_http_head(code: u64, ctype: str, body_len: u64, origin: str) -> str {
 }
 
 pub fn sr_sse_head(origin: str) -> str {
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache"
+    sr_sse_head_rid(origin, "")
+}
+
+pub fn sr_sse_head_rid(origin: str, request_id: str) -> str {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store"
+    let rid = sr_request_id(request_id)
+    if rid.len() > 0u64 {
+        head.push("\r\nX-Request-Id: ")
+        head.push(rid)
+    }
     let co = sr_cors_origin(origin)
     if co.len() > 0u64 {
         head.push("\r\nAccess-Control-Allow-Origin: ")
@@ -1118,9 +1183,57 @@ test "sr_status_text names all supported error codes" {
     assert sr_status_text(400u64) == "Bad Request"
     assert sr_status_text(403u64) == "Forbidden"
     assert sr_status_text(404u64) == "Not Found"
+    assert sr_status_text(405u64) == "Method Not Allowed"
     assert sr_status_text(415u64) == "Unsupported Media Type"
     assert sr_status_text(500u64) == "Internal Server Error"
     assert sr_status_text(503u64) == "Service Unavailable"
+    assert sr_status_text(999u64) == "OK"
+}
+
+test "shared JSON error body and response headers stay consistent" {
+    let err = sr_json_error_body("bad \"quote\"")
+    let parsed = std.json.Value.parse_bytes(std.bytes.of_str(err)[..])?
+    assert parsed.is_object()
+    assert err.contains("\"message\":\"bad \\\"quote\\\"\"")
+    assert err.contains("\"type\":\"invalid_request_error\"")
+
+    let json = sr_http_head_rid(200u64, "application/json", 15u64, "http://localhost:3000", "req-1")
+    assert json.starts_with("HTTP/1.1 200 OK")
+    assert json.contains("Content-Type: application/json")
+    assert json.contains("Cache-Control: no-store")
+    assert json.contains("Content-Length: 15")
+    assert json.contains("X-Request-Id: req-1")
+    assert json.contains("Access-Control-Allow-Origin: http://localhost:3000")
+    assert json.contains("Vary: Origin")
+    assert json.contains("Connection: close")
+    let plain = sr_http_head(404u64, "application/json", 2u64, "")
+    assert plain.starts_with("HTTP/1.1 404 Not Found")
+    assert plain.contains("Cache-Control: no-store")
+    assert !plain.contains("Vary: Origin") && !plain.contains("X-Request-Id")
+    let bad_rid = sr_http_head_rid(400u64, "application/json", 2u64, "", "bad\r\nX-Evil: 1")
+    assert !bad_rid.contains("X-Request-Id") && !bad_rid.contains("X-Evil")
+    let sse = sr_sse_head_rid("http://127.0.0.1:8000", "req-2")
+    assert sse.starts_with("HTTP/1.1 200 OK")
+    assert sse.contains("Content-Type: text/event-stream")
+    assert sse.contains("Cache-Control: no-store")
+    assert sse.contains("X-Request-Id: req-2")
+    assert sse.contains("Access-Control-Allow-Origin: http://127.0.0.1:8000")
+    assert sse.contains("Vary: Origin")
+    assert sse.contains("Connection: close")
+    let pre = sr_preflight_head_rid("http://localhost:3000", "x-test", "req-3")
+    assert pre.starts_with("HTTP/1.1 204 No Content")
+    assert pre.contains("X-Request-Id: req-3")
+    assert pre.contains("Content-Length: 0")
+    let static = sr_static_head("text/html; charset=utf-8", 42u64, "http://localhost:3000")
+    assert static.contains("Cache-Control: no-cache")
+    assert !static.contains("no-store")
+    assert static.contains("Content-Length: 42")
+    assert static.contains("Vary: Origin")
+    assert sr_head_route("/health") && sr_head_route("/v1/models") && sr_head_route("/props") && sr_head_route("/slots")
+    assert !sr_head_route("/tokenize") && !sr_head_route("/v1/messages")
+    assert sr_request_id("abc") == "abc"
+    assert sr_request_id("") == ""
+    assert sr_request_id("bad\nid") == ""
 }
 
 test "sr_preflight_head reflects loopback CORS origin and sanitizes headers" {
@@ -1137,6 +1250,18 @@ test "sr_preflight_head reflects loopback CORS origin and sanitizes headers" {
     let dirty = sr_preflight_head("http://127.0.0.1:8000", "content-type\r\nX-Evil: 1")
     assert !dirty.contains("X-Evil")
     assert dirty.contains("anthropic-version")
+    assert h.contains("Access-Control-Max-Age: 600")
+    assert h.contains("Content-Length: 0")
+    assert h.contains("Connection: close")
+    let paths: [str] = ["/health", "/v1/models", "/props", "/slots", "/tokenize", "/v1/completions", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"]
+    let pi: u64 = 0u64
+    while pi < paths.len() {
+        assert sr_preflight_path(paths[pi])
+        let ph = sr_preflight_head_rid("http://localhost:3000", "x-custom", "req-9")
+        assert ph.contains("X-Request-Id: req-9")
+        assert ph.contains("Access-Control-Allow-Headers: x-custom")
+        pi += 1u64
+    }
     assert sr_preflight_path("/v1/messages") && sr_preflight_path("/v1/chat/completions")
     assert !sr_preflight_path("/secret")
 }
@@ -1165,6 +1290,12 @@ test "sr_access_refusal enforces loopback Host, same-origin, and JSON POST" {
     assert bad_ct.status == 415u64
     let jsonish = sr_access_refusal("POST", "127.0.0.1:8000", "", "application/json-patch+json") ?? SrRefusal { status: 0u64, message: "" }
     assert jsonish.status == 415u64
+    let missing_ct = sr_access_refusal("POST", "127.0.0.1:8000", "", "") ?? SrRefusal { status: 0u64, message: "" }
+    assert missing_ct.status == 415u64
+    let dirty_origin = sr_access_refusal("GET", "127.0.0.1:8000", "http://localhost:3000\r\nX-Evil: 1", "") ?? SrRefusal { status: 0u64, message: "" }
+    assert dirty_origin.status == 403u64
+    assert sr_access_refusal("GET", "127.0.0.1:8000", "", "") is .None
+    assert sr_access_refusal("HEAD", "127.0.0.1:8000", "", "") is .None
     assert sr_access_refusal("POST", "127.0.0.1:8000", "", "application/json; charset=utf-8") is .None
     assert sr_access_refusal("POST", "127.0.0.1:8000", "", "Application/JSON ; charset=utf-8") is .None
 }
@@ -1305,10 +1436,10 @@ test "sr_tool_calls_json renders OpenAI function objects" {
 }
 
 test "sr_http_head and sr_sse_head render protocol headers" {
-    assert sr_http_head(200u64, "application/json", 2u64, "") == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
-    assert sr_http_head(200u64, "application/json", 2u64, "http://localhost:3000") == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\nVary: Origin\r\nConnection: close\r\n\r\n"
-    assert sr_http_head(503u64, "application/json", 0u64, "") == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    assert sr_sse_head("") == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    assert sr_http_head(200u64, "application/json", 2u64, "") == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+    assert sr_http_head(200u64, "application/json", 2u64, "http://localhost:3000") == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 2\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\nVary: Origin\r\nConnection: close\r\n\r\n"
+    assert sr_http_head(503u64, "application/json", 0u64, "") == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    assert sr_sse_head("") == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
 }
 
 test "sr_sse_delta_frame emits chat and completion chunks" {

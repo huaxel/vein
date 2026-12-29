@@ -823,6 +823,122 @@ class ServerProtocolTest(unittest.TestCase):
         obj = json.loads(body)
         self.assertGreater(obj['usage']['completion_tokens'], 0)
 
+    def test_response_headers_and_request_id(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=30)
+        try:
+            conn.request('GET', '/health', headers={
+                'Host': f'127.0.0.1:{self.port}',
+                'Origin': 'http://localhost:3000',
+                'X-Request-Id': 'req-123'})
+            r = conn.getresponse()
+            body = r.read()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.getheader('Content-Type'), 'application/json')
+            self.assertEqual(r.getheader('Cache-Control'), 'no-store')
+            self.assertEqual(r.getheader('Content-Length'), str(len(body)))
+            self.assertEqual(r.getheader('Connection'), 'close')
+            self.assertEqual(r.getheader('X-Request-Id'), 'req-123')
+            self.assertEqual(r.getheader('Access-Control-Allow-Origin'),
+                             'http://localhost:3000')
+            self.assertEqual(r.getheader('Vary'), 'Origin')
+        finally:
+            conn.close()
+
+        long_id = 'a' * 129
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=30)
+        try:
+            conn.request('GET', '/health', headers={
+                'Host': f'127.0.0.1:{self.port}', 'X-Request-Id': long_id})
+            r = conn.getresponse()
+            r.read()
+            self.assertIsNone(r.getheader('X-Request-Id'))
+        finally:
+            conn.close()
+
+        tok_body, tok_hdrs = json_request({'content': 'hello'})
+        tok_hdrs.update({'Host': f'127.0.0.1:{self.port}',
+                         'Origin': 'http://127.0.0.1:5173',
+                         'X-Request-Id': 'tok-1'})
+        st, _, body = self.request('POST', '/tokenize', body=tok_body,
+                                   headers=tok_hdrs)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body)['tokens'])
+
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=60)
+        try:
+            body, hdrs = json_request({
+                'prompt': 'Say hello', 'max_tokens': 4,
+                'temperature': 0, 'stream': True})
+            hdrs.update({'Host': f'127.0.0.1:{self.port}',
+                         'Origin': 'http://localhost:3000',
+                         'X-Request-Id': 'sse-1'})
+            conn.request('POST', '/v1/completions', body=body, headers=hdrs)
+            r = conn.getresponse()
+            data = r.read()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.getheader('Content-Type'), 'text/event-stream')
+            self.assertEqual(r.getheader('Cache-Control'), 'no-store')
+            self.assertEqual(r.getheader('X-Request-Id'), 'sse-1')
+            self.assertEqual(r.getheader('Access-Control-Allow-Origin'),
+                             'http://localhost:3000')
+            self.assertEqual(r.getheader('Vary'), 'Origin')
+            self.assertEqual(r.getheader('Connection'), 'close')
+            self.assertTrue(data.endswith(b'data: [DONE]\n\n'))
+        finally:
+            conn.close()
+
+    def test_linux_head_and_options_routes(self):
+        for path in ('/health', '/v1/models', '/props', '/slots'):
+            st, ctype, get_body = self.request('GET', path)
+            self.assertEqual(st, 200)
+            self.assertEqual(ctype, 'application/json')
+            conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=30)
+            try:
+                conn.request('HEAD', path, headers={'Host': f'127.0.0.1:{self.port}'})
+                r = conn.getresponse()
+                head_body = r.read()
+                self.assertEqual(r.status, 200)
+                self.assertEqual(head_body, b'')
+                self.assertEqual(r.getheader('Content-Length'), str(len(get_body)))
+                self.assertEqual(r.getheader('Content-Type'), 'application/json')
+                self.assertEqual(r.getheader('Cache-Control'), 'no-store')
+                self.assertEqual(r.getheader('Connection'), 'close')
+            finally:
+                conn.close()
+        st, _, _ = self.request('HEAD', '/tokenize',
+                                headers={'Host': f'127.0.0.1:{self.port}'})
+        self.assertEqual(st, 404)
+        for path in ('/health', '/v1/models', '/props', '/slots', '/tokenize'):
+            raw = self.raw_request(
+                b'OPTIONS ' + path.encode() + b' HTTP/1.1\r\nHost: ' +
+                self.host_header() +
+                b'\r\nOrigin: http://localhost:3000\r\n'
+                b'Access-Control-Request-Method: POST\r\n'
+                b'Access-Control-Request-Headers: x-custom, content-type\r\n\r\n')
+            self.assertTrue(raw.startswith(b'HTTP/1.1 204 No Content'), raw[:80])
+            self.assertIn(b'Access-Control-Allow-Origin: http://localhost:3000', raw)
+            self.assertIn(b'Vary: Origin', raw)
+            self.assertIn(b'Access-Control-Allow-Methods: GET, POST, OPTIONS', raw)
+            self.assertIn(b'Access-Control-Allow-Headers: x-custom, content-type', raw)
+            self.assertIn(b'Access-Control-Max-Age: 600', raw)
+            self.assertIn(b'Content-Length: 0', raw)
+
+    def test_aborted_nonstream_cleans_up(self):
+        req = json.dumps({'prompt': 'Write a long paragraph.',
+                          'max_tokens': 256, 'temperature': 0}).encode()
+        with socket.create_connection(('127.0.0.1', self.port), timeout=10) as s:
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: ' +
+                      self.host_header() +
+                      b'\r\nContent-Type: application/json\r\n'
+                      b'Content-Length: ' + str(len(req)).encode() + b'\r\n\r\n' + req)
+        st, _, body = self.request('GET', '/health', timeout=5)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), {'status': 'ok'})
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': 'Say hello', 'max_tokens': 2, 'temperature': 0})
+        self.assertEqual(st, 200)
+        self.assertGreater(json.loads(body)['usage']['completion_tokens'], 0)
+
     def test_aborted_stream_cleans_up(self):
         req = json.dumps({'prompt': 'Write a long paragraph.',
                           'max_tokens': 256, 'temperature': 0, 'stream': True}).encode()

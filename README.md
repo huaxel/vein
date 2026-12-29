@@ -399,6 +399,7 @@ conflicting thinking settings).
 
 ```sh
 just ci                    # GPU-free gate: checks, VM + native tests, syntax, whitespace
+just ci-fast               # fast GPU-free subset: check + VM tests (no native/kernels/shaders)
 just test-native           # native tokenizer and sampler tests (CAlloc + host linker)
 just kernels               # build pure-Blood gfx1151 HSACO + coop SPIR-V
 just kernels-verify        # verify pure-Blood kernels on gfx1151

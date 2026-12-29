@@ -52,8 +52,8 @@ class ServerDocsTests(unittest.TestCase):
         self.assertIn('disk-persisted KV/prompt cache', backlog)
         plans = read('plans/README.md')
         self.assertNotIn('Planning-time working-tree note', plans)
-        self.assertIn('IN PROGRESS (Batch 9/10)', plans)
-        self.assertIn('f822109', plans)
+        self.assertIn('DONE (Batch 10/10)', plans)
+        self.assertIn('87dbb4d', plans)
 
 
 if __name__ == '__main__':

@@ -366,9 +366,9 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   canonical in
   [`docs/server-api.md`](server-api.md#loopback-and-cors-policy); the matrix
   there also covers Linux ROCm and Gemma4.
-  JSON API responses include `Cache-Control: no-store`, and a printable
+  JSON and SSE API responses include `Cache-Control: no-store`, and a printable
   `X-Request-Id` request header up to 128 bytes is echoed as `X-Request-Id`
-  (invalid/control values are omitted). `GET /health`, `GET /v1/models`, and
+  on JSON and SSE headers (invalid/control values are omitted). `GET /health`, `GET /v1/models`, and
   `GET /props` also support `HEAD` with headers only and matching
   `Content-Length`. `/v1/models` entries include stable `created` and
   `owned_by` fields. Both Mac servers expose llama.cpp-compatible `GET /props`

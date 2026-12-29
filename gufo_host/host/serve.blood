@@ -85,7 +85,8 @@ priv fn sr_serve_request(v: [u8], req: http.WireRequest) -> ServeRequest {
     let origin = http.request_header(req, v, "origin") ?? ""
     let content_type = http.request_header(req, v, "content-type") ?? ""
     let acrh = http.request_header(req, v, "access-control-request-headers") ?? ""
-    ServeRequest { method, path, body, host, origin, content_type, acrh }
+    let request_id = sr_request_id(http.request_header(req, v, "x-request-id") ?? "")
+    ServeRequest { method, path, body, host, origin, content_type, acrh, request_id }
 }
 
 /// Advance one nonblocking connection read by one recv; returns the updated
@@ -143,21 +144,37 @@ priv fn sr_raw_fd(fd: std.os.Fd) -> i32 {
 
 /// Send a complete response with headers to a borrowed socket number.
 priv fn sr_http_raw(raw: i32, code: u64, ctype: str, body: str, origin: str) -> bool needs { std.sys.Net } {
-    let head = sr_http_head(code, ctype, body.len(), origin)
+    sr_http_raw_rid(raw, code, ctype, body, origin, "")
+}
+
+priv fn sr_http_raw_rid(raw: i32, code: u64, ctype: str, body: str, origin: str, request_id: str) -> bool needs { std.sys.Net } {
+    let head = sr_http_head_rid(code, ctype, body.len(), origin, request_id)
     if !sr_send_raw(raw, head) {
         return false
     }
     sr_send_raw(raw, body)
 }
 
+priv fn sr_http_raw_head(raw: i32, code: u64, ctype: str, body_len: u64, origin: str, request_id: str) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_http_head_rid(code, ctype, body_len, origin, request_id))
+}
+
 /// Start an SSE response on a borrowed socket number.
 priv fn sr_sse_headers_raw(raw: i32, origin: str) -> bool needs { std.sys.Net } {
-    sr_send_raw(raw, sr_sse_head(origin))
+    sr_sse_headers_raw_rid(raw, origin, "")
+}
+
+priv fn sr_sse_headers_raw_rid(raw: i32, origin: str, request_id: str) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_sse_head_rid(origin, request_id))
 }
 
 /// Answer a CORS preflight request on a borrowed socket number.
 priv fn sr_preflight_raw(raw: i32, origin: str, acrh: str) -> bool needs { std.sys.Net } {
-    sr_send_raw(raw, sr_preflight_head(origin, acrh))
+    sr_preflight_raw_rid(raw, origin, acrh, "")
+}
+
+priv fn sr_preflight_raw_rid(raw: i32, origin: str, acrh: str, request_id: str) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_preflight_head_rid(origin, acrh, request_id))
 }
 
 /// Send one raw byte buffer to a borrowed socket number without taking ownership.
@@ -292,18 +309,7 @@ priv fn sr_serve_file(fd: std.os.Fd, path: str, origin: str) needs { std.sys.Fs,
         },
     }
     let v = data.view_of()
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: "
-    head.push(sr_mime_for(path))
-    head.push("\r\nContent-Length: ")
-    head.push_u64(v.len)
-    head.push("\r\nCache-Control: no-cache")
-    let co = sr_cors_origin(origin)
-    if co.len() > 0u64 {
-        head.push("\r\nAccess-Control-Allow-Origin: ")
-        head.push(co)
-        head.push("\r\nVary: Origin")
-    }
-    head.push("\r\nConnection: close\r\n\r\n")
+    let head = sr_static_head(sr_mime_for(path), v.len, origin)
     std.sys.Net.send(fd, head)?
     std.sys.Net.send(fd, v)?
 }
