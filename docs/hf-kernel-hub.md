@@ -143,8 +143,18 @@ kernel-builder build-and-upload --repo-id <owner>/vein-q4-gemv hub/vein-q4-gemv
 # optional: ask for kernels-community / trusted publisher access
 ```
 
-No upload was attempted. Publishing still needs explicit user authorization;
-the root MIT license decision is recorded in `LICENSE`.
+The root MIT license is now in `LICENSE`, and all 14 required ROCm variants for
+`hub/vein-gdn-rocm/` were built and assembled for upload. The first upload
+attempt (`kernel-builder upload --repo-id huaxel/vein-gdn-rocm`) was rejected:
+
+> You do not have permission to publish the kernel `huaxel/vein-gdn-rocm`.
+> Publishing kernels to the Hugging Face Hub requires approval. To request access,
+> open a discussion on the `kernels-community` organization:
+> https://huggingface.co/spaces/kernels-community/README/discussions/new
+
+Nothing has been published yet. The next step is the kernels-community
+publishing-access request (draft below) — not attempted automatically because it
+posts publicly from the user's account.
 
 ## Short write-up / post draft
 
@@ -165,23 +175,42 @@ the root MIT license decision is recorded in `LICENSE`.
 > conv+SiLU+q/k norm cuts that stage from ~13.4 to ~3.5 us. Still curious how the Qwen3.5 Metal kernels split conv/recurrence and what
 > the M1 numbers look like after the layer mapping; our Metal/Vulkan path is next.
 
+## Kernel publishing access request (draft)
+
+> Title: Kernel publishing access for huaxel — vein-gdn-rocm (ROCm/gfx1151 Qwen3.5 GDN)
+>
+> Hi HF Kernel Hub team, I would like to publish the independent MIT `vein-gdn-rocm`
+> kernel for Qwen3.5 gated delta-net layers on AMD Strix Halo (`gfx1151`). All 14
+> required ROCm x86_64-linux torch variants are built with `kernel-builder 0.20.0-dev0`;
+> 10 variants pass 24/24 op tests in the Nix test shells (4 `rocm71` variants compile
+> but the Nix ROCm 7.1 shell segfaults in `torch.randn` before op invocation).
+> Source: https://github.com/huaxel/vein (`hub/vein-gdn-rocm/`),
+> target repo `huaxel/vein-gdn-rocm`. On Qwen3.5-0.8B with transformers 5.27.1,
+> prefill 38.0 -> 27.3 ms (81 tok) / 62.2 -> 43.5 ms (241 tok) / 181.2 -> 134.9 ms
+> (1001 tok), decode 39.3 -> 48.9 tok/s, matching native greedy tokens (64/64);
+> fused decode conv+SiLU+q/k L2 norm cuts that stage 13.4-14.9 us -> 3.5-4.0 us.
+> It is a faster MIT alternative to the AGPL `Atlas-Inference/gdn` already mapped
+> for ROCm capability 115. Could you grant kernel-publishing access to `huaxel`?
+
 ## Next steps
 
 1. Keep the root MIT `LICENSE` and the Hub draft `build.toml`/`CARD.md` license
    fields in sync (both already declare MIT).
 2. Build `hub/vein-q4-gemv/` on the Mac with Xcode 26 + kernel-builder; run tests and
    `kernels benchmark`; fix wrapper/ABI issues and record numbers in `docs/mac.md`.
-3. Authenticate `hf` and upload under the user's namespace (explicit approval), then
-   request `kernels-community` / trusted-publisher access as Aritra suggested.
-4. Build `hub/vein-gdn-rocm/` across the remaining 12 required ROCm torch variants
-   (`torch214-rocm72-x86_64-linux` and `torch212-rocm72-x86_64-linux` already build
-   with `kernel-builder` and pass 24/24 op tests on gfx1151; official `kernelize` e2e
-   benchmark on Qwen3.5-0.8B done, including the Atlas comparison and adaptive-lanes
-   prefill improvement; fused decode conv+q/k L2 norm implemented and verified), then
-   upload it under the same authorization. Because
+3. Request Kernel Hub publishing access for `huaxel` via a discussion on
+   `kernels-community/README` (the upload API requires this approval), then re-run
+   `kernel-builder upload --repo-id huaxel/vein-gdn-rocm` from the prepared 14-variant
+   `build/` directory. Draft request content is under "Kernel publishing access
+   request" below.
+4. All 14 required ROCm torch variants for `hub/vein-gdn-rocm/` are built from the
+   same source and packaged; 10 pass 24/24 op tests in their Nix test shells and the
+   four `rocm71` variants compile but hit a Nix ROCm 7.1 `torch.randn` segfault
+   before any kernel op. Official `kernelize` e2e benchmark, adaptive-lanes prefill,
+   fused decode conv+q/k L2 norm, and Atlas comparison are verified. Because
    transformers 5.27.1 already maps gfx1151 to `Atlas-Inference/gdn`, either document
    the capability-115 mapping override (README) and/or propose an upstream mapping
-   change once licensed/published.
+   change once published.
 5. Optional next kernel work from the Atlas comparison: consider chunked prefill
    for contexts beyond 1024 tokens (fused decode conv + SiLU + Q/K L2 norm is done).
 6. If desired, open a third draft for gfx1151 `cpp-rocm` WMMA prefill kernels after

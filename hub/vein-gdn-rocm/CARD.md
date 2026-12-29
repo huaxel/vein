@@ -3,7 +3,7 @@ library_name: kernels
 {% if license %}license: {{ license }}
 {% endif %}---
 
-# vein-gdn-rocm (draft)
+# vein-gdn-rocm
 
 ROCm/gfx1151 kernels for Qwen3.5's gated delta-net layers (linear attention),
 from the [vein](https://github.com/huaxel/vein) inference project. The op
@@ -94,9 +94,10 @@ out, final_state = gdn.gated_delta_net(q, k, v, g, beta, state)
 
 ## Status
 
-Draft. Verified with `kernel-builder build` for `torch214-rocm72-x86_64-linux` and
-`torch212-rocm72-x86_64-linux` (24/24 op tests pass on both rebuilt artifacts in
-their Nix test shells; 5 layer tests skip there for lack of transformers), direct
-build passes all 29 tests, and official transformers 5.27.1 `kernelize` on gfx1151
-matches native greedy tokens; the remaining 12 ROCm variants and Hub upload are
-pending. See `README.md`.
+Verified with `kernel-builder build` for all 14 required ROCm x86_64-linux
+torch variants (10 variants pass 24/24 op tests in their Nix test shells with 5
+layer tests skipped for lack of transformers; the 4 `rocm71` variants compile but
+the Nix ROCm 7.1 test shell segfaults inside `torch.randn` before calling any
+kernel op). Direct build passes all 29 tests, and official transformers 5.27.1
+`kernelize` on gfx1151 matches native greedy tokens. Upload is pending Hugging
+Face Kernel Hub publishing approval. See `README.md`.

@@ -1,10 +1,9 @@
-# vein-gdn-rocm (draft Hub kernel source)
+# vein-gdn-rocm
 
-WIP kernel-builder source repo for Qwen3.5 gated delta-net ops on AMD
-Strix Halo (`gfx1151`) / ROCm. Built and tested on gfx1151 with `kernel-builder`
-for `torch214-rocm72-x86_64-linux` and `torch212-rocm72-x86_64-linux` (24/24 op
-tests pass on both rebuilt artifacts; direct build passes all 29 tests); the
-remaining 12 ROCm variants and Hub upload are still pending.
+Kernel-builder source repo for Qwen3.5 gated delta-net ops on AMD
+Strix Halo (`gfx1151`) / ROCm. Built on gfx1151 with `kernel-builder` for all 14
+required ROCm torch variants (direct build passes all 29 tests); Hub upload is
+waiting on Hugging Face Kernel Hub publishing approval for the `huaxel` account.
 
 The Strix Halo `Qwen3_5GatedDeltaNet` slot is **not open**: transformers 5.27.1
 already maps ROCm capability 115 (gfx1151) to the public `Atlas-Inference/gdn`
@@ -200,23 +199,23 @@ nix develop .#testShells.torch214-rocm72-x86_64-linux --command \
 
 That produced `result/<variant>/` with the compiled
 `_vein_gdn_rocm_rocm_*.abi3.so`, `_ops.py`, `layers.py`, `metadata.json`, and
-`symbols.json`. Both `torch214-rocm72-x86_64-linux` (torch 2.14.0+rocm7.2) and
-`torch212-rocm72-x86_64-linux` (torch 2.12.0+rocm7.2) pass **24/24 op tests** in
-their Nix test shells (5 layer tests skip there because transformers is absent;
-both variants were rebuilt and re-tested after the fused decode op and the
-`T=1`/`T<=32` lane retune). All 29 tests (including full-layer `DynamicCache`
-prefill/cached-decode parity and GQA-ratio layer checks in fp32/bf16) were
-verified with the direct build against transformers 5.27.1 in
-`.venv-train-rocm` (torch 2.14.1+rocm7.2, Python 3.13).
-
-The package targets `gfx1151` (`rocm-archs = ["gfx1151"]`), `head_dim=128`, and
-ROCm torch. Hub compliance requires all 14 ROCm x86_64-linux variants
-(`torch210-rocm70`, `torch210-rocm71`, `torch211-rocm71`, `torch211-rocm72`,
-`torch212-rocm71`, `torch212-rocm72`, `torch213-rocm71`, `torch213-rocm72`,
-`torch214-rocm714`, `torch214-rocm72`, `torch215-rocm100`, `torch215-rocm714`,
-`torch216-rocm101`, `torch216-rocm102`); only `torch214-rocm72-x86_64-linux` and
-`torch212-rocm72-x86_64-linux` have been built and exercised so far.
+`symbols.json`. All 14 required ROCm x86_64-linux variants build cleanly from the
+same source (`torch210-rocm70`, `torch210-rocm71`, `torch211-rocm71`,
+`torch211-rocm72`, `torch212-rocm71`, `torch212-rocm72`, `torch213-rocm71`,
+`torch213-rocm72`, `torch214-rocm714`, `torch214-rocm72`, `torch215-rocm100`,
+`torch215-rocm714`, `torch216-rocm101`, `torch216-rocm102`). In their Nix test
+shells, 10 variants pass **24/24 op tests** (5 layer tests skip because
+transformers is absent); the four `rocm71` variants compile successfully but the
+Nix ROCm 7.1 test shell segfaults inside PyTorch's `torch.randn(..., device='cuda')`
+before any kernel op is called (Nix ROCm 7.1 runtime issue on this host). All 29
+tests (including full-layer `DynamicCache` prefill/cached-decode parity and
+GQA-ratio layer checks in fp32/bf16) were verified with the direct build against
+transformers 5.27.1 in `.venv-train-rocm` (torch 2.14.1+rocm7.2, Python 3.13).
 `kernel-builder check-config` passes.
+
+Torch 2.10 uses `c10::hip::HIPGuard`/`c10::hip::getCurrentHIPStream`, while
+2.11+ uses `c10::cuda::CUDAGuard`/`c10::cuda::getCurrentCUDAStream`; the source
+selects the right pair via `TORCH_VERSION_MINOR` so all 14 variants compile.
 
 Local direct build used for quick iteration: `hipcc -x hip
 --offload-arch=gfx1151 -DUSE_ROCM -DROCM_KERNEL=1` with torch's ROCm headers
@@ -242,8 +241,12 @@ alternatively set `VEIN_GDN_ROCM_LOCAL=/path/to/staged-dir` to load a staged
   `kernels-community/fla` and runs decode fp32 end-to-end).
 - The layer does not handle speculative `record_past` or multiple conv states
   natively (falls back to transformers for those paths); Atlas handles them.
-- The other 12 required ROCm torch variants have not been built locally yet.
-- Not published; explicit commit/upload authorization is pending (the repo root
-  now has an MIT `LICENSE`). Because transformers 5.27.1 already maps gfx1151 to Atlas, using
-  this kernel by default would need an upstream mapping change; otherwise users
-  select it with the mapping override above.
+- All 14 required ROCm variants are built and packaged, but **not published**:
+  `kernel-builder upload --repo-id huaxel/vein-gdn-rocm` was rejected with
+  "You do not have permission to publish the kernel `huaxel/vein-gdn-rocm`. ...
+  open a discussion on the `kernels-community` organization". Hugging Face requires
+  kernel-publishing approval for the account before creating the kernel repo; the
+  repo root has the MIT `LICENSE` and the source is committed.
+- Because transformers 5.27.1 already maps gfx1151 to Atlas, using this kernel
+  by default would need an upstream mapping change; otherwise users select it
+  with the mapping override above.

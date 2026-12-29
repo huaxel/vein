@@ -456,5 +456,13 @@ Open items from the Mac engine work; measurements and architecture are in
   13.4-14.9 us separate; layer 244.9 vs 258.6 us), chunked prefill for contexts
   beyond 1024, `has_backward=False` (adopted). Because the default mapping points
   at Atlas, select ours with a ROCm capability-115 `use_kernel_mapping` override
-  (snippet in README) or an upstream mapping change. Remaining: build the other
-  12 ROCm variants, commit/upload authorization (root MIT LICENSE is present), and Hub upload.
+  (snippet in README) or an upstream mapping change. Root MIT `LICENSE` added and
+  committed; all 14 required ROCm torch variants built with `kernel-builder` from
+  one clean source revision (torch 2.10 `c10::hip` vs 2.11+ `c10::cuda` guard/
+  stream compat added). Nix test shells pass 24/24 op tests on 10 variants; the 4
+  `rocm71` variants compile but the Nix ROCm 7.1 shell segfaults in
+  `torch.randn(..., device="cuda")` before any kernel op. `kernel-builder upload
+  --repo-id huaxel/vein-gdn-rocm` is rejected: HF Kernel Hub requires publishing
+  approval via a discussion on `kernels-community/README` (draft text in
+  `docs/hf-kernel-hub.md`); all 14 artifacts are assembled and ready to retry once
+  approved. Nothing uploaded yet.
