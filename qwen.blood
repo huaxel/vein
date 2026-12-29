@@ -603,6 +603,9 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
         let gate_rs = q_row_stride(gte.ggml_type.to_u64(), cfg.n_embd)?
         let up_rs = q_row_stride(ute.ggml_type.to_u64(), cfg.n_embd)?
         let down_rs = q_row_stride(dte.ggml_type.to_u64(), cfg.n_ff_exp)?
+        if !q_moe_quant_ok(gte.ggml_type.to_u64()) || !q_moe_quant_ok(ute.ggml_type.to_u64()) || !q_moe_quant_ok(dte.ggml_type.to_u64()) {
+            fail std.Malformed { at: 52_007u64 }
+        }
         let gate_eb = gate_rs * cfg.n_ff_exp
         let up_eb = up_rs * cfg.n_ff_exp
         let down_eb = down_rs * cfg.n_embd
@@ -675,6 +678,9 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let m_gate_rs = q_row_stride(m_gate_t.ggml_type.to_u64(), cfg.n_embd)?
     let m_up_rs = q_row_stride(m_up_t.ggml_type.to_u64(), cfg.n_embd)?
     let m_down_rs = q_row_stride(m_down_t.ggml_type.to_u64(), cfg.n_ff_exp)?
+    if m_gate_t.ggml_type.to_u64() != 11u64 || m_up_t.ggml_type.to_u64() != 11u64 || m_down_t.ggml_type.to_u64() != 12u64 {
+        fail std.Malformed { at: 52_008u64 }
+    }
     let m_gate_eb = m_gate_rs * cfg.n_ff_exp
     let m_up_eb = m_up_rs * cfg.n_ff_exp
     let m_down_eb = m_down_rs * cfg.n_embd
