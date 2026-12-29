@@ -891,6 +891,7 @@ priv fn m_handle_conn(
     slots[si].alive = true
     slots[si].rng = 0u64
     slots[si].cache_valid = false
+    slots[si].pcache_valid = false
     slots[si].d2_ready = use_d2_prompt
     slots[si].d2_avail = use_d2_prompt
     if use_d2_prompt {
@@ -1326,6 +1327,7 @@ priv fn m_prefill_step(
         slots[si].prefilling = false
         slots[si].active = false
         slots[si].cache_valid = false
+        slots[si].pcache_valid = false
         return (next_rr, true)
     }
     let n_prompt = slots[si].n_prompt
@@ -1394,12 +1396,9 @@ priv fn m_prefill_step(
         m_prefill_error(mut slots, si, 500u64, "prefill pass mismatch")
         return (next_rr, true)
     }
-    if slots[si].pf_use_d2 {
-        pbuf.d2_feats = slots[si].pf_feats
-    } else {
-        pbuf.d2_feats = 0u64
-    }
-    prefill_pass(pbuf, ws[..], st_slice, src, ub[..], base + rel, plen, 0, 0)?
+    let pb = pbuf
+    pb.d2_feats = if slots[si].pf_use_d2 { slots[si].pf_feats } else { 0u64 }
+    prefill_pass(pb, ws[..], st_slice, src, ub[..], base + rel, plen, 0, 0)?
     if slots[si].pf_use_d2 {
         hip_ok(D2.inject(slots[si].pf_d2, slots[si].pf_feats, base + rel, plen.to_u32()), 152)?
     }
@@ -1412,7 +1411,6 @@ priv fn m_prefill_step(
         if slots[si].pf_use_d2 {
             hip_ok(Hip.hipFree(slots[si].pf_feats), 88)?
             slots[si].pf_feats = 0u64
-            pbuf.d2_feats = 0u64
         }
         hip_ok(Hip.hipMemcpy(logits_host, plogits_dev, VOCAB * 4, 2i32), 85)?
         return (next_rr, m_prefill_finalize(tok, si, eos, think_end_id, model_id, logits_host, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?)
@@ -1554,6 +1552,9 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             wlist.push(wi0)
             wi0 -= 1
         }
+        hip_ok(Layer.hipMemset(d.res, 0i32, ROWS * HC * 4), 14)?
+        hip_ok(Layer.hipMemset(d.ple_emb, 0i32, ROWS * HID * 4), 14)?
+        hip_ok(Hip.upload(d.pos, pos_bytes(0u64), 1i32), 83)?
         let psi: u64 = 0
         while psi < MSLOTS {
             let sts_lo = psi * LAYERS
@@ -1583,8 +1584,6 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             sr_reset_states(sts_all[rlo..rlo + LAYERS])?
             rsi += 1
         }
-        hip_ok(Layer.hipMemset(d.res, 0i32, ROWS * HC * 4), 14)?
-        hip_ok(Layer.hipMemset(d.ple_emb, 0i32, ROWS * HID * 4), 14)?
     }
     let item_bytes = Dk.gdn_item_bytes()
     let ghost = host_mem(LAYERS * MSLOTS * item_bytes)?
@@ -1669,7 +1668,6 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                 let allow_pack = ready.active == 0u64 && ready.prefilling == 0u64
                 m_admit_pending(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, hq, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], pack_logits_dev, pack_res_dev, pack_pos_dev, mut pen_counts, mut pen_touched, mut sw, allow_pack)?
             }
-            continue
         }
         // Advance one prefilling slot by one chunk, then decode active slots.
         let (next_rr, _did) = m_prefill_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, mut pen_counts, mut pen_touched, mut sw, pf_rr)?
@@ -1762,6 +1760,8 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                 }
             }
             let old_pos = pos
+            let room = if old_pos + 1u64 >= CACHE { 0u64 } else { CACHE - old_pos - 1u64 }
+            if nd > room { nd = room }
             d.n = nd + 1u64
             d.start = old_pos
             spec_input(d, src, look[..], old_pos)?
@@ -1969,7 +1969,11 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             let r_df: u64 = 0u64
             let jp1d: u64 = 0
             while jp1d < b {
-                let w_s = 1u64 + ks_df[jp1d]
+                let t0 = positions[jp1d]
+                let room = if t0 + 1u64 >= CACHE { 0u64 } else { CACHE - t0 - 1u64 }
+                let want = ks_df[jp1d]
+                let k_s = if want > room { room } else { want }
+                let w_s = 1u64 + k_s
                 ws_sess.push(w_s)
                 offs_df.push(r_df)
                 r_df = r_df + w_s
