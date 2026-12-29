@@ -923,6 +923,53 @@ class ServerProtocolTest(unittest.TestCase):
             self.assertIn(b'Access-Control-Max-Age: 600', raw)
             self.assertIn(b'Content-Length: 0', raw)
 
+    def test_shared_prefix_donor_reuse(self):
+        prefix = ('shared-donor-' + str(time.time_ns()) + ' ' +
+                  'The quick brown fox jumps over the lazy dog.\n' * 24)
+        req_a = json.dumps({'prompt': prefix, 'max_tokens': 256,
+                            'temperature': 0, 'stream': True}).encode()
+        with socket.create_connection(('127.0.0.1', self.port), timeout=30) as s:
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: ' +
+                      self.host_header() +
+                      b'\r\nContent-Type: application/json\r\n'
+                      b'Content-Length: ' + str(len(req_a)).encode() +
+                      b'\r\n\r\n' + req_a)
+            s.settimeout(30)
+            first = b''
+            while b'data: ' not in first:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                first += chunk
+            self.assertTrue(first.startswith(b'HTTP/1.1 200'), first[:80])
+            # While the donor slot is still decoding, ask for a prompt that
+            # extends the donor's prompt. The second slot must reuse the
+            # donor's prompt state instead of prefilling the shared prefix.
+            st, _, body = self.post_json('/v1/completions', {
+                'prompt': prefix + ' Again', 'max_tokens': 1,
+                'temperature': 0})
+            self.assertEqual(st, 200)
+            ext = json.loads(body)
+            self.assertGreater(ext['timings']['cache_n'], 100)
+            self.assertEqual(ext['timings']['cache_n'],
+                             ext['usage']['prompt_tokens'] -
+                             ext['timings']['prompt_n'])
+            self.assertLess(ext['timings']['prompt_n'],
+                            ext['usage']['prompt_tokens'])
+            # An exact prompt match copies the donor's saved logits too.
+            st, _, body = self.post_json('/v1/completions', {
+                'prompt': prefix, 'max_tokens': 1, 'temperature': 0})
+            self.assertEqual(st, 200)
+            exact = json.loads(body)
+            self.assertEqual(exact['timings']['prompt_n'], 0)
+            self.assertEqual(exact['timings']['cache_n'],
+                             exact['usage']['prompt_tokens'])
+            self.assertTrue(exact['choices'][0]['text'])
+        # Let the donor finish and ensure the slots are reusable.
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': 'Say hello', 'max_tokens': 2, 'temperature': 0})
+        self.assertEqual(st, 200)
+
     def test_aborted_nonstream_cleans_up(self):
         req = json.dumps({'prompt': 'Write a long paragraph.',
                           'max_tokens': 256, 'temperature': 0}).encode()

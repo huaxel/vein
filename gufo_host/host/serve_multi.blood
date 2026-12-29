@@ -387,6 +387,43 @@ priv fn m_restore_prompt_state(
     }
 }
 
+/// Copy a donor slot's prompt snapshot (recurrent state and full-attention
+/// KV/ring/blocks) into recipient slot `si`. Used when a new prompt extends a
+/// prompt cached by another slot, so the shared prefix is not prefilled again.
+priv fn m_copy_prompt_state(
+    si: u64, donor: u64, sts_all: [LState], slots: [MSlot]
+) -> () needs { std.Unsafe, Hip } fails { std.Malformed } {
+    let l: u64 = 0
+    let base_s = si * LAYERS
+    let base_d = donor * LAYERS
+    while l < LAYERS {
+        let st_s = sts_all[base_s + l]
+        let st_d = sts_all[base_d + l]
+        if slots[donor].snap_conv[l] != 0u64 && st_s.conv != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.conv, slots[donor].snap_conv[l], 3 * HC * 4, 3i32), 168)?
+        }
+        if slots[donor].snap_state[l] != 0u64 && st_s.state != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.state, slots[donor].snap_state[l], 32 * 128 * 128 * 4, 3i32), 169)?
+        }
+        if slots[donor].snap_ple[l] != 0u64 && st_s.ple != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.ple, slots[donor].snap_ple[l], 9 * HC * 4, 3i32), 170)?
+        }
+        if st_s.keys != 0u64 && st_d.keys != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.keys, st_d.keys, CACHE * 512 * 2, 3i32), 171)?
+        }
+        if st_s.values != 0u64 && st_d.values != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.values, st_d.values, CACHE * 512 * 2, 3i32), 172)?
+        }
+        if st_s.ring != 0u64 && st_d.ring != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.ring, st_d.ring, RING.to_u64() * 128 * 4, 3i32), 173)?
+        }
+        if st_s.blocks != 0u64 && st_d.blocks != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.blocks, st_d.blocks, CACHE / 4 * 128 * 2, 3i32), 174)?
+        }
+        l += 1u64
+    }
+}
+
 /// Fill the host GDN batch table for the compact active slots `act` and upload it.
 priv fn m_restage_gdn(
     ws: [Blk], sts_all: [LState], act: [u64], b: u64,
@@ -767,6 +804,24 @@ priv fn m_handle_request(
         m_close_raw(raw)
         return false
     }
+    // Share a prompt prefix cached by another slot when this prompt extends it.
+    let donor_slot = MSLOTS
+    let donor_cp: u64 = 0u64
+    let dk: u64 = 0u64
+    while dk < MSLOTS {
+        if dk != si && slots[dk].pcache_valid {
+            let cp = sr_cache_prefix(slots[dk].pcache[..], pids[..])
+            if cp > donor_cp {
+                donor_slot = dk
+                donor_cp = cp
+            }
+        }
+        dk += 1u64
+    }
+    if donor_slot < MSLOTS && donor_cp > best_cached {
+        best_cached = donor_cp
+        best_mode = 3u64
+    }
     let d2_here = if si < d2_slots.len() { d2_slots[si] } else { 0u64 }
     let use_d2_prompt = d2_here != 0u64
     let realtime = stream && mt > 0u64 && n_prompt > 0u64
@@ -781,16 +836,24 @@ priv fn m_handle_request(
         }
     }
     let cached_n = best_cached
-    let pbase = if best_mode == 2u64 { cached_n } else if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
+    let pbase = if best_mode == 2u64 || best_mode == 3u64 { cached_n } else if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
     // Resume even when the uncached suffix is under 96 tokens: that tail runs
     // through the 8-row decode path from the cached state instead of
     // re-prefilling the whole conversation (the cached and fresh paths differ
     // only by decode vs prefill kernel rounding).
     let base = pbase
-    let pf_exact = best_mode == 2u64 && cached_n == n_prompt
+    let pf_exact = (best_mode == 2u64 || best_mode == 3u64) && cached_n == n_prompt
     let st_lo = si * LAYERS
     let st_slice = sts_all[st_lo..st_lo + LAYERS]
-    if best_mode == 2u64 {
+    if best_mode == 3u64 {
+        m_copy_prompt_state(si, donor_slot, sts_all[..], slots)?
+        if cached_n == n_prompt {
+            hip_ok(Hip.hipMemcpy(slots[si].snap_logits, slots[donor_slot].snap_logits, VOCAB * 4, 3i32), 175)?
+        }
+        if d2_here != 0u64 {
+            D2.truncate(d2_here, cached_n)
+        }
+    } else if best_mode == 2u64 {
         m_restore_prompt_state(si, sts_all[..], slots)?
         if d2_here != 0u64 {
             D2.truncate(d2_here, cached_n)

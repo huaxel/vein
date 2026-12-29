@@ -115,9 +115,13 @@ wrapper count keeps growing.
   and Mac, OpenAI tool streaming, stop-sequence trimming, and
   llama.cpp-compatible `/props`, `/slots`, `/tokenize` on Linux and Mac. The
   canonical policy and matrix are in
-  [`docs/server-api.md`](docs/server-api.md). Still open: shared-prefix
-  multi-agent decode across concurrent slots and disk-persisted KV/prompt cache;
-  Linux cross-request reuse is in-memory GPU state only.
+  [`docs/server-api.md`](docs/server-api.md). Cross-slot donor prompt reuse
+  landed (2026-12-29): a new prompt extending another slot's cached prompt
+  copies the donor's recurrent/KV/ring/logit snapshot and prefills only the
+  suffix, even while the donor is active (live `test_shared_prefix_donor_reuse`).
+  Still open: full shared-prefix multi-agent branching at a shorter shared
+  system prefix (needs per-block prefix snapshots), disk-persisted KV/prompt cache,
+  and Linux cross-request reuse remains in-memory GPU state only.
 ### 13. macOS Metal engine follow-ups
 
 Open items from the Mac engine work; measurements and architecture are in

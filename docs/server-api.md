@@ -43,7 +43,7 @@ return `404`. Linux returns `404` for unknown paths and wrong methods.
 | Anthropic tools (`tool_use`) | JSON and real-time SSE | JSON and real-time SSE | JSON and buffered SSE |
 | Anthropic thinking blocks | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` |
 | Stop sequences | `stop` and `stop_sequences` | `stop` and `stop_sequences` | `stop` and `stop_sequences` |
-| Prompt cache reuse | cross-request prefix reuse in GPU state | per-request reset | per-request reset |
+| Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt | per-request reset | per-request reset |
 | `HEAD` for health/models/props/slots | health/models/props/slots | health/models/props | health/models/props |
 | `Cache-Control: no-store` | JSON and SSE responses; static files remain `no-cache` | JSON and SSE responses | JSON and SSE responses |
 | `X-Request-Id` echo | JSON, SSE, preflight headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes |

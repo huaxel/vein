@@ -782,6 +782,19 @@ between slots. Verified with two concurrent chat conversations: follow-up turn
 reused 31 cached tokens (`prompt_n=19`) and matched the fresh uncached output
 hash `81748c389a` (`cache_n=0`, `prompt_n=50`).
 
+Cross-slot donor prompt reuse (2026-12-29): when a new prompt extends the
+cached prompt of another slot (the donor may still be decoding), the server
+copies the donor's prompt snapshot — recurrent state, full-attention
+KV/ring/block buffers, and the saved prompt logits for exact matches — into
+the free slot and prefills only the suffix. This avoids re-prefilling a
+shared prompt when a second request arrives while the first slot is active.
+Verified live on Qwen4-35B-A3B (`test_shared_prefix_donor_reuse`): the
+extending prompt reported `cache_n > 100` with `prompt_n < prompt_tokens`, an
+exact prompt match reported `prompt_n: 0` with `cache_n == prompt_tokens`, and
+the server remained healthy afterward. Arbitrary branching at a shorter shared
+system prefix still needs per-block prefix snapshots; the donor must have
+cached the whole shared prefix first.
+
 Blood GPU MoE FFN prefill (2026-12-27): setting `VEIN_BLOOD_FFN_DIR=<dir>`
 routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written
 gfx1151 WMMA `.hsaco` kernels instead of Gufo's `RoutedGatedF16Gemm` /
