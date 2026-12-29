@@ -2,7 +2,7 @@
 
 Research base: Blood `v0.0.25` release binary + `dev` at `fed349c15`.
 Target machine: AMD Strix Halo (`gfx1151`), Vulkan/RADV and ROCm/HIP.
-Nothing here has been filed, opened, or committed yet. PR 1 (`--cpu` flag), PR 2 (AMDGCN target row + HSACO output), PR 3 (`@gpu_kernel` + `std.gpu` on AMDGCN), and PR 4 (Vulkan SPIR-V target + scalar/shared-memory kernel output) are implemented locally on branch `feat/cli-cpu-flag` at `~/worktrees/blood/feat-cli-cpu-flag` (uncommitted, stacked). Note: `.github/PULL_REQUEST_TEMPLATE.md` says the repo is **not taking outside pull requests** ("please open an issue instead"), so the PR sequence below is an implementation plan for maintainers or local branches, not a set of PRs to open from outside.
+Nothing here has been filed, opened, or committed yet. PR 1 (`--cpu` flag), PR 2 (AMDGCN target row + HSACO output), PR 3 (`@gpu_kernel` + `std.gpu` on AMDGCN), and PR 4 (Vulkan SPIR-V target + scalar/shared-memory kernel output) are implemented locally on the `feat/cli-cpu-flag` branch (uncommitted, stacked). Note: `.github/PULL_REQUEST_TEMPLATE.md` says the repo is **not taking outside pull requests** ("please open an issue instead"), so the PR sequence below is an implementation plan for maintainers or local branches, not a set of PRs to open from outside.
 
 ## Existing upstream item
 

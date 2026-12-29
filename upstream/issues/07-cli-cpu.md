@@ -33,8 +33,7 @@ CPU selection is only ambient via `BLOOD_CPU` (`compiler/emit/cc/flags.blood`,
 `compiler/emit/cc*.blood`, `compiler/emit/dev/*`, `compiler/drive/cli/run.blood`,
 `compiler/drive/profile/*`, `compiler/drive/qv2/artifacts.blood`, docs, CLI tests.
 
-**Status (2026-12-27):** implemented locally on branch `feat/cli-cpu-flag` at
-`~/worktrees/blood/feat-cli-cpu-flag` (uncommitted). Verified: `blood check compiler/`,
+**Status (2026-12-27):** implemented locally on branch `feat/cli-cpu-flag` (uncommitted). Verified: `blood check compiler/`,
 `blood check compiler/own/`, `blood lint compiler/own/`, `blood-dev ci ratchet-diff` clean,
 focused `blood test -k cpu` (2/2) and `-k emit_cc_digest_with_knobs` (3/3), and end-to-end
 `--cpu generic` == `BLOOD_CPU=generic` binary hash, `--cpu x86-64-v4` differs, `run`/`profile`

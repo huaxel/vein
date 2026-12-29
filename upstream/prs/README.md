@@ -5,7 +5,7 @@ unchanged.
 
 ## PR 1 — `--cpu` CLI flag (implemented locally, uncommitted)
 
-- Branch/worktree: `feat/cli-cpu-flag` at `~/worktrees/blood/feat-cli-cpu-flag`.
+- Branch/worktree: `feat/cli-cpu-flag`.
 - Files: `compiler/drive/cli_parse.blood`, `compiler/drive_core/link_policy.blood`
   (`BuildKnobs.cpu`), `compiler/emit/cc/flags.blood`, `compiler/emit/cc/probe.blood`,
   `compiler/emit/cc_digest.blood`, `compiler/emit/build.blood`, `compiler/emit/dev/*`,
@@ -25,7 +25,7 @@ unchanged.
 
 ## PR 2 — AMDGCN target row (implemented locally, uncommitted; stacked on PR 1)
 
-- Branch/worktree: same `feat/cli-cpu-flag` at `~/worktrees/blood/feat-cli-cpu-flag`.
+- Branch/worktree: same `feat/cli-cpu-flag`.
 - Files: `compiler/codegen/target_profile.blood` (`AmdgcnAmdhsa`, `TargetArch.Amdgcn`,
   `ParsedEnv.Amdhsa`, `target_default_env`), `compiler/codegen/target_contract.blood`,
   `compiler/drive_core/target.blood` (`AMDGCN_AMDHSA`, `is_amdgcn`),
@@ -47,7 +47,7 @@ unchanged.
 
 ## PR 3 — `@gpu_kernel` + `std.gpu` on AMDGCN (implemented locally, uncommitted; stacked on PR 2)
 
-- Branch/worktree: same `feat/cli-cpu-flag` at `~/worktrees/blood/feat-cli-cpu-flag`.
+- Branch/worktree: same `feat/cli-cpu-flag`.
 - Files: `compiler/def.blood` (`DefFn.gpu_kernel`), `compiler/resolve/items_more.blood`
   (`@gpu_kernel` with optional symbol name; bare-entry rules), `compiler/codec/function.blood`
   (trailer round-trip), `compiler/print/items/items.blood`, `compiler/llvm/unit/export.blood`
@@ -74,7 +74,7 @@ unchanged.
 
 ## PR 4 — SPIR-V target row + scalar/shared-memory kernel output (implemented locally, uncommitted; stacked on PR 3)
 
-- Branch/worktree: same `feat/cli-cpu-flag` at `~/worktrees/blood/feat-cli-cpu-flag`.
+- Branch/worktree: same `feat/cli-cpu-flag`.
 - Files: `compiler/codegen/target_profile.blood` (`Spirv64Vulkan`, `TargetArch.Spirv`,
   `ParsedEnv.Vulkan`, canonical triple `spirv-unknown-vulkan`, aliases `spirv64-unknown-vulkan`
   and `spirv1.6-unknown-vulkan1.3-compute`), `compiler/codegen/target_contract.blood`,
