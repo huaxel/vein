@@ -1841,3 +1841,371 @@ test "native tokenizer cleanup on zero handle and repeated create cycles" {
         }
     }
 }
+
+test "malformed_message maps every code and range boundary" {
+    assert malformed_message(0u64) == "missing command"
+    assert malformed_message(1u64) == "malformed input (code 1)"
+    assert malformed_message(9000u64) == "malformed input (code 9000)"
+    assert malformed_message(9001u64) == "no usable op-probe peak in the input logs"
+    assert malformed_message(9002u64) == "malformed input (code 9002)"
+    assert malformed_message(20_200u64) == "malformed input (code 20200)"
+    assert malformed_message(20_201u64) == "q4k-check tensor is not Q4_K"
+    assert malformed_message(20_202u64) == "malformed input (code 20202)"
+    assert malformed_message(20_299u64) == "malformed input (code 20299)"
+    assert malformed_message(20_300u64) == "detokenize input size is not a multiple of 4"
+    assert malformed_message(20_301u64) == "malformed input (code 20301)"
+    assert malformed_message(9_001_999u64) == "malformed input (code 9001999)"
+    assert malformed_message(9_002_000u64) == "invalid u64 argument at position 0"
+    assert malformed_message(9_002_999u64) == "invalid u64 argument at position 999"
+    assert malformed_message(9_003_000u64) == "u64 argument out of range at position 0"
+    assert malformed_message(9_003_999u64) == "u64 argument out of range at position 999"
+    assert malformed_message(9_004_000u64) == "invalid u16 argument at position 0"
+    assert malformed_message(9_004_999u64) == "invalid u16 argument at position 999"
+    assert malformed_message(9_005_000u64) == "u16 argument out of range at position 0"
+    assert malformed_message(9_005_999u64) == "u16 argument out of range at position 999"
+    assert malformed_message(9_006_000u64) == "malformed input (code 9006000)"
+}
+
+priv fn t6_arg_u64_code(args: [str], idx: u64) -> u64 {
+    let code = 0u64
+    let ok = try {
+        let _ = arg_u64(args, idx, 0u64)?
+        true
+    } catch { std.Malformed { at } => { code = at; false } }
+    let _ = ok
+    code
+}
+
+priv fn t6_arg_u16_code(args: [str], idx: u64) -> u64 {
+    let code = 0u64
+    let ok = try {
+        let _ = arg_u16(args, idx, 0u16)?
+        true
+    } catch { std.Malformed { at } => { code = at; false } }
+    let _ = ok
+    code
+}
+
+test "argument helpers cover absent bounds negative overflow and whitespace" {
+    assert arg_u64(["app"][..], 1u64, 42u64)? == 42u64
+    assert arg_u64(["app"][..], 999u64, 42u64)? == 42u64
+    assert arg_u64(["app", "5"][..], 1u64, 0u64)? == 5u64
+    assert arg_u64(["app", "5"][..], 2u64, 7u64)? == 7u64
+    assert arg_u64(["app", "5"][..], 1_000_000u64, 7u64)? == 7u64
+    assert arg_str(["app"][..], 1u64, "def") == "def"
+    assert arg_str(["app", "x"][..], 1u64, "def") == "x"
+    assert arg_str(["app"][..], 0u64, "def") == "app"
+    assert arg_u16(["app"][..], 1u64, 7u16)? == 7u16
+    assert arg_u16(["app", "65535"][..], 1u64, 0u16)? == 65535u16
+    assert t6_arg_u64_code(["app", "-1"][..], 1u64) == 9_002_001u64
+    assert t6_arg_u64_code(["app", "   "][..], 1u64) == 9_002_001u64
+    assert t6_arg_u64_code(["app", "18446744073709551616"][..], 1u64) == 9_003_001u64
+    assert t6_arg_u64_code(["app", "12x"][..], 1u64) == 9_002_001u64
+    assert t6_arg_u16_code(["app", "-1"][..], 1u64) == 9_004_001u64
+    assert t6_arg_u16_code(["app", "   "][..], 1u64) == 9_004_001u64
+    assert t6_arg_u16_code(["app", "65536"][..], 1u64) == 9_005_001u64
+}
+
+test "JSON escaping round-trips control characters quotes backslashes and Unicode" {
+    let special = "quote \" backslash \\ newline \n tab \t cr \r ctrl \x01 \x1f café 日本 😀"
+    let enc = jstr(special.clone())
+    let parsed = std.json.Value.parse_bytes(std.bytes.of_str(enc)[..])?
+    match parsed {
+        .Str { value } => assert value == special,
+        _ => assert false,
+    }
+    assert enc.contains("\\\"") && enc.contains("\\\\")
+    assert enc.contains("\\n") && enc.contains("\\t") && enc.contains("\\r")
+    assert enc.contains("\\u0001") || enc.contains("\\u001")
+    assert jstr("") == "\"\""
+}
+
+test "log parsers handle empty input CRLF invalid numbers and duplicate rows" {
+    assert parse_ops_text("").len() == 0u64
+    assert parse_memcpy_text("")?.len() == 0u64
+    let empty_tr = parse_trace_text("")?
+    assert empty_tr.blocks.len() == 0u64 && empty_tr.total_us == 0.0
+    let bench_bad = try { let _ = parse_bench_text("", "decode")?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bench_bad == "malformed"
+    let probe_bad = try { let _ = parse_read_probe_text("")?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert probe_bad == "malformed"
+
+    let mem_crlf = parse_memcpy_text("=== 512 MiB ===\r\nmedian_effective_copy_gbps=222.7 min=220.3 max=224.3\r\n")?
+    assert mem_crlf.len() == 1u64 && mem_crlf[0].median == 222.7
+    let probe_crlf = parse_read_probe_text("  SUM_ROWS(type=f32): 768 runs - 1461.10 us/run - 262176 kB/run - 172.46 GB/s\r\n")?
+    assert probe_crlf == 172.46
+    let bench_crlf = parse_bench_text("| qwen35 27B Q4_K - Small | 16.68 GiB | 27.32 B | Vulkan | 99 | 1 | tg128 | 12.47 ± 0.06 |\r\n", "decode")?
+    assert bench_crlf.tps == 12.47 && bench_crlf.sd == 0.06
+
+    let mem_neg = try {
+        let _ = parse_memcpy_text("=== -1 MiB ===\nmedian_effective_copy_gbps=1.0 min=1.0 max=1.0\n")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert mem_neg == "malformed"
+    let bad_ops = parse_ops_text("  MUL_MAT(type_a=f16,type_b=f32,m=1,n=1,k=1): -3 runs - 1.0 us/run - 1.0 MFLOP/run - 1.0 GFLOPS\n  MUL_MAT(type_a=f16,type_b=f32,m=1,n=1,k=1): 999999999999999999999999 runs - 1.0 us/run - 1.0 MFLOP/run - 1.0 GFLOPS\n  MUL_MAT(type_a=f16,type_b=f32,m=1,n=1,k=1): 3 runs - -1.0 us/run - 1.0 MFLOP/run - 1.0 GFLOPS\n")
+    assert bad_ops.len() == 0u64
+    let trace_overflow = try {
+        let _ = parse_trace_text("MUL_MAT_VEC q5_K m=1: 999999999999999999999999 x 1.0 us = 1.0 us\n")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert trace_overflow == "malformed"
+
+    let line = "  MUL_MAT(type_a=q5_K,type_b=f32,m=17408,n=1,k=5120,bs=[1,1]): 3927 runs - 270.43 us/run - 178.26 MFLOP/run - 659.17 GFLOPS\r\n"
+    let dup_line = line.clone()
+    dup_line.push(line)
+    let dup = parse_ops_text(dup_line)
+    assert dup.len() == 1u64 && dup[0].op == "MUL_MAT"
+}
+
+test "Neumaier and timing formatters handle zero tiny large and negative" {
+    assert neumaier_value(neumaier_new()) == 0.0
+    let acc = neumaier_new()
+    acc = neumaier_add(acc, 1.0e16)
+    acc = neumaier_add(acc, 1.0)
+    acc = neumaier_add(acc, -1.0e16)
+    assert neumaier_value(acc) == 1.0
+    let tiny = neumaier_add(neumaier_new(), 1.0e-300)
+    assert neumaier_value(tiny) == 1.0e-300
+    let neg = neumaier_add(neumaier_add(neumaier_new(), -1.0), -2.0)
+    assert neumaier_value(neg) == -3.0
+    let large = neumaier_add(neumaier_new(), 1.0e300)
+    assert neumaier_value(large) == 1.0e300
+
+    let t0 = ""
+    sr_push_tenths(mut t0, 0u64)
+    assert t0 == "0.0"
+    let t1 = ""
+    sr_push_tenths(mut t1, 123u64)
+    assert t1 == "12.3"
+    let m0 = ""
+    sr_push_ms(mut m0, 0u64)
+    assert m0 == "0.0"
+    let m1 = ""
+    sr_push_ms(mut m1, 99999u64)
+    assert m1 == "0.0"
+    let m2 = ""
+    sr_push_ms(mut m2, 1_500_000u64)
+    assert m2 == "1.5"
+    let m3 = ""
+    sr_push_ms(mut m3, 1_000_000_000u64)
+    assert m3 == "1000.0"
+    let r0 = ""
+    sr_push_rate(mut r0, 0u64, 0u64)
+    assert r0 == "0.0"
+    let r1 = ""
+    sr_push_rate(mut r1, 10u64, 0u64)
+    assert r1 == "0.0"
+    let r2 = ""
+    sr_push_rate(mut r2, 10u64, 1_000_000_000u64)
+    assert r2 == "10.0"
+    let r3 = ""
+    sr_push_rate(mut r3, 1u64, 2_000_000_000u64)
+    assert r3 == "0.5"
+    let r4 = ""
+    sr_push_rate(mut r4, 1u64, 1u64)
+    assert r4 == "1000000000.0"
+}
+
+priv fn t6_push_tok(mut b: Vec<u8>, v: u32) {
+    b.push((v & 255u32).to_u8())
+    b.push(((v >> 8) & 255u32).to_u8())
+    b.push(((v >> 16) & 255u32).to_u8())
+    b.push(((v >> 24) & 255u32).to_u8())
+}
+
+priv fn t6_counts(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { v.push(0u32); i += 1u64 }
+    v
+}
+
+test "penalty windows collect repeated token counts and apply logit factors" {
+    assert lbs.penalty_window(10u64, 0i64) == (10u64, 10u64)
+    assert lbs.penalty_window(10u64, -1i64) == (0u64, 10u64)
+    assert lbs.penalty_window(10u64, 100i64) == (0u64, 10u64)
+    assert lbs.penalty_window(10u64, 3i64) == (7u64, 10u64)
+    assert lbs.penalty_window(0u64, -5i64) == (0u64, 0u64)
+
+    let seq: Vec<u8> = Vec.new()
+    t6_push_tok(mut seq, 5u32)
+    t6_push_tok(mut seq, 5u32)
+    t6_push_tok(mut seq, 7u32)
+    t6_push_tok(mut seq, 5u32)
+
+    let c0 = t6_counts(16u64)
+    let t0: Vec<u64> = Vec.new()
+    lbs.penalty_collect(seq[..], 16u64, 0i64, mut c0, mut t0)
+    assert t0.len() == 0u64
+
+    let c1 = t6_counts(16u64)
+    let t1: Vec<u64> = Vec.new()
+    lbs.penalty_collect(seq[..], 16u64, -1i64, mut c1, mut t1)
+    assert t1.len() == 2u64 && t1[0] == 5u64 && t1[1] == 7u64
+    assert c1[5] == 3u32 && c1[7] == 1u32
+
+    let c2 = t6_counts(16u64)
+    let t2: Vec<u64> = Vec.new()
+    lbs.penalty_collect(seq[..], 16u64, 2i64, mut c2, mut t2)
+    assert t2.len() == 2u64 && c2[7] == 1u32 && c2[5] == 1u32
+
+    let c3 = t6_counts(16u64)
+    let t3: Vec<u64> = Vec.new()
+    lbs.penalty_collect(seq[..], 16u64, 100i64, mut c3, mut t3)
+    assert c3[5] == 3u32 && c3[7] == 1u32
+
+    assert lbs.penalty_apply_logit(2.0f32, 1u32, 2.0f32, 0.0f32, 0.0f32) == 1.0f32
+    assert lbs.penalty_apply_logit(-2.0f32, 1u32, 2.0f32, 0.0f32, 0.0f32) == -4.0f32
+    assert lbs.penalty_apply_logit(4.0f32, 3u32, 1.0f32, 0.25f32, 0.5f32) == 2.25f32
+}
+
+@tag("native")
+test "native sampler edge cases and non-finite logits" {
+    provide { std.Unsafe, lbs.CAlloc, lbs.LibM } {
+        let rng = lbs.rng_new(42u32)?
+        defer lbs.rng_free(rng)
+        let empty: [f32] = []
+        assert lbs.sample(empty[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)? == 0u32
+        let one = [42.0f32]
+        assert lbs.sample(one[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)? == 0u32
+        let row = [1.0f32, 3.0f32, 2.0f32]
+        let a = lbs.sample(row[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)?
+        assert a < 3u32
+        let b = lbs.sample(row[..], 1.0f32, 100i32, 1.0f32, 0.0f32, rng)?
+        assert b < 3u32
+        assert lbs.sample(row[..], 1.0f32, 0i32, 0.0f32, 0.0f32, rng)? == 1u32
+        let c = lbs.sample(row[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)?
+        assert c < 3u32
+        let mp = [0.0f32, 10.0f32, 0.0f32]
+        assert lbs.sample(mp[..], 1.0f32, 0i32, 1.0f32, 0.5f32, rng)? == 1u32
+        let tie = [1.0f32, 3.0f32, 3.0f32, -2.0f32]
+        assert lbs.sample(tie[..], 0.0f32, 0i32, 1.0f32, 0.0f32, rng)? == 1u32
+        assert lbs.sample(tie[..], -1.0f32, 5i32, 0.0f32, 0.5f32, rng)? == 1u32
+        let zero = 0.0f32
+        let inf = 1.0f32 / zero
+        let nanrow = [zero / zero, 1.0f32]
+        let n0 = lbs.sample(nanrow[..], 0.0f32, 0i32, 1.0f32, 0.0f32, rng)?
+        assert n0 < 2u32
+        let n1 = lbs.sample(nanrow[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)?
+        assert n1 < 2u32
+        let infrow = [1.0f32, inf]
+        assert lbs.sample(infrow[..], 0.0f32, 0i32, 1.0f32, 0.0f32, rng)? == 1u32
+        let i1 = lbs.sample(infrow[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)?
+        assert i1 < 2u32
+    }
+}
+
+test "q4k and q8 dequant bounds zero blocks and tail bytes" {
+    let z4: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 144u64 { z4.push(0u8); i += 1u64 }
+    assert q4k_dequant(z4[..], 0u64)? == 0.0
+    assert q4k_dequant(z4[..], 255u64)? == 0.0
+    let bad_len = try { let _ = q4k_dequant(z4[0..143], 0u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bad_len == "malformed"
+    let bad_k = try { let _ = q4k_dequant(z4[..], 256u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bad_k == "malformed"
+
+    let blk: Vec<u8> = Vec.new()
+    let bi: u64 = 0u64
+    while bi < 144u64 { blk.push(0u8); bi += 1u64 }
+    blk[0] = 0x00u8; blk[1] = 0x38u8
+    blk[4] = 1u8
+    blk[16] = 1u8
+    let base = q4k_dequant(blk[..], 0u64)?
+    assert base == 0.5
+    blk.push(0xAAu8)
+    assert q4k_dequant(blk[..], 0u64)? == base
+
+    let xbits: Vec<u16> = Vec.new()
+    let xi: u64 = 0u64
+    while xi < 256u64 { xbits.push(0u16); xi += 1u64 }
+    let row: Vec<u8> = Vec.new()
+    let ri: u64 = 0u64
+    while ri < 144u64 { row.push(0u8); ri += 1u64 }
+    let rtail: Vec<u8> = Vec.new()
+    ri = 0u64
+    while ri < 154u64 { rtail.push(0u8); ri += 1u64 }
+    assert q4k_row_dot(rtail[..], xbits[..], 256u64)? == 0.0
+    let bad_kdim = try { let _ = q4k_row_dot(rtail[..], xbits[..], 255u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bad_kdim == "malformed"
+    let short_row = try { let _ = q4k_row_dot(row[0..143], xbits[..], 256u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert short_row == "malformed"
+
+    let z8: Vec<u8> = Vec.new()
+    let zi: u64 = 0u64
+    while zi < 34u64 { z8.push(0u8); zi += 1u64 }
+    assert q8_0_dequant(z8[..], 0u64)? == 0.0
+    assert q8_0_dequant(z8[..], 31u64)? == 0.0
+    let bad8_len = try { let _ = q8_0_dequant(z8[0..33], 0u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bad8_len == "malformed"
+    let bad8_k = try { let _ = q8_0_dequant(z8[..], 32u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bad8_k == "malformed"
+    let z8tail: Vec<u8> = Vec.new()
+    zi = 0u64
+    while zi < 76u64 { z8tail.push(0u8); zi += 1u64 }
+    let x8: Vec<u16> = Vec.new()
+    let x8i: u64 = 0u64
+    while x8i < 64u64 { x8.push(0u16); x8i += 1u64 }
+    assert q8_0_row_dot_abs(z8tail[..], 0u64, x8[..], 0u64, 64u64)? == (0.0, 0.0)
+}
+
+test "prefill_passes aligns and caps large prompt boundaries" {
+    let sizes = [8192u64, 16384u64, 32768u64, 65536u64]
+    for n in sizes {
+        let segs = prefill_passes(n)
+        let total: u64 = 0u64
+        let i: u64 = 0u64
+        while i < segs.len() {
+            let (start, len) = segs[i]
+            assert start % 4u64 == 0u64
+            assert len > 0u64 && len <= 4096u64
+            assert start == total
+            total += len
+            i += 1u64
+        }
+        assert total == n
+        assert segs.len() == n / 4096u64
+    }
+}
+
+priv fn t6_finite(x: f64) -> bool {
+    let inf = 1.0 / 0.0
+    x == x && x < inf && x > -inf
+}
+
+priv fn t6_geom(arch: str, blocks: u64, ex: Option<u64>, used: Option<u64>, p: f64, a: f64, b: f64, ab: f64, fs: u64) -> ModelGeom {
+    ModelGeom { arch: arch.clone(), block_count: blocks, expert_count: ex, expert_used_count: used, total_params_B: p, active_params_B: a, total_bytes_GB: b, active_bytes_GB: ab, file_size: fs }
+}
+
+test "need bounds and merge_geometry partial finite metadata" {
+    let empty: [u8] = []
+    assert need(empty[..], 0u64, 0u64)? == 0u64
+    let b: [u8] = [1u8, 2u8, 3u8, 4u8]
+    assert need(b[..], 0u64, 4u64)? == 0u64
+    assert need(b[..], 4u64, 0u64)? == 4u64
+    let at_bad = try { let _ = need(b[..], 5u64, 0u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert at_bad == "malformed"
+    let n_bad = try { let _ = need(b[..], 0u64, 5u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert n_bad == "malformed"
+
+    let hdr: Vec<u8> = Vec.new()
+    t5_gguf_header(mut hdr, 0u64, 0u64)
+    let g = parse_geometry(hdr[..], 0u64)?
+    assert g.arch == "" && g.block_count == 0u64 && g.expert_count is .None && g.expert_used_count is .None
+    assert t6_finite(g.total_params_B) && t6_finite(g.active_params_B) && t6_finite(g.total_bytes_GB)
+
+    let zero = t6_geom("", 0u64, .None, .None, 0.0, 0.0, 0.0, 0.0, 0u64)
+    let one = t6_geom("qwen4exp", 41u64, .Some(256u64), .Some(8u64), 35.0, 3.4, 24.7, 3.16, 100u64)
+    let m = merge_geometry(zero, one)
+    assert m.arch == "qwen4exp" && m.block_count == 41u64
+    assert m.expert_count == .Some(256u64) && m.expert_used_count == .Some(8u64)
+    assert m.file_size == 100u64
+    assert t6_finite(m.total_params_B) && t6_finite(m.active_params_B) && t6_finite(m.total_bytes_GB) && t6_finite(m.active_bytes_GB)
+
+    let z1 = t6_geom("", 0u64, .None, .None, 0.0, 0.0, 0.0, 0.0, 0u64)
+    let z2 = t6_geom("", 0u64, .None, .None, 0.0, 0.0, 0.0, 0.0, 0u64)
+    let z = merge_geometry(z1, z2)
+    assert z.arch == "" && z.block_count == 0u64 && z.expert_count is .None && z.expert_used_count is .None
+    assert z.file_size == 0u64 && t6_finite(z.total_params_B)
+}

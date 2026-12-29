@@ -424,43 +424,14 @@ priv fn m_apply_penalties(logits_host: u64, seq: [u8], rep: f32, pres: f32, freq
     if rep == 1.0f32 && pres == 0.0f32 && freq == 0.0f32 {
         return ()
     }
-    let ntok = seq.len() / 4
-    let start = if last_n < 0i64 {
-        0u64
-    } else if last_n == 0i64 {
-        return ()
-    } else if last_n.to_u64() > ntok {
-        0u64
-    } else {
-        ntok - last_n.to_u64()
-    }
-    let i = start
-    while i < ntok {
-        let tok = std.bytes.load_u32_le(seq, i * 4).to_u64()
-        if tok < VOCAB {
-            if counts[tok] == 0u32 {
-                touched.push(tok)
-            }
-            counts[tok] = counts[tok] + 1u32
-        }
-        i += 1u64
-    }
+    lbs.penalty_collect(seq, VOCAB, last_n, mut counts, mut touched)
     let lp = std.ffi.MutPtr<f32>.from_raw(logits_host)
     let u: u64 = 0
     while u < touched.len() {
         let tok = touched[u]
         let c = counts[tok]
         counts[tok] = 0u32
-        let mutx = lp.read_at(tok)
-        if rep != 1.0f32 {
-            if mutx <= 0.0f32 {
-                mutx = mutx * rep
-            } else {
-                mutx = mutx / rep
-            }
-        }
-        mutx = mutx - c.to_f32() * freq - pres
-        lp.write_at(tok, mutx)
+        lp.write_at(tok, lbs.penalty_apply_logit(lp.read_at(tok), c, rep, pres, freq))
         u += 1u64
     }
     touched.clear()
