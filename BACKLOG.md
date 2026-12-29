@@ -459,10 +459,12 @@ Open items from the Mac engine work; measurements and architecture are in
   (snippet in README) or an upstream mapping change. Root MIT `LICENSE` added and
   committed; all 14 required ROCm torch variants built with `kernel-builder` from
   one clean source revision (torch 2.10 `c10::hip` vs 2.11+ `c10::cuda` guard/
-  stream compat added). Nix test shells pass 24/24 op tests on 10 variants; the 4
-  `rocm71` variants compile but the Nix ROCm 7.1 shell segfaults in
-  `torch.randn(..., device="cuda")` before any kernel op. `kernel-builder upload
-  --repo-id huaxel/vein-gdn-rocm` is rejected: HF Kernel Hub requires publishing
-  approval via a discussion on `kernels-community/README` (draft text in
-  `docs/hf-kernel-hub.md`); all 14 artifacts are assembled and ready to retry once
-  approved. Nothing uploaded yet.
+  stream compat added). Nix test shells pass 24/24 op tests on 9 variants; the 5
+  older builds (`torch210-rocm70` plus the four `rocm71` variants) compile but their
+  Nix ROCm 7.0/7.1 runtime segfaults on any GPU op (`torch.ones` / `torch.randn` on
+  cuda) on this gfx1151 host before any kernel op. All 14 artifacts have consistent
+  metadata and verified digests. `kernel-builder upload --repo-id huaxel/vein-gdn-rocm`
+  is rejected: HF Kernel Hub requires publishing approval via a discussion on
+  `kernels-community/README` (draft text in `docs/hf-kernel-hub.md`); source commits
+  are local only (branch ahead 4) so push before posting the request. Nothing uploaded
+  yet.

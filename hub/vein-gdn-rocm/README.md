@@ -2,8 +2,10 @@
 
 Kernel-builder source repo for Qwen3.5 gated delta-net ops on AMD
 Strix Halo (`gfx1151`) / ROCm. Built on gfx1151 with `kernel-builder` for all 14
-required ROCm torch variants (direct build passes all 29 tests); Hub upload is
-waiting on Hugging Face Kernel Hub publishing approval for the `huaxel` account.
+required ROCm torch variants (9 pass 24/24 op tests in their Nix test shells; the
+5 older ROCm 7.0/7.1 shells cannot execute any GPU op on this host; direct build
+passes all 29 tests). Hub upload is waiting on Hugging Face Kernel Hub publishing
+approval for the `huaxel` account.
 
 The Strix Halo `Qwen3_5GatedDeltaNet` slot is **not open**: transformers 5.27.1
 already maps ROCm capability 115 (gfx1151) to the public `Atlas-Inference/gdn`
@@ -204,14 +206,18 @@ same source (`torch210-rocm70`, `torch210-rocm71`, `torch211-rocm71`,
 `torch211-rocm72`, `torch212-rocm71`, `torch212-rocm72`, `torch213-rocm71`,
 `torch213-rocm72`, `torch214-rocm714`, `torch214-rocm72`, `torch215-rocm100`,
 `torch215-rocm714`, `torch216-rocm101`, `torch216-rocm102`). In their Nix test
-shells, 10 variants pass **24/24 op tests** (5 layer tests skip because
-transformers is absent); the four `rocm71` variants compile successfully but the
-Nix ROCm 7.1 test shell segfaults inside PyTorch's `torch.randn(..., device='cuda')`
-before any kernel op is called (Nix ROCm 7.1 runtime issue on this host). All 29
-tests (including full-layer `DynamicCache` prefill/cached-decode parity and
+shells, 9 variants pass **24/24 op tests** (5 layer tests skip because
+transformers is absent). The other 5 variants (`torch210-rocm70` plus the four
+`rocm71` variants) compile successfully, but their Nix ROCm 7.0/7.1 runtime
+segfaults on **any** CUDA op on this gfx1151 host — including a plain
+`torch.ones(4, device='cuda')` — before any vein kernel is called. This is an
+environment/runtime incompatibility (ROCm 7.0/7.1 on gfx1151), not an op mismatch.
+All 29 tests (including full-layer `DynamicCache` prefill/cached-decode parity and
 GQA-ratio layer checks in fp32/bf16) were verified with the direct build against
 transformers 5.27.1 in `.venv-train-rocm` (torch 2.14.1+rocm7.2, Python 3.13).
-`kernel-builder check-config` passes.
+`kernel-builder check-config` passes. All 14 packaged artifacts have consistent
+metadata (`name`, `version`, `id`, `license`, `backend`) and verified SHA-256
+digests.
 
 Torch 2.10 uses `c10::hip::HIPGuard`/`c10::hip::getCurrentHIPStream`, while
 2.11+ uses `c10::cuda::CUDAGuard`/`c10::cuda::getCurrentCUDAStream`; the source

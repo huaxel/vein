@@ -95,9 +95,10 @@ out, final_state = gdn.gated_delta_net(q, k, v, g, beta, state)
 ## Status
 
 Verified with `kernel-builder build` for all 14 required ROCm x86_64-linux
-torch variants (10 variants pass 24/24 op tests in their Nix test shells with 5
-layer tests skipped for lack of transformers; the 4 `rocm71` variants compile but
-the Nix ROCm 7.1 test shell segfaults inside `torch.randn` before calling any
-kernel op). Direct build passes all 29 tests, and official transformers 5.27.1
-`kernelize` on gfx1151 matches native greedy tokens. Upload is pending Hugging
-Face Kernel Hub publishing approval. See `README.md`.
+torch variants (9 variants pass 24/24 op tests in their Nix test shells with 5
+layer tests skipped for lack of transformers; the other 5 — `torch210-rocm70` plus
+the four `rocm71` builds — compile, but their Nix ROCm 7.0/7.1 runtime segfaults
+on any CUDA op, even `torch.ones(..., device="cuda")`, on this gfx1151 host before
+calling any vein kernel). Direct build passes all 29 tests, and official
+transformers 5.27.1 `kernelize` on gfx1151 matches native greedy tokens. Upload is
+pending Hugging Face Kernel Hub publishing approval. See `README.md`.
