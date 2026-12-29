@@ -1,0 +1,3054 @@
+/// Qwen3.6-35B-A3B (qwen35moe) decode engine on Metal.
+///
+/// Trunk: 40 layers, hybrid Gated Delta Net (30 layers) + full attention (10
+/// layers, GQA 16/2, head_dim 256), MoE 256 experts top-8 + shared expert,
+/// dense projections Q8_0, routed experts IQ3_S/IQ4_XS/Q6_K, output Q6_K.
+/// Decode path processes one token per call; prompt prefill runs sequentially.
+namespace phase0
+
+pub struct QConfig {
+    pub n_layer: u64,
+    pub n_embd: u64,
+    pub n_head: u64,
+    pub n_head_kv: u64,
+    pub head_dim: u64,
+    pub n_rot: u64,
+    pub rope_base: f64,
+    pub eps: f32,
+    pub n_vocab: u64,
+    pub n_expert: u64,
+    pub n_expert_used: u64,
+    pub n_ff_exp: u64,
+    pub n_ff_shexp: u64,
+    pub ssm_state: u64,
+    pub ssm_inner: u64,
+    pub ssm_k_heads: u64,
+    pub ssm_v_heads: u64,
+    pub ssm_conv: u64,
+    pub full_interval: u64,
+    pub q4_mask: u64,
+    pub head_q4: bool,
+    pub nextn: u64,
+}
+
+pub struct QLayer {
+    pub is_recr: bool,
+    pub attn_norm: u64,
+    pub post_norm: u64,
+    // GDN
+    pub wqkv: u64,
+    pub wgate: u64,
+    pub conv_w: u64,
+    pub walpha: u64,
+    pub wbeta: u64,
+    pub ssm_a: u64,
+    pub ssm_dt: u64,
+    pub ssm_norm: u64,
+    pub ssm_out: u64,
+    // full attention
+    pub wq: u64,
+    pub wk: u64,
+    pub wv: u64,
+    pub q_norm: u64,
+    pub k_norm: u64,
+    pub wo: u64,
+    // MoE
+    pub router_w: u64,
+    pub shexp_gate_w: u64,
+    pub shexp_gate: u64,
+    pub shexp_up: u64,
+    pub shexp_down: u64,
+    pub gate_exps: u64,
+    pub up_exps: u64,
+    pub down_exps: u64,
+    pub gate_q: u64,
+    pub up_q: u64,
+    pub down_q: u64,
+    pub gate_rs: u64,
+    pub up_rs: u64,
+    pub down_rs: u64,
+    pub gate_eb: u64,
+    pub up_eb: u64,
+    pub down_eb: u64,
+    pub gstate_off: u64,
+    pub gconv_off: u64,
+    pub d_wqkv: u64,
+    pub d_wgate: u64,
+    pub d_ssm_out: u64,
+    pub d_wq: u64,
+    pub d_wk: u64,
+    pub d_wv: u64,
+    pub d_wo: u64,
+    pub d_shexp_gate: u64,
+    pub d_shexp_up: u64,
+    pub d_shexp_down: u64,
+    pub router_h_off: u64,
+}
+
+pub struct QMtp {
+    pub attn_norm: u64,
+    pub post_norm: u64,
+    pub q_norm: u64,
+    pub k_norm: u64,
+    pub router_w: u64,
+    pub shexp_gate_w: u64,
+    pub enorm: u64,
+    pub hnorm: u64,
+    pub shared_head_norm: u64,
+    pub gate_exps: u64,
+    pub up_exps: u64,
+    pub down_exps: u64,
+    pub gate_rs: u64,
+    pub up_rs: u64,
+    pub down_rs: u64,
+    pub gate_eb: u64,
+    pub up_eb: u64,
+    pub down_eb: u64,
+    pub d_wq: u64,
+    pub d_wk: u64,
+    pub d_wv: u64,
+    pub d_wo: u64,
+    pub d_eh: u64,
+    pub d_shexp_gate: u64,
+    pub d_shexp_up: u64,
+    pub d_shexp_down: u64,
+    pub s_wq: u64,
+    pub s_wk: u64,
+    pub s_wv: u64,
+    pub s_wo: u64,
+    pub s_eh: u64,
+    pub s_shexp_gate: u64,
+    pub s_shexp_up: u64,
+    pub s_shexp_down: u64,
+}
+
+pub struct QEngine {
+    pub cfg: QConfig,
+    pub ctx: MetalCtx,
+    pub wbuf: MetalBuf,
+    pub mapped: u64,
+    pub lib: u64,
+    pub layers: Vec<QLayer>,
+    pub tok_embd: u64,
+    pub tok_embd_rs: u64,
+    pub output_norm: u64,
+    pub output_w: u64,
+    pub output_rs: u64,
+    pub head_q4: MetalBuf,
+    pub head_q4_rs: u64,
+    pub head_q8: MetalBuf,
+    pub head_q8_rs: u64,
+    pub dense_q4: MetalBuf,
+    pub router_h: MetalBuf,
+    pub mtp: QMtp,
+    // pipelines
+    pub p_q8: u64,
+    pub p_iq3s: u64,
+    pub p_iq4xs: u64,
+    pub p_q6k: u64,
+    pub p_q4: u64,
+    pub p_q6k_to_q4: u64,
+    pub p_q6k_to_q8: u64,
+    pub p_q8_to_q4: u64,
+    pub p_f32: u64,
+    pub p_f32_dual: u64,
+    pub p_norm: u64,
+    pub p_embed: u64,
+    pub p_conv: u64,
+    pub p_l2: u64,
+    pub p_gdn_gate: u64,
+    pub p_gdn_step: u64,
+    pub p_gdn_norm_gate: u64,
+    pub p_swiglu: u64,
+    pub p_moe_combine: u64,
+    pub p_finish_ffn: u64,
+    pub p_router_select: u64,
+    pub p_attn_q_prep: u64,
+    pub p_attn_k_store: u64,
+    pub p_attn_v_store: u64,
+    pub p_attention: u64,
+    pub p_add: u64,
+    pub p_zero: u64,
+    pub p_argmax_partial: u64,
+    pub p_argmax_final: u64,
+    // prefill pipelines
+    pub p_embed_b: u64,
+    pub p_to_half: u64,
+    pub p_gemm_q4: u64,
+    pub p_gemm_q4_16: u64,
+    pub p_gemm_q8: u64,
+    pub p_gemm_half: u64,
+    pub p_gemm_half_16: u64,
+    pub p_gemm_f32: u64,
+    pub p_conv_b: u64,
+    pub p_l2_b: u64,
+    pub p_gdn_gate_b: u64,
+    pub p_gdn_step_b: u64,
+    pub p_gdn_norm_b: u64,
+    pub p_router_sel_b: u64,
+    pub p_hist: u64,
+    pub p_build_tasks: u64,
+    pub p_scatter: u64,
+    pub p_moe_iq3s_b: u64,
+    pub p_moe_iq4xs_b: u64,
+    pub p_moe_q6k_b: u64,
+    pub p_gather_x: u64,
+    pub p_gather_xf: u64,
+    pub p_combine_tokens: u64,
+    pub p_moe_t_iq3s: u64,
+    pub p_moe_t_iq4xs: u64,
+    pub p_moe_t_q6k: u64,
+    pub p_moe_t16_iq3s: u64,
+    pub p_moe_t16_iq4xs: u64,
+    pub p_moe_t16_q6k: u64,
+    pub p_moe_t8_iq3s: u64,
+    pub p_moe_t8_iq4xs: u64,
+    pub p_moe_t8_q6k: u64,
+    pub p_q3k: u64,
+    pub p_q4k: u64,
+    pub p_mtp_concat_b: u64,
+    pub p_mtp_concat_one: u64,
+    pub p_copy: u64,
+    pub p_copy_half: u64,
+    pub p_bf16: u64,
+    pub p_combine_b: u64,
+    pub p_finish_b: u64,
+    pub p_attn_q_b: u64,
+    pub p_attn_k_b: u64,
+    pub p_attn_v_b: u64,
+    pub p_attn_b: u64,
+    // prefill buffers
+    pub pre_x: MetalBuf,
+    pub pre_xn: MetalBuf,
+    pub pre_xn_h: MetalBuf,
+    pub pre_proj: MetalBuf,
+    pub pre_z: MetalBuf,
+    pub pre_conv: MetalBuf,
+    pub pre_qn: MetalBuf,
+    pub pre_kn: MetalBuf,
+    pub pre_alpha: MetalBuf,
+    pub pre_beta: MetalBuf,
+    pub pre_beta_sig: MetalBuf,
+    pub pre_gate: MetalBuf,
+    pub pre_core: MetalBuf,
+    pub pre_gdn_out: MetalBuf,
+    pub pre_gdn_h: MetalBuf,
+    pub pre_out_proj: MetalBuf,
+    pub pre_post_norm: MetalBuf,
+    pub pre_pn_h: MetalBuf,
+    pub pre_kin: MetalBuf,
+    pub pre_vin: MetalBuf,
+    pub pre_qout: MetalBuf,
+    pub pre_gate_out: MetalBuf,
+    pub pre_attn_out: MetalBuf,
+    pub pre_attn_h: MetalBuf,
+    pub pre_router_logits: MetalBuf,
+    pub pre_router_ids: MetalBuf,
+    pub pre_router_wts: MetalBuf,
+    pub pre_gate_buf: MetalBuf,
+    pub pre_up_buf: MetalBuf,
+    pub pre_act_buf: MetalBuf,
+    pub pre_act_h: MetalBuf,
+    pub pre_gather_h: MetalBuf,
+    pub pre_q_pos: MetalBuf,
+    pub pre_moe_part: MetalBuf,
+    pub pre_moe_out: MetalBuf,
+    pub pre_shexp1: MetalBuf,
+    pub pre_shexp2: MetalBuf,
+    pub pre_shexp_h: MetalBuf,
+    pub pre_shexp_down: MetalBuf,
+    pub pre_ids: MetalBuf,
+    pub pre_hist: MetalBuf,
+    pub pre_cursor: MetalBuf,
+    pub pre_task_expert: MetalBuf,
+    pub pre_task_start: MetalBuf,
+    pub pre_task_count: MetalBuf,
+    pub pre_sorted_q: MetalBuf,
+    pub pre_task_n: MetalBuf,
+    pub pre_h_all: MetalBuf,
+    pub pre_logits_all: MetalBuf,
+    pub pre_verify_argmax: MetalBuf,
+    pub mtp_h_out: MetalBuf,
+    pub mtp_cur: MetalBuf,
+    pub mtp_concat: MetalBuf,
+    pub mtp_kv_k: MetalBuf,
+    pub mtp_kv_v: MetalBuf,
+    pub mtp_router_f32: MetalBuf,
+    pub mtp_shexp_gate_f32: MetalBuf,
+    pub verify_gstate_snap: MetalBuf,
+    pub verify_gconv_snap: MetalBuf,
+    // buffers
+    pub x: MetalBuf,
+    pub xn: MetalBuf,
+    pub proj: MetalBuf,
+    pub z: MetalBuf,
+    pub conv_out: MetalBuf,
+    pub qn: MetalBuf,
+    pub kn: MetalBuf,
+    pub alpha: MetalBuf,
+    pub beta: MetalBuf,
+    pub beta_sig: MetalBuf,
+    pub gate_g: MetalBuf,
+    pub core: MetalBuf,
+    pub gdn_out: MetalBuf,
+    pub out_proj: MetalBuf,
+    pub post_norm: MetalBuf,
+    pub kin: MetalBuf,
+    pub vin: MetalBuf,
+    pub qout: MetalBuf,
+    pub gate_out: MetalBuf,
+    pub attn_out: MetalBuf,
+    pub router_logits: MetalBuf,
+    pub router_ids: MetalBuf,
+    pub router_wts: MetalBuf,
+    pub dummy_ids: MetalBuf,
+    pub gate_buf: MetalBuf,
+    pub up_buf: MetalBuf,
+    pub act_buf: MetalBuf,
+    pub moe_part: MetalBuf,
+    pub moe_out: MetalBuf,
+    pub shexp1: MetalBuf,
+    pub shexp2: MetalBuf,
+    pub shexp_down_buf: MetalBuf,
+    pub gate_scalar: MetalBuf,
+    pub logits: MetalBuf,
+    pub am_vals: MetalBuf,
+    pub am_idxs: MetalBuf,
+    pub am_out: MetalBuf,
+    pub kv_k: Vec<MetalBuf>,
+    pub kv_v: Vec<MetalBuf>,
+    pub gstate: MetalBuf,
+    pub gconv: MetalBuf,
+    pub max_ctx: u64,
+    pub profile: bool,
+    pub prof: Map<u64, f64>,
+    // debug dumps (optional)
+    pub dump_dir: str,
+    pub dump_pos: u64,
+    pub dump_layer: u64,
+}
+
+priv fn q_i64(v: Vec<i64>, i: u64) -> i64 fails { std.Malformed } {
+    if i >= v.len() { fail std.Malformed { at: 52_001u64 } }
+    v[i]
+}
+
+priv fn q_ints(prefix: [u8], key: str) -> Vec<i64> fails { std.Malformed } {
+    if meta_get_ints(prefix, key)? is .Some(v) { return v }
+    fail std.Malformed { at: 52_002u64 }
+}
+
+priv fn q_int(prefix: [u8], key: str) -> u64 fails { std.Malformed } {
+    q_i64(q_ints(prefix, key)?, 0u64)?.to_u64()
+}
+
+priv fn q_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
+    if meta_find(prefix, key) is .Some((ty, at)) {
+        if ty == 6u32 { return std.f32.from_bits(std.bytes.load_u32_le(prefix, at)) }
+        if ty == 12u32 { return std.f64.from_bits(std.bytes.load_u64_le(prefix, at)).to_f32() }
+        if ty == 4u32 { return std.bytes.load_u32_le(prefix, at).to_f32() }
+    }
+    fail std.Malformed { at: 52_003u64 }
+}
+
+priv fn q_strs(prefix: [u8], key: str) -> Vec<str> fails { std.Malformed } {
+    if meta_get_strs(prefix, key)? is .Some(v) { return v }
+    fail std.Malformed { at: 52_004u64 }
+}
+
+priv fn q_params(vals: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in vals { b.push_u32_le(v) }
+    b.into_vec()
+}
+
+priv fn q_dispatch(
+    mut e: QEngine,
+    pipe: u64,
+    bufs: [u64],
+    offs: [u64],
+    gx: u32, gy: u32, gz: u32,
+    tx: u32, ty: u32, tz: u32,
+    params: [u8],
+) -> () needs { MetalSys } fails { std.Malformed } {
+    let rc = MetalSys.vm_cmd_dispatch(e.ctx.h, pipe, bufs, offs, gx, gy, gz, tx, ty, tz, params)
+    if rc != 0i32 { fail std.Malformed { at: 52_010u64 } }
+    if e.profile {
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rcw != 0i32 { fail std.Malformed { at: 52_011u64 } }
+        let ms = MetalSys.vm_cmd_gpu_ms(e.ctx.h)
+        let prev = e.prof.lookup(pipe) ?? 0.0
+        e.prof.insert(pipe, prev + ms)
+        MetalSys.vm_cmd_begin(e.ctx.h)
+    }
+}
+
+priv fn q_tensor(tensors: Map<str, TensorInfo>, name: str) -> TensorInfo fails { std.Malformed } {
+    tensors.get(name) ?? fail std.Malformed { at: 52_005u64 }
+}
+
+priv fn q_row_stride(ty: u64, k: u64) -> u64 fails { std.Malformed } {
+    if ty == 8u64 { return (k / 32u64) * 34u64 }
+    if ty == 0u64 { return k * 4u64 }
+    if ty == 11u64 { return (k / 256u64) * 110u64 }
+    if ty == 12u64 { return (k / 256u64) * 144u64 }
+    if ty == 21u64 { return (k / 256u64) * 110u64 }
+    if ty == 23u64 { return (k / 256u64) * 136u64 }
+    if ty == 14u64 { return (k / 256u64) * 210u64 }
+    fail std.Malformed { at: 52_006u64 }
+}
+
+priv fn q_gemv(
+    mut e: QEngine,
+    pipe: u64,
+    w: u64,
+    x: MetalBuf,
+    x_off: u64,
+    y: MetalBuf,
+    y_off: u64,
+    ids: MetalBuf,
+    m: u64, k: u64,
+    row_stride: u64,
+    expert_bytes: u64,
+    n_slots: u64,
+    x_stride: u64,
+) -> () needs { MetalSys } fails { std.Malformed } {
+    let p = q_params([m.to_u32(), k.to_u32(), row_stride.to_u32(), expert_bytes.to_u32(), n_slots.to_u32(), x_stride.to_u32()])
+    let gx = ((m + 3u64) / 4u64).to_u32()
+    q_dispatch(mut e, pipe, [e.wbuf.h, x.h, y.h, ids.h], [w, x_off, y_off, 0u64], gx, n_slots.to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
+}
+
+priv fn q_gemv_d4(
+    mut e: QEngine,
+    w: u64,
+    x: MetalBuf, x_off: u64,
+    y: MetalBuf, y_off: u64,
+    m: u64, k: u64,
+) -> () needs { MetalSys } fails { std.Malformed } {
+    let rs = (k / 32u64) * 18u64
+    let p = q_params([m.to_u32(), k.to_u32(), rs.to_u32(), 0u32, 1u32, 0u32])
+    q_dispatch(mut e, e.p_q4, [e.dense_q4.h, x.h, y.h, e.dummy_ids.h], [w, x_off, y_off, 0u64], ((m + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, p[..])?
+}
+
+priv fn q_rmsnorm(mut e: QEngine, src: MetalBuf, w: u64, dst: MetalBuf, n: u64) -> () needs { MetalSys } fails { std.Malformed } {
+    let p = q_params([n.to_u32(), e.cfg.eps.to_bits(), 0u32])
+    q_dispatch(mut e, e.p_norm, [src.h, e.wbuf.h, dst.h], [0u64, w, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+}
+
+priv fn q_moe_pipe(e: QEngine, q: u64) -> u64 {
+    if q == 21u64 { return e.p_iq3s }
+    if q == 23u64 { return e.p_iq4xs }
+    e.p_q6k
+}
+
+pub fn q_load_config(model_path: str) -> QConfig needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let prefix = read_prefix(model_path)?
+    let block_count = q_int(prefix[..], "qwen35moe.block_count")?
+    let nextn = if meta_get_ints(prefix[..], "qwen35moe.nextn_predict_layers")? is .Some(_) { q_int(prefix[..], "qwen35moe.nextn_predict_layers")? } else { 1u64 }
+    let n_layer = block_count - nextn
+    let n_embd = q_int(prefix[..], "qwen35moe.embedding_length")?
+    let n_head = q_int(prefix[..], "qwen35moe.attention.head_count")?
+    let n_head_kv = q_int(prefix[..], "qwen35moe.attention.head_count_kv")?
+    let head_dim = q_int(prefix[..], "qwen35moe.attention.key_length")?
+    let n_rot = if meta_get_ints(prefix[..], "qwen35moe.rope.dimension_count")? is .Some(_) { q_int(prefix[..], "qwen35moe.rope.dimension_count")? } else { head_dim }
+    let rope_base = q_f32(prefix[..], "qwen35moe.rope.freq_base")?.to_f64()
+    let eps = q_f32(prefix[..], "qwen35moe.attention.layer_norm_rms_epsilon")?
+    let n_expert = q_int(prefix[..], "qwen35moe.expert_count")?
+    let n_expert_used = q_int(prefix[..], "qwen35moe.expert_used_count")?
+    let n_ff_exp = q_int(prefix[..], "qwen35moe.expert_feed_forward_length")?
+    let n_ff_shexp = q_int(prefix[..], "qwen35moe.expert_shared_feed_forward_length")?
+    let ssm_state = q_int(prefix[..], "qwen35moe.ssm.state_size")?
+    let ssm_inner = q_int(prefix[..], "qwen35moe.ssm.inner_size")?
+    let ssm_k_heads = q_int(prefix[..], "qwen35moe.ssm.group_count")?
+    let ssm_v_heads = q_int(prefix[..], "qwen35moe.ssm.time_step_rank")?
+    let ssm_conv = q_int(prefix[..], "qwen35moe.ssm.conv_kernel")?
+    let full_interval = if meta_get_ints(prefix[..], "qwen35moe.full_attention_interval")? is .Some(_) { q_int(prefix[..], "qwen35moe.full_attention_interval")? } else { 4u64 }
+    let n_vocab = q_strs(prefix[..], "tokenizer.ggml.tokens")?.len()
+    let q4_mask = std.num.parse_u64(std.sys.Env.var("VEIN_Q4") ?? "31") ?? 31u64
+    let head_q4 = (std.sys.Env.var("VEIN_HEAD") ?? "q4") == "q4"
+    QConfig { n_layer, n_embd, n_head, n_head_kv, head_dim, n_rot, rope_base, eps, n_vocab,
+        n_expert, n_expert_used, n_ff_exp, n_ff_shexp, ssm_state, ssm_inner, ssm_k_heads, ssm_v_heads, ssm_conv, full_interval, q4_mask, head_q4, nextn }
+}
+
+pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+    let cfg = q_load_config(model_path)?
+    let tensors: Map<str, TensorInfo> = Map.new()
+    for t in read_tensors(model_path)? {
+        tensors.insert(t.name.clone(), t.clone())
+    }
+    let ctx = metal_ctx_new()?
+    let (wbuf, mapped) = metal_map_file(ctx, model_path)?
+    let src = std.sys.Fs.read_text(shader_path)?
+    let lib = metal_lib_new(ctx, src)?
+    let p_q8 = metal_pipe_new(ctx, lib, "q_gemv_q8")?
+    let p_iq3s = metal_pipe_new(ctx, lib, "q_gemv_iq3s")?
+    let p_iq4xs = metal_pipe_new(ctx, lib, "q_gemv_iq4xs")?
+    let p_q6k = metal_pipe_new(ctx, lib, "q_gemv_q6k")?
+    let p_q4 = metal_pipe_new(ctx, lib, "q_gemv_q4")?
+    let p_q6k_to_q4 = metal_pipe_new(ctx, lib, "q_q6k_to_q4")?
+    let p_q6k_to_q8 = metal_pipe_new(ctx, lib, "q_q6k_to_q8")?
+    let p_q8_to_q4 = metal_pipe_new(ctx, lib, "q_q8_to_q4")?
+    let p_f32 = metal_pipe_new(ctx, lib, "q_gemv_f32")?
+    let p_f32_dual = metal_pipe_new(ctx, lib, "q_gemv_f32_dual")?
+    let p_norm = metal_pipe_new(ctx, lib, "q_rmsnorm")?
+    let p_embed = metal_pipe_new(ctx, lib, "q_embed_q8")?
+    let p_conv = metal_pipe_new(ctx, lib, "q_conv_silu")?
+    let p_l2 = metal_pipe_new(ctx, lib, "q_l2_heads")?
+    let p_gdn_gate = metal_pipe_new(ctx, lib, "q_gdn_gate")?
+    let p_gdn_step = metal_pipe_new(ctx, lib, "q_gdn_step")?
+    let p_gdn_norm_gate = metal_pipe_new(ctx, lib, "q_gdn_norm_gate")?
+    let p_swiglu = metal_pipe_new(ctx, lib, "q_swiglu")?
+    let p_moe_combine = metal_pipe_new(ctx, lib, "q_moe_combine")?
+    let p_finish_ffn = metal_pipe_new(ctx, lib, "q_finish_ffn")?
+    let p_router_select = metal_pipe_new(ctx, lib, "q_router_select")?
+    let p_attn_q_prep = metal_pipe_new(ctx, lib, "q_attn_q_prep")?
+    let p_attn_k_store = metal_pipe_new(ctx, lib, "q_attn_k_store")?
+    let p_attn_v_store = metal_pipe_new(ctx, lib, "q_attn_v_store")?
+    let p_attention = metal_pipe_new(ctx, lib, "q_attention")?
+    let p_add = metal_pipe_new(ctx, lib, "q_add_inplace")?
+    let p_zero = metal_pipe_new(ctx, lib, "q_zero")?
+    let p_argmax_partial = metal_pipe_new(ctx, lib, "q_argmax_partial")?
+    let p_argmax_final = metal_pipe_new(ctx, lib, "q_argmax_final")?
+    let p_embed_b = metal_pipe_new(ctx, lib, "q_embed_q8_batch")?
+    let p_to_half = metal_pipe_new(ctx, lib, "q_f32_to_half")?
+    let p_gemm_q4 = metal_pipe_new(ctx, lib, "q_gemm_q4_tensor")?
+    let p_gemm_q4_16 = metal_pipe_new(ctx, lib, "q_gemm_q4_tensor16")?
+    let p_gemm_q8 = metal_pipe_new(ctx, lib, "q_gemm_q8_tensor16")?
+    let p_gemm_half = metal_pipe_new(ctx, lib, "q_gemm_half_tensor")?
+    let p_gemm_half_16 = metal_pipe_new(ctx, lib, "q_gemm_half_tensor16")?
+    let p_gemm_f32 = metal_pipe_new(ctx, lib, "q_gemm_f32_batch")?
+    let p_conv_b = metal_pipe_new(ctx, lib, "q_conv_silu_batch")?
+    let p_l2_b = metal_pipe_new(ctx, lib, "q_l2_heads_batch")?
+    let p_gdn_gate_b = metal_pipe_new(ctx, lib, "q_gdn_gate_batch")?
+    let p_gdn_step_b = metal_pipe_new(ctx, lib, "q_gdn_step_batch")?
+    let p_gdn_norm_b = metal_pipe_new(ctx, lib, "q_gdn_norm_gate_batch")?
+    let p_router_sel_b = metal_pipe_new(ctx, lib, "q_router_select_batch")?
+    let p_hist = metal_pipe_new(ctx, lib, "q_moe_hist")?
+    let p_build_tasks = metal_pipe_new(ctx, lib, "q_moe_build_tasks")?
+    let p_scatter = metal_pipe_new(ctx, lib, "q_moe_scatter")?
+    let p_moe_iq3s_b = metal_pipe_new(ctx, lib, "q_moe_iq3s_batch")?
+    let p_moe_iq4xs_b = metal_pipe_new(ctx, lib, "q_moe_iq4xs_batch")?
+    let p_moe_q6k_b = metal_pipe_new(ctx, lib, "q_moe_q6k_batch")?
+    let p_gather_x = metal_pipe_new(ctx, lib, "q_moe_gather_x")?
+    let p_gather_xf = metal_pipe_new(ctx, lib, "q_moe_gather_xf")?
+    let p_combine_tokens = metal_pipe_new(ctx, lib, "q_moe_combine_tokens")?
+    let p_moe_t_iq3s = metal_pipe_new(ctx, lib, "q_moe_t_iq3s")?
+    let p_moe_t_iq4xs = metal_pipe_new(ctx, lib, "q_moe_t_iq4xs")?
+    let p_moe_t_q6k = metal_pipe_new(ctx, lib, "q_moe_t_q6k")?
+    let p_moe_t16_iq3s = metal_pipe_new(ctx, lib, "q_moe_t16_iq3s")?
+    let p_moe_t16_iq4xs = metal_pipe_new(ctx, lib, "q_moe_t16_iq4xs")?
+    let p_moe_t16_q6k = metal_pipe_new(ctx, lib, "q_moe_t16_q6k")?
+    let p_moe_t8_iq3s = metal_pipe_new(ctx, lib, "q_moe_t8_iq3s")?
+    let p_moe_t8_iq4xs = metal_pipe_new(ctx, lib, "q_moe_t8_iq4xs")?
+    let p_moe_t8_q6k = metal_pipe_new(ctx, lib, "q_moe_t8_q6k")?
+    let p_q3k = metal_pipe_new(ctx, lib, "q_gemv_q3k")?
+    let p_q4k = metal_pipe_new(ctx, lib, "q_gemv_q4k")?
+    let p_mtp_concat_b = metal_pipe_new(ctx, lib, "q_mtp_concat_batch")?
+    let p_mtp_concat_one = metal_pipe_new(ctx, lib, "q_mtp_concat_one")?
+    let p_copy = metal_pipe_new(ctx, lib, "q_copy_f32")?
+    let p_copy_half = metal_pipe_new(ctx, lib, "q_copy_half")?
+    let p_bf16 = metal_pipe_new(ctx, lib, "q_bf16_to_f32")?
+    let p_combine_b = metal_pipe_new(ctx, lib, "q_moe_combine_batch")?
+    let p_finish_b = metal_pipe_new(ctx, lib, "q_finish_ffn_batch")?
+    let p_attn_q_b = metal_pipe_new(ctx, lib, "q_attn_q_prep_batch")?
+    let p_attn_k_b = metal_pipe_new(ctx, lib, "q_attn_k_store_batch")?
+    let p_attn_v_b = metal_pipe_new(ctx, lib, "q_attn_v_store_batch")?
+    let p_attn_b = metal_pipe_new(ctx, lib, "q_attention_batch")?
+
+    let tok_embd = q_tensor(tensors, "token_embd.weight")?
+    let out_w = q_tensor(tensors, "output.weight")?
+    let tok_embd_rs = q_row_stride(tok_embd.ggml_type.to_u64(), cfg.n_embd)?
+    let output_rs = q_row_stride(out_w.ggml_type.to_u64(), cfg.n_embd)?
+    let output_norm = q_tensor(tensors, "output_norm.weight")?.offset
+
+    let n_conv = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
+    let dense_cursor: u64 = 0u64
+    let layers: Vec<QLayer> = Vec.new()
+    let il: u64 = 0
+    while il < cfg.n_layer {
+        let pre = "blk.${il}."
+        let is_recr = (il + 1u64) % cfg.full_interval != 0u64
+        let attn_norm = q_tensor(tensors, pre.concat("attn_norm.weight"))?.offset
+        let post_norm = q_tensor(tensors, pre.concat("post_attention_norm.weight"))?.offset
+        let wqkv = if is_recr { q_tensor(tensors, pre.concat("attn_qkv.weight"))?.offset } else { 0u64 }
+        let wgate = if is_recr { q_tensor(tensors, pre.concat("attn_gate.weight"))?.offset } else { 0u64 }
+        let conv_w = if is_recr { q_tensor(tensors, pre.concat("ssm_conv1d.weight"))?.offset } else { 0u64 }
+        let walpha = if is_recr { q_tensor(tensors, pre.concat("ssm_alpha.weight"))?.offset } else { 0u64 }
+        let wbeta = if is_recr { q_tensor(tensors, pre.concat("ssm_beta.weight"))?.offset } else { 0u64 }
+        let ssm_a = if is_recr { q_tensor(tensors, pre.concat("ssm_a"))?.offset } else { 0u64 }
+        let ssm_dt = if is_recr { q_tensor(tensors, pre.concat("ssm_dt.bias"))?.offset } else { 0u64 }
+        let ssm_norm = if is_recr { q_tensor(tensors, pre.concat("ssm_norm.weight"))?.offset } else { 0u64 }
+        let ssm_out = if is_recr { q_tensor(tensors, pre.concat("ssm_out.weight"))?.offset } else { 0u64 }
+        let wq = if is_recr { 0u64 } else { q_tensor(tensors, pre.concat("attn_q.weight"))?.offset }
+        let wk = if is_recr { 0u64 } else { q_tensor(tensors, pre.concat("attn_k.weight"))?.offset }
+        let wv = if is_recr { 0u64 } else { q_tensor(tensors, pre.concat("attn_v.weight"))?.offset }
+        let q_norm = if is_recr { 0u64 } else { q_tensor(tensors, pre.concat("attn_q_norm.weight"))?.offset }
+        let k_norm = if is_recr { 0u64 } else { q_tensor(tensors, pre.concat("attn_k_norm.weight"))?.offset }
+        let wo = if is_recr { 0u64 } else { q_tensor(tensors, pre.concat("attn_output.weight"))?.offset }
+        let router_w = q_tensor(tensors, pre.concat("ffn_gate_inp.weight"))?.offset
+        let shexp_gate_w = q_tensor(tensors, pre.concat("ffn_gate_inp_shexp.weight"))?.offset
+        let shexp_gate = q_tensor(tensors, pre.concat("ffn_gate_shexp.weight"))?.offset
+        let shexp_up = q_tensor(tensors, pre.concat("ffn_up_shexp.weight"))?.offset
+        let shexp_down = q_tensor(tensors, pre.concat("ffn_down_shexp.weight"))?.offset
+        let gte = q_tensor(tensors, pre.concat("ffn_gate_exps.weight"))?
+        let ute = q_tensor(tensors, pre.concat("ffn_up_exps.weight"))?
+        let dte = q_tensor(tensors, pre.concat("ffn_down_exps.weight"))?
+        let gate_rs = q_row_stride(gte.ggml_type.to_u64(), cfg.n_embd)?
+        let up_rs = q_row_stride(ute.ggml_type.to_u64(), cfg.n_embd)?
+        let down_rs = q_row_stride(dte.ggml_type.to_u64(), cfg.n_ff_exp)?
+        let gate_eb = gate_rs * cfg.n_ff_exp
+        let up_eb = up_rs * cfg.n_ff_exp
+        let down_eb = down_rs * cfg.n_embd
+        let state_bytes = cfg.ssm_v_heads * cfg.ssm_state * cfg.ssm_state * 2u64
+        let conv_channels = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
+        let conv_bytes = (cfg.ssm_conv - 1u64) * conv_channels * 4u64
+        // dense Q4 offsets
+        let q4_row = ((cfg.n_embd / 32u64) * 18u64)
+        let q4_row_ssm = ((cfg.ssm_inner / 32u64) * 18u64)
+        let q4_row_att = (((cfg.n_head * cfg.head_dim) / 32u64) * 18u64)
+        let q4_row_she = ((cfg.n_ff_shexp / 32u64) * 18u64)
+        let d_wqkv = if is_recr { dense_cursor } else { 0u64 }
+        if is_recr { dense_cursor += n_conv * q4_row }
+        let d_wgate = if is_recr { dense_cursor } else { 0u64 }
+        if is_recr { dense_cursor += cfg.ssm_inner * q4_row }
+        let d_ssm_out = if is_recr { dense_cursor } else { 0u64 }
+        if is_recr { dense_cursor += cfg.n_embd * q4_row_ssm }
+        let d_wq = if is_recr { 0u64 } else { dense_cursor }
+        if is_recr == false { dense_cursor += cfg.n_head * cfg.head_dim * 2u64 * q4_row }
+        let d_wk = if is_recr { 0u64 } else { dense_cursor }
+        if is_recr == false { dense_cursor += cfg.n_head_kv * cfg.head_dim * q4_row }
+        let d_wv = if is_recr { 0u64 } else { dense_cursor }
+        if is_recr == false { dense_cursor += cfg.n_head_kv * cfg.head_dim * q4_row }
+        let d_wo = if is_recr { 0u64 } else { dense_cursor }
+        if is_recr == false { dense_cursor += cfg.n_embd * q4_row_att }
+        let d_shexp_gate = dense_cursor
+        dense_cursor += cfg.n_ff_shexp * q4_row
+        let d_shexp_up = dense_cursor
+        dense_cursor += cfg.n_ff_shexp * q4_row
+        let d_shexp_down = dense_cursor
+        dense_cursor += cfg.n_embd * q4_row_she
+        layers.push(QLayer {
+            is_recr, attn_norm, post_norm,
+            wqkv, wgate, conv_w, walpha, wbeta, ssm_a, ssm_dt, ssm_norm, ssm_out,
+            wq, wk, wv, q_norm, k_norm, wo,
+            router_w, shexp_gate_w, shexp_gate, shexp_up, shexp_down,
+            gate_exps: gte.offset, up_exps: ute.offset, down_exps: dte.offset,
+            gate_q: gte.ggml_type.to_u64(), up_q: ute.ggml_type.to_u64(), down_q: dte.ggml_type.to_u64(),
+            gate_rs, up_rs, down_rs, gate_eb, up_eb, down_eb,
+            gstate_off: il * state_bytes, gconv_off: il * conv_bytes,
+            d_wqkv, d_wgate, d_ssm_out, d_wq, d_wk, d_wv, d_wo,
+            d_shexp_gate, d_shexp_up, d_shexp_down,
+            router_h_off: il * cfg.n_expert * cfg.n_embd * 2u64,
+        })
+        il += 1u64
+    }
+
+    // MTP (nextn) layer tensors and dense-Q4 offsets
+    let mtp_pre = "blk.${cfg.n_layer}."
+    let m_attn_norm = q_tensor(tensors, mtp_pre.concat("attn_norm.weight"))?.offset
+    let m_post_norm = q_tensor(tensors, mtp_pre.concat("post_attention_norm.weight"))?.offset
+    let m_wq = q_tensor(tensors, mtp_pre.concat("attn_q.weight"))?
+    let m_wk = q_tensor(tensors, mtp_pre.concat("attn_k.weight"))?
+    let m_wv = q_tensor(tensors, mtp_pre.concat("attn_v.weight"))?
+    let m_wo = q_tensor(tensors, mtp_pre.concat("attn_output.weight"))?
+    let m_q_norm = q_tensor(tensors, mtp_pre.concat("attn_q_norm.weight"))?.offset
+    let m_k_norm = q_tensor(tensors, mtp_pre.concat("attn_k_norm.weight"))?.offset
+    let m_router_w = q_tensor(tensors, mtp_pre.concat("ffn_gate_inp.weight"))?.offset
+    let m_shexp_gate_w = q_tensor(tensors, mtp_pre.concat("ffn_gate_inp_shexp.weight"))?.offset
+    let m_shexp_gate = q_tensor(tensors, mtp_pre.concat("ffn_gate_shexp.weight"))?
+    let m_shexp_up = q_tensor(tensors, mtp_pre.concat("ffn_up_shexp.weight"))?
+    let m_shexp_down = q_tensor(tensors, mtp_pre.concat("ffn_down_shexp.weight"))?
+    let m_gate_t = q_tensor(tensors, mtp_pre.concat("ffn_gate_exps.weight"))?
+    let m_up_t = q_tensor(tensors, mtp_pre.concat("ffn_up_exps.weight"))?
+    let m_down_t = q_tensor(tensors, mtp_pre.concat("ffn_down_exps.weight"))?
+    let m_eh = q_tensor(tensors, mtp_pre.concat("nextn.eh_proj.weight"))?
+    let m_enorm = q_tensor(tensors, mtp_pre.concat("nextn.enorm.weight"))?.offset
+    let m_hnorm = q_tensor(tensors, mtp_pre.concat("nextn.hnorm.weight"))?.offset
+    let m_shnorm = q_tensor(tensors, mtp_pre.concat("nextn.shared_head_norm.weight"))?.offset
+    let m_gate_rs = q_row_stride(m_gate_t.ggml_type.to_u64(), cfg.n_embd)?
+    let m_up_rs = q_row_stride(m_up_t.ggml_type.to_u64(), cfg.n_embd)?
+    let m_down_rs = q_row_stride(m_down_t.ggml_type.to_u64(), cfg.n_ff_exp)?
+    let m_gate_eb = m_gate_rs * cfg.n_ff_exp
+    let m_up_eb = m_up_rs * cfg.n_ff_exp
+    let m_down_eb = m_down_rs * cfg.n_embd
+    let m_q4_row = ((cfg.n_embd / 32u64) * 18u64)
+    let m_q4_row_att = (((cfg.n_head * cfg.head_dim) / 32u64) * 18u64)
+    let m_q4_row_2n = (((cfg.n_embd * 2u64) / 32u64) * 18u64)
+    let m_q4_row_she = ((cfg.n_ff_shexp / 32u64) * 18u64)
+    let m_d_wq = dense_cursor
+    dense_cursor += cfg.n_head * cfg.head_dim * 2u64 * m_q4_row
+    let m_d_wk = dense_cursor
+    dense_cursor += cfg.n_head_kv * cfg.head_dim * m_q4_row
+    let m_d_wv = dense_cursor
+    dense_cursor += cfg.n_head_kv * cfg.head_dim * m_q4_row
+    let m_d_wo = dense_cursor
+    dense_cursor += cfg.n_embd * m_q4_row_att
+    let m_d_eh = dense_cursor
+    dense_cursor += cfg.n_embd * m_q4_row_2n
+    let m_d_shexp_gate = dense_cursor
+    dense_cursor += cfg.n_ff_shexp * m_q4_row
+    let m_d_shexp_up = dense_cursor
+    dense_cursor += cfg.n_ff_shexp * m_q4_row
+    let m_d_shexp_down = dense_cursor
+    dense_cursor += cfg.n_embd * m_q4_row_she
+
+    let n_embd = cfg.n_embd
+    let n_slots = cfg.n_expert_used
+    let n_ff_exp = cfg.n_ff_exp
+    let x = metal_buf_new(ctx, n_embd * 4u64)?
+    let xn = metal_buf_new(ctx, n_embd * 4u64)?
+    let proj = metal_buf_new(ctx, (cfg.ssm_inner * 2u64) * 4u64)?
+    let z = metal_buf_new(ctx, cfg.ssm_inner * 4u64)?
+    let conv_out = metal_buf_new(ctx, (cfg.ssm_inner * 2u64) * 4u64)?
+    let qn = metal_buf_new(ctx, cfg.ssm_k_heads * cfg.ssm_state * 4u64)?
+    let kn = metal_buf_new(ctx, cfg.ssm_k_heads * cfg.ssm_state * 4u64)?
+    let alpha = metal_buf_new(ctx, cfg.ssm_v_heads * 4u64)?
+    let beta = metal_buf_new(ctx, cfg.ssm_v_heads * 4u64)?
+    let beta_sig = metal_buf_new(ctx, cfg.ssm_v_heads * 4u64)?
+    let gate_g = metal_buf_new(ctx, cfg.ssm_v_heads * 4u64)?
+    let core = metal_buf_new(ctx, cfg.ssm_inner * 4u64)?
+    let gdn_out = metal_buf_new(ctx, cfg.ssm_inner * 4u64)?
+    let out_proj = metal_buf_new(ctx, n_embd * 4u64)?
+    let post_norm = metal_buf_new(ctx, n_embd * 4u64)?
+    let kin = metal_buf_new(ctx, cfg.n_head_kv * cfg.head_dim * 4u64)?
+    let vin = metal_buf_new(ctx, cfg.n_head_kv * cfg.head_dim * 4u64)?
+    let qout = metal_buf_new(ctx, cfg.n_head * cfg.head_dim * 4u64)?
+    let gate_out = metal_buf_new(ctx, cfg.n_head * cfg.head_dim * 4u64)?
+    let attn_out = metal_buf_new(ctx, cfg.n_head * cfg.head_dim * 4u64)?
+    let router_logits = metal_buf_new(ctx, cfg.n_expert * 4u64)?
+    let router_ids = metal_buf_new(ctx, n_slots * 4u64)?
+    let router_wts = metal_buf_new(ctx, n_slots * 4u64)?
+    let dummy_ids = metal_buf_new(ctx, 4u64)?
+    metal_write_u32(dummy_ids, 0u64, 0u32)
+    let gate_buf = metal_buf_new(ctx, n_slots * n_ff_exp * 4u64)?
+    let up_buf = metal_buf_new(ctx, n_slots * n_ff_exp * 4u64)?
+    let act_buf = metal_buf_new(ctx, n_slots * n_ff_exp * 4u64)?
+    let moe_part = metal_buf_new(ctx, n_slots * n_embd * 4u64)?
+    let moe_out = metal_buf_new(ctx, n_embd * 4u64)?
+    let shexp1 = metal_buf_new(ctx, cfg.n_ff_shexp * 4u64)?
+    let shexp2 = metal_buf_new(ctx, cfg.n_ff_shexp * 4u64)?
+    let shexp_down_buf = metal_buf_new(ctx, n_embd * 4u64)?
+    let gate_scalar = metal_buf_new(ctx, 4u64)?
+    let logits = metal_buf_new(ctx, cfg.n_vocab * 4u64)?
+    let am_vals = metal_buf_new(ctx, 256u64 * 4u64)?
+    let am_idxs = metal_buf_new(ctx, 256u64 * 4u64)?
+    let am_out = metal_buf_new(ctx, 4u64)?
+    let head_q4_rs = (cfg.n_embd / 32u64) * 18u64
+    let head_q4 = metal_buf_new(ctx, cfg.n_vocab * head_q4_rs)?
+    let head_q8_rs = (cfg.n_embd / 32u64) * 34u64
+    let head_q8 = metal_buf_new(ctx, cfg.n_vocab * head_q8_rs)?
+    let dense_q4 = metal_buf_new(ctx, dense_cursor)?
+    let router_h = metal_buf_new(ctx, cfg.n_layer * cfg.n_expert * cfg.n_embd * 2u64)?
+    let gstate = metal_buf_new(ctx, cfg.n_layer * cfg.ssm_v_heads * cfg.ssm_state * cfg.ssm_state * 2u64)?
+    let conv_channels_all = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
+    let gconv = metal_buf_new(ctx, cfg.n_layer * (cfg.ssm_conv - 1u64) * conv_channels_all * 4u64)?
+    // prefill batch buffers (max 512 tokens per chunk)
+    let tmax = 512u64
+    let n_ssm = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
+    let qk_dim = cfg.ssm_k_heads * cfg.ssm_state
+    let v_heads = cfg.ssm_v_heads
+    let qrows = cfg.n_head * cfg.head_dim
+    let krows = cfg.n_head_kv * cfg.head_dim
+    let total_slots_max = tmax * n_slots
+    let max_tasks = total_slots_max
+    let pre_x = metal_buf_new(ctx, tmax * n_embd * 4u64)?
+    let pre_xn = metal_buf_new(ctx, tmax * n_embd * 4u64)?
+    let pre_xn_h = metal_buf_new(ctx, tmax * n_embd * 2u64)?
+    let pre_proj = metal_buf_new(ctx, tmax * n_ssm * 4u64)?
+    let pre_z = metal_buf_new(ctx, tmax * cfg.ssm_inner * 4u64)?
+    let pre_conv = metal_buf_new(ctx, tmax * n_ssm * 4u64)?
+    let pre_qn = metal_buf_new(ctx, tmax * qk_dim * 4u64)?
+    let pre_kn = metal_buf_new(ctx, tmax * qk_dim * 4u64)?
+    let pre_alpha = metal_buf_new(ctx, tmax * v_heads * 4u64)?
+    let pre_beta = metal_buf_new(ctx, tmax * v_heads * 4u64)?
+    let pre_beta_sig = metal_buf_new(ctx, tmax * v_heads * 4u64)?
+    let pre_gate = metal_buf_new(ctx, tmax * v_heads * 4u64)?
+    let pre_core = metal_buf_new(ctx, tmax * cfg.ssm_inner * 4u64)?
+    let pre_gdn_out = metal_buf_new(ctx, tmax * cfg.ssm_inner * 4u64)?
+    let pre_gdn_h = metal_buf_new(ctx, tmax * cfg.ssm_inner * 2u64)?
+    let pre_out_proj = metal_buf_new(ctx, tmax * n_embd * 4u64)?
+    let pre_post_norm = metal_buf_new(ctx, tmax * n_embd * 4u64)?
+    let pre_pn_h = metal_buf_new(ctx, tmax * n_embd * 2u64)?
+    let pre_kin = metal_buf_new(ctx, tmax * krows * 4u64)?
+    let pre_vin = metal_buf_new(ctx, tmax * krows * 4u64)?
+    let pre_qout = metal_buf_new(ctx, tmax * qrows * 4u64)?
+    let pre_gate_out = metal_buf_new(ctx, tmax * qrows * 4u64)?
+    let pre_attn_out = metal_buf_new(ctx, tmax * qrows * 4u64)?
+    let pre_attn_h = metal_buf_new(ctx, tmax * qrows * 2u64)?
+    let pre_router_logits = metal_buf_new(ctx, tmax * cfg.n_expert * 4u64)?
+    let pre_router_ids = metal_buf_new(ctx, total_slots_max * 4u64)?
+    let pre_router_wts = metal_buf_new(ctx, total_slots_max * 4u64)?
+    let pre_gate_buf = metal_buf_new(ctx, total_slots_max * n_ff_exp * 4u64)?
+    let pre_up_buf = metal_buf_new(ctx, total_slots_max * n_ff_exp * 4u64)?
+    let pre_act_buf = metal_buf_new(ctx, total_slots_max * n_ff_exp * 4u64)?
+    let pre_act_h = metal_buf_new(ctx, total_slots_max * n_ff_exp * 2u64)?
+    let pre_gather_h = metal_buf_new(ctx, total_slots_max * n_embd * 2u64)?
+    let pre_q_pos = metal_buf_new(ctx, total_slots_max * 4u64)?
+    let pre_moe_part = metal_buf_new(ctx, total_slots_max * n_embd * 4u64)?
+    let pre_moe_out = metal_buf_new(ctx, tmax * n_embd * 4u64)?
+    let pre_shexp1 = metal_buf_new(ctx, tmax * cfg.n_ff_shexp * 4u64)?
+    let pre_shexp2 = metal_buf_new(ctx, tmax * cfg.n_ff_shexp * 4u64)?
+    let pre_shexp_h = metal_buf_new(ctx, tmax * cfg.n_ff_shexp * 2u64)?
+    let pre_shexp_down = metal_buf_new(ctx, tmax * n_embd * 4u64)?
+    let pre_ids = metal_buf_new(ctx, max_ctx * 4u64)?
+    let pre_hist = metal_buf_new(ctx, 256u64 * 4u64)?
+    let pre_cursor = metal_buf_new(ctx, 256u64 * 4u64)?
+    let pre_task_expert = metal_buf_new(ctx, max_tasks * 4u64)?
+    let pre_task_start = metal_buf_new(ctx, max_tasks * 4u64)?
+    let pre_task_count = metal_buf_new(ctx, max_tasks * 4u64)?
+    let pre_sorted_q = metal_buf_new(ctx, max_tasks * 4u64)?
+    let pre_task_n = metal_buf_new(ctx, 4u64)?
+    let pre_h_all = metal_buf_new(ctx, max_ctx * n_embd * 4u64)?
+    let pre_logits_all = metal_buf_new(ctx, 16u64 * cfg.n_vocab * 4u64)?
+    let pre_verify_argmax = metal_buf_new(ctx, 16u64 * 4u64)?
+    let mtp_h_out = metal_buf_new(ctx, n_embd * 4u64)?
+    let mtp_cur = metal_buf_new(ctx, n_embd * 4u64)?
+    let mtp_concat = metal_buf_new(ctx, 2u64 * n_embd * 4u64)?
+    let mtp_kv_k = metal_buf_new(ctx, cfg.n_head_kv * max_ctx * cfg.head_dim * 2u64)?
+    let mtp_kv_v = metal_buf_new(ctx, cfg.n_head_kv * max_ctx * cfg.head_dim * 2u64)?
+    let mtp_router_f32 = metal_buf_new(ctx, cfg.n_expert * n_embd * 4u64)?
+    let mtp_shexp_gate_f32 = metal_buf_new(ctx, n_embd * 4u64)?
+    let gstate_layer_fl = cfg.ssm_v_heads * cfg.ssm_state * cfg.ssm_state
+    let gconv_layer_fl = 3u64 * (cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner)
+    let gstate_snap_fl = 8u64 * cfg.n_layer * gstate_layer_fl
+    let gconv_snap_fl = 8u64 * cfg.n_layer * gconv_layer_fl
+    let verify_gstate_snap = metal_buf_new(ctx, gstate_snap_fl * 2u64)?
+    let verify_gconv_snap = metal_buf_new(ctx, gconv_snap_fl * 4u64)?
+
+    let kv_k: Vec<MetalBuf> = Vec.new()
+    let kv_v: Vec<MetalBuf> = Vec.new()
+    let il2: u64 = 0
+    while il2 < cfg.n_layer {
+        let l = layers[il2]
+        if l.is_recr {
+            kv_k.push(metal_buf_new(ctx, 16u64)?)
+            kv_v.push(metal_buf_new(ctx, 16u64)?)
+        } else {
+            let bytes = cfg.n_head_kv * max_ctx * cfg.head_dim * 2u64
+            kv_k.push(metal_buf_new(ctx, bytes)?)
+            kv_v.push(metal_buf_new(ctx, bytes)?)
+        }
+        il2 += 1u64
+    }
+
+    let mtp = QMtp { attn_norm: m_attn_norm, post_norm: m_post_norm, q_norm: m_q_norm, k_norm: m_k_norm,
+        router_w: m_router_w, shexp_gate_w: m_shexp_gate_w, enorm: m_enorm, hnorm: m_hnorm,
+        shared_head_norm: m_shnorm, gate_exps: m_gate_t.offset, up_exps: m_up_t.offset, down_exps: m_down_t.offset,
+        gate_rs: m_gate_rs, up_rs: m_up_rs, down_rs: m_down_rs, gate_eb: m_gate_eb, up_eb: m_up_eb, down_eb: m_down_eb,
+        d_wq: m_d_wq, d_wk: m_d_wk, d_wv: m_d_wv, d_wo: m_d_wo, d_eh: m_d_eh,
+        d_shexp_gate: m_d_shexp_gate, d_shexp_up: m_d_shexp_up, d_shexp_down: m_d_shexp_down,
+        s_wq: m_wq.offset, s_wk: m_wk.offset, s_wv: m_wv.offset, s_wo: m_wo.offset, s_eh: m_eh.offset,
+        s_shexp_gate: m_shexp_gate.offset, s_shexp_up: m_shexp_up.offset, s_shexp_down: m_shexp_down.offset }
+    let e = QEngine {
+        cfg, ctx, wbuf, mapped, lib, layers,
+        tok_embd: tok_embd.offset, tok_embd_rs,
+        output_norm, output_w: out_w.offset, output_rs, head_q4, head_q4_rs, head_q8, head_q8_rs, dense_q4, router_h, mtp,
+        p_q8, p_iq3s, p_iq4xs, p_q6k, p_q4, p_q6k_to_q4, p_q6k_to_q8, p_q8_to_q4, p_f32, p_f32_dual, p_norm, p_embed, p_conv, p_l2,
+        p_gdn_gate, p_gdn_step, p_gdn_norm_gate, p_swiglu, p_moe_combine,
+        p_finish_ffn, p_router_select, p_attn_q_prep, p_attn_k_store,
+        p_attn_v_store, p_attention, p_add, p_zero, p_argmax_partial, p_argmax_final,
+        p_embed_b, p_to_half, p_gemm_q4, p_gemm_q4_16, p_gemm_q8, p_gemm_half, p_gemm_half_16, p_gemm_f32, p_conv_b, p_l2_b, p_gdn_gate_b,
+        p_gdn_step_b, p_gdn_norm_b, p_router_sel_b, p_hist, p_build_tasks, p_scatter,
+        p_moe_iq3s_b, p_moe_iq4xs_b, p_moe_q6k_b,
+        p_gather_x, p_gather_xf, p_combine_tokens, p_moe_t_iq3s, p_moe_t_iq4xs, p_moe_t_q6k,
+        p_moe_t16_iq3s, p_moe_t16_iq4xs, p_moe_t16_q6k,
+        p_moe_t8_iq3s, p_moe_t8_iq4xs, p_moe_t8_q6k,
+        p_q3k, p_q4k, p_mtp_concat_b, p_mtp_concat_one, p_copy, p_copy_half, p_bf16, p_combine_b, p_finish_b,
+        p_attn_q_b, p_attn_k_b, p_attn_v_b, p_attn_b,
+        pre_x, pre_xn, pre_xn_h, pre_proj, pre_z, pre_conv, pre_qn, pre_kn,
+        pre_alpha, pre_beta, pre_beta_sig, pre_gate, pre_core, pre_gdn_out, pre_gdn_h,
+        pre_out_proj, pre_post_norm, pre_pn_h, pre_kin, pre_vin, pre_qout, pre_gate_out,
+        pre_attn_out, pre_attn_h, pre_router_logits, pre_router_ids, pre_router_wts,
+        pre_gate_buf, pre_up_buf, pre_act_buf, pre_act_h, pre_gather_h, pre_q_pos, pre_moe_part, pre_moe_out,
+        pre_shexp1, pre_shexp2, pre_shexp_h, pre_shexp_down, pre_ids,
+        pre_hist, pre_cursor, pre_task_expert, pre_task_start, pre_task_count, pre_sorted_q, pre_task_n,
+        pre_h_all, pre_logits_all, pre_verify_argmax,
+        mtp_h_out, mtp_cur, mtp_concat, mtp_kv_k, mtp_kv_v, mtp_router_f32, mtp_shexp_gate_f32, verify_gstate_snap, verify_gconv_snap,
+        x, xn, proj, z, conv_out, qn, kn, alpha, beta, beta_sig, gate_g, core, gdn_out,
+        out_proj, post_norm, kin, vin, qout, gate_out, attn_out,
+        router_logits, router_ids, router_wts, dummy_ids,
+        gate_buf, up_buf, act_buf, moe_part, moe_out, shexp1, shexp2,
+        shexp_down_buf, gate_scalar, logits, am_vals, am_idxs, am_out,
+        kv_k, kv_v, gstate, gconv, max_ctx,
+        profile: false, prof: Map.new(),
+        dump_dir: "", dump_pos: 0u64, dump_layer: 0u64,
+    }
+    // zero GDN state and conv buffers
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    let ns = gstate.len / 4u64
+    let stride = 4096u64 * 256u64
+    let np = q_params([ns.to_u32(), stride.to_u32()])
+    q_dispatch(mut e, e.p_zero, [e.gstate.h], [0u64], 4096u32, 1u32, 1u32, 256u32, 1u32, 1u32, np[..])?
+    let nc = gconv.len / 4u64
+    let cp = q_params([nc.to_u32(), stride.to_u32()])
+    q_dispatch(mut e, e.p_zero, [e.gconv.h], [0u64], 4096u32, 1u32, 1u32, 256u32, 1u32, 1u32, cp[..])?
+    // convert dense Q8_0 weights to Q4_0
+    let cil: u64 = 0
+    while cil < e.cfg.n_layer {
+        let L = e.layers[cil]
+        if L.is_recr {
+            let nb1 = n_conv * (e.cfg.n_embd / 32u64)
+            let p1 = q_params([nb1.to_u32()])
+            q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [L.wqkv, L.d_wqkv], ((nb1 + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p1[..])?
+            let nb2 = e.cfg.ssm_inner * (e.cfg.n_embd / 32u64)
+            let p2 = q_params([nb2.to_u32()])
+            q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [L.wgate, L.d_wgate], ((nb2 + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p2[..])?
+            let nb3 = e.cfg.n_embd * (e.cfg.ssm_inner / 32u64)
+            let p3 = q_params([nb3.to_u32()])
+            q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [L.ssm_out, L.d_ssm_out], ((nb3 + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p3[..])?
+        } else {
+            let nbq = e.cfg.n_head * e.cfg.head_dim * 2u64 * (e.cfg.n_embd / 32u64)
+            let pq = q_params([nbq.to_u32()])
+            q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [L.wq, L.d_wq], ((nbq + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pq[..])?
+            let nbk = e.cfg.n_head_kv * e.cfg.head_dim * (e.cfg.n_embd / 32u64)
+            let pk = q_params([nbk.to_u32()])
+            q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [L.wk, L.d_wk], ((nbk + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pk[..])?
+            q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [L.wv, L.d_wv], ((nbk + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pk[..])?
+            let nbo = e.cfg.n_embd * ((e.cfg.n_head * e.cfg.head_dim) / 32u64)
+            let po = q_params([nbo.to_u32()])
+            q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [L.wo, L.d_wo], ((nbo + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, po[..])?
+        }
+        let nbs = e.cfg.n_ff_shexp * (e.cfg.n_embd / 32u64)
+        let ps = q_params([nbs.to_u32()])
+        q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [L.shexp_gate, L.d_shexp_gate], ((nbs + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ps[..])?
+        q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [L.shexp_up, L.d_shexp_up], ((nbs + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ps[..])?
+        let nbsd = e.cfg.n_embd * (e.cfg.n_ff_shexp / 32u64)
+        let psd = q_params([nbsd.to_u32()])
+        q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [L.shexp_down, L.d_shexp_down], ((nbsd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, psd[..])?
+        cil += 1u64
+    }
+    // convert MTP BF16 router/gate weights to F32
+    let bfp = q_params([(e.cfg.n_expert * e.cfg.n_embd).to_u32(), 0u32])
+    q_dispatch(mut e, e.p_bf16, [e.wbuf.h, e.mtp_router_f32.h], [e.mtp.router_w, 0u64], ((e.cfg.n_expert * e.cfg.n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, bfp[..])?
+    let bfs = q_params([e.cfg.n_embd.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_bf16, [e.wbuf.h, e.mtp_shexp_gate_f32.h], [e.mtp.shexp_gate_w, 0u64], ((e.cfg.n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, bfs[..])?
+    // convert MTP dense Q8_0 weights to Q4_0
+    let mb_wq = (2u64 * e.cfg.n_head * e.cfg.head_dim) * (e.cfg.n_embd / 32u64)
+    let pmq = q_params([mb_wq.to_u32()])
+    q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [m_wq.offset, m_d_wq], ((mb_wq + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pmq[..])?
+    let mb_k = (e.cfg.n_head_kv * e.cfg.head_dim) * (e.cfg.n_embd / 32u64)
+    let pmk = q_params([mb_k.to_u32()])
+    q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [m_wk.offset, m_d_wk], ((mb_k + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pmk[..])?
+    q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [m_wv.offset, m_d_wv], ((mb_k + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pmk[..])?
+    let mb_o = e.cfg.n_embd * ((e.cfg.n_head * e.cfg.head_dim) / 32u64)
+    let pmo = q_params([mb_o.to_u32()])
+    q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [m_wo.offset, m_d_wo], ((mb_o + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pmo[..])?
+    let mb_eh = e.cfg.n_embd * ((2u64 * e.cfg.n_embd) / 32u64)
+    let pmeh = q_params([mb_eh.to_u32()])
+    q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [m_eh.offset, m_d_eh], ((mb_eh + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pmeh[..])?
+    let mb_she = e.cfg.n_ff_shexp * (e.cfg.n_embd / 32u64)
+    let pmshe = q_params([mb_she.to_u32()])
+    q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [m_shexp_gate.offset, m_d_shexp_gate], ((mb_she + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pmshe[..])?
+    q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [m_shexp_up.offset, m_d_shexp_up], ((mb_she + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pmshe[..])?
+    let mb_shed = e.cfg.n_embd * (e.cfg.n_ff_shexp / 32u64)
+    let pmshed = q_params([mb_shed.to_u32()])
+    q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [m_shexp_down.offset, m_d_shexp_down], ((mb_shed + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pmshed[..])?
+    // convert router F32 weights to half once
+    let rhn = e.cfg.n_layer
+    let rhi: u64 = 0
+    while rhi < rhn {
+        let RL = e.layers[rhi]
+        let rnp = q_params([(e.cfg.n_expert * e.cfg.n_embd).to_u32(), 0u32])
+        q_dispatch(mut e, e.p_to_half, [e.wbuf.h, e.router_h.h], [RL.router_w, RL.router_h_off], ((e.cfg.n_expert * e.cfg.n_embd + 1023u64) / 1024u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rnp[..])?
+        rhi += 1u64
+    }
+    // convert Q6_K output head once (both Q8 and Q4; Q4 used for MTP draft head)
+    let nhb = e.cfg.n_vocab * (e.cfg.n_embd / 32u64)
+    let cvt8 = q_params([e.cfg.n_vocab.to_u32(), e.output_rs.to_u32(), head_q8_rs.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_q6k_to_q8, [e.wbuf.h, e.head_q8.h], [e.output_w, 0u64], ((nhb + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cvt8[..])?
+    let cvt4 = q_params([e.cfg.n_vocab.to_u32(), e.output_rs.to_u32(), head_q4_rs.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_q6k_to_q4, [e.wbuf.h, e.head_q4.h], [e.output_w, 0u64], ((nhb + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cvt4[..])?
+    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+    let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+    if rc != 0i32 { fail std.Malformed { at: 52_020u64 } }
+    e
+}
+
+pub fn q_free(mut e: QEngine) needs { MetalSys } {
+    metal_pipe_free(e.p_q8)
+    metal_pipe_free(e.p_iq3s)
+    metal_pipe_free(e.p_iq4xs)
+    metal_pipe_free(e.p_q6k)
+    metal_pipe_free(e.p_q4)
+    metal_pipe_free(e.p_q6k_to_q4)
+    metal_pipe_free(e.p_q6k_to_q8)
+    metal_pipe_free(e.p_q8_to_q4)
+    metal_pipe_free(e.p_f32)
+    metal_pipe_free(e.p_f32_dual)
+    metal_pipe_free(e.p_norm)
+    metal_pipe_free(e.p_embed)
+    metal_pipe_free(e.p_conv)
+    metal_pipe_free(e.p_l2)
+    metal_pipe_free(e.p_gdn_gate)
+    metal_pipe_free(e.p_gdn_step)
+    metal_pipe_free(e.p_gdn_norm_gate)
+    metal_pipe_free(e.p_swiglu)
+    metal_pipe_free(e.p_moe_combine)
+    metal_pipe_free(e.p_finish_ffn)
+    metal_pipe_free(e.p_router_select)
+    metal_pipe_free(e.p_attn_q_prep)
+    metal_pipe_free(e.p_attn_k_store)
+    metal_pipe_free(e.p_attn_v_store)
+    metal_pipe_free(e.p_attention)
+    metal_pipe_free(e.p_add)
+    metal_pipe_free(e.p_zero)
+    metal_pipe_free(e.p_argmax_partial)
+    metal_pipe_free(e.p_argmax_final)
+    metal_buf_free(e.x)
+    metal_buf_free(e.xn)
+    metal_buf_free(e.proj)
+    metal_buf_free(e.z)
+    metal_buf_free(e.conv_out)
+    metal_buf_free(e.qn)
+    metal_buf_free(e.kn)
+    metal_buf_free(e.alpha)
+    metal_buf_free(e.beta)
+    metal_buf_free(e.beta_sig)
+    metal_buf_free(e.gate_g)
+    metal_buf_free(e.core)
+    metal_buf_free(e.gdn_out)
+    metal_buf_free(e.out_proj)
+    metal_buf_free(e.post_norm)
+    metal_buf_free(e.kin)
+    metal_buf_free(e.vin)
+    metal_buf_free(e.qout)
+    metal_buf_free(e.gate_out)
+    metal_buf_free(e.attn_out)
+    metal_buf_free(e.router_logits)
+    metal_buf_free(e.router_ids)
+    metal_buf_free(e.router_wts)
+    metal_buf_free(e.dummy_ids)
+    metal_buf_free(e.gate_buf)
+    metal_buf_free(e.up_buf)
+    metal_buf_free(e.act_buf)
+    metal_buf_free(e.moe_part)
+    metal_buf_free(e.moe_out)
+    metal_buf_free(e.shexp1)
+    metal_buf_free(e.shexp2)
+    metal_buf_free(e.shexp_down_buf)
+    metal_buf_free(e.gate_scalar)
+    metal_buf_free(e.logits)
+    metal_buf_free(e.am_vals)
+    metal_buf_free(e.am_idxs)
+    metal_buf_free(e.am_out)
+    metal_buf_free(e.head_q4)
+    metal_buf_free(e.head_q8)
+    metal_buf_free(e.dense_q4)
+    metal_buf_free(e.gstate)
+    metal_buf_free(e.gconv)
+    for b in e.kv_k { metal_buf_free(b) }
+    for b in e.kv_v { metal_buf_free(b) }
+    metal_lib_free(e.lib)
+    metal_buf_free(e.wbuf)
+    metal_unmap_file(e.wbuf.ptr, e.mapped)
+    metal_ctx_free(e.ctx)
+}
+
+priv fn q_dump(mut e: QEngine, name: str, buf: MetalBuf, off: u64, nbytes: u64) -> () needs { std.Unsafe, std.sys.Fs } fails { std.sys.IoError } {
+    let data = metal_read_bytes(buf, off, nbytes)
+    let path = e.dump_dir.concat("/").concat(name).concat(".bin")
+    std.sys.Fs.write(path, data)?
+}
+
+priv fn q_dump_active(mut e: QEngine, name: str, buf: MetalBuf, off: u64, nbytes: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    q_sync(mut e)?
+    q_dump(mut e, name, buf, off, nbytes)?
+    MetalSys.vm_cmd_begin(e.ctx.h)
+}
+
+pub fn q_argmax(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed } {
+    let n = e.cfg.n_vocab
+    let p = q_params([n.to_u32(), 256u32, 0u32, 0u32])
+    q_dispatch(mut e, e.p_argmax_partial, [e.logits.h, e.am_vals.h, e.am_idxs.h], [0u64, 0u64, 0u64], 256u32, 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+    q_dispatch(mut e, e.p_argmax_final, [e.am_vals.h, e.am_idxs.h, e.am_out.h], [0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 32u32, 1u32, 1u32, p[..])?
+}
+
+pub fn q_forward(mut e: QEngine, token: u32, pos: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    if pos >= e.max_ctx { fail std.Malformed { at: 52_462u64 } }
+    let cfg = e.cfg
+    let n_embd = cfg.n_embd
+    let n_slots = cfg.n_expert_used
+    let n_ff_exp = cfg.n_ff_exp
+    let n_ssm = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_v_heads * (cfg.ssm_inner / cfg.ssm_v_heads)
+    // n_ssm = 2*2048 + 4096 = 8192
+    // embedding
+    let ep = q_params([cfg.n_embd.to_u32(), cfg.n_embd.to_u32(), e.tok_embd_rs.to_u32(), 0u32, 1u32, 0u32])
+    let emb_off = e.tok_embd + token.to_u64() * e.tok_embd_rs
+    q_dispatch(mut e, e.p_embed, [e.wbuf.h, e.x.h], [emb_off, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ep[..])?
+    if e.dump_dir.len() > 0u64 && pos == e.dump_pos && e.dump_layer == 0u64 {
+        q_dump_active(mut e, "embed", e.x, 0u64, n_embd * 4u64)?
+    }
+
+    let il: u64 = 0
+    while il < cfg.n_layer {
+        let L = e.layers[il]
+        let dump = e.dump_dir.len() > 0u64 && pos == e.dump_pos && il == e.dump_layer
+        q_rmsnorm(mut e, e.x, L.attn_norm, e.xn, n_embd)?
+        if dump { q_dump_active(mut e, "attn_norm-${il}", e.xn, 0u64, n_embd * 4u64)? }
+
+        if L.is_recr {
+            // qkv + gate projections (Q8_0)
+            if cfg.q4_mask & 1u64 != 0u64 {
+                q_gemv_d4(mut e, L.d_wqkv, e.xn, 0u64, e.proj, 0u64, n_ssm, n_embd)?
+            } else {
+                q_gemv(mut e, e.p_q8, L.wqkv, e.xn, 0u64, e.proj, 0u64, e.dummy_ids, n_ssm, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+            }
+            if cfg.q4_mask & 2u64 != 0u64 {
+                q_gemv_d4(mut e, L.d_wgate, e.xn, 0u64, e.z, 0u64, cfg.ssm_inner, n_embd)?
+            } else {
+                q_gemv(mut e, e.p_q8, L.wgate, e.xn, 0u64, e.z, 0u64, e.dummy_ids, cfg.ssm_inner, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+            }
+            if dump {
+                q_dump_active(mut e, "z-${il}", e.z, 0u64, cfg.ssm_inner * 4u64)?
+                q_dump_active(mut e, "proj-${il}", e.proj, 0u64, n_ssm * 4u64)?
+                q_dump_active(mut e, "gconv-${il}", e.gconv, L.gconv_off, (cfg.ssm_conv - 1u64) * cfg.ssm_inner * 4u64)?
+            }
+            // conv + silu, updates conv state
+            let cp = q_params([n_ssm.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_conv, [e.proj.h, e.gconv.h, e.wbuf.h, e.conv_out.h], [0u64, L.gconv_off, L.conv_w, 0u64], ((n_ssm + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cp[..])?
+            if dump { q_dump_active(mut e, "conv_output_silu-${il}", e.conv_out, 0u64, n_ssm * 4u64)? }
+            // alpha / beta projections (f32 weight 2048x32)
+            let abp = q_params([cfg.ssm_v_heads.to_u32(), n_embd.to_u32(), (n_embd * 4u64).to_u32(), 0u32, 1u32, 0u32])
+            q_dispatch(mut e, e.p_f32_dual, [e.wbuf.h, e.wbuf.h, e.xn.h, e.alpha.h, e.beta.h, e.dummy_ids.h],
+                [L.walpha, L.wbeta, 0u64, 0u64, 0u64, 0u64], ((cfg.ssm_v_heads + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, abp[..])?
+            let l2p = q_params([cfg.ssm_k_heads.to_u32(), cfg.ssm_state.to_u32(), cfg.eps.to_bits(), 0u32])
+            q_dispatch(mut e, e.p_l2, [e.conv_out.h, e.qn.h, e.kn.h], [0u64, 0u64, 0u64], cfg.ssm_k_heads.to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, l2p[..])?
+            if dump {
+                q_dump_active(mut e, "q_conv_predelta-${il}", e.qn, 0u64, cfg.ssm_k_heads * cfg.ssm_state * 4u64)?
+                q_dump_active(mut e, "k_conv_predelta-${il}", e.kn, 0u64, cfg.ssm_k_heads * cfg.ssm_state * 4u64)?
+                q_dump_active(mut e, "v_conv_predelta-${il}", e.conv_out, cfg.ssm_k_heads * cfg.ssm_state * 2u64 * 4u64, cfg.ssm_inner * 4u64)?
+            }
+            let ggp = q_params([cfg.ssm_v_heads.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_gdn_gate, [e.alpha.h, e.beta.h, e.wbuf.h, e.wbuf.h, e.beta_sig.h, e.gate_g.h],
+                [0u64, 0u64, L.ssm_a, L.ssm_dt, 0u64, 0u64], 1u32, 1u32, 1u32, 32u32, 1u32, 1u32, ggp[..])?
+            if dump {
+                q_dump_active(mut e, "alpha-${il}", e.alpha, 0u64, cfg.ssm_v_heads * 4u64)?
+                q_dump_active(mut e, "beta-${il}", e.beta, 0u64, cfg.ssm_v_heads * 4u64)?
+                q_dump_active(mut e, "beta_sig-${il}", e.beta_sig, 0u64, cfg.ssm_v_heads * 4u64)?
+                q_dump_active(mut e, "gate-${il}", e.gate_g, 0u64, cfg.ssm_v_heads * 4u64)?
+            }
+            let gsp = q_params([cfg.ssm_v_heads.to_u32(), cfg.ssm_k_heads.to_u32(), cfg.ssm_state.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.ssm_state.to_f32()))])
+            q_dispatch(mut e, e.p_gdn_step, [e.qn.h, e.kn.h, e.conv_out.h, e.beta_sig.h, e.gate_g.h, e.gstate.h, e.core.h],
+                [0u64, 0u64, cfg.ssm_k_heads * cfg.ssm_state * 2u64 * 4u64, 0u64, 0u64, L.gstate_off, 0u64], cfg.ssm_v_heads.to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, gsp[..])?
+            if dump {
+                q_dump_active(mut e, "core-${il}", e.core, 0u64, cfg.ssm_inner * 4u64)?
+            }
+            let ngp = q_params([cfg.ssm_state.to_u32(), cfg.eps.to_bits(), 0u32])
+            q_dispatch(mut e, e.p_gdn_norm_gate, [e.core.h, e.z.h, e.wbuf.h, e.gdn_out.h], [0u64, 0u64, L.ssm_norm, 0u64], cfg.ssm_v_heads.to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, ngp[..])?
+            if dump {
+                q_dump_active(mut e, "gdn_out-${il}", e.gdn_out, 0u64, cfg.ssm_inner * 4u64)?
+            }
+            if cfg.q4_mask & 4u64 != 0u64 {
+                q_gemv_d4(mut e, L.d_ssm_out, e.gdn_out, 0u64, e.out_proj, 0u64, n_embd, cfg.ssm_inner)?
+            } else {
+                q_gemv(mut e, e.p_q8, L.ssm_out, e.gdn_out, 0u64, e.out_proj, 0u64, e.dummy_ids, n_embd, cfg.ssm_inner, (cfg.ssm_inner / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+            }
+        } else {
+            // full attention: q+gate, k, v (Q8_0)
+            if cfg.q4_mask & 8u64 != 0u64 {
+                q_gemv_d4(mut e, L.d_wq, e.xn, 0u64, e.proj, 0u64, cfg.n_head * cfg.head_dim * 2u64, n_embd)?
+                q_gemv_d4(mut e, L.d_wk, e.xn, 0u64, e.kin, 0u64, cfg.n_head_kv * cfg.head_dim, n_embd)?
+                q_gemv_d4(mut e, L.d_wv, e.xn, 0u64, e.vin, 0u64, cfg.n_head_kv * cfg.head_dim, n_embd)?
+            } else {
+                q_gemv(mut e, e.p_q8, L.wq, e.xn, 0u64, e.proj, 0u64, e.dummy_ids, cfg.n_head * cfg.head_dim * 2u64, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+                q_gemv(mut e, e.p_q8, L.wk, e.xn, 0u64, e.kin, 0u64, e.dummy_ids, cfg.n_head_kv * cfg.head_dim, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+                q_gemv(mut e, e.p_q8, L.wv, e.xn, 0u64, e.vin, 0u64, e.dummy_ids, cfg.n_head_kv * cfg.head_dim, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+            }
+            let aqp = q_params([cfg.n_head.to_u32(), cfg.head_dim.to_u32(), cfg.n_rot.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), (cfg.head_dim * 2u64).to_u32()])
+            q_dispatch(mut e, e.p_attn_q_prep, [e.proj.h, e.wbuf.h, e.qout.h, e.gate_out.h], [0u64, L.q_norm, 0u64, 0u64], cfg.n_head.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, aqp[..])?
+            let akp = q_params([cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), cfg.n_rot.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), cfg.head_dim.to_u32()])
+            q_dispatch(mut e, e.p_attn_k_store, [e.kin.h, e.wbuf.h, e.kv_k[il].h], [0u64, L.k_norm, 0u64], cfg.n_head_kv.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, akp[..])?
+            q_dispatch(mut e, e.p_attn_v_store, [e.vin.h, e.kv_v[il].h], [0u64, 0u64], cfg.n_head_kv.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, akp[..])?
+            let atp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32())), 0u32, 0u32])
+            q_dispatch(mut e, e.p_attention, [e.qout.h, e.gate_out.h, e.kv_k[il].h, e.kv_v[il].h, e.attn_out.h], [0u64, 0u64, 0u64, 0u64, 0u64], cfg.n_head.to_u32(), 1u32, 1u32, 32u32, 1u32, 1u32, atp[..])?
+            if cfg.q4_mask & 8u64 != 0u64 {
+                q_gemv_d4(mut e, L.d_wo, e.attn_out, 0u64, e.out_proj, 0u64, n_embd, cfg.n_head * cfg.head_dim)?
+            } else {
+                q_gemv(mut e, e.p_q8, L.wo, e.attn_out, 0u64, e.out_proj, 0u64, e.dummy_ids, n_embd, cfg.n_head * cfg.head_dim, ((cfg.n_head * cfg.head_dim) / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+            }
+        }
+        if dump { q_dump_active(mut e, "attn_output-${il}", e.out_proj, 0u64, n_embd * 4u64)? }
+        // residual add + post-attention norm
+        let addp = q_params([n_embd.to_u32(), 0u32])
+        q_dispatch(mut e, e.p_add, [e.x.h, e.out_proj.h], [0u64, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, addp[..])?
+        q_rmsnorm(mut e, e.x, L.post_norm, e.post_norm, n_embd)?
+
+        // MoE router (F32 256 x 2048)
+        q_gemv(mut e, e.p_f32, L.router_w, e.post_norm, 0u64, e.router_logits, 0u64, e.dummy_ids, cfg.n_expert, n_embd, n_embd * 4u64, 0u64, 1u64, 0u64)?
+        let rsp = q_params([cfg.n_expert.to_u32(), n_slots.to_u32(), 0u32, 0u32])
+        q_dispatch(mut e, e.p_router_select, [e.router_logits.h, e.router_ids.h, e.router_wts.h], [0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, rsp[..])?
+        if dump {
+            q_dump_active(mut e, "router_logits-${il}", e.router_logits, 0u64, cfg.n_expert * 4u64)?
+            q_dump_active(mut e, "router_ids-${il}", e.router_ids, 0u64, n_slots * 4u64)?
+            q_dump_active(mut e, "router_wts-${il}", e.router_wts, 0u64, n_slots * 4u64)?
+        }
+
+        // routed experts: gate, up, swiglu, down
+        let gate_pipe = q_moe_pipe(e, L.gate_q)
+        let up_pipe = q_moe_pipe(e, L.up_q)
+        let down_pipe = q_moe_pipe(e, L.down_q)
+        q_gemv(mut e, gate_pipe, L.gate_exps, e.post_norm, 0u64, e.gate_buf, 0u64, e.router_ids, n_ff_exp, n_embd, L.gate_rs, L.gate_eb, n_slots, 0u64)?
+        q_gemv(mut e, up_pipe, L.up_exps, e.post_norm, 0u64, e.up_buf, 0u64, e.router_ids, n_ff_exp, n_embd, L.up_rs, L.up_eb, n_slots, 0u64)?
+        if dump {
+            q_dump_active(mut e, "gate_buf-${il}", e.gate_buf, 0u64, n_slots * n_ff_exp * 4u64)?
+            q_dump_active(mut e, "up_buf-${il}", e.up_buf, 0u64, n_slots * n_ff_exp * 4u64)?
+        }
+        let swp = q_params([(n_slots * n_ff_exp).to_u32(), 0u32])
+        q_dispatch(mut e, e.p_swiglu, [e.gate_buf.h, e.up_buf.h, e.act_buf.h], [0u64, 0u64, 0u64], ((n_slots * n_ff_exp + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp[..])?
+        q_gemv(mut e, down_pipe, L.down_exps, e.act_buf, 0u64, e.moe_part, 0u64, e.router_ids, n_embd, n_ff_exp, L.down_rs, L.down_eb, n_slots, n_ff_exp)?
+        if dump { q_dump_active(mut e, "moe_part-${il}", e.moe_part, 0u64, n_slots * n_embd * 4u64)? }
+        let mcp = q_params([n_embd.to_u32(), n_slots.to_u32()])
+        q_dispatch(mut e, e.p_moe_combine, [e.moe_part.h, e.router_wts.h, e.moe_out.h], [0u64, 0u64, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mcp[..])?
+        if dump { q_dump_active(mut e, "ffn_moe_out-${il}", e.moe_out, 0u64, n_embd * 4u64)? }
+
+        // shared expert (Q8_0 dense)
+        let she = cfg.n_ff_shexp
+        if cfg.q4_mask & 16u64 != 0u64 {
+            q_gemv_d4(mut e, L.d_shexp_gate, e.post_norm, 0u64, e.shexp1, 0u64, she, n_embd)?
+            q_gemv_d4(mut e, L.d_shexp_up, e.post_norm, 0u64, e.shexp2, 0u64, she, n_embd)?
+        } else {
+            q_gemv(mut e, e.p_q8, L.shexp_gate, e.post_norm, 0u64, e.shexp1, 0u64, e.dummy_ids, she, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+            q_gemv(mut e, e.p_q8, L.shexp_up, e.post_norm, 0u64, e.shexp2, 0u64, e.dummy_ids, she, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+        }
+        let swp2 = q_params([she.to_u32(), 0u32])
+        q_dispatch(mut e, e.p_swiglu, [e.shexp1.h, e.shexp2.h, e.shexp1.h], [0u64, 0u64, 0u64], ((she + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp2[..])?
+        if cfg.q4_mask & 16u64 != 0u64 {
+            q_gemv_d4(mut e, L.d_shexp_down, e.shexp1, 0u64, e.shexp_down_buf, 0u64, n_embd, she)?
+        } else {
+            q_gemv(mut e, e.p_q8, L.shexp_down, e.shexp1, 0u64, e.shexp_down_buf, 0u64, e.dummy_ids, n_embd, she, (she / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+        }
+        if dump {
+            q_dump_active(mut e, "ffn_shexp-${il}", e.shexp_down_buf, 0u64, n_embd * 4u64)?
+        }
+        let fp = q_params([n_embd.to_u32(), n_embd.to_u32(), 0u32, 0u32])
+        q_dispatch(mut e, e.p_finish_ffn, [e.wbuf.h, e.post_norm.h, e.moe_out.h, e.shexp_down_buf.h, e.x.h, e.gate_scalar.h],
+            [L.shexp_gate_w, 0u64, 0u64, 0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, fp[..])?
+        if dump {
+            q_dump_active(mut e, "shared_expert_gate-${il}", e.gate_scalar, 0u64, 4u64)?
+        }
+        if dump { q_dump_active(mut e, "l_out-${il}", e.x, 0u64, n_embd * 4u64)? }
+        il += 1u64
+    }
+
+    q_rmsnorm(mut e, e.x, e.output_norm, e.xn, n_embd)?
+    // output head Q6_K
+    if cfg.head_q4 {
+        let hp = q_params([cfg.n_vocab.to_u32(), n_embd.to_u32(), e.head_q4_rs.to_u32(), 0u32, 1u32, 0u32])
+        q_dispatch(mut e, e.p_q4, [e.head_q4.h, e.xn.h, e.logits.h, e.dummy_ids.h], [0u64, 0u64, 0u64, 0u64], ((cfg.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+    } else {
+        let hp = q_params([cfg.n_vocab.to_u32(), n_embd.to_u32(), e.head_q8_rs.to_u32(), 0u32, 1u32, 0u32])
+        q_dispatch(mut e, e.p_q8, [e.head_q8.h, e.xn.h, e.logits.h, e.dummy_ids.h], [0u64, 0u64, 0u64, 0u64], ((cfg.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+    }
+}
+
+priv fn q_rmsnorm_b(mut e: QEngine, src: MetalBuf, src_off: u64, w: u64, dst: MetalBuf, dst_off: u64, n: u64, t: u64) -> () needs { MetalSys } fails { std.Malformed } {
+    let p = q_params([n.to_u32(), e.cfg.eps.to_bits(), 0u32])
+    q_dispatch(mut e, e.p_norm, [src.h, e.wbuf.h, dst.h], [src_off, w, dst_off], t.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+}
+
+priv fn q_to_half_b(mut e: QEngine, src: MetalBuf, dst: MetalBuf, total: u64) -> () needs { MetalSys } fails { std.Malformed } {
+    let p = q_params([total.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_to_half, [src.h, dst.h], [0u64, 0u64], ((total + 1023u64) / 1024u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+}
+
+priv fn q_to_half_off_b(mut e: QEngine, src: MetalBuf, src_off: u64, dst: MetalBuf, dst_off: u64, total: u64) -> () needs { MetalSys } fails { std.Malformed } {
+    let p = q_params([total.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_to_half, [src.h, dst.h], [src_off, dst_off], ((total + 1023u64) / 1024u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+}
+
+priv fn q_gemm_q4_b(mut e: QEngine, w: u64, xh: MetalBuf, y: MetalBuf, m: u64, t: u64, k: u64) -> () needs { MetalSys } fails { std.Malformed } {
+    let rs = (k / 32u64) * 18u64
+    let p = q_params([m.to_u32(), t.to_u32(), k.to_u32(), rs.to_u32()])
+    if t <= 16u64 {
+        q_dispatch(mut e, e.p_gemm_q4_16, [e.dense_q4.h, xh.h, y.h], [w, 0u64, 0u64], ((m + 63u64) / 64u64).to_u32(), ((t + 15u64) / 16u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
+    } else {
+        q_dispatch(mut e, e.p_gemm_q4, [e.dense_q4.h, xh.h, y.h], [w, 0u64, 0u64], ((m + 63u64) / 64u64).to_u32(), ((t + 127u64) / 128u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
+    }
+}
+
+priv fn q_gemm_half_b(mut e: QEngine, w: u64, xh: MetalBuf, y: MetalBuf, m: u64, t: u64, k: u64) -> () needs { MetalSys } fails { std.Malformed } {
+    let p = q_params([m.to_u32(), t.to_u32(), k.to_u32(), 0u32])
+    if t <= 16u64 {
+        q_dispatch(mut e, e.p_gemm_half_16, [e.router_h.h, xh.h, y.h], [w, 0u64, 0u64], ((m + 63u64) / 64u64).to_u32(), ((t + 7u64) / 8u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
+    } else {
+        q_dispatch(mut e, e.p_gemm_half, [e.router_h.h, xh.h, y.h], [w, 0u64, 0u64], ((m + 63u64) / 64u64).to_u32(), ((t + 127u64) / 128u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
+    }
+}
+
+priv fn q_gemm_f32_b(mut e: QEngine, w: u64, x: MetalBuf, y: MetalBuf, m: u64, k: u64, t: u64) -> () needs { MetalSys } fails { std.Malformed } {
+    let p = q_params([m.to_u32(), k.to_u32(), t.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_gemm_f32, [e.wbuf.h, x.h, y.h], [w, 0u64, 0u64], ((m + 3u64) / 4u64).to_u32(), ((t + 31u64) / 32u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
+}
+
+priv fn q_add_b(mut e: QEngine, a: MetalBuf, b: MetalBuf, total: u64) -> () needs { MetalSys } fails { std.Malformed } {
+    let p = q_params([total.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_add, [a.h, b.h], [0u64, 0u64], ((total + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+}
+
+priv fn q_moe_grouped_b(
+    mut e: QEngine,
+    pipe: u64,
+    w: u64,
+    x: MetalBuf,
+    y: MetalBuf,
+    m: u64, k: u64,
+    row_stride: u64, expert_bytes: u64,
+    n_slots: u64, total_slots: u64, x_stride: u64,
+) -> () needs { MetalSys } fails { std.Malformed } {
+    let p = q_params([m.to_u32(), k.to_u32(), row_stride.to_u32(), expert_bytes.to_u32(), n_slots.to_u32(), x_stride.to_u32(), 256u32, total_slots.to_u32()])
+    q_dispatch(mut e, pipe,
+        [e.wbuf.h, x.h, y.h, e.pre_task_expert.h, e.pre_task_start.h, e.pre_task_count.h, e.pre_sorted_q.h, e.pre_task_n.h],
+        [w, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        ((m + 3u64) / 4u64).to_u32(), 256u32, 1u32, 128u32, 1u32, 1u32, p[..])?
+}
+
+priv fn q_moe_pipe_b(e: QEngine, q: u64) -> u64 {
+    if q == 21u64 { return e.p_moe_iq3s_b }
+    if q == 23u64 { return e.p_moe_iq4xs_b }
+    e.p_moe_q6k_b
+}
+
+priv fn q_moe_t_pipe(e: QEngine, q: u64, t: u64) -> u64 {
+    if t <= 8u64 {
+        if q == 21u64 { return e.p_moe_t8_iq3s }
+        if q == 23u64 { return e.p_moe_t8_iq4xs }
+        return e.p_moe_t8_q6k
+    }
+    if t <= 16u64 {
+        if q == 21u64 { return e.p_moe_t16_iq3s }
+        if q == 23u64 { return e.p_moe_t16_iq4xs }
+        return e.p_moe_t16_q6k
+    }
+    if q == 21u64 { return e.p_moe_t_iq3s }
+    if q == 23u64 { return e.p_moe_t_iq4xs }
+    e.p_moe_t_q6k
+}
+
+priv fn q_moe_t_b(
+    mut e: QEngine,
+    pipe: u64,
+    w: u64,
+    x: MetalBuf,
+    y: MetalBuf,
+    m: u64, k: u64,
+    row_stride: u64, expert_bytes: u64,
+    which: u64,
+) -> () needs { MetalSys } fails { std.Malformed } {
+    let p = q_params([m.to_u32(), k.to_u32(), row_stride.to_u32(), expert_bytes.to_u32(), 256u32, which.to_u32(), 0u32, 0u32])
+    q_dispatch(mut e, pipe,
+        [e.wbuf.h, x.h, y.h, e.pre_task_expert.h, e.pre_task_start.h, e.pre_task_count.h, e.pre_task_n.h],
+        [w, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        ((m + 63u64) / 64u64).to_u32(), 256u32, 1u32, 128u32, 1u32, 1u32, p[..])?
+}
+
+priv fn q_moe_t_split_b(
+    mut e: QEngine,
+    q: u64,
+    w: u64,
+    x: MetalBuf,
+    y: MetalBuf,
+    m: u64, k: u64,
+    row_stride: u64, expert_bytes: u64,
+    t: u64,
+) -> () needs { MetalSys } fails { std.Malformed } {
+    if t <= 8u64 {
+        q_moe_t_b(mut e, q_moe_t_pipe(e, q, 8u64), w, x, y, m, k, row_stride, expert_bytes, 0u64)?
+        return ()
+    }
+    if t <= 16u64 {
+        q_moe_t_b(mut e, q_moe_t_pipe(e, q, 16u64), w, x, y, m, k, row_stride, expert_bytes, 0u64)?
+        return ()
+    }
+    q_moe_t_b(mut e, q_moe_t_pipe(e, q, 16u64), w, x, y, m, k, row_stride, expert_bytes, 0u64)?
+    q_moe_t_b(mut e, q_moe_t_pipe(e, q, 32u64), w, x, y, m, k, row_stride, expert_bytes, 1u64)?
+}
+
+/// Batched prefill for `ids` starting at `base_pos`. Runs all tokens through
+/// the chunked batched path (512-token chunks) and leaves the last token's
+/// logits in e.logits. Requires an active command buffer.
+pub fn q_prefill(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+    let n = ids.len()
+    if base_pos + n > e.max_ctx { fail std.Malformed { at: 52_460u64 } }
+    if n == 0u64 { return () }
+    let force_seq = (std.sys.Env.var("VEIN_PREFILL") ?? "1") == "0"
+    if e.cfg.q4_mask != 31u64 || force_seq {
+        let i: u64 = 0
+        while i < n {
+            q_forward(mut e, ids[i], base_pos + i)?
+            i += 1u64
+        }
+        return ()
+    }
+    // upload all token ids before dispatching (shared storage)
+    let i: u64 = 0
+    while i < n {
+        metal_write_u32(e.pre_ids, i * 4u64, ids[i])
+        i += 1u64
+    }
+    let done: u64 = 0
+    while done < n {
+        let left = n - done
+        let chunk = if left < 512u64 { left } else { 512u64 }
+        q_prefill_chunk(mut e, base_pos + done, done, chunk, false)?
+        done += chunk
+    }
+}
+
+priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, want_all: bool) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    if base_pos + t > e.max_ctx { fail std.Malformed { at: 52_461u64 } }
+    let cfg = e.cfg
+    let n_embd = cfg.n_embd
+    let n_slots = cfg.n_expert_used
+    let n_ff_exp = cfg.n_ff_exp
+    let n_ssm = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
+    let qk_dim = cfg.ssm_k_heads * cfg.ssm_state
+    let v_heads = cfg.ssm_v_heads
+    let hd_v = cfg.ssm_inner / v_heads
+    let qrows = cfg.n_head * cfg.head_dim
+    let krows = cfg.n_head_kv * cfg.head_dim
+    let total_slots = t * n_slots
+    let total_emb = t * n_embd
+    let she = cfg.n_ff_shexp
+
+    // embedding
+    let ep = q_params([t.to_u32(), n_embd.to_u32(), e.tok_embd_rs.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_embed_b, [e.wbuf.h, e.pre_ids.h, e.pre_x.h], [e.tok_embd, ids_off * 4u64, 0u64], ((total_emb + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ep[..])?
+
+    let il: u64 = 0
+    while il < cfg.n_layer {
+        let L = e.layers[il]
+        // attention norm -> half
+        q_rmsnorm_b(mut e, e.pre_x, 0u64, L.attn_norm, e.pre_xn, 0u64, n_embd, t)?
+        q_to_half_b(mut e, e.pre_xn, e.pre_xn_h, total_emb)?
+        let row = t - 1u64
+        let dump = e.dump_dir.len() > 0u64 && base_pos + row == e.dump_pos && il == e.dump_layer
+        if dump { q_dump_active(mut e, "attn_norm-${il}", e.pre_xn, row * n_embd * 4u64, n_embd * 4u64)? }
+
+        if L.is_recr {
+            // dense Q4 projections
+            q_gemm_q4_b(mut e, L.d_wqkv, e.pre_xn_h, e.pre_proj, n_ssm, t, n_embd)?
+            q_gemm_q4_b(mut e, L.d_wgate, e.pre_xn_h, e.pre_z, cfg.ssm_inner, t, n_embd)?
+            if dump {
+                q_dump_active(mut e, "z-${il}", e.pre_z, row * cfg.ssm_inner * 4u64, cfg.ssm_inner * 4u64)?
+                q_dump_active(mut e, "proj-${il}", e.pre_proj, row * n_ssm * 4u64, n_ssm * 4u64)?
+            }
+            // conv + silu over the chunk
+            let snap_on = if want_all { 1u64 } else { 0u64 }
+            let conv_lstride = 3u64 * n_ssm
+            let conv_tstride = cfg.n_layer * conv_lstride
+            let cp = q_params([n_ssm.to_u32(), t.to_u32(), il.to_u32(), conv_tstride.to_u32(), conv_lstride.to_u32(), snap_on.to_u32(), 0u32, 0u32])
+            q_dispatch(mut e, e.p_conv_b, [e.pre_proj.h, e.gconv.h, e.wbuf.h, e.pre_conv.h, e.verify_gconv_snap.h],
+                [0u64, L.gconv_off, L.conv_w, 0u64, 0u64], ((n_ssm + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cp[..])?
+            if dump { q_dump_active(mut e, "conv_output_silu-${il}", e.pre_conv, row * n_ssm * 4u64, n_ssm * 4u64)? }
+            // alpha / beta f32 projections (batched)
+            q_gemm_f32_b(mut e, L.walpha, e.pre_xn, e.pre_alpha, v_heads, n_embd, t)?
+            q_gemm_f32_b(mut e, L.wbeta, e.pre_xn, e.pre_beta, v_heads, n_embd, t)?
+            // L2 normalize q and k per head/token
+            let l2p = q_params([cfg.ssm_k_heads.to_u32(), cfg.ssm_state.to_u32(), cfg.eps.to_bits(), t.to_u32(), n_ssm.to_u32(), qk_dim.to_u32()])
+            q_dispatch(mut e, e.p_l2_b, [e.pre_conv.h, e.pre_qn.h, e.pre_kn.h], [0u64, 0u64, 0u64], cfg.ssm_k_heads.to_u32(), t.to_u32(), 1u32, 128u32, 1u32, 1u32, l2p[..])?
+            if dump {
+                q_dump_active(mut e, "q_conv_predelta-${il}", e.pre_qn, row * qk_dim * 4u64, qk_dim * 4u64)?
+                q_dump_active(mut e, "k_conv_predelta-${il}", e.pre_kn, row * qk_dim * 4u64, qk_dim * 4u64)?
+                q_dump_active(mut e, "v_conv_predelta-${il}", e.pre_conv, row * n_ssm * 4u64 + (qk_dim * 2u64) * 4u64, cfg.ssm_inner * 4u64)?
+            }
+            // gate + beta sigmoid
+            let ggp = q_params([v_heads.to_u32(), t.to_u32(), 0u32, 0u32])
+            q_dispatch(mut e, e.p_gdn_gate_b, [e.pre_alpha.h, e.pre_beta.h, e.wbuf.h, e.wbuf.h, e.pre_beta_sig.h, e.pre_gate.h],
+                [0u64, 0u64, L.ssm_a, L.ssm_dt, 0u64, 0u64], ((t * v_heads + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ggp[..])?
+            if dump {
+                q_dump_active(mut e, "alpha-${il}", e.pre_alpha, row * v_heads * 4u64, v_heads * 4u64)?
+                q_dump_active(mut e, "beta-${il}", e.pre_beta, row * v_heads * 4u64, v_heads * 4u64)?
+                q_dump_active(mut e, "beta_sig-${il}", e.pre_beta_sig, row * v_heads * 4u64, v_heads * 4u64)?
+                q_dump_active(mut e, "gate-${il}", e.pre_gate, row * v_heads * 4u64, v_heads * 4u64)?
+            }
+            // GDN recurrence across chunk tokens
+            let v_off = (qk_dim * 2u64) * 4u64
+            let gdn_lstride = v_heads * cfg.ssm_state * cfg.ssm_state
+            let gdn_tstride = cfg.n_layer * gdn_lstride
+            let snap_on2 = if want_all { 1u64 } else { 0u64 }
+            let gsp = q_params([v_heads.to_u32(), cfg.ssm_k_heads.to_u32(), cfg.ssm_state.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.ssm_state.to_f32())), t.to_u32(), qk_dim.to_u32(), n_ssm.to_u32(), cfg.ssm_inner.to_u32(), il.to_u32(), gdn_tstride.to_u32(), gdn_lstride.to_u32(), snap_on2.to_u32()])
+            q_dispatch(mut e, e.p_gdn_step_b, [e.pre_qn.h, e.pre_kn.h, e.pre_conv.h, e.pre_beta_sig.h, e.pre_gate.h, e.gstate.h, e.pre_core.h, e.verify_gstate_snap.h],
+                [0u64, 0u64, v_off, 0u64, 0u64, L.gstate_off, 0u64, 0u64], v_heads.to_u32(), 1u32, 1u32, 512u32, 1u32, 1u32, gsp[..])?
+            if dump {
+                q_dump_active(mut e, "core-${il}", e.pre_core, row * cfg.ssm_inner * 4u64, cfg.ssm_inner * 4u64)?
+                q_dump_active(mut e, "core_all-${il}", e.pre_core, 0u64, t * cfg.ssm_inner * 4u64)?
+            }
+            let ngp = q_params([v_heads.to_u32(), hd_v.to_u32(), cfg.eps.to_bits(), t.to_u32()])
+            q_dispatch(mut e, e.p_gdn_norm_b, [e.pre_core.h, e.pre_z.h, e.wbuf.h, e.pre_gdn_out.h],
+                [0u64, 0u64, L.ssm_norm, 0u64], v_heads.to_u32(), t.to_u32(), 1u32, 128u32, 1u32, 1u32, ngp[..])?
+            if dump { q_dump_active(mut e, "gdn_out-${il}", e.pre_gdn_out, row * cfg.ssm_inner * 4u64, cfg.ssm_inner * 4u64)? }
+            q_to_half_b(mut e, e.pre_gdn_out, e.pre_gdn_h, t * cfg.ssm_inner)?
+            q_gemm_q4_b(mut e, L.d_ssm_out, e.pre_gdn_h, e.pre_out_proj, n_embd, t, cfg.ssm_inner)?
+        } else {
+            // full attention projections
+            q_gemm_q4_b(mut e, L.d_wq, e.pre_xn_h, e.pre_proj, qrows * 2u64, t, n_embd)?
+            q_gemm_q4_b(mut e, L.d_wk, e.pre_xn_h, e.pre_kin, krows, t, n_embd)?
+            q_gemm_q4_b(mut e, L.d_wv, e.pre_xn_h, e.pre_vin, krows, t, n_embd)?
+            let aqp = q_params([cfg.n_head.to_u32(), cfg.head_dim.to_u32(), cfg.n_rot.to_u32(), base_pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), (cfg.head_dim * 2u64).to_u32(), cfg.n_head_kv.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_attn_q_b, [e.pre_proj.h, e.wbuf.h, e.pre_qout.h, e.pre_gate_out.h],
+                [0u64, L.q_norm, 0u64, 0u64], cfg.n_head.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, aqp[..])?
+            let akp = q_params([cfg.n_head.to_u32(), cfg.head_dim.to_u32(), cfg.n_rot.to_u32(), base_pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), cfg.head_dim.to_u32(), cfg.n_head_kv.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_attn_k_b, [e.pre_kin.h, e.wbuf.h, e.kv_k[il].h],
+                [0u64, L.k_norm, 0u64], cfg.n_head_kv.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, akp[..])?
+            q_dispatch(mut e, e.p_attn_v_b, [e.pre_vin.h, e.kv_v[il].h],
+                [0u64, 0u64], cfg.n_head_kv.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, akp[..])?
+            let atp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), base_pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32())), 0u32, 0u32])
+            q_dispatch(mut e, e.p_attn_b, [e.pre_qout.h, e.pre_gate_out.h, e.kv_k[il].h, e.kv_v[il].h, e.pre_attn_out.h],
+                [0u64, 0u64, 0u64, 0u64, 0u64], cfg.n_head.to_u32(), t.to_u32(), 1u32, 32u32, 1u32, 1u32, atp[..])?
+            q_to_half_b(mut e, e.pre_attn_out, e.pre_attn_h, t * qrows)?
+            q_gemm_q4_b(mut e, L.d_wo, e.pre_attn_h, e.pre_out_proj, n_embd, t, qrows)?
+        }
+        if dump { q_dump_active(mut e, "attn_output-${il}", e.pre_out_proj, row * n_embd * 4u64, n_embd * 4u64)? }
+        // residual + post-attention norm
+        q_add_b(mut e, e.pre_x, e.pre_out_proj, total_emb)?
+        q_rmsnorm_b(mut e, e.pre_x, 0u64, L.post_norm, e.pre_post_norm, 0u64, n_embd, t)?
+        q_to_half_b(mut e, e.pre_post_norm, e.pre_pn_h, total_emb)?
+
+        // router (half weights + TensorOps)
+        q_gemm_half_b(mut e, L.router_h_off, e.pre_pn_h, e.pre_router_logits, cfg.n_expert, t, n_embd)?
+        let rsp = q_params([cfg.n_expert.to_u32(), n_slots.to_u32(), 0u32, 0u32])
+        q_dispatch(mut e, e.p_router_sel_b, [e.pre_router_logits.h, e.pre_router_ids.h, e.pre_router_wts.h],
+            [0u64, 0u64, 0u64], t.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rsp[..])?
+        if dump {
+            q_dump_active(mut e, "router_logits-${il}", e.pre_router_logits, row * cfg.n_expert * 4u64, cfg.n_expert * 4u64)?
+            q_dump_active(mut e, "router_ids-${il}", e.pre_router_ids, row * n_slots * 4u64, n_slots * 4u64)?
+            q_dump_active(mut e, "router_wts-${il}", e.pre_router_wts, row * n_slots * 4u64, n_slots * 4u64)?
+        }
+
+        // routed experts
+        let swtot = total_slots * n_ff_exp
+        let swp = q_params([swtot.to_u32(), 0u32])
+        let do_scalar = t <= 8u64
+        if do_scalar {
+            let gxp = q_params([n_embd.to_u32(), n_slots.to_u32(), total_slots.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_gather_xf, [e.pre_post_norm.h, e.pre_moe_part.h], [0u64, 0u64], ((total_slots * (n_embd / 4u64) + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, gxp[..])?
+            let gvp = q_params([n_ff_exp.to_u32(), n_embd.to_u32(), L.gate_rs.to_u32(), L.gate_eb.to_u32(), total_slots.to_u32(), n_embd.to_u32()])
+            q_dispatch(mut e, q_moe_pipe(e, L.gate_q), [e.wbuf.h, e.pre_moe_part.h, e.pre_gate_buf.h, e.pre_router_ids.h], [L.gate_exps, 0u64, 0u64, 0u64], ((n_ff_exp + 3u64) / 4u64).to_u32(), total_slots.to_u32(), 1u32, 128u32, 1u32, 1u32, gvp[..])?
+            let uvp = q_params([n_ff_exp.to_u32(), n_embd.to_u32(), L.up_rs.to_u32(), L.up_eb.to_u32(), total_slots.to_u32(), n_embd.to_u32()])
+            q_dispatch(mut e, q_moe_pipe(e, L.up_q), [e.wbuf.h, e.pre_moe_part.h, e.pre_up_buf.h, e.pre_router_ids.h], [L.up_exps, 0u64, 0u64, 0u64], ((n_ff_exp + 3u64) / 4u64).to_u32(), total_slots.to_u32(), 1u32, 128u32, 1u32, 1u32, uvp[..])?
+            q_dispatch(mut e, e.p_swiglu, [e.pre_gate_buf.h, e.pre_up_buf.h, e.pre_act_buf.h],
+                [0u64, 0u64, 0u64], ((swtot + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp[..])?
+            let dnp = q_params([n_embd.to_u32(), n_ff_exp.to_u32(), L.down_rs.to_u32(), L.down_eb.to_u32(), total_slots.to_u32(), n_ff_exp.to_u32()])
+            q_dispatch(mut e, q_moe_pipe(e, L.down_q), [e.wbuf.h, e.pre_act_buf.h, e.pre_moe_part.h, e.pre_router_ids.h], [L.down_exps, 0u64, 0u64, 0u64], ((n_embd + 3u64) / 4u64).to_u32(), total_slots.to_u32(), 1u32, 128u32, 1u32, 1u32, dnp[..])?
+            let ctp = q_params([n_embd.to_u32(), n_slots.to_u32(), t.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_combine_tokens, [e.pre_moe_part.h, e.pre_router_wts.h, e.pre_moe_out.h], [0u64, 0u64, 0u64], ((total_emb + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ctp[..])?
+        } else {
+            let zp = q_params([256u32, 256u32])
+            q_dispatch(mut e, e.p_zero, [e.pre_hist.h], [0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, zp[..])?
+            let max_task = if t <= 8u64 { 8u64 } else if t <= 16u64 { 16u64 } else { 32u64 }
+            let mtp = q_params([max_task.to_u32(), 0u32, 0u32, 0u32, n_slots.to_u32(), 0u32, 0u32, total_slots.to_u32()])
+            q_dispatch(mut e, e.p_hist, [e.pre_router_ids.h, e.pre_hist.h], [0u64, 0u64], ((total_slots + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mtp[..])?
+            q_dispatch(mut e, e.p_build_tasks,
+                [e.pre_hist.h, e.pre_cursor.h, e.pre_task_expert.h, e.pre_task_start.h, e.pre_task_count.h, e.pre_task_n.h],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, mtp[..])?
+            q_dispatch(mut e, e.p_scatter, [e.pre_router_ids.h, e.pre_cursor.h, e.pre_sorted_q.h, e.pre_q_pos.h],
+                [0u64, 0u64, 0u64, 0u64], ((total_slots + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mtp[..])?
+            let gp = q_params([n_embd.to_u32(), n_slots.to_u32(), total_slots.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_gather_x, [e.pre_pn_h.h, e.pre_sorted_q.h, e.pre_gather_h.h],
+                [0u64, 0u64, 0u64], ((total_slots * (n_embd / 4u64) + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, gp[..])?
+            q_moe_t_split_b(mut e, L.gate_q, L.gate_exps, e.pre_gather_h, e.pre_gate_buf, n_ff_exp, n_embd, L.gate_rs, L.gate_eb, t)?
+            q_moe_t_split_b(mut e, L.up_q, L.up_exps, e.pre_gather_h, e.pre_up_buf, n_ff_exp, n_embd, L.up_rs, L.up_eb, t)?
+            if dump {
+                q_dump_active(mut e, "gate_buf-${il}", e.pre_gate_buf, 0u64, total_slots * n_ff_exp * 4u64)?
+                q_dump_active(mut e, "up_buf-${il}", e.pre_up_buf, 0u64, total_slots * n_ff_exp * 4u64)?
+            }
+            q_dispatch(mut e, e.p_swiglu, [e.pre_gate_buf.h, e.pre_up_buf.h, e.pre_act_buf.h],
+                [0u64, 0u64, 0u64], ((swtot + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp[..])?
+            q_to_half_b(mut e, e.pre_act_buf, e.pre_act_h, swtot)?
+            q_moe_t_split_b(mut e, L.down_q, L.down_exps, e.pre_act_h, e.pre_moe_part, n_embd, n_ff_exp, L.down_rs, L.down_eb, t)?
+            if dump { q_dump_active(mut e, "moe_part-${il}", e.pre_moe_part, 0u64, total_slots * n_embd * 4u64)? }
+            let mcp = q_params([n_embd.to_u32(), n_slots.to_u32(), t.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_combine_b, [e.pre_moe_part.h, e.pre_router_wts.h, e.pre_q_pos.h, e.pre_moe_out.h],
+                [0u64, 0u64, 0u64, 0u64], ((total_emb / 4u64 + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mcp[..])?
+        }
+        if dump { q_dump_active(mut e, "ffn_moe_out-${il}", e.pre_moe_out, row * n_embd * 4u64, n_embd * 4u64)? }
+
+        // shared expert (dense Q4)
+        q_gemm_q4_b(mut e, L.d_shexp_gate, e.pre_pn_h, e.pre_shexp1, she, t, n_embd)?
+        q_gemm_q4_b(mut e, L.d_shexp_up, e.pre_pn_h, e.pre_shexp2, she, t, n_embd)?
+        let she_tot = t * she
+        let swp2 = q_params([she_tot.to_u32(), 0u32])
+        q_dispatch(mut e, e.p_swiglu, [e.pre_shexp1.h, e.pre_shexp2.h, e.pre_shexp1.h],
+            [0u64, 0u64, 0u64], ((she_tot + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp2[..])?
+        q_to_half_b(mut e, e.pre_shexp1, e.pre_shexp_h, she_tot)?
+        q_gemm_q4_b(mut e, L.d_shexp_down, e.pre_shexp_h, e.pre_shexp_down, n_embd, t, she)?
+        if dump { q_dump_active(mut e, "ffn_shexp-${il}", e.pre_shexp_down, row * n_embd * 4u64, n_embd * 4u64)? }
+        let fp = q_params([n_embd.to_u32(), t.to_u32(), 0u32, 0u32])
+        q_dispatch(mut e, e.p_finish_b, [e.wbuf.h, e.pre_post_norm.h, e.pre_moe_out.h, e.pre_shexp_down.h, e.pre_x.h],
+            [L.shexp_gate_w, 0u64, 0u64, 0u64, 0u64], t.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, fp[..])?
+        if dump { q_dump_active(mut e, "l_out-${il}", e.pre_x, row * n_embd * 4u64, n_embd * 4u64)? }
+        il += 1u64
+    }
+
+    // final norm for all rows (stored in pre_h_all at global positions), then head
+    let h_off = base_pos * n_embd * 4u64
+    q_rmsnorm_b(mut e, e.pre_x, 0u64, e.output_norm, e.pre_h_all, h_off, n_embd, t)?
+    if want_all {
+        q_to_half_off_b(mut e, e.pre_h_all, h_off, e.pre_xn_h, 0u64, t * n_embd)?
+        if cfg.head_q4 {
+            let hp = q_params([cfg.n_vocab.to_u32(), t.to_u32(), n_embd.to_u32(), e.head_q4_rs.to_u32()])
+            q_dispatch(mut e, e.p_gemm_q4_16, [e.head_q4.h, e.pre_xn_h.h, e.pre_logits_all.h], [0u64, 0u64, 0u64], ((cfg.n_vocab + 63u64) / 64u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+        } else {
+            let hp = q_params([cfg.n_vocab.to_u32(), t.to_u32(), n_embd.to_u32(), e.head_q8_rs.to_u32()])
+            q_dispatch(mut e, e.p_gemm_q8, [e.head_q8.h, e.pre_xn_h.h, e.pre_logits_all.h], [0u64, 0u64, 0u64], ((cfg.n_vocab + 127u64) / 128u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+        }
+    } else {
+        let last_off = h_off + (t - 1u64) * n_embd * 4u64
+        if cfg.head_q4 {
+            let hp = q_params([cfg.n_vocab.to_u32(), n_embd.to_u32(), e.head_q4_rs.to_u32(), 0u32, 1u32, 0u32])
+            q_dispatch(mut e, e.p_q4, [e.head_q4.h, e.pre_h_all.h, e.logits.h, e.dummy_ids.h], [0u64, last_off, 0u64, 0u64], ((cfg.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+        } else {
+            let hp = q_params([cfg.n_vocab.to_u32(), n_embd.to_u32(), e.head_q8_rs.to_u32(), 0u32, 1u32, 0u32])
+            q_dispatch(mut e, e.p_q8, [e.head_q8.h, e.pre_h_all.h, e.logits.h, e.dummy_ids.h], [0u64, last_off, 0u64, 0u64], ((cfg.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+        }
+    }
+}
+
+pub fn q_mtp_kv_fill(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+    let n = ids.len()
+    if base_pos + n > e.max_ctx { fail std.Malformed { at: 52_463u64 } }
+    if n == 0u64 { return () }
+    // upload ids before dispatching (all chunks)
+    let i: u64 = 0
+    while i < n {
+        metal_write_u32(e.pre_ids, i * 4u64, ids[i])
+        i += 1u64
+    }
+    let cfg = e.cfg
+    let n_embd = cfg.n_embd
+    let mtp = e.mtp
+    if n <= 8u64 {
+        let j: u64 = 0u64
+        while j < n {
+            let pos = base_pos + j
+            let ep = q_params([n_embd.to_u32(), n_embd.to_u32(), e.tok_embd_rs.to_u32(), 0u32, 1u32, 0u32])
+            q_dispatch(mut e, e.p_embed, [e.wbuf.h, e.x.h], [e.tok_embd + ids[j].to_u64() * e.tok_embd_rs, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ep[..])?
+            let ccp = q_params([n_embd.to_u32(), 1u32, pos.to_u32(), cfg.eps.to_bits(), 0u32])
+            if pos == 0u64 {
+                q_dispatch(mut e, e.p_mtp_concat_one, [e.x.h, e.pre_h_all.h, e.wbuf.h, e.wbuf.h, e.mtp_concat.h],
+                    [0u64, 0u64, mtp.enorm, mtp.hnorm, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, ccp[..])?
+            } else {
+                let hoff = (pos - 1u64) * n_embd * 4u64
+                q_dispatch(mut e, e.p_mtp_concat_one, [e.x.h, e.pre_h_all.h, e.wbuf.h, e.wbuf.h, e.mtp_concat.h],
+                    [0u64, hoff, mtp.enorm, mtp.hnorm, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, ccp[..])?
+            }
+            q_gemv(mut e, e.p_q8, mtp.s_eh, e.mtp_concat, 0u64, e.mtp_cur, 0u64, e.dummy_ids, n_embd, 2u64 * n_embd, ((2u64 * n_embd) / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+            q_rmsnorm(mut e, e.mtp_cur, mtp.attn_norm, e.xn, n_embd)?
+            let krows = cfg.n_head_kv * cfg.head_dim
+            q_gemv(mut e, e.p_q8, mtp.s_wk, e.xn, 0u64, e.kin, 0u64, e.dummy_ids, krows, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+            q_gemv(mut e, e.p_q8, mtp.s_wv, e.xn, 0u64, e.vin, 0u64, e.dummy_ids, krows, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+            let akp = q_params([cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), cfg.n_rot.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), cfg.head_dim.to_u32()])
+            q_dispatch(mut e, e.p_attn_k_store, [e.kin.h, e.wbuf.h, e.mtp_kv_k.h], [0u64, mtp.k_norm, 0u64], cfg.n_head_kv.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, akp[..])?
+            q_dispatch(mut e, e.p_attn_v_store, [e.vin.h, e.mtp_kv_v.h], [0u64, 0u64], cfg.n_head_kv.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, akp[..])?
+            j += 1u64
+        }
+        return ()
+    }
+    let done: u64 = 0u64
+    while done < n {
+        let left = n - done
+        let t = if left < 512u64 { left } else { 512u64 }
+        let bpos = base_pos + done
+        let ep = q_params([t.to_u32(), n_embd.to_u32(), e.tok_embd_rs.to_u32(), 0u32])
+        q_dispatch(mut e, e.p_embed_b, [e.wbuf.h, e.pre_ids.h, e.pre_x.h], [e.tok_embd, done * 4u64, 0u64], ((t * n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ep[..])?
+        let ccp = q_params([n_embd.to_u32(), t.to_u32(), bpos.to_u32(), cfg.eps.to_bits(), 0u32])
+        q_dispatch(mut e, e.p_mtp_concat_b, [e.pre_x.h, e.pre_h_all.h, e.wbuf.h, e.wbuf.h, e.pre_proj.h, e.pre_attn_h.h],
+            [0u64, 0u64, mtp.enorm, mtp.hnorm, 0u64, 0u64], t.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ccp[..])?
+        q_gemm_q4_b(mut e, mtp.d_eh, e.pre_attn_h, e.pre_post_norm, n_embd, t, 2u64 * n_embd)?
+        q_rmsnorm_b(mut e, e.pre_post_norm, 0u64, mtp.attn_norm, e.pre_x, 0u64, n_embd, t)?
+        q_to_half_b(mut e, e.pre_x, e.pre_xn_h, t * n_embd)?
+        let krows = cfg.n_head_kv * cfg.head_dim
+        q_gemm_q4_b(mut e, mtp.d_wk, e.pre_xn_h, e.pre_kin, krows, t, n_embd)?
+        q_gemm_q4_b(mut e, mtp.d_wv, e.pre_xn_h, e.pre_vin, krows, t, n_embd)?
+        let akp = q_params([cfg.n_head.to_u32(), cfg.head_dim.to_u32(), cfg.n_rot.to_u32(), bpos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), cfg.head_dim.to_u32(), cfg.n_head_kv.to_u32(), 0u32])
+        q_dispatch(mut e, e.p_attn_k_b, [e.pre_kin.h, e.wbuf.h, e.mtp_kv_k.h], [0u64, mtp.k_norm, 0u64], cfg.n_head_kv.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, akp[..])?
+        q_dispatch(mut e, e.p_attn_v_b, [e.pre_vin.h, e.mtp_kv_v.h], [0u64, 0u64], cfg.n_head_kv.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, akp[..])?
+        done += t
+    }
+}
+
+pub fn q_mtp_draft_step(mut e: QEngine, token: u32, pos: u64, use_target_h: bool) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+    if pos >= e.max_ctx { fail std.Malformed { at: 52_465u64 } }
+    let cfg = e.cfg
+    let n_embd = cfg.n_embd
+    let n_head = cfg.n_head
+    let n_kv = cfg.n_head_kv
+    let hd = cfg.head_dim
+    let n_rot = cfg.n_rot
+    let qrows = n_head * hd
+    let krows = n_kv * hd
+    let n_expert = cfg.n_expert
+    let n_used = cfg.n_expert_used
+    let n_ff_exp = cfg.n_ff_exp
+    let she = cfg.n_ff_shexp
+    let mtp = e.mtp
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    // embedding
+    let ep = q_params([n_embd.to_u32(), n_embd.to_u32(), e.tok_embd_rs.to_u32(), 0u32, 1u32, 0u32])
+    let emb_off = e.tok_embd + token.to_u64() * e.tok_embd_rs
+    q_dispatch(mut e, e.p_embed, [e.wbuf.h, e.x.h], [emb_off, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ep[..])?
+    // concat embed + h_prev
+    let ccp = q_params([n_embd.to_u32(), 1u32, pos.to_u32(), cfg.eps.to_bits(), 0u32])
+    if use_target_h {
+        let hoff = (pos - 1u64) * n_embd * 4u64
+        q_dispatch(mut e, e.p_mtp_concat_one, [e.x.h, e.pre_h_all.h, e.wbuf.h, e.wbuf.h, e.mtp_concat.h],
+            [0u64, hoff, mtp.enorm, mtp.hnorm, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, ccp[..])?
+    } else {
+        q_dispatch(mut e, e.p_mtp_concat_one, [e.x.h, e.mtp_h_out.h, e.wbuf.h, e.wbuf.h, e.mtp_concat.h],
+            [0u64, 0u64, mtp.enorm, mtp.hnorm, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, ccp[..])?
+    }
+    q_gemv(mut e, e.p_q8, mtp.s_eh, e.mtp_concat, 0u64, e.mtp_cur, 0u64, e.dummy_ids, n_embd, 2u64 * n_embd, ((2u64 * n_embd) / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    q_rmsnorm(mut e, e.mtp_cur, mtp.attn_norm, e.xn, n_embd)?
+    q_gemv(mut e, e.p_q8, mtp.s_wq, e.xn, 0u64, e.proj, 0u64, e.dummy_ids, 2u64 * qrows, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    q_gemv(mut e, e.p_q8, mtp.s_wk, e.xn, 0u64, e.kin, 0u64, e.dummy_ids, krows, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    q_gemv(mut e, e.p_q8, mtp.s_wv, e.xn, 0u64, e.vin, 0u64, e.dummy_ids, krows, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    let aqp = q_params([n_head.to_u32(), hd.to_u32(), n_rot.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), (hd * 2u64).to_u32()])
+    q_dispatch(mut e, e.p_attn_q_prep, [e.proj.h, e.wbuf.h, e.qout.h, e.gate_out.h], [0u64, mtp.q_norm, 0u64, 0u64], n_head.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, aqp[..])?
+    let akp = q_params([n_kv.to_u32(), hd.to_u32(), n_rot.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), hd.to_u32()])
+    q_dispatch(mut e, e.p_attn_k_store, [e.kin.h, e.wbuf.h, e.mtp_kv_k.h], [0u64, mtp.k_norm, 0u64], n_kv.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, akp[..])?
+    q_dispatch(mut e, e.p_attn_v_store, [e.vin.h, e.mtp_kv_v.h], [0u64, 0u64], n_kv.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, akp[..])?
+    let atp = q_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(hd.to_f32())), 0u32, 0u32])
+    q_dispatch(mut e, e.p_attention, [e.qout.h, e.gate_out.h, e.mtp_kv_k.h, e.mtp_kv_v.h, e.attn_out.h], [0u64, 0u64, 0u64, 0u64, 0u64], n_head.to_u32(), 1u32, 1u32, 32u32, 1u32, 1u32, atp[..])?
+    q_gemv(mut e, e.p_q8, mtp.s_wo, e.attn_out, 0u64, e.out_proj, 0u64, e.dummy_ids, n_embd, qrows, (qrows / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    let addp = q_params([n_embd.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_add, [e.mtp_cur.h, e.out_proj.h], [0u64, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, addp[..])?
+    q_rmsnorm(mut e, e.mtp_cur, mtp.post_norm, e.post_norm, n_embd)?
+    // router
+    let rt_p = q_params([n_expert.to_u32(), n_embd.to_u32(), (n_embd * 4u64).to_u32(), 0u32, 1u32, 0u32])
+    q_dispatch(mut e, e.p_f32, [e.mtp_router_f32.h, e.post_norm.h, e.router_logits.h, e.dummy_ids.h], [0u64, 0u64, 0u64, 0u64], ((n_expert + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, rt_p[..])?
+    let rsp = q_params([n_expert.to_u32(), n_used.to_u32(), 0u32, 0u32])
+    q_dispatch(mut e, e.p_router_select, [e.router_logits.h, e.router_ids.h, e.router_wts.h], [0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, rsp[..])?
+    // experts (Q3_K gate/up, Q4_K down)
+    q_gemv(mut e, e.p_q3k, mtp.gate_exps, e.post_norm, 0u64, e.gate_buf, 0u64, e.router_ids, n_ff_exp, n_embd, mtp.gate_rs, mtp.gate_eb, n_used, 0u64)?
+    q_gemv(mut e, e.p_q3k, mtp.up_exps, e.post_norm, 0u64, e.up_buf, 0u64, e.router_ids, n_ff_exp, n_embd, mtp.up_rs, mtp.up_eb, n_used, 0u64)?
+    let swp = q_params([(n_used * n_ff_exp).to_u32(), 0u32])
+    q_dispatch(mut e, e.p_swiglu, [e.gate_buf.h, e.up_buf.h, e.act_buf.h], [0u64, 0u64, 0u64], ((n_used * n_ff_exp + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp[..])?
+    q_gemv(mut e, e.p_q4k, mtp.down_exps, e.act_buf, 0u64, e.moe_part, 0u64, e.router_ids, n_embd, n_ff_exp, mtp.down_rs, mtp.down_eb, n_used, n_ff_exp)?
+    let mcp = q_params([n_embd.to_u32(), n_used.to_u32()])
+    q_dispatch(mut e, e.p_moe_combine, [e.moe_part.h, e.router_wts.h, e.moe_out.h], [0u64, 0u64, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mcp[..])?
+    // shared expert
+    q_gemv(mut e, e.p_q8, mtp.s_shexp_gate, e.post_norm, 0u64, e.shexp1, 0u64, e.dummy_ids, she, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    q_gemv(mut e, e.p_q8, mtp.s_shexp_up, e.post_norm, 0u64, e.shexp2, 0u64, e.dummy_ids, she, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    let swp2 = q_params([she.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_swiglu, [e.shexp1.h, e.shexp2.h, e.shexp1.h], [0u64, 0u64, 0u64], ((she + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp2[..])?
+    q_gemv(mut e, e.p_q8, mtp.s_shexp_down, e.shexp1, 0u64, e.shexp_down_buf, 0u64, e.dummy_ids, n_embd, she, (she / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    let fp = q_params([n_embd.to_u32(), n_embd.to_u32(), 0u32, 0u32])
+    q_dispatch(mut e, e.p_finish_ffn, [e.mtp_shexp_gate_f32.h, e.post_norm.h, e.moe_out.h, e.shexp_down_buf.h, e.mtp_cur.h, e.gate_scalar.h],
+        [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, fp[..])?
+    q_rmsnorm(mut e, e.mtp_cur, mtp.shared_head_norm, e.mtp_h_out, n_embd)?
+    // shared head (Q8)
+    let hp = q_params([cfg.n_vocab.to_u32(), n_embd.to_u32(), e.head_q4_rs.to_u32(), 0u32, 1u32, 0u32])
+    q_dispatch(mut e, e.p_q4, [e.head_q4.h, e.mtp_h_out.h, e.logits.h, e.dummy_ids.h], [0u64, 0u64, 0u64, 0u64], ((cfg.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+    q_sync(mut e)?
+}
+
+
+pub fn q_mtp_draft_token(mut e: QEngine, token: u32, pos: u64, use_target_h: bool) -> u32 needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+    let cfg = e.cfg
+    let n_embd = cfg.n_embd
+    let n_head = cfg.n_head
+    let n_kv = cfg.n_head_kv
+    let hd = cfg.head_dim
+    let n_rot = cfg.n_rot
+    let qrows = n_head * hd
+    let krows = n_kv * hd
+    let n_expert = cfg.n_expert
+    let n_used = cfg.n_expert_used
+    let n_ff_exp = cfg.n_ff_exp
+    let she = cfg.n_ff_shexp
+    let mtp = e.mtp
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    // embedding
+    let ep = q_params([n_embd.to_u32(), n_embd.to_u32(), e.tok_embd_rs.to_u32(), 0u32, 1u32, 0u32])
+    let emb_off = e.tok_embd + token.to_u64() * e.tok_embd_rs
+    q_dispatch(mut e, e.p_embed, [e.wbuf.h, e.x.h], [emb_off, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ep[..])?
+    // concat embed + h_prev
+    let ccp = q_params([n_embd.to_u32(), 1u32, pos.to_u32(), cfg.eps.to_bits(), 0u32])
+    if use_target_h {
+        let hoff = (pos - 1u64) * n_embd * 4u64
+        q_dispatch(mut e, e.p_mtp_concat_one, [e.x.h, e.pre_h_all.h, e.wbuf.h, e.wbuf.h, e.mtp_concat.h],
+            [0u64, hoff, mtp.enorm, mtp.hnorm, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, ccp[..])?
+    } else {
+        q_dispatch(mut e, e.p_mtp_concat_one, [e.x.h, e.mtp_h_out.h, e.wbuf.h, e.wbuf.h, e.mtp_concat.h],
+            [0u64, 0u64, mtp.enorm, mtp.hnorm, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, ccp[..])?
+    }
+    q_gemv(mut e, e.p_q8, mtp.s_eh, e.mtp_concat, 0u64, e.mtp_cur, 0u64, e.dummy_ids, n_embd, 2u64 * n_embd, ((2u64 * n_embd) / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    q_rmsnorm(mut e, e.mtp_cur, mtp.attn_norm, e.xn, n_embd)?
+    q_gemv(mut e, e.p_q8, mtp.s_wq, e.xn, 0u64, e.proj, 0u64, e.dummy_ids, 2u64 * qrows, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    q_gemv(mut e, e.p_q8, mtp.s_wk, e.xn, 0u64, e.kin, 0u64, e.dummy_ids, krows, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    q_gemv(mut e, e.p_q8, mtp.s_wv, e.xn, 0u64, e.vin, 0u64, e.dummy_ids, krows, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    let aqp = q_params([n_head.to_u32(), hd.to_u32(), n_rot.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), (hd * 2u64).to_u32()])
+    q_dispatch(mut e, e.p_attn_q_prep, [e.proj.h, e.wbuf.h, e.qout.h, e.gate_out.h], [0u64, mtp.q_norm, 0u64, 0u64], n_head.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, aqp[..])?
+    let akp = q_params([n_kv.to_u32(), hd.to_u32(), n_rot.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), hd.to_u32()])
+    q_dispatch(mut e, e.p_attn_k_store, [e.kin.h, e.wbuf.h, e.mtp_kv_k.h], [0u64, mtp.k_norm, 0u64], n_kv.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, akp[..])?
+    q_dispatch(mut e, e.p_attn_v_store, [e.vin.h, e.mtp_kv_v.h], [0u64, 0u64], n_kv.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, akp[..])?
+    let atp = q_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(hd.to_f32())), 0u32, 0u32])
+    q_dispatch(mut e, e.p_attention, [e.qout.h, e.gate_out.h, e.mtp_kv_k.h, e.mtp_kv_v.h, e.attn_out.h], [0u64, 0u64, 0u64, 0u64, 0u64], n_head.to_u32(), 1u32, 1u32, 32u32, 1u32, 1u32, atp[..])?
+    q_gemv(mut e, e.p_q8, mtp.s_wo, e.attn_out, 0u64, e.out_proj, 0u64, e.dummy_ids, n_embd, qrows, (qrows / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    let addp = q_params([n_embd.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_add, [e.mtp_cur.h, e.out_proj.h], [0u64, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, addp[..])?
+    q_rmsnorm(mut e, e.mtp_cur, mtp.post_norm, e.post_norm, n_embd)?
+    // router
+    let rt_p = q_params([n_expert.to_u32(), n_embd.to_u32(), (n_embd * 4u64).to_u32(), 0u32, 1u32, 0u32])
+    q_dispatch(mut e, e.p_f32, [e.mtp_router_f32.h, e.post_norm.h, e.router_logits.h, e.dummy_ids.h], [0u64, 0u64, 0u64, 0u64], ((n_expert + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, rt_p[..])?
+    let rsp = q_params([n_expert.to_u32(), n_used.to_u32(), 0u32, 0u32])
+    q_dispatch(mut e, e.p_router_select, [e.router_logits.h, e.router_ids.h, e.router_wts.h], [0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, rsp[..])?
+    // experts (Q3_K gate/up, Q4_K down)
+    q_gemv(mut e, e.p_q3k, mtp.gate_exps, e.post_norm, 0u64, e.gate_buf, 0u64, e.router_ids, n_ff_exp, n_embd, mtp.gate_rs, mtp.gate_eb, n_used, 0u64)?
+    q_gemv(mut e, e.p_q3k, mtp.up_exps, e.post_norm, 0u64, e.up_buf, 0u64, e.router_ids, n_ff_exp, n_embd, mtp.up_rs, mtp.up_eb, n_used, 0u64)?
+    let swp = q_params([(n_used * n_ff_exp).to_u32(), 0u32])
+    q_dispatch(mut e, e.p_swiglu, [e.gate_buf.h, e.up_buf.h, e.act_buf.h], [0u64, 0u64, 0u64], ((n_used * n_ff_exp + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp[..])?
+    q_gemv(mut e, e.p_q4k, mtp.down_exps, e.act_buf, 0u64, e.moe_part, 0u64, e.router_ids, n_embd, n_ff_exp, mtp.down_rs, mtp.down_eb, n_used, n_ff_exp)?
+    let mcp = q_params([n_embd.to_u32(), n_used.to_u32()])
+    q_dispatch(mut e, e.p_moe_combine, [e.moe_part.h, e.router_wts.h, e.moe_out.h], [0u64, 0u64, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mcp[..])?
+    // shared expert
+    q_gemv(mut e, e.p_q8, mtp.s_shexp_gate, e.post_norm, 0u64, e.shexp1, 0u64, e.dummy_ids, she, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    q_gemv(mut e, e.p_q8, mtp.s_shexp_up, e.post_norm, 0u64, e.shexp2, 0u64, e.dummy_ids, she, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    let swp2 = q_params([she.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_swiglu, [e.shexp1.h, e.shexp2.h, e.shexp1.h], [0u64, 0u64, 0u64], ((she + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp2[..])?
+    q_gemv(mut e, e.p_q8, mtp.s_shexp_down, e.shexp1, 0u64, e.shexp_down_buf, 0u64, e.dummy_ids, n_embd, she, (she / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+    let fp = q_params([n_embd.to_u32(), n_embd.to_u32(), 0u32, 0u32])
+    q_dispatch(mut e, e.p_finish_ffn, [e.mtp_shexp_gate_f32.h, e.post_norm.h, e.moe_out.h, e.shexp_down_buf.h, e.mtp_cur.h, e.gate_scalar.h],
+        [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, fp[..])?
+    q_rmsnorm(mut e, e.mtp_cur, mtp.shared_head_norm, e.mtp_h_out, n_embd)?
+    // shared head (Q8)
+    let hp = q_params([cfg.n_vocab.to_u32(), n_embd.to_u32(), e.head_q4_rs.to_u32(), 0u32, 1u32, 0u32])
+    q_dispatch(mut e, e.p_q4, [e.head_q4.h, e.mtp_h_out.h, e.logits.h, e.dummy_ids.h], [0u64, 0u64, 0u64, 0u64], ((cfg.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+    q_argmax(mut e)?
+    q_sync(mut e)?
+    metal_read_u32(e.am_out, 0u64)
+}
+
+pub fn q_mtp_draft_chain(mut e: QEngine, sampled: u32, base_pos: u64, k: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+    if base_pos + k > e.max_ctx { fail std.Malformed { at: 52_473u64 } }
+    let cfg = e.cfg
+    let n_embd = cfg.n_embd
+    let n_head = cfg.n_head
+    let n_kv = cfg.n_head_kv
+    let hd = cfg.head_dim
+    let n_rot = cfg.n_rot
+    let qrows = n_head * hd
+    let krows = n_kv * hd
+    let n_expert = cfg.n_expert
+    let n_used = cfg.n_expert_used
+    let n_ff_exp = cfg.n_ff_exp
+    let she = cfg.n_ff_shexp
+    let mtp = e.mtp
+    metal_write_u32(e.pre_ids, 0u64, sampled)
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    let di: u64 = 0u64
+    while di < k {
+        let pos = base_pos + di
+        let ebp = q_params([1u32, n_embd.to_u32(), e.tok_embd_rs.to_u32(), 0u32])
+        q_dispatch(mut e, e.p_embed_b, [e.wbuf.h, e.pre_ids.h, e.x.h], [e.tok_embd, di * 4u64, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ebp[..])?
+        let ccp = q_params([n_embd.to_u32(), 1u32, pos.to_u32(), cfg.eps.to_bits(), 0u32])
+        if di == 0u64 {
+            let hoff = (pos - 1u64) * n_embd * 4u64
+            q_dispatch(mut e, e.p_mtp_concat_one, [e.x.h, e.pre_h_all.h, e.wbuf.h, e.wbuf.h, e.mtp_concat.h],
+                [0u64, hoff, mtp.enorm, mtp.hnorm, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, ccp[..])?
+        } else {
+            q_dispatch(mut e, e.p_mtp_concat_one, [e.x.h, e.mtp_h_out.h, e.wbuf.h, e.wbuf.h, e.mtp_concat.h],
+                [0u64, 0u64, mtp.enorm, mtp.hnorm, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, ccp[..])?
+        }
+        q_gemv(mut e, e.p_q8, mtp.s_eh, e.mtp_concat, 0u64, e.mtp_cur, 0u64, e.dummy_ids, n_embd, 2u64 * n_embd, ((2u64 * n_embd) / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+        q_rmsnorm(mut e, e.mtp_cur, mtp.attn_norm, e.xn, n_embd)?
+        q_gemv(mut e, e.p_q8, mtp.s_wq, e.xn, 0u64, e.proj, 0u64, e.dummy_ids, 2u64 * qrows, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+        q_gemv(mut e, e.p_q8, mtp.s_wk, e.xn, 0u64, e.kin, 0u64, e.dummy_ids, krows, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+        q_gemv(mut e, e.p_q8, mtp.s_wv, e.xn, 0u64, e.vin, 0u64, e.dummy_ids, krows, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+        let aqp = q_params([n_head.to_u32(), hd.to_u32(), n_rot.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), (hd * 2u64).to_u32()])
+        q_dispatch(mut e, e.p_attn_q_prep, [e.proj.h, e.wbuf.h, e.qout.h, e.gate_out.h], [0u64, mtp.q_norm, 0u64, 0u64], n_head.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, aqp[..])?
+        let akp = q_params([n_kv.to_u32(), hd.to_u32(), n_rot.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), hd.to_u32()])
+        q_dispatch(mut e, e.p_attn_k_store, [e.kin.h, e.wbuf.h, e.mtp_kv_k.h], [0u64, mtp.k_norm, 0u64], n_kv.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, akp[..])?
+        q_dispatch(mut e, e.p_attn_v_store, [e.vin.h, e.mtp_kv_v.h], [0u64, 0u64], n_kv.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, akp[..])?
+        let atp = q_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(hd.to_f32())), 0u32, 0u32])
+        q_dispatch(mut e, e.p_attention, [e.qout.h, e.gate_out.h, e.mtp_kv_k.h, e.mtp_kv_v.h, e.attn_out.h], [0u64, 0u64, 0u64, 0u64, 0u64], n_head.to_u32(), 1u32, 1u32, 32u32, 1u32, 1u32, atp[..])?
+        q_gemv(mut e, e.p_q8, mtp.s_wo, e.attn_out, 0u64, e.out_proj, 0u64, e.dummy_ids, n_embd, qrows, (qrows / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+        let addp = q_params([n_embd.to_u32(), 0u32])
+        q_dispatch(mut e, e.p_add, [e.mtp_cur.h, e.out_proj.h], [0u64, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, addp[..])?
+        q_rmsnorm(mut e, e.mtp_cur, mtp.post_norm, e.post_norm, n_embd)?
+        let rt_p = q_params([n_expert.to_u32(), n_embd.to_u32(), (n_embd * 4u64).to_u32(), 0u32, 1u32, 0u32])
+        q_dispatch(mut e, e.p_f32, [e.mtp_router_f32.h, e.post_norm.h, e.router_logits.h, e.dummy_ids.h], [0u64, 0u64, 0u64, 0u64], ((n_expert + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, rt_p[..])?
+        let rsp = q_params([n_expert.to_u32(), n_used.to_u32(), 0u32, 0u32])
+        q_dispatch(mut e, e.p_router_select, [e.router_logits.h, e.router_ids.h, e.router_wts.h], [0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, rsp[..])?
+        q_gemv(mut e, e.p_q3k, mtp.gate_exps, e.post_norm, 0u64, e.gate_buf, 0u64, e.router_ids, n_ff_exp, n_embd, mtp.gate_rs, mtp.gate_eb, n_used, 0u64)?
+        q_gemv(mut e, e.p_q3k, mtp.up_exps, e.post_norm, 0u64, e.up_buf, 0u64, e.router_ids, n_ff_exp, n_embd, mtp.up_rs, mtp.up_eb, n_used, 0u64)?
+        let swp = q_params([(n_used * n_ff_exp).to_u32(), 0u32])
+        q_dispatch(mut e, e.p_swiglu, [e.gate_buf.h, e.up_buf.h, e.act_buf.h], [0u64, 0u64, 0u64], ((n_used * n_ff_exp + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp[..])?
+        q_gemv(mut e, e.p_q4k, mtp.down_exps, e.act_buf, 0u64, e.moe_part, 0u64, e.router_ids, n_embd, n_ff_exp, mtp.down_rs, mtp.down_eb, n_used, n_ff_exp)?
+        let mcp = q_params([n_embd.to_u32(), n_used.to_u32()])
+        q_dispatch(mut e, e.p_moe_combine, [e.moe_part.h, e.router_wts.h, e.moe_out.h], [0u64, 0u64, 0u64], ((n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mcp[..])?
+        q_gemv(mut e, e.p_q8, mtp.s_shexp_gate, e.post_norm, 0u64, e.shexp1, 0u64, e.dummy_ids, she, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+        q_gemv(mut e, e.p_q8, mtp.s_shexp_up, e.post_norm, 0u64, e.shexp2, 0u64, e.dummy_ids, she, n_embd, (n_embd / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+        let swp2 = q_params([she.to_u32(), 0u32])
+        q_dispatch(mut e, e.p_swiglu, [e.shexp1.h, e.shexp2.h, e.shexp1.h], [0u64, 0u64, 0u64], ((she + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp2[..])?
+        q_gemv(mut e, e.p_q8, mtp.s_shexp_down, e.shexp1, 0u64, e.shexp_down_buf, 0u64, e.dummy_ids, n_embd, she, (she / 32u64) * 34u64, 0u64, 1u64, 0u64)?
+        let fp = q_params([n_embd.to_u32(), n_embd.to_u32(), 0u32, 0u32])
+        q_dispatch(mut e, e.p_finish_ffn, [e.mtp_shexp_gate_f32.h, e.post_norm.h, e.moe_out.h, e.shexp_down_buf.h, e.mtp_cur.h, e.gate_scalar.h],
+            [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, fp[..])?
+        q_rmsnorm(mut e, e.mtp_cur, mtp.shared_head_norm, e.mtp_h_out, n_embd)?
+        let hp = q_params([cfg.n_vocab.to_u32(), n_embd.to_u32(), e.head_q4_rs.to_u32(), 0u32, 1u32, 0u32])
+        q_dispatch(mut e, e.p_q4, [e.head_q4.h, e.mtp_h_out.h, e.logits.h, e.dummy_ids.h], [0u64, 0u64, 0u64, 0u64], ((cfg.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+        let ap = q_params([cfg.n_vocab.to_u32(), 256u32, 0u32, 0u32])
+        q_dispatch(mut e, e.p_argmax_partial, [e.logits.h, e.am_vals.h, e.am_idxs.h], [0u64, 0u64, 0u64], 256u32, 1u32, 1u32, 256u32, 1u32, 1u32, ap[..])?
+        q_dispatch(mut e, e.p_argmax_final, [e.am_vals.h, e.am_idxs.h, e.pre_ids.h], [0u64, 0u64, (di + 1u64) * 4u64], 1u32, 1u32, 1u32, 32u32, 1u32, 1u32, ap[..])?
+        di += 1u64
+    }
+    q_sync(mut e)?
+}
+
+pub fn q_verify_batch(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let t = ids.len()
+    if base_pos + t > e.max_ctx { fail std.Malformed { at: 52_464u64 } }
+    let i: u64 = 0
+    while i < t {
+        metal_write_u32(e.pre_ids, i * 4u64, ids[i])
+        i += 1u64
+    }
+    q_prefill_chunk(mut e, base_pos, 0u64, t, true)?
+    let n = e.cfg.n_vocab
+    let p = q_params([n.to_u32(), 256u32, 0u32, 0u32])
+    let row: u64 = 0
+    while row < t {
+        q_dispatch(mut e, e.p_argmax_partial, [e.pre_logits_all.h, e.am_vals.h, e.am_idxs.h], [row * n * 4u64, 0u64, 0u64], 256u32, 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+        q_dispatch(mut e, e.p_argmax_final, [e.am_vals.h, e.am_idxs.h, e.pre_verify_argmax.h], [0u64, 0u64, row * 4u64], 1u32, 1u32, 1u32, 32u32, 1u32, 1u32, p[..])?
+        row += 1u64
+    }
+}
+
+pub fn q_verify_restore(mut e: QEngine, snap_idx: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+    let cfg = e.cfg
+    let gfl = cfg.n_layer * cfg.ssm_v_heads * cfg.ssm_state * cfg.ssm_state
+    let cfl = cfg.n_layer * 3u64 * (cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner)
+    let gp = q_params([gfl.to_u32(), 0u32, 0u32, 0u32])
+    q_dispatch(mut e, e.p_copy_half, [e.verify_gstate_snap.h, e.gstate.h], [snap_idx * gfl * 2u64, 0u64], ((gfl / 8u64 + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, gp[..])?
+    let cp = q_params([cfl.to_u32(), 0u32, 0u32, 0u32])
+    q_dispatch(mut e, e.p_copy, [e.verify_gconv_snap.h, e.gconv.h], [snap_idx * cfl * 4u64, 0u64], ((cfl / 4u64 + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cp[..])?
+}
+
+priv fn q_pipe_name(e: QEngine, pipe: u64) -> str {
+    if pipe == e.p_q8 { return "gemv_q8" }
+    if pipe == e.p_iq3s { return "gemv_iq3s" }
+    if pipe == e.p_iq4xs { return "gemv_iq4xs" }
+    if pipe == e.p_q6k { return "gemv_q6k" }
+    if pipe == e.p_q4 { return "gemv_q4" }
+    if pipe == e.p_q6k_to_q4 { return "q6k_to_q4" }
+    if pipe == e.p_q6k_to_q8 { return "q6k_to_q8" }
+    if pipe == e.p_q8_to_q4 { return "q8_to_q4" }
+    if pipe == e.p_f32 { return "gemv_f32" }
+    if pipe == e.p_f32_dual { return "gemv_f32_dual" }
+    if pipe == e.p_norm { return "rmsnorm" }
+    if pipe == e.p_embed { return "embed" }
+    if pipe == e.p_conv { return "conv" }
+    if pipe == e.p_l2 { return "l2" }
+    if pipe == e.p_gdn_gate { return "gdn_gate" }
+    if pipe == e.p_gdn_step { return "gdn_step" }
+    if pipe == e.p_gdn_norm_gate { return "gdn_norm_gate" }
+    if pipe == e.p_swiglu { return "swiglu" }
+    if pipe == e.p_moe_combine { return "moe_combine" }
+    if pipe == e.p_finish_ffn { return "finish_ffn" }
+    if pipe == e.p_router_select { return "router_select" }
+    if pipe == e.p_attn_q_prep { return "attn_q_prep" }
+    if pipe == e.p_attn_k_store { return "attn_k_store" }
+    if pipe == e.p_attn_v_store { return "attn_v_store" }
+    if pipe == e.p_attention { return "attention" }
+    if pipe == e.p_add { return "add" }
+    if pipe == e.p_zero { return "zero" }
+    if pipe == e.p_argmax_partial { return "argmax_partial" }
+    if pipe == e.p_argmax_final { return "argmax_final" }
+    if pipe == e.p_embed_b { return "embed_b" }
+    if pipe == e.p_to_half { return "to_half" }
+    if pipe == e.p_gemm_q4 { return "gemm_q4" }
+    if pipe == e.p_gemm_q4_16 { return "gemm_q4_16" }
+    if pipe == e.p_gemm_q8 { return "gemm_q8_16" }
+    if pipe == e.p_gemm_half { return "gemm_half" }
+    if pipe == e.p_gemm_half_16 { return "gemm_half_16" }
+    if pipe == e.p_gemm_f32 { return "gemm_f32" }
+    if pipe == e.p_conv_b { return "conv_b" }
+    if pipe == e.p_l2_b { return "l2_b" }
+    if pipe == e.p_gdn_gate_b { return "gdn_gate_b" }
+    if pipe == e.p_gdn_step_b { return "gdn_step_b" }
+    if pipe == e.p_gdn_norm_b { return "gdn_norm_b" }
+    if pipe == e.p_router_sel_b { return "router_sel_b" }
+    if pipe == e.p_hist { return "moe_hist" }
+    if pipe == e.p_build_tasks { return "moe_tasks" }
+    if pipe == e.p_scatter { return "moe_scatter" }
+    if pipe == e.p_moe_iq3s_b { return "moe_iq3s_b" }
+    if pipe == e.p_moe_iq4xs_b { return "moe_iq4xs_b" }
+    if pipe == e.p_moe_q6k_b { return "moe_q6k_b" }
+    if pipe == e.p_gather_x { return "moe_gather" }
+    if pipe == e.p_gather_xf { return "moe_gather_f" }
+    if pipe == e.p_combine_tokens { return "moe_combine_t" }
+    if pipe == e.p_moe_t_iq3s { return "moe_t_iq3s" }
+    if pipe == e.p_moe_t_iq4xs { return "moe_t_iq4xs" }
+    if pipe == e.p_moe_t_q6k { return "moe_t_q6k" }
+    if pipe == e.p_moe_t16_iq3s { return "moe_t16_iq3s" }
+    if pipe == e.p_moe_t16_iq4xs { return "moe_t16_iq4xs" }
+    if pipe == e.p_moe_t16_q6k { return "moe_t16_q6k" }
+    if pipe == e.p_moe_t8_iq3s { return "moe_t8_iq3s" }
+    if pipe == e.p_moe_t8_iq4xs { return "moe_t8_iq4xs" }
+    if pipe == e.p_moe_t8_q6k { return "moe_t8_q6k" }
+    if pipe == e.p_q3k { return "gemv_q3k" }
+    if pipe == e.p_q4k { return "gemv_q4k" }
+    if pipe == e.p_mtp_concat_b { return "mtp_concat_b" }
+    if pipe == e.p_mtp_concat_one { return "mtp_concat_one" }
+    if pipe == e.p_copy { return "copy_f32" }
+    if pipe == e.p_copy_half { return "copy_half" }
+    if pipe == e.p_bf16 { return "bf16_to_f32" }
+    if pipe == e.p_combine_b { return "moe_combine_b" }
+    if pipe == e.p_finish_b { return "finish_b" }
+    if pipe == e.p_attn_q_b { return "attn_q_b" }
+    if pipe == e.p_attn_k_b { return "attn_k_b" }
+    if pipe == e.p_attn_v_b { return "attn_v_b" }
+    if pipe == e.p_attn_b { return "attn_b" }
+    "unknown"
+}
+
+pub fn qwen_profile(model_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+    let e = q_load(model_path, shader_path, max_ctx)?
+    let w: u64 = 0
+    while w < 8u64 {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_forward(mut e, 760u32, w)?
+        q_sync(mut e)?
+        w += 1u64
+    }
+    e.profile = true
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    q_forward(mut e, 760u32, 8u64)?
+    q_sync(mut e)?
+    let out = ""
+    let total: f64 = 0.0
+    for k in e.prof.keys_view() {
+        total += e.prof.get(k) ?? 0.0
+    }
+    let printed: u64 = 0
+    while printed < 32u64 {
+        let best_k: u64 = 0u64
+        let best_v: f64 = -1.0
+        for k in e.prof.keys_view() {
+            let v = e.prof.get(k) ?? 0.0
+            if v > best_v {
+                best_v = v
+                best_k = k
+            }
+        }
+        if best_v < 0.0 {
+            printed = 32u64
+        } else {
+            out.push(q_pipe_name(e, best_k))
+            out.push(": ")
+            std.text.push_f64(mut out, best_v, 3u8)
+            out.push(" ms\n")
+            e.prof.insert(best_k, -1.0)
+            printed += 1u64
+        }
+    }
+    out.push("total: ")
+    std.text.push_f64(mut out, total, 3u8)
+    out.push(" ms\n")
+    q_free(mut e)
+    out
+}
+
+priv fn q_read_ids(path: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let out: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i + 4u64 <= raw.len() {
+        out.push(std.bytes.load_u32_le(raw[..], i))
+        i += 4u64
+    }
+    out
+}
+
+priv fn q_sync(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed } {
+    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+    let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+    if rc != 0i32 { fail std.Malformed { at: 52_030u64 } }
+}
+
+pub fn qwen_logits(model_path: str, ids_path: str, out_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+    let ids = q_read_ids(ids_path)?
+    let mut_e = q_load(model_path, shader_path, max_ctx)?
+    let e = mut_e
+    let n = ids.len()
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    q_prefill(mut e, ids[..], 0u64)?
+    q_sync(mut e)?
+    let bytes = metal_read_bytes(e.logits, 0u64, e.cfg.n_vocab * 4u64)
+    std.sys.Fs.write(out_path, bytes)?
+    let out = "n_tokens="
+    out.push_u64(n)
+    out.push(" n_vocab=")
+    out.push_u64(e.cfg.n_vocab)
+    out.push("\n")
+    // top5
+    let best_id: Vec<u32> = Vec.new()
+    let best_v: Vec<f32> = Vec.new()
+    let k: u64 = 0
+    while k < 5u64 {
+        best_id.push(0u32)
+        best_v.push(-1.0e30f32)
+        k += 1u64
+    }
+    let j: u64 = 0
+    while j < e.cfg.n_vocab {
+        let v = metal_read_f32(e.logits, j * 4u64)
+        let kk: u64 = 0
+        while kk < 5u64 {
+            if v > best_v[kk] {
+                let m: u64 = 4u64
+                while m > kk {
+                    best_v[m] = best_v[m - 1u64]
+                    best_id[m] = best_id[m - 1u64]
+                    m -= 1u64
+                }
+                best_v[kk] = v
+                best_id[kk] = j.to_u32()
+                kk = 5u64
+            } else {
+                kk += 1u64
+            }
+        }
+        j += 1u64
+    }
+    let r: u64 = 0
+    while r < 5u64 {
+        out.push("top")
+        out.push_u64(r)
+        out.push(" id=")
+        out.push_u64(best_id[r].to_u64())
+        out.push(" logit=")
+        std.text.push_f64(mut out, best_v[r].to_f64(), 6u8)
+        out.push("\n")
+        r += 1u64
+    }
+    q_free(mut e)
+    out
+}
+
+pub fn qwen_debug(model_path: str, ids_path: str, outdir: str, shader_path: str, max_ctx: u64, dump_layer: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+    let ids = q_read_ids(ids_path)?
+    let mut_e = q_load(model_path, shader_path, max_ctx)?
+    let e = mut_e
+    e.dump_dir = outdir.clone()
+    e.dump_pos = ids.len() - 1u64
+    e.dump_layer = dump_layer
+    let use_seq = std.sys.Env.var("VEIN_SEQ") != .None
+    if use_seq {
+        let i: u64 = 0
+        while i < ids.len() {
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            q_forward(mut e, ids[i], i)?
+            q_sync(mut e)?
+            i += 1u64
+        }
+    } else {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_prefill(mut e, ids[..], 0u64)?
+        q_sync(mut e)?
+    }
+    q_free(mut e)
+    "dumped\n"
+}
+
+/// Reset per-sequence GDN and conv state so an engine can serve a new request.
+pub fn q_reset(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed } {
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    let stride = 4096u64 * 256u64
+    let ns = e.gstate.len / 4u64
+    let np = q_params([ns.to_u32(), stride.to_u32()])
+    q_dispatch(mut e, e.p_zero, [e.gstate.h], [0u64], 4096u32, 1u32, 1u32, 256u32, 1u32, 1u32, np[..])?
+    let nc = e.gconv.len / 4u64
+    let cp = q_params([nc.to_u32(), stride.to_u32()])
+    q_dispatch(mut e, e.p_zero, [e.gconv.h], [0u64], 4096u32, 1u32, 1u32, 256u32, 1u32, 1u32, cp[..])?
+    q_sync(mut e)?
+}
+
+pub struct QGenResult {
+    pub tokens: Vec<u32>,
+    pub stats: str,
+}
+
+/// Generate `n_gen` tokens (including the first) from `ids` at position 0,
+/// using MTP speculation when enabled. Stops after `stop_id` when `stop_at_eos`
+/// is set. The caller owns/frees `e`.
+pub fn qwen_generate(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, stop_id: u32) -> QGenResult needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    if ids.len() == 0u64 { fail std.Malformed { at: 52_466u64 } }
+    if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_467u64 } }
+    let out_ids: Vec<u32> = Vec.new()
+    q_reset(mut e)?
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    q_prefill(mut e, ids[..], 0u64)?
+    q_sync(mut e)?
+    let pos0 = ids.len()
+    // first argmax needs its own command buffer
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    q_argmax(mut e)?
+    q_sync(mut e)?
+    let mut_id = metal_read_u32(e.am_out, 0u64)
+    out_ids.push(mut_id)
+    let generated = 1u64
+    let pos = pos0 - 1u64
+    let stop_hit = stop_at_eos && mut_id == stop_id
+    let use_mtp = e.cfg.nextn > 0u64 && e.cfg.q4_mask == 31u64 && (std.sys.Env.var("VEIN_MTP") ?? "1") != "0" && n_gen > 1u64 && pos0 > 0u64
+    let nd_cfg = std.num.parse_u64(std.sys.Env.var("VEIN_MTP_DRAFT") ?? "3") ?? 3u64
+    let n_draft = if nd_cfg < 1u64 { 1u64 } else if nd_cfg > 6u64 { 6u64 } else { nd_cfg }
+    let st_rounds = 0u64
+    let st_drafts = 0u64
+    let st_acc = 0u64
+    let st_fill_ns = 0u64
+    let st_draft_ns = 0u64
+    let st_ver_ns = 0u64
+    let st_first = 0u64
+    if use_mtp && !stop_hit {
+        let ft0 = std.sys.Clock.now()
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_mtp_kv_fill(mut e, ids[..], 0u64)?
+        q_sync(mut e)?
+        st_fill_ns += std.sys.Clock.now() - ft0
+    }
+    while generated < n_gen && !stop_hit {
+        let remaining = n_gen - generated
+        let base_ok = use_mtp && remaining >= 2u64 && (pos + 1u64 + n_draft) < e.max_ctx
+        if base_ok {
+            let k = if n_draft < remaining - 1u64 { n_draft } else { remaining - 2u64 + 1u64 }
+            let base_pos = pos + 1u64
+            let dt0 = std.sys.Clock.now()
+            q_mtp_draft_chain(mut e, mut_id, base_pos, k)?
+            let drafts: Vec<u32> = Vec.new()
+            let di: u64 = 0u64
+            while di < k {
+                let dt = metal_read_u32(e.pre_ids, (di + 1u64) * 4u64)
+                if st_drafts == 0u64 && di == 0u64 { st_first = dt.to_u64() }
+                drafts.push(dt)
+                di += 1u64
+            }
+            let dt1 = std.sys.Clock.now()
+            st_draft_ns += dt1 - dt0
+            let batch: Vec<u32> = Vec.new()
+            batch.push(mut_id)
+            let dj: u64 = 0u64
+            while dj < k {
+                batch.push(drafts[dj])
+                dj += 1u64
+            }
+            let vt0 = std.sys.Clock.now()
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            q_verify_batch(mut e, batch[..], base_pos)?
+            q_sync(mut e)?
+            st_ver_ns += std.sys.Clock.now() - vt0
+            let a: u64 = 0u64
+            let stop = false
+            while a < k && stop == false {
+                let got = metal_read_u32(e.pre_verify_argmax, a * 4u64)
+                if got == drafts[a] {
+                    a += 1u64
+                } else {
+                    stop = true
+                }
+            }
+            let next_id = metal_read_u32(e.pre_verify_argmax, a * 4u64)
+            let q = a + 1u64
+            let accepted: Vec<u32> = Vec.new()
+            accepted.push(mut_id)
+            let ai: u64 = 0u64
+            while ai < a {
+                accepted.push(drafts[ai])
+                ai += 1u64
+            }
+            let ft0 = std.sys.Clock.now()
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            if q < k + 1u64 { q_verify_restore(mut e, q - 1u64)? }
+            q_mtp_kv_fill(mut e, accepted[..], base_pos)?
+            q_sync(mut e)?
+            st_fill_ns += std.sys.Clock.now() - ft0
+            st_rounds += 1u64
+            st_drafts += k
+            st_acc += a
+            let oj: u64 = 0u64
+            while oj < a && !stop_hit {
+                let tok = drafts[oj]
+                out_ids.push(tok)
+                generated += 1u64
+                if stop_at_eos && tok == stop_id { stop_hit = true }
+                oj += 1u64
+            }
+            if !stop_hit {
+                out_ids.push(next_id)
+                generated += 1u64
+                if stop_at_eos && next_id == stop_id { stop_hit = true }
+            }
+            mut_id = next_id
+            pos = base_pos + q - 1u64
+        } else {
+            let next_pos = pos + 1u64
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            q_forward(mut e, mut_id, next_pos)?
+            q_argmax(mut e)?
+            q_sync(mut e)?
+            mut_id = metal_read_u32(e.am_out, 0u64)
+            out_ids.push(mut_id)
+            generated += 1u64
+            if stop_at_eos && mut_id == stop_id { stop_hit = true }
+            pos += 1u64
+        }
+    }
+    let stats = ""
+    if (std.sys.Env.var("VEIN_MTP_STATS") ?? "0") == "1" {
+        stats.push("mtp: rounds=")
+        stats.push_u64(st_rounds)
+        stats.push(" drafts=")
+        stats.push_u64(st_drafts)
+        stats.push(" accepted=")
+        stats.push_u64(st_acc)
+        stats.push(" fill_ns=")
+        stats.push_u64(st_fill_ns)
+        stats.push(" draft_ns=")
+        stats.push_u64(st_draft_ns)
+        stats.push(" verify_ns=")
+        stats.push_u64(st_ver_ns)
+        stats.push(" first_draft=")
+        stats.push_u64(st_first)
+        stats.push("\n")
+    }
+    QGenResult { tokens: out_ids, stats: stats }
+}
+
+pub fn qwen_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+    let ids = q_read_ids(ids_path)?
+    let mut_e = q_load(model_path, shader_path, max_ctx)?
+    let e = mut_e
+    let r = qwen_generate(mut e, ids[..], n_gen, false, 0u32)?
+    q_free(mut e)
+    let out = "generated:"
+    for tok in r.tokens {
+        out.push(" ")
+        out.push_u64(tok.to_u64())
+    }
+    out.push("\n")
+    out.push(r.stats)
+    out
+}
+
+
+/// Tokenize `text` with an open tokenizer, run generation on an engine, and
+/// detokenize the generated tokens (stopping at EOS, excluding EOS).
+pub fn qwen_generate_text(mut e: QEngine, st: u64, text: str, n_gen: u64) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc } fails { std.Malformed, std.sys.IoError } {
+    let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
+    let ids = lbt.tokenize_text(st, text[..], false, true)?
+    if ids.len() == 0u64 { fail std.Malformed { at: 52_101u64 } }
+    if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_470u64 } }
+    let r = qwen_generate(mut e, ids[..], n_gen, true, eos.to_u32())?
+    let mut_bytes: Vec<u8> = Vec.new()
+    let gen_n = r.tokens.len()
+    for tok in r.tokens {
+        if tok != eos.to_u32() {
+            lbt.token_piece(st, tok, mut mut_bytes, false)
+        }
+    }
+    let out = std.text.from_utf8_lossy(mut_bytes[..])
+    QGenText { text: out, prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats }
+}
+
+/// Tokenize `text`, generate up to `n_gen` tokens up to EOS (greedy), and
+/// detokenize the generated tokens (excluding EOS) into UTF-8 text.
+pub fn qwen_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let st = tokenizer_open_file(model_path)?
+    defer lbt.destroy(st)
+    if st == 0u64 { fail std.Malformed { at: 52_100u64 } }
+    let mut_e = q_load(model_path, shader_path, max_ctx)?
+    let e = mut_e
+    let r = qwen_generate_text(mut e, st, text, n_gen)?
+    q_free(mut e)
+    if r.stats.len() > 0u64 {
+        std.sys.Stdio.eprintln(r.stats)
+    }
+    r.text
+}
+
+/// Render an OpenAI-style request JSON with the Qwen4 chat template, then
+/// tokenize and generate greedy text (up to EOS or `n_gen` tokens).
+pub fn qwen_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let body = std.sys.Fs.read(request_path)?
+    let text = chat_qwen4_json(body[..])?
+    qwen_text_gen(model_path, text, n_gen, shader_path, max_ctx)?
+}
+
+/// Tokenize a raw prompt file and generate greedy text (up to EOS or `n_gen`).
+pub fn qwen_text(model_path: str, prompt_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let raw = std.sys.Fs.read(prompt_path)?
+    let text = std.text.from_utf8_lossy(raw[..])
+    qwen_text_gen(model_path, text, n_gen, shader_path, max_ctx)?
+}
+
+pub fn qwen_bench(model_path: str, reps: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+    let mut_e = q_load(model_path, shader_path, max_ctx)?
+    let e = mut_e
+    // warm up
+    let w: u64 = 0
+    while w < 8u64 {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_forward(mut e, 760u32, w)?
+        q_sync(mut e)?
+        w += 1u64
+    }
+    let t0 = std.sys.Clock.now()
+    let gpu_ns: u64 = 0
+    let r: u64 = 0
+    while r < reps {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_forward(mut e, 760u32, 8u64 + r)?
+        q_sync(mut e)?
+        gpu_ns += (MetalSys.vm_cmd_gpu_ms(e.ctx.h) * 1.0e6).to_u64()
+        r += 1u64
+    }
+    let t1 = std.sys.Clock.now()
+    let ms = (t1 - t0).to_f64() / 1.0e6 / reps.to_f64()
+    let gpu_ms = gpu_ns.to_f64() / 1.0e6 / reps.to_f64()
+    let out = "reps="
+    out.push_u64(reps)
+    out.push(" ms_per_token=")
+    std.text.push_f64(mut out, ms, 3u8)
+    out.push(" gpu_ms_per_token=")
+    std.text.push_f64(mut out, gpu_ms, 3u8)
+    out.push(" tps=")
+    std.text.push_f64(mut out, 1000.0 / ms, 2u8)
+    out.push("\n")
+    q_free(mut e)
+    out
+}
+
+pub fn qwen_prefill_bench(model_path: str, ids_path: str, reps: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+    let ids = q_read_ids(ids_path)?
+    let e = q_load(model_path, shader_path, max_ctx)?
+    let w: u64 = 0
+    while w < 4u64 {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_prefill(mut e, ids[..], 0u64)?
+        q_sync(mut e)?
+        w += 1u64
+    }
+    let t0 = std.sys.Clock.now()
+    let gpu_ns: u64 = 0
+    let r: u64 = 0
+    while r < reps {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_prefill(mut e, ids[..], 0u64)?
+        q_sync(mut e)?
+        gpu_ns += (MetalSys.vm_cmd_gpu_ms(e.ctx.h) * 1.0e6).to_u64()
+        r += 1u64
+    }
+    let t1 = std.sys.Clock.now()
+    let ms = (t1 - t0).to_f64() / 1.0e6 / reps.to_f64()
+    let gpu_ms = gpu_ns.to_f64() / 1.0e6 / reps.to_f64()
+    let out = "n_tokens="
+    out.push_u64(ids.len())
+    out.push(" reps=")
+    out.push_u64(reps)
+    out.push(" prefill_ms=")
+    std.text.push_f64(mut out, ms, 3u8)
+    out.push(" gpu_ms=")
+    std.text.push_f64(mut out, gpu_ms, 3u8)
+    out.push(" tps=")
+    std.text.push_f64(mut out, ids.len().to_f64() / (ms / 1000.0), 1u8)
+    out.push("\n")
+    q_free(mut e)
+    out
+}
+
+pub fn qwen_prefill_profile(model_path: str, ids_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+    let ids = q_read_ids(ids_path)?
+    let e = q_load(model_path, shader_path, max_ctx)?
+    let w: u64 = 0
+    while w < 4u64 {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_prefill(mut e, ids[..], 0u64)?
+        q_sync(mut e)?
+        w += 1u64
+    }
+    e.profile = true
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    q_prefill(mut e, ids[..], 0u64)?
+    q_sync(mut e)?
+    let out = ""
+    let total: f64 = 0.0
+    for k in e.prof.keys_view() {
+        total += e.prof.get(k) ?? 0.0
+    }
+    let printed: u64 = 0
+    while printed < 32u64 {
+        let best_k: u64 = 0u64
+        let best_v: f64 = -1.0
+        for k in e.prof.keys_view() {
+            let v = e.prof.get(k) ?? 0.0
+            if v > best_v {
+                best_v = v
+                best_k = k
+            }
+        }
+        if best_v < 0.0 {
+            printed = 32u64
+        } else {
+            out.push(q_pipe_name(e, best_k))
+            out.push(": ")
+            std.text.push_f64(mut out, best_v, 3u8)
+            out.push(" ms\n")
+            e.prof.insert(best_k, -1.0)
+            printed += 1u64
+        }
+    }
+    out.push("total: ")
+    std.text.push_f64(mut out, total, 3u8)
+    out.push(" ms\n")
+    q_free(mut e)
+    out
+}
+
+/// Sampled generation with probabilistic MTP speculative decoding.
+pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, stop_id: u32, sp: GenSample) -> QGenResult needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+    if ids.len() == 0u64 { fail std.Malformed { at: 52_468u64 } }
+    if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_469u64 } }
+    let out_ids: Vec<u32> = Vec.new()
+    q_reset(mut e)?
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    q_prefill(mut e, ids[..], 0u64)?
+    q_sync(mut e)?
+    let pos0 = ids.len()
+    let mut_work = lbs.work_new()
+    defer lbs.work_free(move mut_work)
+    let rng = lbs.rng_new(sp.seed)?
+    defer lbs.rng_free(rng)
+    let mut_id = q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
+    out_ids.push(mut_id)
+    let generated = 1u64
+    let pos = pos0 - 1u64
+    let stop_hit = stop_at_eos && mut_id == stop_id
+    let use_mtp = e.cfg.nextn > 0u64 && e.cfg.q4_mask == 31u64 && (std.sys.Env.var("VEIN_MTP") ?? "1") != "0" && sp.temperature > 0.0f32 && n_gen > 1u64 && pos0 > 0u64
+    let nd_cfg = std.num.parse_u64(std.sys.Env.var("VEIN_MTP_DRAFT") ?? "3") ?? 3u64
+    let n_draft = if nd_cfg < 1u64 { 1u64 } else if nd_cfg > 6u64 { 6u64 } else { nd_cfg }
+    let st_rounds = 0u64
+    let st_drafts = 0u64
+    let st_acc = 0u64
+    let st_draft_ns = 0u64
+    let st_ver_ns = 0u64
+    if use_mtp && !stop_hit {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_mtp_kv_fill(mut e, ids[..], 0u64)?
+        q_sync(mut e)?
+    }
+    while generated < n_gen && !stop_hit {
+        let remaining = n_gen - generated
+        let base_ok = use_mtp && remaining >= 2u64 && (pos + 1u64 + n_draft) < e.max_ctx
+        if base_ok {
+            let k = if n_draft < remaining - 1u64 { n_draft } else { remaining - 1u64 }
+            let base_pos = pos + 1u64
+            let n = e.cfg.n_vocab
+            let qall = lbs.CAlloc.malloc(k * n * 4u64)
+            let pcur = lbs.CAlloc.malloc(n * 4u64)
+            if qall == 0u64 || pcur == 0u64 {
+                fail std.Malformed { at: 52_450u64 }
+            }
+            let drafts: Vec<u32> = Vec.new()
+            let cur = mut_id
+            let di: u64 = 0u64
+            let dt0 = std.sys.Clock.now()
+            while di < k {
+                q_mtp_draft_step(mut e, cur, base_pos + di, di == 0u64)?
+                let qptr = qall + di * n * 4u64
+                lbs.probs_raw_ws(mut mut_work, e.logits.ptr, n, sp.temperature, sp.top_k, sp.top_p, sp.min_p, qptr)?
+                let dtok = q_sample_dense(qptr, n, rng)
+                drafts.push(dtok)
+                cur = dtok
+                di += 1u64
+            }
+            let dt1 = std.sys.Clock.now()
+            st_draft_ns += dt1 - dt0
+            let batch: Vec<u32> = Vec.new()
+            batch.push(mut_id)
+            let dj: u64 = 0u64
+            while dj < k {
+                batch.push(drafts[dj])
+                dj += 1u64
+            }
+            let vt0 = std.sys.Clock.now()
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            q_verify_batch(mut e, batch[..], base_pos)?
+            q_sync(mut e)?
+            let vt1 = std.sys.Clock.now()
+            st_ver_ns += vt1 - vt0
+            let a: u64 = 0u64
+            let rejected = false
+            let next_id: u32 = 0u32
+            let i: u64 = 0u64
+            while i < k && !rejected {
+                let pptr = e.pre_logits_all.ptr + i * n * 4u64
+                lbs.probs_raw_ws(mut mut_work, pptr, n, sp.temperature, sp.top_k, sp.top_p, sp.min_p, pcur)?
+                let td = drafts[i].to_u64()
+                let pd = std.ffi.Ptr<f32>.from_raw(pcur).read_at(td)
+                let qptr = qall + i * n * 4u64
+                let qd = std.ffi.Ptr<f32>.from_raw(qptr).read_at(td)
+                let ok = pd >= qd || (lbs.rng_uniform(rng) * qd.to_f64() < pd.to_f64())
+                if ok {
+                    a += 1u64
+                } else {
+                    next_id = q_residual_sample(pcur, qptr, pcur, n, rng)
+                    rejected = true
+                }
+                i += 1u64
+            }
+            if !rejected {
+                let pptr = e.pre_logits_all.ptr + a * n * 4u64
+                lbs.probs_raw_ws(mut mut_work, pptr, n, sp.temperature, sp.top_k, sp.top_p, sp.min_p, pcur)?
+                next_id = q_sample_dense(pcur, n, rng)
+            }
+            lbs.CAlloc.free(qall)
+            lbs.CAlloc.free(pcur)
+            let q = a + 1u64
+            let accepted: Vec<u32> = Vec.new()
+            accepted.push(mut_id)
+            let ai: u64 = 0u64
+            while ai < a {
+                accepted.push(drafts[ai])
+                ai += 1u64
+            }
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            if q < k + 1u64 {
+                q_verify_restore(mut e, q - 1u64)?
+            }
+            q_mtp_kv_fill(mut e, accepted[..], base_pos)?
+            q_sync(mut e)?
+            st_rounds += 1u64
+            st_drafts += k
+            st_acc += a
+            let oj: u64 = 0u64
+            while oj < a && !stop_hit {
+                let tok = drafts[oj]
+                out_ids.push(tok)
+                generated += 1u64
+                if stop_at_eos && tok == stop_id { stop_hit = true }
+                oj += 1u64
+            }
+            if !stop_hit {
+                out_ids.push(next_id)
+                generated += 1u64
+                if stop_at_eos && next_id == stop_id { stop_hit = true }
+            }
+            mut_id = next_id
+            pos = base_pos + q - 1u64
+        } else {
+            let next_pos = pos + 1u64
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            q_forward(mut e, mut_id, next_pos)?
+            q_sync(mut e)?
+            mut_id = q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
+            out_ids.push(mut_id)
+            generated += 1u64
+            if stop_at_eos && mut_id == stop_id { stop_hit = true }
+            pos += 1u64
+        }
+    }
+    let stats = ""
+    if (std.sys.Env.var("VEIN_MTP_STATS") ?? "0") == "1" {
+        stats.push("mtp: rounds=")
+        stats.push_u64(st_rounds)
+        stats.push(" drafts=")
+        stats.push_u64(st_drafts)
+        stats.push(" accepted=")
+        stats.push_u64(st_acc)
+        stats.push(" draft_ns=")
+        stats.push_u64(st_draft_ns)
+        stats.push(" verify_ns=")
+        stats.push_u64(st_ver_ns)
+        stats.push("\n")
+    }
+    QGenResult { tokens: out_ids, stats: stats }
+}
+
+/// Plain greedy-decode path with temperature/top-k/top-p/min-p sampling.
+pub fn qwen_generate_text_sampled(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+    let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
+    let stop_id = eos.to_u32()
+    let ids = lbt.tokenize_text(st, text[..], false, true)?
+    if ids.len() == 0u64 { fail std.Malformed { at: 52_400u64 } }
+    if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_471u64 } }
+    let r = qwen_generate_sampled(mut e, ids[..], n_gen, true, stop_id, sp)?
+    let gen_n = r.tokens.len()
+    let mut_bytes: Vec<u8> = Vec.new()
+    for tok in r.tokens {
+        if tok != stop_id {
+            lbt.token_piece(st, tok, mut mut_bytes, false)
+        }
+    }
+    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats }
+}
+
+/// Streaming MTP/decode: emits one SSE content event per generated token delta.
+pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample, fd: std.os.Fd, model: str) -> (u64, u64) needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
+    let stop_id = eos.to_u32()
+    let ids = lbt.tokenize_text(st, text[..], false, true)?
+    if ids.len() == 0u64 { fail std.Malformed { at: 52_300u64 } }
+    if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_472u64 } }
+    let pending: Vec<u8> = Vec.new()
+    q_reset(mut e)?
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    q_prefill(mut e, ids[..], 0u64)?
+    q_sync(mut e)?
+    let pos0 = ids.len()
+    if sp.temperature > 0.0f32 {
+        let mut_work = lbs.work_new()
+        defer lbs.work_free(move mut_work)
+        let rng = lbs.rng_new(sp.seed)?
+        defer lbs.rng_free(rng)
+        let mut_id = q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
+        if mut_id != stop_id { sse_emit_token(st, mut_id, fd, model, mut pending)? }
+        let generated = 1u64
+        let pos = pos0 - 1u64
+        let stop_hit = mut_id == stop_id
+        let use_mtp = e.cfg.nextn > 0u64 && e.cfg.q4_mask == 31u64 && (std.sys.Env.var("VEIN_MTP") ?? "1") != "0" && n_gen > 1u64 && pos0 > 0u64
+        let nd_cfg = std.num.parse_u64(std.sys.Env.var("VEIN_MTP_DRAFT") ?? "3") ?? 3u64
+        let n_draft = if nd_cfg < 1u64 { 1u64 } else if nd_cfg > 6u64 { 6u64 } else { nd_cfg }
+        if use_mtp && !stop_hit {
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            q_mtp_kv_fill(mut e, ids[..], 0u64)?
+            q_sync(mut e)?
+        }
+        while generated < n_gen && !stop_hit {
+            let remaining = n_gen - generated
+            let base_ok = use_mtp && remaining >= 2u64 && (pos + 1u64 + n_draft) < e.max_ctx
+            if base_ok {
+                let k = if n_draft < remaining - 1u64 { n_draft } else { remaining - 1u64 }
+                let base_pos = pos + 1u64
+                let n = e.cfg.n_vocab
+                let qall = lbs.CAlloc.malloc(k * n * 4u64)
+                let pcur = lbs.CAlloc.malloc(n * 4u64)
+                if qall == 0u64 || pcur == 0u64 {
+                    fail std.Malformed { at: 52_451u64 }
+                }
+                let drafts: Vec<u32> = Vec.new()
+                let cur = mut_id
+                let di: u64 = 0u64
+                while di < k {
+                    q_mtp_draft_step(mut e, cur, base_pos + di, di == 0u64)?
+                    let qptr = qall + di * n * 4u64
+                    lbs.probs_raw_ws(mut mut_work, e.logits.ptr, n, sp.temperature, sp.top_k, sp.top_p, sp.min_p, qptr)?
+                    let dtok = q_sample_dense(qptr, n, rng)
+                    drafts.push(dtok)
+                    cur = dtok
+                    di += 1u64
+                }
+                let batch: Vec<u32> = Vec.new()
+                batch.push(mut_id)
+                let dj: u64 = 0u64
+                while dj < k {
+                    batch.push(drafts[dj])
+                    dj += 1u64
+                }
+                MetalSys.vm_cmd_begin(e.ctx.h)
+                q_verify_batch(mut e, batch[..], base_pos)?
+                q_sync(mut e)?
+                let a: u64 = 0u64
+                let rejected = false
+                let next_id: u32 = 0u32
+                let i: u64 = 0u64
+                while i < k && !rejected {
+                    let pptr = e.pre_logits_all.ptr + i * n * 4u64
+                    lbs.probs_raw_ws(mut mut_work, pptr, n, sp.temperature, sp.top_k, sp.top_p, sp.min_p, pcur)?
+                    let td = drafts[i].to_u64()
+                    let pd = std.ffi.Ptr<f32>.from_raw(pcur).read_at(td)
+                    let qptr = qall + i * n * 4u64
+                    let qd = std.ffi.Ptr<f32>.from_raw(qptr).read_at(td)
+                    let ok = pd >= qd || (lbs.rng_uniform(rng) * qd.to_f64() < pd.to_f64())
+                    if ok {
+                        a += 1u64
+                    } else {
+                        next_id = q_residual_sample(pcur, qptr, pcur, n, rng)
+                        rejected = true
+                    }
+                    i += 1u64
+                }
+                if !rejected {
+                    let pptr = e.pre_logits_all.ptr + a * n * 4u64
+                    lbs.probs_raw_ws(mut mut_work, pptr, n, sp.temperature, sp.top_k, sp.top_p, sp.min_p, pcur)?
+                    next_id = q_sample_dense(pcur, n, rng)
+                }
+                lbs.CAlloc.free(qall)
+                lbs.CAlloc.free(pcur)
+                let q = a + 1u64
+                let accepted: Vec<u32> = Vec.new()
+                accepted.push(mut_id)
+                let ai: u64 = 0u64
+                while ai < a {
+                    accepted.push(drafts[ai])
+                    ai += 1u64
+                }
+                MetalSys.vm_cmd_begin(e.ctx.h)
+                if q < k + 1u64 {
+                    q_verify_restore(mut e, q - 1u64)?
+                }
+                q_mtp_kv_fill(mut e, accepted[..], base_pos)?
+                q_sync(mut e)?
+                let oj: u64 = 0u64
+                while oj < a && !stop_hit {
+                    let tok = drafts[oj]
+                    if tok != stop_id { sse_emit_token(st, tok, fd, model, mut pending)? }
+                    generated += 1u64
+                    if tok == stop_id { stop_hit = true }
+                    oj += 1u64
+                }
+                if !stop_hit {
+                    if next_id != stop_id { sse_emit_token(st, next_id, fd, model, mut pending)? }
+                    generated += 1u64
+                    if next_id == stop_id { stop_hit = true }
+                }
+                mut_id = next_id
+                pos = base_pos + q - 1u64
+            } else {
+                let next_pos = pos + 1u64
+                MetalSys.vm_cmd_begin(e.ctx.h)
+                q_forward(mut e, mut_id, next_pos)?
+                q_sync(mut e)?
+                mut_id = q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
+                if mut_id != stop_id { sse_emit_token(st, mut_id, fd, model, mut pending)? }
+                generated += 1u64
+                pos += 1u64
+                if mut_id == stop_id { stop_hit = true }
+            }
+        }
+        sse_emit_pending(fd, model, pending)?
+        return (ids.len(), generated)
+    }
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    q_argmax(mut e)?
+    q_sync(mut e)?
+    let mut_id = metal_read_u32(e.am_out, 0u64)
+    if mut_id != stop_id { sse_emit_token(st, mut_id, fd, model, mut pending)? }
+    let generated = 1u64
+    let pos = pos0 - 1u64
+    let stop_hit = mut_id == stop_id
+    let use_mtp = e.cfg.nextn > 0u64 && e.cfg.q4_mask == 31u64 && (std.sys.Env.var("VEIN_MTP") ?? "1") != "0" && n_gen > 1u64 && pos0 > 0u64
+    let nd_cfg = std.num.parse_u64(std.sys.Env.var("VEIN_MTP_DRAFT") ?? "3") ?? 3u64
+    let n_draft = if nd_cfg < 1u64 { 1u64 } else if nd_cfg > 6u64 { 6u64 } else { nd_cfg }
+    if use_mtp && !stop_hit {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_mtp_kv_fill(mut e, ids[..], 0u64)?
+        q_sync(mut e)?
+    }
+    while generated < n_gen && !stop_hit {
+        let remaining = n_gen - generated
+        let base_ok = use_mtp && remaining >= 2u64 && (pos + 1u64 + n_draft) < e.max_ctx
+        if base_ok {
+            let k = if n_draft < remaining - 1u64 { n_draft } else { remaining - 2u64 + 1u64 }
+            let base_pos = pos + 1u64
+            q_mtp_draft_chain(mut e, mut_id, base_pos, k)?
+            let drafts: Vec<u32> = Vec.new()
+            let di: u64 = 0u64
+            while di < k {
+                drafts.push(metal_read_u32(e.pre_ids, (di + 1u64) * 4u64))
+                di += 1u64
+            }
+            let batch: Vec<u32> = Vec.new()
+            batch.push(mut_id)
+            let dj: u64 = 0u64
+            while dj < k {
+                batch.push(drafts[dj])
+                dj += 1u64
+            }
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            q_verify_batch(mut e, batch[..], base_pos)?
+            q_sync(mut e)?
+            let a: u64 = 0u64
+            let stop = false
+            while a < k && stop == false {
+                let got = metal_read_u32(e.pre_verify_argmax, a * 4u64)
+                if got == drafts[a] {
+                    a += 1u64
+                } else {
+                    stop = true
+                }
+            }
+            let next_id = metal_read_u32(e.pre_verify_argmax, a * 4u64)
+            let q = a + 1u64
+            let accepted: Vec<u32> = Vec.new()
+            accepted.push(mut_id)
+            let ai: u64 = 0u64
+            while ai < a {
+                accepted.push(drafts[ai])
+                ai += 1u64
+            }
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            if q < k + 1u64 { q_verify_restore(mut e, q - 1u64)? }
+            q_mtp_kv_fill(mut e, accepted[..], base_pos)?
+            q_sync(mut e)?
+            let oj: u64 = 0u64
+            while oj < a && !stop_hit {
+                let tok = drafts[oj]
+                if tok != stop_id { sse_emit_token(st, tok, fd, model, mut pending)? }
+                generated += 1u64
+                if tok == stop_id { stop_hit = true }
+                oj += 1u64
+            }
+            if !stop_hit {
+                if next_id != stop_id { sse_emit_token(st, next_id, fd, model, mut pending)? }
+                generated += 1u64
+                if next_id == stop_id { stop_hit = true }
+            }
+            mut_id = next_id
+            pos = base_pos + q - 1u64
+        } else {
+            let next_pos = pos + 1u64
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            q_forward(mut e, mut_id, next_pos)?
+            q_argmax(mut e)?
+            q_sync(mut e)?
+            mut_id = metal_read_u32(e.am_out, 0u64)
+            if mut_id != stop_id { sse_emit_token(st, mut_id, fd, model, mut pending)? }
+            generated += 1u64
+            if mut_id == stop_id { stop_hit = true }
+            pos += 1u64
+        }
+    }
+    sse_emit_pending(fd, model, pending)?
+    (ids.len(), generated)
+}
+
+pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let st = tokenizer_open_file(model_path)?
+    defer lbt.destroy(st)
+    if st == 0u64 { fail std.Malformed { at: 52_200u64 } }
+    let mut_e = q_load(model_path, shader_path, max_ctx)?
+    let e = mut_e
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let line = "vein qwen serve: http://127.0.0.1:"
+    line.push_u64(port)
+    line.push("\n")
+    std.sys.Stdio.eprintln(line)
+    let running = true
+    while running {
+        let fd = std.sys.Net.accept(listener)?
+        let ok = try {
+            q_serve_conn(fd, mut e, st, max_ctx)?
+            true
+        } catch {
+            std.sys.IoError { .. } => true,
+            std.Malformed { .. } => true,
+        }
+        let _ = ok
+        std.sys.Net.close_quiet(move fd)
+    }
+    q_free(mut e)
+}
+
+priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let req_opt: Option<HttpRequest> = try {
+        .Some(http_read_request(fd)?)
+    } catch {
+        std.Malformed { .. } => {
+            let _ = try {
+                http_send_error(fd, "400", "malformed HTTP request")?
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            .None
+        },
+        std.sys.IoError { .. } => .None,
+    }
+    let hs = HttpState { headers_sent: false }
+    let _ = try {
+        match req_opt {
+            .Some(req) => {
+                q_handle_request(fd, mut e, st, req, mut hs)?
+            },
+            .None => (),
+        }
+        true
+    } catch {
+        std.Malformed { .. } => {
+            let _ = try {
+                if !hs.headers_sent {
+                    http_send_error(fd, "400", "invalid request")?
+                } else {
+                    sse_error(fd, "generation failed")?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            true
+        },
+        std.sys.IoError { .. } => true,
+    }
+}
+
+priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let m_str = req.method
+    let p_str = req.path
+    let body = req.body[..]
+    if m_str == "GET" && p_str == "/health" {
+        q_send_json(fd, "200", "{\"status\":\"ok\"}")?
+        return ()
+    }
+    if m_str == "GET" && p_str == "/v1/models" {
+        q_send_json(fd, "200", "{\"object\":\"list\",\"data\":[{\"id\":\"qwen3.6-35b-a3b\",\"object\":\"model\",\"owned_by\":\"vein\"}]}")?
+        return ()
+    }
+    if m_str == "POST" && (p_str == "/v1/chat/completions" || p_str == "/chat/completions") {
+        let text = chat_qwen4_json(body)?
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
+        let mt = q_json_u64(root, "max_tokens", 128u64)
+        let mt2 = q_json_u64(root, "n_predict", mt)
+        let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
+        let sp = q_gen_sample(root)
+        if q_json_bool(root, "stream") {
+            let ids = lbt.tokenize_text(st, text[..], false, true)?
+            if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 52_203u64 } }
+            sse_headers(fd)?
+            hs.headers_sent = true
+            sse_role(fd, "qwen3.6-35b-a3b")?
+            let (p_tok, g_tok) = qwen_stream_generate(mut e, st, text, n_gen, sp, fd, "qwen3.6-35b-a3b")?
+            let _ = p_tok
+            let _ = g_tok
+            sse_finish(fd, "qwen3.6-35b-a3b")?
+            return ()
+        }
+        let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, text, n_gen, sp)? } else { qwen_generate_text(mut e, st, text, n_gen)? }
+        if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
+        let resp = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion\",\"model\":\"qwen3.6-35b-a3b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
+        resp.push(jstr(r.text))
+        resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+        resp.push_u64(r.prompt_tokens)
+        resp.push(",\"completion_tokens\":")
+        resp.push_u64(r.generated_tokens)
+        resp.push(",\"total_tokens\":")
+        resp.push_u64(r.prompt_tokens + r.generated_tokens)
+        resp.push("}}")
+        q_send_json(fd, "200", resp)?
+        return ()
+    }
+    if m_str == "POST" && (p_str == "/completion" || p_str == "/v1/completion" || p_str == "/v1/completions") {
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
+        let prompt = q_json_str(root, "prompt")
+        let mt = q_json_u64(root, "n_predict", 128u64)
+        let mt2 = q_json_u64(root, "max_tokens", mt)
+        let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
+        let sp = q_gen_sample(root)
+        let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)? } else { qwen_generate_text(mut e, st, prompt, n_gen)? }
+        if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
+        let resp = "{\"id\":\"cmpl-vein\",\"object\":\"text_completion\",\"model\":\"qwen3.6-35b-a3b\",\"choices\":[{\"index\":0,\"text\":"
+        resp.push(jstr(r.text))
+        resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+        resp.push_u64(r.prompt_tokens)
+        resp.push(",\"completion_tokens\":")
+        resp.push_u64(r.generated_tokens)
+        resp.push(",\"total_tokens\":")
+        resp.push_u64(r.prompt_tokens + r.generated_tokens)
+        resp.push("}}")
+        q_send_json(fd, "200", resp)?
+        return ()
+    }
+    http_send_error(fd, "404", "not found")?
+}
