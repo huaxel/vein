@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "blood_hsaco_util.h"
+
 namespace {
 
 struct BloodDenseState {
@@ -20,53 +22,6 @@ struct BloodDenseState {
 
 BloodDenseState g_dense;
 BloodDenseState g_w8a8;
-
-int ReadKernargSize(const std::string& path) {
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (!f) {
-    return -1;
-  }
-  std::vector<unsigned char> buf(65536);
-  const std::size_t n = std::fread(buf.data(), 1, buf.size(), f);
-  std::fclose(f);
-  if (n == 0) {
-    return -1;
-  }
-  static const char kKey[] = "kernarg_segment_size";
-  const std::size_t klen = sizeof(kKey) - 1;
-  for (std::size_t i = 0; i + klen < n; ++i) {
-    bool match = true;
-    for (std::size_t j = 0; j < klen; ++j) {
-      if (buf[i + j] != static_cast<unsigned char>(kKey[j])) {
-        match = false;
-        break;
-      }
-    }
-    if (!match) {
-      continue;
-    }
-    const std::size_t v = i + klen;
-    if (v >= n) {
-      return -1;
-    }
-    const unsigned char b = buf[v];
-    if (b <= 0x7fu) {
-      return static_cast<int>(b);
-    }
-    if (b == 0xccu && v + 1 < n) {
-      return static_cast<int>(buf[v + 1]);
-    }
-    if (b == 0xcdu && v + 2 < n) {
-      return static_cast<int>(buf[v + 1]) | (static_cast<int>(buf[v + 2]) << 8);
-    }
-    if (b == 0xceu && v + 4 < n) {
-      return static_cast<int>(buf[v + 1]) | (static_cast<int>(buf[v + 2]) << 8) |
-             (static_cast<int>(buf[v + 3]) << 16) | (static_cast<int>(buf[v + 4]) << 24);
-    }
-    return -1;
-  }
-  return -1;
-}
 
 void CleanupDense() {
   if (g_dense.mod != nullptr) {
@@ -91,7 +46,7 @@ bool EnsureInit() {
     return false;
   }
   const std::string path = std::string(dir) + "/q8f16reg_wmma.hsaco";
-  const int ksize = ReadKernargSize(path);
+  const int ksize = vein_blood::ReadKernargSize(path);
   if (ksize != 36) {
     std::fprintf(stderr,
                  "blood_dense: %s has kernarg size %d, expected 36 (incompatible Blood kernel "
@@ -133,7 +88,7 @@ bool EnsureW8A8Init() {
     return false;
   }
   const std::string path = std::string(dir) + "/w8a8gemm_wmma.hsaco";
-  const int ksize = ReadKernargSize(path);
+  const int ksize = vein_blood::ReadKernargSize(path);
   if (ksize != 36) {
     if (ksize >= 0) {
       std::fprintf(stderr,

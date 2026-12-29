@@ -13,6 +13,7 @@ inline hipStream_t gk_curr_hip_stream() { return reinterpret_cast<hipStream_t>(g
 
 // Optional Blood GPU MoE FFN path (blood_ffn.hip.cpp), called by shim.cpp.
 void* blood_ffn_ctx_new();
+void* blood_ffn_ctx_new_gufo();
 void blood_ffn_ctx_free(void* ctx);
 std::int32_t blood_moe_gated(void* ctx, const void* gate, const void* up, std::uint32_t ggml_type,
                              const void* x, const void* tiles, std::uint32_t n_tiles,
@@ -60,6 +61,7 @@ std::int32_t gk_gdn_decode(const float*, const float*, const float*, const float
 std::int32_t gk_dense_q8_vec(const void*, const void*, const void*, void*, std::uint64_t,
                              std::uint64_t, std::uint64_t);
 std::uint64_t gk_ffn_ctx_new();
+std::uint64_t gk_ffn_ctx_new_gufo();
 void gk_ffn_ctx_free(std::uint64_t ctx);
 std::int32_t gk_moe_gated(std::uint64_t, const void*, const void*, std::uint32_t, const void*,
                           const void*, std::uint32_t, const void*, const void*, const void*, void*,

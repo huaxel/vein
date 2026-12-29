@@ -26,6 +26,12 @@ pub extern service Hip {
 /// HIP streams and graphs, and Gufo's decode C ABI called directly with an
 /// explicit stream (the gk_* wrappers launch on the stream set by
 /// gk_set_stream, so a capture records them).
+/// Socket options for the HTTP server (accepted connections are blocking for
+/// writes, bounded by SO_SNDTIMEO so a stalled client cannot hang the loop).
+pub extern service Sock {
+    fn set_send_timeout(fd: i32, ms: u32) -> i32 = "gk_set_send_timeout";
+}
+
 pub extern service Graph {
     fn hipStreamCreate(out: u64) -> i32 = "hipStreamCreate";
     fn hipStreamDestroy(s: u64) -> i32 = "hipStreamDestroy";
@@ -50,6 +56,8 @@ pub extern service Gufo {
     fn compact_rows(slots: u64, experts: u64) -> u64 = "gk_compact_rows";
     fn compact(ids: u64, counts: u64, bounds: u64, cursors: u64, rows_token: u64, rows_slot: u64, tokens: u32, used: u32, experts: u32) -> i32 = "gk_compact";
     fn ffn_ctx_new() -> u64 = "gk_ffn_ctx_new";
+    /// A Gufo-only FFN context for callers that need the single-call gated output.
+    fn ffn_ctx_new_gufo() -> u64 = "gk_ffn_ctx_new_gufo";
     fn ffn_ctx_free(ctx: u64) = "gk_ffn_ctx_free";
     fn moe_gated(ctx: u64, gate: u64, up: u64, ty: u32, x: u64, tiles: u64, n_tiles: u32, bounds: u64, rows_token: u64, rows_slot: u64, out: u64, m: u64, k: u64) -> i32 = "gk_moe_gated";
     fn q8_1_bytes(n: u64, k: u64) -> u64 = "gk_q8_1_bytes";
@@ -302,7 +310,9 @@ priv fn run_dense(path: str, name: str, m: u64, k: u64, n: u64, reps: u64) needs
 }
 
 priv fn run_moe(path: str, layer: str, n: u64, reps: u64) needs { std.Unsafe, CMem, LibM, Hip, Gufo, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
-    let ffn_ctx = Gufo.ffn_ctx_new()
+    // This check reads the gated output from one call; the Blood FFN fast path
+    // hands panels to gk_moe_down instead, so request the Gufo-only context.
+    let ffn_ctx = Gufo.ffn_ctx_new_gufo()
     defer Gufo.ffn_ctx_free(ffn_ctx)
     let m: u64 = 512
     let k: u64 = 2048
@@ -831,7 +841,7 @@ priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, G
     }
 }
 
-pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Mt, Graph, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Mt, Graph, Sock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     try {
     if args.len() >= 6 && args[0] == "layer" {
         let count = arg_u64(args[..], 3, 0u64)?
@@ -989,7 +999,7 @@ namespace hostentry
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let args = std.os.args()
-    provide { std.Unsafe, phase0.CMem, phase0.LibM, phase0.LibLog, phase0.Hip, phase0.Gufo, phase0.Layer, phase0.Model, phase0.Dk, phase0.D2, phase0.Mt, phase0.Graph, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
+    provide { std.Unsafe, phase0.CMem, phase0.LibM, phase0.LibLog, phase0.Hip, phase0.Gufo, phase0.Layer, phase0.Model, phase0.Dk, phase0.D2, phase0.Mt, phase0.Graph, phase0.Sock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
         return phase0.host_cli(args)
     }
 }

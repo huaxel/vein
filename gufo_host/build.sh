@@ -62,7 +62,7 @@ cc() {
   local need=0
   if [[ ! -f "$o" ]]; then
     need=1
-  elif [[ "$src" == "$here"/* && ( "$src" -nt "$o" || "$here/shim_abi.h" -nt "$o" ) ]]; then
+  elif [[ "$src" == "$here"/* && ( "$src" -nt "$o" || "$here/shim_abi.h" -nt "$o" || "$here/blood_hsaco_util.h" -nt "$o" ) ]]; then
     need=1
   fi
   if [[ $need -eq 0 ]]; then

@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
@@ -23,9 +25,17 @@ namespace q = gufo::models::qwen4exp::rocm;
 // whole token can be captured into a HIP graph and replayed.
 thread_local hipStream_t g_stream = nullptr;
 
+
 namespace {
 std::int32_t FinishLaunch() { return hipGetLastError() == hipSuccess ? 0 : -1; }
 }  // namespace
+
+extern "C" std::int32_t gk_set_send_timeout(std::int32_t fd, std::uint32_t ms) {
+  timeval tv{};
+  tv.tv_sec = static_cast<time_t>(ms / 1000u);
+  tv.tv_usec = static_cast<suseconds_t>((ms % 1000u) * 1000u);
+  return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0 ? 0 : -1;
+}
 
 extern "C" {
 std::uint64_t gk_q8_bytes(std::uint64_t n, std::uint64_t k) { return q::Q8TiledBytes(n, k); }
@@ -71,6 +81,9 @@ std::int32_t gk_compact(const void* ids, const void* counts, void* bounds, void*
 }
 std::uint64_t gk_ffn_ctx_new() {
   return reinterpret_cast<std::uint64_t>(blood_ffn_ctx_new());
+}
+std::uint64_t gk_ffn_ctx_new_gufo() {
+  return reinterpret_cast<std::uint64_t>(blood_ffn_ctx_new_gufo());
 }
 void gk_ffn_ctx_free(std::uint64_t ctx) {
   blood_ffn_ctx_free(reinterpret_cast<void*>(ctx));
@@ -983,8 +996,6 @@ std::int32_t gk_gdn_fused(const F* qkv, const F* z, const F* alpha_beta, const F
 }
 // ---- fused decode mixer (HcMixQ8Fused): combine + HC mixer in one launch ----
 std::uint64_t gk_hc_fused_bytes() { return q::HcMixQ8FusedStateBytes(); }
-// The parts HcMixEpilogue (not Vec4) and HcMixQ8Fused write: Blocks(hidden).
-std::uint32_t gk_inject_parts8() { return q::HcInjectParts(kHidden); }
 std::int32_t gk_hc_epilogue8(const F* xn, const F* gate, const F* inject_w, F* mixed, F* inject,
                              void* mixed_q8, std::uint32_t n) {
   q::HcMixEpilogue(xn, gate, inject_w, mixed, inject, n, kHidden, kStreams, g_stream, mixed_q8);
