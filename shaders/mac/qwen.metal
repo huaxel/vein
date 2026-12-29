@@ -2919,77 +2919,7 @@ kernel void q_bf16_to_f32(
     dst[gid] = as_type<float>(lo << 16);
 }
 
-kernel void q_gemm_q4_tensor16_rep(
-    device const uchar* W [[buffer(0)]],
-    device const half* X [[buffer(1)]],
-    device float* Y [[buffer(2)]],
-    constant QGemmTensorParams& p [[buffer(3)]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    const uint m0 = tg.x * 64u;
-    const uint n0 = tg.y * 16u;
-    threadgroup half sa[64 * 40];
-    const uint nblocks = p.K >> 5;
-    using extents_t = metal::dextents<int32_t, 2>;
-    using strides_t = metal::array<int32_t, 2>;
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 64, 32, false, true, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
-    auto tA0 = metal::tensor((device half*)X, extents_t(32, 16), strides_t{1, (int)p.K});
-    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 40});
-    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
-    for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
-    const uint n_rem = min(16u, p.N - n0);
-    const uint m_rem = min(64u, p.M - m0);
-    for (uint b = 0; b < nblocks; ++b) {
-        const uint row = tid & 63u;
-        const uint m = m0 + row;
-        if (tid < 64u) {
-            if (m < p.M) {
-                const device uchar* blk = W + ((size_t)b * p.M + m) * 18u;
-                const float d = float(*(const device half*)blk);
-                const device uchar* qs = blk + 2u;
-                #pragma unroll
-                for (uint j = 0; j < 16u; ++j) {
-                    const uint byte = qs[j];
-                    sa[row * 40u + j] = half(d * (float(byte & 0x0Fu) - 8.0f));
-                    sa[row * 40u + 16u + j] = half(d * (float(byte >> 4) - 8.0f));
-                }
-            } else {
-                #pragma unroll
-                for (uint j = 0; j < 32u; ++j) sa[row * 40u + j] = half(0.0f);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tAv = metal::tensor((device half*)(X + (size_t)n0 * p.K + b * 32u), extents_t(32, n_rem), strides_t{1, (int)p.K});
-        auto tBv = metal::tensor(sa, extents_t(32, 64), strides_t{1, 40});
-        op.run(tAv, tBv, ct_c);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    device float* yp = Y + (size_t)n0 * p.M + m0;
-    auto tD = metal::tensor(yp, extents_t(m_rem, n_rem), strides_t{1, (int)p.M});
-    ct_c.store(tD);
-}
-
 struct QRepackParams { uint M; uint nb; uint pad0; uint pad1; };
-
-kernel void q_repack_q4_bm(
-    device const uchar* src [[buffer(0)]],
-    device uchar* dst [[buffer(1)]],
-    constant QRepackParams& p [[buffer(2)]],
-    uint gid [[thread_position_in_grid]])
-{
-    const uint total = p.M * p.nb;
-    if (gid >= total) return;
-    const uint row = gid / p.nb;
-    const uint b = gid - row * p.nb;
-    const device uchar* sb = src + ((size_t)row * p.nb + b) * 18u;
-    device uchar* db = dst + ((size_t)b * p.M + row) * 18u;
-    #pragma unroll
-    for (uint j = 0; j < 18u; ++j) db[j] = sb[j];
-}
 
 kernel void q_moe_t8_iq3s(
     device const uchar* W [[buffer(0)]], device const half* X [[buffer(1)]], device float* Y [[buffer(2)]],

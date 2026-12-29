@@ -67,38 +67,20 @@ pub struct G4Engine {
     pub rope_freqs: u64,
     pub has_rope_freqs: bool,
     // pipelines
-    pub p_add: u64,
-    pub p_mul: u64,
-    pub p_scale: u64,
-    pub p_copy: u64,
-    pub p_softcap: u64,
     pub p_norm: u64,
-    pub p_rope: u64,
     pub p_attn: u64,
-    pub p_gelu_mul: u64,
     pub p_moe_gelu_mul: u64,
     pub p_gemv_q4: u64,
     pub p_gemv_q8: u64,
     pub p_moe_gu: u64,
     pub p_moe_down: u64,
-    pub p_moe_combine: u64,
-    pub p_router: u64,
     pub p_embed: u64,
-    pub p_kv_store: u64,
     pub p_qkv: u64,
     pub p_gate_up: u64,
     pub p_moe_gu_gelu: u64,
-    pub p_qkv_norm: u64,
-    pub p_rope_qk: u64,
-    pub p_kv_store_kv: u64,
-    pub p_norm_epi: u64,
-    pub p_add_scale: u64,
     pub p_argmax_partial: u64,
     pub p_argmax_final: u64,
-    pub p_router_prep: u64,
-    pub p_gemv_f32: u64,
     pub p_router_select: u64,
-    pub p_head_softcap: u64,
     pub p_norm_epi3: u64,
     pub p_norm_epi2: u64,
     pub p_norm_epi_moe: u64,
@@ -108,21 +90,13 @@ pub struct G4Engine {
     pub p_embed_batch: u64,
     pub p_qkv_post_batch: u64,
     pub p_rope_table_batch: u64,
-    pub p_attn_batch: u64,
     pub p_norm_epi3_batch: u64,
     pub p_norm_epi2_batch: u64,
     pub p_norm_epi_moe_batch: u64,
-    pub p_router_gemv_batch: u64,
     pub p_router_select_batch: u64,
-    pub p_moe_gu_batch: u64,
-    pub p_moe_down_batch: u64,
     pub p_moe_gelu_batch: u64,
     pub p_gelu_batch: u64,
     pub p_moe_group: u64,
-    pub p_moe_gu_grouped: u64,
-    pub p_moe_down_grouped: u64,
-    pub p_moe_gu_grouped_small: u64,
-    pub p_moe_down_grouped_small: u64,
     pub p_f32_to_half: u64,
     pub p_gemm_tensor: u64,
     pub p_gemm_tensor_n64: u64,
@@ -134,7 +108,6 @@ pub struct G4Engine {
     pub p_moe_down_grouped_tensor: u64,
     pub p_moe_gu_grouped_tensor16: u64,
     pub p_moe_down_grouped_tensor16: u64,
-    pub p_attn_batch_fast: u64,
     pub p_attn_batch_tiled: u64,
     pub p_moe_tiles: u64,
     pub p_attn_qk: u64,
@@ -313,38 +286,20 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let (wbuf, mapped) = metal_map_file(ctx, model_path)?
     let src = std.sys.Fs.read_text(shader_path)?
     let lib = metal_lib_new(ctx, src)?
-    let p_add = metal_pipe_new(ctx, lib, "add_inplace")?
-    let p_mul = metal_pipe_new(ctx, lib, "mul_inplace")?
-    let p_scale = metal_pipe_new(ctx, lib, "scale_inplace")?
-    let p_copy = metal_pipe_new(ctx, lib, "copy_f32")?
-    let p_softcap = metal_pipe_new(ctx, lib, "softcap")?
     let p_norm = metal_pipe_new(ctx, lib, "rms_norm")?
-    let p_rope = metal_pipe_new(ctx, lib, "rope_neox")?
     let p_attn = metal_pipe_new(ctx, lib, "attention_decode")?
-    let p_gelu_mul = metal_pipe_new(ctx, lib, "gelu_mul")?
     let p_moe_gelu_mul = metal_pipe_new(ctx, lib, "moe_gelu_mul")?
     let p_gemv_q4 = metal_pipe_new(ctx, lib, "gemv_q4_0_f32x")?
     let p_gemv_q8 = metal_pipe_new(ctx, lib, "gemv_q8_0_f32x")?
     let p_moe_gu = metal_pipe_new(ctx, lib, "gemv_q4_0_moe_f32x")?
     let p_moe_down = metal_pipe_new(ctx, lib, "gemv_q4_0_moe_down_f32x")?
-    let p_moe_combine = metal_pipe_new(ctx, lib, "moe_combine")?
-    let p_router = metal_pipe_new(ctx, lib, "router_topk")?
     let p_embed = metal_pipe_new(ctx, lib, "embed_q8_0")?
-    let p_kv_store = metal_pipe_new(ctx, lib, "kv_store")?
     let p_qkv = metal_pipe_new(ctx, lib, "gemv_q4_0_qkv")?
     let p_gate_up = metal_pipe_new(ctx, lib, "gemv_q4_0_gate_up_gelu")?
     let p_moe_gu_gelu = metal_pipe_new(ctx, lib, "gemv_q4_0_moe_gate_up_gelu")?
-    let p_qkv_norm = metal_pipe_new(ctx, lib, "qkv_norm")?
-    let p_rope_qk = metal_pipe_new(ctx, lib, "rope_qk")?
-    let p_kv_store_kv = metal_pipe_new(ctx, lib, "kv_store_kv")?
-    let p_norm_epi = metal_pipe_new(ctx, lib, "rms_norm_epilogue")?
-    let p_add_scale = metal_pipe_new(ctx, lib, "add_scale")?
     let p_argmax_partial = metal_pipe_new(ctx, lib, "argmax_partial")?
     let p_argmax_final = metal_pipe_new(ctx, lib, "argmax_final")?
-    let p_router_prep = metal_pipe_new(ctx, lib, "router_prep")?
-    let p_gemv_f32 = metal_pipe_new(ctx, lib, "gemv_f32")?
     let p_router_select = metal_pipe_new(ctx, lib, "router_select")?
-    let p_head_softcap = metal_pipe_new(ctx, lib, "gemv_q8_0_f32x_softcap")?
     let p_norm_epi3 = metal_pipe_new(ctx, lib, "rms_norm_epilogue3")?
     let p_norm_epi2 = metal_pipe_new(ctx, lib, "rms_norm_epilogue2")?
     let p_norm_epi_moe = metal_pipe_new(ctx, lib, "rms_norm_epilogue_moe")?
@@ -354,21 +309,13 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let p_embed_batch = metal_pipe_new(ctx, lib, "embed_q8_0_batch")?
     let p_qkv_post_batch = metal_pipe_new(ctx, lib, "qkv_post_batch")?
     let p_rope_table_batch = metal_pipe_new(ctx, lib, "rope_table_batch")?
-    let p_attn_batch = metal_pipe_new(ctx, lib, "attention_batch")?
     let p_norm_epi3_batch = metal_pipe_new(ctx, lib, "rms_norm_epilogue3_batch")?
     let p_norm_epi2_batch = metal_pipe_new(ctx, lib, "rms_norm_epilogue2_batch")?
     let p_norm_epi_moe_batch = metal_pipe_new(ctx, lib, "rms_norm_epilogue_moe_batch")?
-    let p_router_gemv_batch = metal_pipe_new(ctx, lib, "router_gemv_batch")?
     let p_router_select_batch = metal_pipe_new(ctx, lib, "router_select_batch")?
-    let p_moe_gu_batch = metal_pipe_new(ctx, lib, "gemv_q4_0_moe_batch")?
-    let p_moe_down_batch = metal_pipe_new(ctx, lib, "gemv_q4_0_moe_down_batch")?
     let p_moe_gelu_batch = metal_pipe_new(ctx, lib, "moe_gelu_mul_batch")?
     let p_gelu_batch = metal_pipe_new(ctx, lib, "gelu_mul_batch")?
     let p_moe_group = metal_pipe_new(ctx, lib, "moe_group")?
-    let p_moe_gu_grouped = metal_pipe_new(ctx, lib, "moe_gu_grouped")?
-    let p_moe_down_grouped = metal_pipe_new(ctx, lib, "moe_down_grouped")?
-    let p_moe_gu_grouped_small = metal_pipe_new(ctx, lib, "moe_gu_grouped_small")?
-    let p_moe_down_grouped_small = metal_pipe_new(ctx, lib, "moe_down_grouped_small")?
     let p_f32_to_half = metal_pipe_new(ctx, lib, "f32_to_half")?
     let p_gemm_tensor = metal_pipe_new(ctx, lib, "gemm_tensor_q4_0")?
     let p_gemm_tensor_n64 = metal_pipe_new(ctx, lib, "gemm_tensor_q4_0_n64")?
@@ -380,7 +327,6 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let p_moe_down_grouped_tensor = metal_pipe_new(ctx, lib, "moe_down_grouped_tensor")?
     let p_moe_gu_grouped_tensor16 = metal_pipe_new(ctx, lib, "moe_gu_grouped_tensor16")?
     let p_moe_down_grouped_tensor16 = metal_pipe_new(ctx, lib, "moe_down_grouped_tensor16")?
-    let p_attn_batch_fast = metal_pipe_new(ctx, lib, "attention_batch_fast")?
     let p_attn_batch_tiled = metal_pipe_new(ctx, lib, "attention_batch_tiled")?
     let p_moe_tiles = metal_pipe_new(ctx, lib, "moe_tiles")?
     let p_attn_qk = metal_pipe_new(ctx, lib, "attn_qk_tensor")?
@@ -493,20 +439,14 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
 
     let e = G4Engine {
         cfg, ctx, wbuf, mapped, lib, layers, tok_embd, tok_embd_row, head_q4, output_norm, rope_freqs, has_rope_freqs,
-        p_add, p_mul, p_scale, p_copy, p_softcap, p_norm, p_rope, p_attn, p_gelu_mul, p_moe_gelu_mul,
-        p_gemv_q4, p_gemv_q8, p_moe_gu, p_moe_down, p_moe_combine, p_router, p_embed, p_kv_store,
-        p_qkv, p_gate_up, p_moe_gu_gelu, p_qkv_norm, p_rope_qk, p_kv_store_kv, p_norm_epi, p_add_scale,
-        p_argmax_partial, p_argmax_final, p_router_prep, p_gemv_f32, p_router_select, p_head_softcap,
-        p_norm_epi3, p_norm_epi2, p_norm_epi_moe, p_qkv_post, p_router_gemv, p_gemm,
-        p_embed_batch, p_qkv_post_batch, p_rope_table_batch, p_attn_batch, p_norm_epi3_batch, p_norm_epi2_batch,
-        p_norm_epi_moe_batch, p_router_gemv_batch, p_router_select_batch, p_moe_gu_batch,
-        p_moe_down_batch, p_moe_gelu_batch, p_gelu_batch,
-        p_moe_group, p_moe_gu_grouped, p_moe_down_grouped,
-        p_moe_gu_grouped_small, p_moe_down_grouped_small,
-        p_f32_to_half, p_gemm_tensor, p_gemm_tensor_n64,
+        p_norm, p_attn, p_moe_gelu_mul,
+        p_gemv_q4, p_gemv_q8, p_moe_gu, p_moe_down, p_embed, p_qkv, p_gate_up, p_moe_gu_gelu, p_argmax_partial, p_argmax_final, p_router_select, p_norm_epi3, p_norm_epi2, p_norm_epi_moe, p_qkv_post, p_router_gemv, p_gemm,
+        p_embed_batch, p_qkv_post_batch, p_rope_table_batch, p_norm_epi3_batch, p_norm_epi2_batch,
+        p_norm_epi_moe_batch, p_router_select_batch, p_moe_gelu_batch, p_gelu_batch,
+        p_moe_group, p_f32_to_half, p_gemm_tensor, p_gemm_tensor_n64,
         p_router_prep_batch, p_gemm_tensor_half, p_gemm_tensor_half_n64,
         p_moe_gather_x_half, p_moe_gu_grouped_tensor, p_moe_down_grouped_tensor, p_moe_gu_grouped_tensor16, p_moe_down_grouped_tensor16,
-        p_attn_batch_fast, p_attn_batch_tiled, p_moe_tiles,
+        p_attn_batch_tiled, p_moe_tiles,
         p_attn_qk, p_attn_softmax, p_attn_pv,
         p_head_q4_softcap, p_q8_to_q4, p_tap_copy, p_argmax_rows,
         p_gemv_b4, p_gemv_b8, p_gemv_b16, p_router_b4, p_router_b8, p_router_b16,
@@ -651,38 +591,20 @@ pub fn g4_forward(mut e: G4Engine, token: u32, pos: u64) -> () needs { MetalSys,
 }
 
 pub fn g4_free(mut e: G4Engine) needs { MetalSys } {
-    metal_pipe_free(e.p_add)
-    metal_pipe_free(e.p_mul)
-    metal_pipe_free(e.p_scale)
-    metal_pipe_free(e.p_copy)
-    metal_pipe_free(e.p_softcap)
     metal_pipe_free(e.p_norm)
-    metal_pipe_free(e.p_rope)
     metal_pipe_free(e.p_attn)
-    metal_pipe_free(e.p_gelu_mul)
     metal_pipe_free(e.p_moe_gelu_mul)
     metal_pipe_free(e.p_gemv_q4)
     metal_pipe_free(e.p_gemv_q8)
     metal_pipe_free(e.p_moe_gu)
     metal_pipe_free(e.p_moe_down)
-    metal_pipe_free(e.p_moe_combine)
-    metal_pipe_free(e.p_router)
     metal_pipe_free(e.p_embed)
-    metal_pipe_free(e.p_kv_store)
     metal_pipe_free(e.p_qkv)
     metal_pipe_free(e.p_gate_up)
     metal_pipe_free(e.p_moe_gu_gelu)
-    metal_pipe_free(e.p_qkv_norm)
-    metal_pipe_free(e.p_rope_qk)
-    metal_pipe_free(e.p_kv_store_kv)
-    metal_pipe_free(e.p_norm_epi)
-    metal_pipe_free(e.p_add_scale)
     metal_pipe_free(e.p_argmax_partial)
     metal_pipe_free(e.p_argmax_final)
-    metal_pipe_free(e.p_router_prep)
-    metal_pipe_free(e.p_gemv_f32)
     metal_pipe_free(e.p_router_select)
-    metal_pipe_free(e.p_head_softcap)
     metal_pipe_free(e.p_norm_epi3)
     metal_pipe_free(e.p_norm_epi2)
     metal_pipe_free(e.p_norm_epi_moe)
@@ -692,21 +614,13 @@ pub fn g4_free(mut e: G4Engine) needs { MetalSys } {
     metal_pipe_free(e.p_embed_batch)
     metal_pipe_free(e.p_qkv_post_batch)
     metal_pipe_free(e.p_rope_table_batch)
-    metal_pipe_free(e.p_attn_batch)
     metal_pipe_free(e.p_norm_epi3_batch)
     metal_pipe_free(e.p_norm_epi2_batch)
     metal_pipe_free(e.p_norm_epi_moe_batch)
-    metal_pipe_free(e.p_router_gemv_batch)
     metal_pipe_free(e.p_router_select_batch)
-    metal_pipe_free(e.p_moe_gu_batch)
-    metal_pipe_free(e.p_moe_down_batch)
     metal_pipe_free(e.p_moe_gelu_batch)
     metal_pipe_free(e.p_gelu_batch)
     metal_pipe_free(e.p_moe_group)
-    metal_pipe_free(e.p_moe_gu_grouped)
-    metal_pipe_free(e.p_moe_down_grouped)
-    metal_pipe_free(e.p_moe_gu_grouped_small)
-    metal_pipe_free(e.p_moe_down_grouped_small)
     metal_pipe_free(e.p_f32_to_half)
     metal_pipe_free(e.p_gemm_tensor)
     metal_pipe_free(e.p_gemm_tensor_n64)
@@ -718,7 +632,6 @@ pub fn g4_free(mut e: G4Engine) needs { MetalSys } {
     metal_pipe_free(e.p_moe_down_grouped_tensor)
     metal_pipe_free(e.p_moe_gu_grouped_tensor16)
     metal_pipe_free(e.p_moe_down_grouped_tensor16)
-    metal_pipe_free(e.p_attn_batch_fast)
     metal_pipe_free(e.p_attn_batch_tiled)
     metal_pipe_free(e.p_moe_tiles)
     metal_pipe_free(e.p_attn_qk)
@@ -970,38 +883,20 @@ pub fn gemma4_bench(model_path: str, reps: u64, shader_path: str) -> str needs {
 }
 
 priv fn g4_pipe_name(e: G4Engine, pipe: u64) -> str {
-    if pipe == e.p_add { return "add_inplace" }
-    if pipe == e.p_mul { return "mul_inplace" }
-    if pipe == e.p_scale { return "scale_inplace" }
-    if pipe == e.p_copy { return "copy_f32" }
-    if pipe == e.p_softcap { return "softcap" }
     if pipe == e.p_norm { return "rms_norm" }
-    if pipe == e.p_rope { return "rope_neox" }
     if pipe == e.p_attn { return "attention_decode" }
-    if pipe == e.p_gelu_mul { return "gelu_mul" }
     if pipe == e.p_moe_gelu_mul { return "moe_gelu_mul" }
     if pipe == e.p_gemv_q4 { return "gemv_q4_0_f32x" }
     if pipe == e.p_gemv_q8 { return "gemv_q8_0_f32x" }
     if pipe == e.p_moe_gu { return "gemv_q4_0_moe_f32x" }
     if pipe == e.p_moe_down { return "gemv_q4_0_moe_down_f32x" }
-    if pipe == e.p_moe_combine { return "moe_combine" }
-    if pipe == e.p_router { return "router_topk" }
     if pipe == e.p_embed { return "embed_q8_0" }
-    if pipe == e.p_kv_store { return "kv_store" }
     if pipe == e.p_qkv { return "gemv_q4_0_qkv" }
     if pipe == e.p_gate_up { return "gemv_q4_0_gate_up_gelu" }
     if pipe == e.p_moe_gu_gelu { return "gemv_q4_0_moe_gate_up_gelu" }
-    if pipe == e.p_qkv_norm { return "qkv_norm" }
-    if pipe == e.p_rope_qk { return "rope_qk" }
-    if pipe == e.p_kv_store_kv { return "kv_store_kv" }
-    if pipe == e.p_norm_epi { return "rms_norm_epilogue" }
-    if pipe == e.p_add_scale { return "add_scale" }
     if pipe == e.p_argmax_partial { return "argmax_partial" }
     if pipe == e.p_argmax_final { return "argmax_final" }
-    if pipe == e.p_router_prep { return "router_prep" }
-    if pipe == e.p_gemv_f32 { return "gemv_f32" }
     if pipe == e.p_router_select { return "router_select" }
-    if pipe == e.p_head_softcap { return "gemv_q8_0_f32x_softcap" }
     if pipe == e.p_norm_epi3 { return "rms_norm_epilogue3" }
     if pipe == e.p_norm_epi2 { return "rms_norm_epilogue2" }
     if pipe == e.p_norm_epi_moe { return "rms_norm_epilogue_moe" }
@@ -1011,21 +906,13 @@ priv fn g4_pipe_name(e: G4Engine, pipe: u64) -> str {
     if pipe == e.p_embed_batch { return "embed_q8_0_batch" }
     if pipe == e.p_qkv_post_batch { return "qkv_post_batch" }
     if pipe == e.p_rope_table_batch { return "rope_table_batch" }
-    if pipe == e.p_attn_batch { return "attention_batch" }
     if pipe == e.p_norm_epi3_batch { return "rms_norm_epilogue3_batch" }
     if pipe == e.p_norm_epi2_batch { return "rms_norm_epilogue2_batch" }
     if pipe == e.p_norm_epi_moe_batch { return "rms_norm_epilogue_moe_batch" }
-    if pipe == e.p_router_gemv_batch { return "router_gemv_batch" }
     if pipe == e.p_router_select_batch { return "router_select_batch" }
-    if pipe == e.p_moe_gu_batch { return "gemv_q4_0_moe_batch" }
-    if pipe == e.p_moe_down_batch { return "gemv_q4_0_moe_down_batch" }
     if pipe == e.p_moe_gelu_batch { return "moe_gelu_mul_batch" }
     if pipe == e.p_gelu_batch { return "gelu_mul_batch" }
     if pipe == e.p_moe_group { return "moe_group" }
-    if pipe == e.p_moe_gu_grouped { return "moe_gu_grouped" }
-    if pipe == e.p_moe_down_grouped { return "moe_down_grouped" }
-    if pipe == e.p_moe_gu_grouped_small { return "moe_gu_grouped_small" }
-    if pipe == e.p_moe_down_grouped_small { return "moe_down_grouped_small" }
     if pipe == e.p_f32_to_half { return "f32_to_half" }
     if pipe == e.p_gemm_tensor { return "gemm_tensor_q4_0" }
     if pipe == e.p_gemm_tensor_n64 { return "gemm_tensor_q4_0_n64" }
@@ -1037,7 +924,6 @@ priv fn g4_pipe_name(e: G4Engine, pipe: u64) -> str {
     if pipe == e.p_moe_down_grouped_tensor { return "moe_down_grouped_tensor" }
     if pipe == e.p_moe_gu_grouped_tensor16 { return "moe_gu_grouped_tensor16" }
     if pipe == e.p_moe_down_grouped_tensor16 { return "moe_down_grouped_tensor16" }
-    if pipe == e.p_attn_batch_fast { return "attention_batch_fast" }
     if pipe == e.p_attn_batch_tiled { return "attention_batch_tiled" }
     if pipe == e.p_moe_tiles { return "moe_tiles" }
     if pipe == e.p_attn_qk { return "attn_qk_tensor" }
