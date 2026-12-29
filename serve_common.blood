@@ -155,6 +155,10 @@ pub fn http_malformed_status_message(at: u64) -> str {
     if at == 53_010u64 { return "malformed HTTP request: Transfer-Encoding is not supported" }
     if at == 53_011u64 { return "malformed HTTP request: header block exceeds limit" }
     if at >= 53_000u64 && at < 54_000u64 { return "malformed HTTP request" }
+    if at == 54_001u64 { return "tokenize: missing content" }
+    if at == 54_002u64 { return "tokenize: content must be a string" }
+    if at == 54_003u64 { return "tokenize: malformed JSON body" }
+    if at >= 54_000u64 && at < 55_000u64 { return "invalid JSON request" }
     "invalid request"
 }
 
@@ -274,6 +278,70 @@ pub fn q_json_bool(v: std.json.Value, key: str) -> bool {
     }
 }
 
+pub fn q_json_bool_or(v: std.json.Value, key: str, default: bool) -> bool {
+    match jget(v, key) {
+        .Some(x) => match x {
+            .Bool { value } => value,
+            _ => default,
+        },
+        .None => default,
+    }
+}
+
+pub const Q_MODEL_CREATED: u64 = 1_700_000_000u64
+pub const Q_REQUEST_ID_MAX: u64 = 128u64
+
+pub fn q_request_id(raw: str) -> str {
+    if raw.len() == 0u64 || raw.len() > Q_REQUEST_ID_MAX { return "" }
+    let b = std.bytes.of_str(raw)[..]
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c < 32u8 || c > 126u8 { return "" }
+        i += 1u64
+    }
+    raw.clone()
+}
+
+pub fn q_models_body(model_id: str, owned_by: str) -> str {
+    let b = "{\"object\":\"list\",\"data\":[{\"id\":"
+    b.push(jstr(model_id))
+    b.push(",\"object\":\"model\",\"created\":")
+    b.push_u64(Q_MODEL_CREATED)
+    b.push(",\"owned_by\":")
+    b.push(jstr(owned_by))
+    b.push("}]}")
+    b
+}
+
+pub struct QTokenizeReq {
+    pub content: str,
+    pub add_special: bool,
+    pub parse_special: bool,
+}
+
+pub fn q_parse_tokenize_body(body: [u8]) -> QTokenizeReq fails { std.Malformed } {
+    let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 54_003u64 } }
+    let content = ""
+    let have = false
+    match jget(root.clone(), "content") {
+        .Some(x) => match x {
+            .Str { value } => {
+                content = value
+                have = true
+            },
+            _ => fail std.Malformed { at: 54_002u64 },
+        },
+        .None => (),
+    }
+    if !have { fail std.Malformed { at: 54_001u64 } }
+    QTokenizeReq {
+        content: content,
+        add_special: q_json_bool_or(root.clone(), "add_special", true),
+        parse_special: q_json_bool_or(root, "parse_special", true),
+    }
+}
+
 pub fn q_send_raw_str(fd: std.os.Fd, data: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     let b: [u8] = data
     std.sys.Net.send(fd, b)?
@@ -373,13 +441,22 @@ pub fn q_tokenize_body(ids: [u32]) -> str {
     tb
 }
 
-pub fn q_send_json(fd: std.os.Fd, status: str, body: str, origin: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn q_json_response_head(status: str, body_len: u64, origin: str, request_id: str, allow: str) -> str {
     let h = "HTTP/1.1 "
     h.push(status)
     h.push(" ")
     h.push(http_reason(status))
-    h.push("\r\nContent-Type: application/json\r\nContent-Length: ")
-    h.push_u64(body.len())
+    h.push("\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: ")
+    h.push_u64(body_len)
+    if allow.len() > 0u64 {
+        h.push("\r\nAllow: ")
+        h.push(allow)
+    }
+    let rid = q_request_id(request_id)
+    if rid.len() > 0u64 {
+        h.push("\r\nX-Request-Id: ")
+        h.push(rid)
+    }
     let co = http_cors_origin(origin)
     if co.len() > 0u64 {
         h.push("\r\nAccess-Control-Allow-Origin: ")
@@ -387,9 +464,30 @@ pub fn q_send_json(fd: std.os.Fd, status: str, body: str, origin: str) -> () nee
         h.push("\r\nVary: Origin")
     }
     h.push("\r\nConnection: close\r\n\r\n")
-    h.push(body)
-    let bytes: [u8] = h
-    std.sys.Net.send(fd, bytes)?
+    h
+}
+
+pub fn q_json_response(status: str, body: str, origin: str, request_id: str, head_only: bool, allow: str) -> str {
+    let r = q_json_response_head(status, body.len(), origin, request_id, allow)
+    if !head_only { r.push(body) }
+    r
+}
+
+pub fn q_send_json_ex(fd: std.os.Fd, status: str, body: str, origin: str, request_id: str, head_only: bool, allow: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let r = q_json_response(status, body, origin, request_id, head_only, allow)
+    q_send_raw_str(fd, r)?
+}
+
+pub fn q_send_json(fd: std.os.Fd, status: str, body: str, origin: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    q_send_json_ex(fd, status, body, origin, "", false, "")?
+}
+
+pub fn q_send_json_req(fd: std.os.Fd, status: str, body: str, origin: str, request_id: str, head_only: bool) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    q_send_json_ex(fd, status, body, origin, request_id, head_only, "")?
+}
+
+pub fn q_send_json_allow(fd: std.os.Fd, status: str, body: str, origin: str, request_id: str, allow: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    q_send_json_ex(fd, status, body, origin, request_id, false, allow)?
 }
 
 
@@ -398,6 +496,7 @@ pub struct HttpState {
     pub headers_sent: bool,
     pub origin: str,
     pub anthropic: bool,
+    pub request_id: str,
 }
 
 pub struct HttpRequest {
@@ -408,6 +507,7 @@ pub struct HttpRequest {
     pub origin: str,
     pub content_type: str,
     pub acrh: str,
+    pub request_id: str,
 }
 
 pub struct HttpRefusal {
@@ -495,6 +595,29 @@ pub fn http_preflight_path(path: str) -> bool {
     path == "/props" || path == "/slots" || path == "/tokenize"
 }
 
+pub fn q_route_allow(path: str) -> str {
+    if path == "/health" || path == "/v1/models" || path == "/props" { return "GET, HEAD, OPTIONS" }
+    if path == "/slots" { return "GET, OPTIONS" }
+    if path == "/tokenize" || path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
+       path == "/v1/chat/completions" || path == "/chat/completions" ||
+       path == "/v1/completions" || path == "/v1/completion" || path == "/completion" {
+        return "POST, OPTIONS"
+    }
+    ""
+}
+
+pub fn q_route_method_allowed(path: str, method: str) -> bool {
+    if method == "OPTIONS" { return http_preflight_path(path) }
+    if path == "/health" || path == "/v1/models" || path == "/props" { return method == "GET" || method == "HEAD" }
+    if path == "/slots" { return method == "GET" }
+    if path == "/tokenize" || path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
+       path == "/v1/chat/completions" || path == "/chat/completions" ||
+       path == "/v1/completions" || path == "/v1/completion" || path == "/completion" {
+        return method == "POST"
+    }
+    false
+}
+
 pub fn http_preflight_head(origin: str, acrh: str) -> str {
     let head = "HTTP/1.1 204 No Content\r\n"
     let co = http_cors_origin(origin)
@@ -523,9 +646,14 @@ pub fn q_send_preflight(fd: std.os.Fd, origin: str, acrh: str) -> () needs { std
 
 pub fn http_reason(status: str) -> str {
     if status == "200" { return "OK" }
+    if status == "204" { return "No Content" }
     if status == "400" { return "Bad Request" }
+    if status == "403" { return "Forbidden" }
     if status == "404" { return "Not Found" }
+    if status == "405" { return "Method Not Allowed" }
+    if status == "415" { return "Unsupported Media Type" }
     if status == "500" { return "Internal Server Error" }
+    if status == "503" { return "Service Unavailable" }
     ""
 }
 
@@ -631,6 +759,7 @@ pub fn http_parse_request(raw: [u8]) -> HttpRequest fails { std.Malformed } {
         origin: q_header_value(hb, "origin"),
         content_type: q_header_value(hb, "content-type"),
         acrh: q_header_value(hb, "access-control-request-headers"),
+        request_id: q_request_id(q_header_value(hb, "x-request-id")),
     }
 }
 
@@ -656,6 +785,13 @@ pub fn http_send_error(fd: std.os.Fd, status: str, message: str, origin: str) ->
     body.push(jstr(message))
     body.push("}")
     q_send_json(fd, status, body, origin)?
+}
+
+pub fn q_send_error_req(fd: std.os.Fd, status: str, message: str, origin: str, request_id: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let body = "{\"error\":"
+    body.push(jstr(message))
+    body.push("}")
+    q_send_json_req(fd, status, body, origin, request_id, false)?
 }
 
 /// SSE error event for failures after SSE headers were already sent.
@@ -952,4 +1088,134 @@ test "q_http_scan reports split header and body reads" {
     assert http_malformed_status_message(53_007u64).contains("duplicate Content-Length")
     assert http_malformed_status_message(53_010u64).contains("Transfer-Encoding")
     assert http_malformed_status_message(1234u64) == "invalid request"
+}
+
+priv fn q_tokenize_parse_code(raw: str) -> u64 {
+    let b = std.bytes.of_str(raw)
+    let code = 0u64
+    let ok = try {
+        let _ = q_parse_tokenize_body(b[..])?
+        true
+    } catch {
+        std.Malformed { at } => {
+            code = at
+            false
+        },
+    }
+    let _ = ok
+    code
+}
+
+test "Mac route methods and Allow headers cover HEAD and 405" {
+    assert q_route_allow("/health") == "GET, HEAD, OPTIONS"
+    assert q_route_allow("/v1/models") == "GET, HEAD, OPTIONS"
+    assert q_route_allow("/props") == "GET, HEAD, OPTIONS"
+    assert q_route_allow("/slots") == "GET, OPTIONS"
+    assert q_route_allow("/tokenize") == "POST, OPTIONS"
+    assert q_route_allow("/v1/messages") == "POST, OPTIONS"
+    assert q_route_allow("/v1/messages/count_tokens") == "POST, OPTIONS"
+    assert q_route_allow("/v1/chat/completions") == "POST, OPTIONS"
+    assert q_route_allow("/chat/completions") == "POST, OPTIONS"
+    assert q_route_allow("/completion") == "POST, OPTIONS"
+    assert q_route_allow("/v1/completions") == "POST, OPTIONS"
+    assert q_route_allow("/unknown") == ""
+    assert q_route_method_allowed("/health", "GET") && q_route_method_allowed("/health", "HEAD")
+    assert q_route_method_allowed("/health", "POST") == false
+    assert q_route_method_allowed("/slots", "GET") && q_route_method_allowed("/slots", "HEAD") == false
+    assert q_route_method_allowed("/tokenize", "POST") && q_route_method_allowed("/tokenize", "GET") == false
+    assert q_route_method_allowed("/props", "OPTIONS") && q_route_method_allowed("/unknown", "OPTIONS") == false
+    assert http_reason("405") == "Method Not Allowed"
+}
+
+test "Mac JSON responses support HEAD, no-store, Allow, CORS, and request ids" {
+    let body = "{\"status\":\"ok\"}"
+    let full = q_json_response("200", body, "", "req-123", false, "")
+    let head = q_json_response("200", body, "", "req-123", true, "")
+    assert full.starts_with("HTTP/1.1 200 OK")
+    assert full.contains("Cache-Control: no-store")
+    assert full.contains("Content-Length: 15")
+    assert full.contains("X-Request-Id: req-123")
+    assert full.ends_with(body)
+    assert head.ends_with("\r\n\r\n")
+    assert head.contains(body) == false
+    assert head.len() + body.len() == full.len()
+    let nf = q_json_response("405", "{\"error\":\"method not allowed\"}", "", "", false, "GET, HEAD, OPTIONS")
+    assert nf.starts_with("HTTP/1.1 405 Method Not Allowed")
+    assert nf.contains("Allow: GET, HEAD, OPTIONS")
+    assert nf.contains("Cache-Control: no-store")
+    let cors = q_json_response("200", "{}", "http://localhost:3000", "", false, "")
+    assert cors.contains("Access-Control-Allow-Origin: http://localhost:3000")
+    assert cors.contains("Vary: Origin")
+    assert q_request_id("req-123") == "req-123"
+    assert q_request_id("") == ""
+    assert q_request_id("bad\r\nX-Evil: 1") == ""
+    assert q_request_id("bad\x01id") == ""
+    let long_id = ""
+    let i: u64 = 0u64
+    while i < 128u64 { long_id.push("a"); i += 1u64 }
+    assert q_request_id(long_id).len() == 128u64
+    long_id.push("b")
+    assert q_request_id(long_id).len() == 0u64
+    let bad_rid = q_json_response("200", "{}", "", "bad\r\nX-Evil: 1", false, "")
+    assert bad_rid.contains("X-Request-Id") == false
+    assert bad_rid.contains("X-Evil") == false
+}
+
+test "Mac models and props payloads expose stable metadata and template" {
+    let mb = q_models_body("qwen3.6-35b-a3b", "vein")
+    assert mb.contains("\"id\":\"qwen3.6-35b-a3b\"")
+    assert mb.contains("\"object\":\"model\"")
+    assert mb.contains("\"created\":1700000000")
+    assert mb.contains("\"owned_by\":\"vein\"")
+    let tmpl = "<start_of_turn>user\n\"quoted\"\\path<end_of_turn>"
+    let p = q_props("gemma-4-26b-a4b", tmpl, 1u64, 4096u64)
+    assert p.contains("\"n_ctx\":4096")
+    assert p.contains("\"total_slots\":1")
+    let parsed = std.json.Value.parse_bytes(std.bytes.of_str(p)[..])?
+    assert q_json_str(parsed.clone(), "chat_template") == tmpl
+    assert q_json_u64(parsed, "total_slots", 0u64) == 1u64
+}
+
+test "Mac tokenize body validates content and preserves optional booleans" {
+    let t = q_parse_tokenize_body(std.bytes.of_str("{\"content\":\"hello\"}")[..])?
+    assert t.content == "hello" && t.add_special == true && t.parse_special == true
+    let t2 = q_parse_tokenize_body(std.bytes.of_str("{\"content\":\"\",\"add_special\":false,\"parse_special\":false}")[..])?
+    assert t2.content == "" && t2.add_special == false && t2.parse_special == false
+    let t3 = q_parse_tokenize_body(std.bytes.of_str("{\"content\":\"x\",\"add_special\":true,\"parse_special\":false}")[..])?
+    assert t3.content == "x" && t3.add_special == true && t3.parse_special == false
+    let t4 = q_parse_tokenize_body(std.bytes.of_str("{\"content\":\"x\",\"add_special\":false,\"parse_special\":true}")[..])?
+    assert t4.content == "x" && t4.add_special == false && t4.parse_special == true
+    assert q_tokenize_parse_code("{}") == 54_001u64
+    assert q_tokenize_parse_code("{\"content\":123}") == 54_002u64
+    assert q_tokenize_parse_code("not json") == 54_003u64
+    let empty: [u32] = []
+    assert q_tokenize_body(empty[..]) == "{\"tokens\":[]}"
+    assert http_malformed_status_message(54_001u64).contains("missing content")
+    assert http_malformed_status_message(54_002u64).contains("must be a string")
+    assert http_malformed_status_message(54_003u64).contains("malformed JSON")
+}
+
+test "Mac POST media types and CORS preflight headers are strict" {
+    let host = "127.0.0.1:8080"
+    assert http_access_refusal("POST", host, "", "application/json") is .None
+    assert http_access_refusal("POST", host, "", "application/json; charset=utf-8") is .None
+    assert http_access_refusal("POST", host, "", "APPLICATION/JSON") is .None
+    assert http_access_refusal("POST", host, "", "Application/Json; Charset=UTF-8") is .None
+    let post_paths: [str] = ["/tokenize", "/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions", "/chat/completions", "/completion", "/v1/completion", "/v1/completions"]
+    let pi: u64 = 0u64
+    while pi < post_paths.len() {
+        assert q_route_allow(post_paths[pi]) == "POST, OPTIONS"
+        assert http_access_refusal("POST", host, "", "application/json") is .None
+        pi += 1u64
+    }
+    let patch = http_access_refusal("POST", host, "", "application/json-patch+json") ?? HttpRefusal { status: "", message: "" }
+    assert patch.status == "415"
+    let text = http_access_refusal("POST", host, "", "text/plain") ?? HttpRefusal { status: "", message: "" }
+    assert text.status == "415"
+    assert http_preflight_path("/props") && http_preflight_path("/slots") && http_preflight_path("/tokenize")
+    let custom = http_preflight_head("http://localhost:3000", "x-custom-header, anthropic-version")
+    assert custom.contains("Access-Control-Allow-Headers: x-custom-header, anthropic-version")
+    let bad = http_preflight_head("http://localhost:3000", "x-bad\r\nX-Evil: 1")
+    assert bad.contains("X-Evil") == false
+    assert bad.contains("Access-Control-Allow-Headers: Content-Type, Authorization")
 }

@@ -355,17 +355,28 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   prompt prefill; KV entries are overwritten by the new prompt. Handles one
   connection at a time. Malformed HTTP/JSON, empty prompts, and prompts over
   `max_ctx` return HTTP 400 with `{"error": ...}`; generation failures return
-  500; unknown paths return 404. Streaming requests are validated before SSE
-  headers are sent, and a failure after headers emits an SSE error event
+  500; unknown paths return 404, and known paths called with the wrong method
+  return 405 with an `Allow` header. Streaming requests are validated before
+  SSE headers are sent, and a failure after headers emits an SSE error event
   followed by `[DONE]`. The Gemma4 `serve` server (with or without a DFlash
   draft) follows the same error contract. Both servers enforce loopback
   `Host` (`127.0.0.1`/`localhost`/`[::1]`), reject non-loopback browser
-  `Origin`s, require `Content-Type: application/json` on POSTs (403/415), and
-  return `Access-Control-Allow-Origin` + `Vary: Origin` for loopback origins
-  with `OPTIONS` preflight (204) on API paths. Both Mac servers also expose
-  llama.cpp-compatible `GET /props` (context size and chat template),
-  `GET /slots` (`[]`), and `POST /tokenize` (`{"content":...}` ->
-  `{"tokens":[...]}`).
+  `Origin`s, require an exact `Content-Type: application/json` media type on
+  POSTs (case-insensitive, parameters such as `charset=utf-8` allowed, 403/415),
+  and return `Access-Control-Allow-Origin` + `Vary: Origin` for loopback
+  origins with `OPTIONS` preflight (204) on API paths; printable requested
+  headers are echoed in `Access-Control-Allow-Headers`. JSON API responses
+  include `Cache-Control: no-store`, and a printable `X-Request-Id` request
+  header up to 128 bytes is echoed as `X-Request-Id` (invalid/control values
+  are omitted). `GET /health`, `GET /v1/models`, and `GET /props` also support
+  `HEAD` with headers only and matching `Content-Length`. `/v1/models` entries
+  include stable `created` and `owned_by` fields. Both Mac servers expose
+  llama.cpp-compatible `GET /props` (runtime `n_ctx`, `total_slots: 1`, and the
+  model chat template verbatim), `GET /slots` (`[]`), and `POST /tokenize`
+  (`{"content":"...","add_special":true,"parse_special":true}` ->
+  `{"tokens":[...]}`); the two booleans default to true, empty content returns
+  `{"tokens":[]}`, and missing/non-string content or malformed JSON returns a
+  structured 400 error.
 - **Anthropic Messages API on `qwen serve` and `gemma4 serve`**: `POST /v1/messages` translates
   Anthropic `system`, `messages`, text/thinking/tool_use/tool_result blocks,
   `tools` with `input_schema`, `thinking`/`output_config.effort`, sampling

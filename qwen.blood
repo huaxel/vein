@@ -3161,11 +3161,12 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_
         },
         std.sys.IoError { .. } => .None,
     }
-    let hs = HttpState { headers_sent: false, origin: "", anthropic: false }
+    let hs = HttpState { headers_sent: false, origin: "", anthropic: false, request_id: "" }
     let _ = try {
         match req_opt {
             .Some(req) => {
                 hs.origin = req.origin.clone()
+                hs.request_id = req.request_id.clone()
                 hs.anthropic = req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens"
                 q_handle_request(fd, mut e, st, chat_tmpl, req, mut hs)?
             },
@@ -3178,9 +3179,9 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_
             let _ = try {
                 if !hs.headers_sent {
                     if hs.anthropic {
-                        q_send_json(fd, "400", sr_anthropic_err_body(400u64, msg), hs.origin)?
+                        q_send_json_req(fd, "400", sr_anthropic_err_body(400u64, msg), hs.origin, hs.request_id, false)?
                     } else {
-                        http_send_error(fd, "400", msg, hs.origin)?
+                        q_send_error_req(fd, "400", msg, hs.origin, hs.request_id)?
                     }
                 } else {
                     sse_error(fd, "generation failed")?
@@ -3196,8 +3197,14 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_
 }
 
 priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
-    if http_access_refusal(req.method, req.host, req.origin, req.content_type) is .Some(refused) {
-        http_send_error(fd, refused.status, refused.message, "")?
+    let allow = q_route_allow(req.path)
+    let ct_for_access = if req.method == "POST" && allow.len() > 0u64 && !q_route_method_allowed(req.path, req.method) {
+        "application/json"
+    } else {
+        req.content_type.clone()
+    }
+    if http_access_refusal(req.method, req.host, req.origin, ct_for_access) is .Some(refused) {
+        q_send_error_req(fd, refused.status, refused.message, "", hs.request_id)?
         return ()
     }
     if req.method == "OPTIONS" && http_preflight_path(req.path) {
@@ -3208,28 +3215,31 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
     let m_str = req.method
     let p_str = req.path
     let body = req.body[..]
-    if m_str == "GET" && p_str == "/health" {
-        q_send_json(fd, "200", "{\"status\":\"ok\"}", origin)?
+    if allow.len() > 0u64 && !q_route_method_allowed(p_str, m_str) {
+        q_send_json_allow(fd, "405", "{\"error\":\"method not allowed\"}", origin, hs.request_id, allow)?
         return ()
     }
-    if m_str == "GET" && p_str == "/v1/models" {
-        q_send_json(fd, "200", "{\"object\":\"list\",\"data\":[{\"id\":\"qwen3.6-35b-a3b\",\"object\":\"model\",\"owned_by\":\"vein\"}]}", origin)?
+    if (m_str == "GET" || m_str == "HEAD") && p_str == "/health" {
+        q_send_json_req(fd, "200", "{\"status\":\"ok\"}", origin, hs.request_id, m_str == "HEAD")?
         return ()
     }
-    if m_str == "GET" && p_str == "/props" {
-        q_send_json(fd, "200", q_props("qwen3.6-35b-a3b", chat_tmpl, 1u64, e.max_ctx), origin)?
+    if (m_str == "GET" || m_str == "HEAD") && p_str == "/v1/models" {
+        q_send_json_req(fd, "200", q_models_body("qwen3.6-35b-a3b", "vein"), origin, hs.request_id, m_str == "HEAD")?
+        return ()
+    }
+    if (m_str == "GET" || m_str == "HEAD") && p_str == "/props" {
+        q_send_json_req(fd, "200", q_props("qwen3.6-35b-a3b", chat_tmpl, 1u64, e.max_ctx), origin, hs.request_id, m_str == "HEAD")?
         return ()
     }
     if m_str == "GET" && p_str == "/slots" {
-        q_send_json(fd, "200", "[]", origin)?
+        q_send_json_req(fd, "200", "[]", origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && p_str == "/tokenize" {
-        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
-        let content = q_json_str(root, "content")
-        let cb = std.bytes.of_str(content)
-        let ids = lbt.tokenize_text(st, cb[..], true, true)?
-        q_send_json(fd, "200", q_tokenize_body(ids[..]), origin)?
+        let tq = q_parse_tokenize_body(body)?
+        let cb = std.bytes.of_str(tq.content)
+        let ids = lbt.tokenize_text(st, cb[..], tq.add_special, tq.parse_special)?
+        q_send_json_req(fd, "200", q_tokenize_body(ids[..]), origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && p_str == "/v1/messages/count_tokens" {
@@ -3240,7 +3250,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         let resp = "{\"input_tokens\":"
         resp.push_u64(ids.len())
         resp.push("}")
-        q_send_json(fd, "200", resp, origin)?
+        q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && p_str == "/v1/messages" {
@@ -3294,7 +3304,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         let finish = if stop_seq.len() > 0u64 { "stop" } else if r.generated_tokens >= n_gen { "length" } else { "stop" }
         let stop_reason = sr_anthropic_stop(finish, calls.len(), stop_seq.clone())
         let resp = sr_anthropic_message(reasoning, shown, calls[..], "qwen3.6-35b-a3b", r.prompt_tokens, r.generated_tokens, stop_reason, stop_seq)
-        q_send_json(fd, "200", resp, origin)?
+        q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && (p_str == "/v1/chat/completions" || p_str == "/chat/completions") {
@@ -3364,7 +3374,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
         resp.push("}}")
-        q_send_json(fd, "200", resp, origin)?
+        q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && (p_str == "/completion" || p_str == "/v1/completion" || p_str == "/v1/completions") {
@@ -3387,10 +3397,10 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
         resp.push("}}")
-        q_send_json(fd, "200", resp, origin)?
+        q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
     }
-    http_send_error(fd, "404", "not found", origin)?
+    q_send_error_req(fd, "404", "not found", origin, hs.request_id)?
 }
 
 
