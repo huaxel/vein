@@ -55,7 +55,9 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
 - Verified with the rebuilt toolchain (`blood 0.0.26`, 392-file std-store): all 36
   kernels build for gfx1151 with strict 0-spill/0-private gate; `verify_pure.sh` 45 PASS
   / `fails=0`; 6 cooperative SPIR-V kernels 12/12 `bad=0` on Mesa lavapipe and RADV;
-  `just test-server` 27/27 protocol tests pass.
+  `just test-server` 27/27 committed protocol tests pass (31/31 with current WIP tests).
 - AMDGCN Dev/Test builds now keep ThinLTO at O3 so local-memory helpers inline into kernels;
   verified a `--dev` `k_blocksum_kernel` has direct LDS/barrier code (0 traps/calls) and passes
   on gfx1151 (`bad=0` at n=1000 and n=65537).
+
+- Rechecked with `0cffc6192` toolchain (`blood 0.0.26 #77c6f74d`): lavapipe + RADV 12/12 `bad=0`, live server 31/31 tests OK.
