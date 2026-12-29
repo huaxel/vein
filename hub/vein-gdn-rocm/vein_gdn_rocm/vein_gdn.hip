@@ -10,6 +10,7 @@
 // layer mapping can target gfx1151.
 
 #include <torch/torch.h>
+#include <torch/headeronly/version.h>
 #include <c10/hip/HIPStream.h>
 #include <c10/hip/HIPGuard.h>
 #include <hip/hip_runtime.h>
@@ -22,6 +23,14 @@
 #include "torch_binding.h"
 
 namespace {
+
+#if TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR <= 10
+using DeviceGuard = c10::hip::HIPGuard;
+inline hipStream_t current_stream() { return c10::hip::getCurrentHIPStream(); }
+#else
+using DeviceGuard = c10::cuda::CUDAGuard;
+inline hipStream_t current_stream() { return c10::cuda::getCurrentCUDAStream(); }
+#endif
 
 constexpr int kGdnDim = 128;
 constexpr int kRowsPerBlock = 32;
@@ -273,13 +282,13 @@ bool supports_gated_delta_net(int64_t head_dim) { return head_dim == kGdnDim; }
 at::Tensor l2_norm(const at::Tensor& x, double eps) {
   TORCH_CHECK(x.is_cuda(), "l2_norm: expected a CUDA/ROCm tensor");
   TORCH_CHECK(x.dim() >= 1, "l2_norm: expected at least 1-D input");
-  const c10::cuda::CUDAGuard guard(x.device());
+  const DeviceGuard guard(x.device());
   const at::Tensor xc = as_f32(x);
   const int64_t cols = xc.size(-1);
   const int64_t rows = xc.numel() / cols;
   at::Tensor out = at::empty_like(xc);
   const int64_t blocks = (rows + 3) / 4;
-  hipStream_t stream = c10::cuda::getCurrentCUDAStream();
+  hipStream_t stream = current_stream();
   hipLaunchKernelGGL(l2_norm_kernel, dim3(blocks), dim3(128), 0, stream, xc.data_ptr<float>(),
                      out.data_ptr<float>(), rows, cols, static_cast<float>(eps));
   TORCH_CHECK(hipGetLastError() == hipSuccess, "l2_norm launch failed");
@@ -289,7 +298,7 @@ at::Tensor l2_norm(const at::Tensor& x, double eps) {
 std::vector<at::Tensor> delta_gates(const at::Tensor& b, const at::Tensor& a,
                                     const at::Tensor& a_log, const at::Tensor& dt_bias) {
   TORCH_CHECK(b.is_cuda(), "delta_gates: expected CUDA/ROCm tensors");
-  const c10::cuda::CUDAGuard guard(b.device());
+  const DeviceGuard guard(b.device());
   const at::Tensor bc = as_f32(b), ac = as_f32(a), lc = as_f32(a_log), dc = as_f32(dt_bias);
   const int64_t n_heads = lc.numel();
   const int64_t total = bc.numel();
@@ -299,7 +308,7 @@ std::vector<at::Tensor> delta_gates(const at::Tensor& b, const at::Tensor& a,
               "delta_gates: b and a must match and have last dim equal to num_heads");
   at::Tensor beta = at::empty_like(bc);
   at::Tensor g = at::empty_like(ac);
-  hipStream_t stream = c10::cuda::getCurrentCUDAStream();
+  hipStream_t stream = current_stream();
   const int blocks = static_cast<int>((total + 127) / 128);
   hipLaunchKernelGGL(delta_gates_kernel, dim3(blocks), dim3(128), 0, stream,
                      bc.data_ptr<float>(), ac.data_ptr<float>(), lc.data_ptr<float>(),
@@ -312,7 +321,7 @@ std::vector<at::Tensor> delta_gates(const at::Tensor& b, const at::Tensor& a,
 at::Tensor rms_norm_gate(const at::Tensor& x, const at::Tensor& weight, const at::Tensor& gate,
                          double eps) {
   TORCH_CHECK(x.is_cuda(), "rms_norm_gate: expected CUDA/ROCm tensors");
-  const c10::cuda::CUDAGuard guard(x.device());
+  const DeviceGuard guard(x.device());
   const at::Tensor xc = as_f32(x), wc = as_f32(weight), gc = as_f32(gate);
   const int64_t cols = xc.size(-1);
   TORCH_CHECK(wc.numel() == cols && gc.numel() == xc.numel(),
@@ -320,7 +329,7 @@ at::Tensor rms_norm_gate(const at::Tensor& x, const at::Tensor& weight, const at
   const int64_t rows = xc.numel() / cols;
   at::Tensor out = at::empty_like(xc);
   const int64_t blocks = (rows + 3) / 4;
-  hipStream_t stream = c10::cuda::getCurrentCUDAStream();
+  hipStream_t stream = current_stream();
   hipLaunchKernelGGL(rms_norm_gate_kernel, dim3(blocks), dim3(128), 0, stream,
                      xc.data_ptr<float>(), wc.data_ptr<float>(), gc.data_ptr<float>(),
                      out.data_ptr<float>(), rows, cols, static_cast<float>(eps));
@@ -336,7 +345,7 @@ at::Tensor causal_conv_update(const at::Tensor& state, const at::Tensor& x,
               "causal_conv_update: state is updated in place and must be contiguous");
   TORCH_CHECK(state.dim() == 2 || state.dim() == 3,
               "causal_conv_update: state must be (C, swidth) or (B, C, swidth)");
-  const c10::cuda::CUDAGuard guard(state.device());
+  const DeviceGuard guard(state.device());
   const int64_t batch = state.dim() == 3 ? state.size(0) : 1;
   const int64_t channels = state.size(-2);
   const int64_t swidth = state.size(-1);
@@ -348,7 +357,7 @@ at::Tensor causal_conv_update(const at::Tensor& state, const at::Tensor& x,
               "causal_conv_update: weight does not match the state");
 
   at::Tensor out = at::empty({total_rows}, state.options().dtype(at::kFloat));
-  hipStream_t stream = c10::cuda::getCurrentCUDAStream();
+  hipStream_t stream = current_stream();
   const int blocks = static_cast<int>((total_rows + 255) / 256);
 
   const bool same_dtype = (x.scalar_type() == state.scalar_type()) &&
@@ -397,7 +406,7 @@ at::Tensor causal_conv_update_qk_l2_norm(
               "causal_conv_update_qk_l2_norm: state must be (C, swidth) or (B, C, swidth)");
   TORCH_CHECK(x.dim() == 2 || x.dim() == 3,
               "causal_conv_update_qk_l2_norm: x must be (B, C, 1) or (C, 1)");
-  const c10::cuda::CUDAGuard guard(state.device());
+  const DeviceGuard guard(state.device());
   const int64_t batch = state.dim() == 3 ? state.size(0) : 1;
   const int64_t channels = state.size(-2);
   const int64_t swidth = state.size(-1);
@@ -419,7 +428,7 @@ at::Tensor causal_conv_update_qk_l2_norm(
               "causal_conv_update_qk_l2_norm: bias shape mismatch");
 
   at::Tensor out = at::empty({batch * channels}, state.options().dtype(at::kFloat));
-  hipStream_t stream = c10::cuda::getCurrentCUDAStream();
+  hipStream_t stream = current_stream();
   const dim3 grid(static_cast<unsigned>(n_key_heads), static_cast<unsigned>(batch));
   const dim3 block(static_cast<unsigned>(256 + ratio * 128));
 
@@ -490,7 +499,7 @@ at::Tensor gated_delta_net(const at::Tensor& q, const at::Tensor& k, const at::T
                   beta.numel() == n_seqs * n_tokens * n_heads,
               "gated_delta_net: g/beta shape mismatch");
 
-  const c10::cuda::CUDAGuard guard(q.device());
+  const DeviceGuard guard(q.device());
   const at::Tensor qc = as_f32(q), kc = as_f32(k), vc = as_f32(v);
   const at::Tensor gc = as_f32(g), bc = as_f32(beta), sc = as_f32(state);
 
@@ -498,7 +507,7 @@ at::Tensor gated_delta_net(const at::Tensor& q, const at::Tensor& k, const at::T
   const int64_t n_state = n_seqs * n_heads * head_dim * head_dim;
   auto dst = at::empty({n_out + n_state}, vc.options().dtype(at::kFloat));
 
-  hipStream_t stream = c10::cuda::getCurrentCUDAStream();
+  hipStream_t stream = current_stream();
   const float* qp = qc.data_ptr<float>();
   const float* kp = kc.data_ptr<float>();
   const float* vp = vc.data_ptr<float>();
