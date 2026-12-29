@@ -3,23 +3,23 @@ namespace app;
 const S_ACT_C: i32 = 544
 const S_SCALE_H: i32 = 4096
 
-@inline(always) @overflow(wrap) priv fn q8f16_ld4(idx: i32) -> simd<i32, 4> {
+@inline(always) @overflow(wrap) @device priv fn q8f16_ld4(idx: i32) -> simd<i32, 4> {
     std.gpu.smem16_ld_u32x4(idx * 4)
 }
 
-@inline(always) @overflow(wrap) priv fn q8f16_st4(idx: i32, v: simd<i32, 4>) {
+@inline(always) @overflow(wrap) @device priv fn q8f16_st4(idx: i32, v: simd<i32, 4>) {
     std.gpu.smem16_st_u32x4(idx * 4, v)
 }
 
-@inline(always) @overflow(wrap) priv fn q8f16_ld_half(idx: i32) -> f32 {
+@inline(always) @overflow(wrap) @device priv fn q8f16_ld_half(idx: i32) -> f32 {
     std.gpu.smem16_ld_half_f32(idx)
 }
 
-@inline(always) @overflow(wrap) priv fn q8f16_st_half(idx: i32, v: f32) {
+@inline(always) @overflow(wrap) @device priv fn q8f16_st_half(idx: i32, v: f32) {
     std.gpu.smem16_st_half_f32(idx, v)
 }
 
-@inline(always) @overflow(wrap) priv fn q8f16_dequant_word(
+@inline(always) @overflow(wrap) @device priv fn q8f16_dequant_word(
     rw: i32, scale2: simd<f16, 2>, magic2: simd<f16, 2>,
 ) -> (u32, u32) {
     let p0 = std.gpu.wave_perm_u32(rw.to_u32(), 1684300900u32, 17104900u32)
@@ -33,7 +33,7 @@ const S_SCALE_H: i32 = 4096
     (std.gpu.f16x2_to_bits_u32(h0), std.gpu.f16x2_to_bits_u32(h1))
 }
 
-@inline(always) @overflow(wrap) priv fn q8f16_store_u(
+@inline(always) @overflow(wrap) @device priv fn q8f16_store_u(
     y: u64, acc: simd<f32, 8>, erow_h: i32, erow_base: i32, u: i32,
     m: i32, n64: u64, n2_64: u64, ecol: i32,
 ) {
@@ -59,12 +59,12 @@ const S_SCALE_H: i32 = 4096
 }
 
 @overflow(wrap)
-@gpu_kernel("k_q8f16gemm_wmma_kernel")
+@kernel("k_q8f16gemm_wmma_kernel")
 pub fn k_q8f16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
     std.gpu.launch_bounds(256, 1)
     let tid = std.gpu.tid()
-    let row0 = std.gpu.bid_x() * 256
-    let col0 = std.gpu.bid_y() * 64
+    let row0 = std.gpu.bid_x().to_i32() * 256
+    let col0 = std.gpu.bid_y().to_i32() * 64
     if m <= 0 || n <= 0 { return }
     let wave_id = tid >> 5
     let lane = tid & 31
@@ -277,6 +277,4 @@ pub fn k_q8f16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
     }
 }
 
-pub fn main() {
-    k_q8f16gemm_wmma(0u64, 0u64, 0u64, 0, 0, 0)
-}
+pub fn main() {}

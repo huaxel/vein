@@ -1,16 +1,16 @@
 namespace app;
 
-@inline(always) @overflow(wrap) priv fn q6kf16_d(w: u32) -> f32 {
+@inline(always) @overflow(wrap) @device priv fn q6kf16_d(w: u32) -> f32 {
     std.f16.from_bits(w.to_u16()).to_f32()
 }
 
-@inline(always) @overflow(wrap) priv fn q6kf16_scale(df: f32, scw: u32, sh: i32) -> f32 {
+@inline(always) @overflow(wrap) @device priv fn q6kf16_scale(df: f32, scw: u32, sh: i32) -> f32 {
     let s = scw >> sh.to_u32()
     let v = s.to_i8().to_i32()
     df * v.to_f32()
 }
 
-@inline(always) @overflow(wrap) priv fn q6kf16_codes(ql0: simd<i32, 4>, ql1: simd<i32, 4>, qh: simd<i32, 4>, sh_ql: i32, sh_qh0: i32, sh_qh1: i32) -> (simd<i32, 4>, simd<i32, 4>) {
+@inline(always) @overflow(wrap) @device priv fn q6kf16_codes(ql0: simd<i32, 4>, ql1: simd<i32, 4>, qh: simd<i32, 4>, sh_ql: i32, sh_qh0: i32, sh_qh1: i32) -> (simd<i32, 4>, simd<i32, 4>) {
     let mask0f = std.simd.i32x4.splat(0x0F0F0F0F)
     let mask03 = std.simd.i32x4.splat(0x03030303)
     let ql0_s = ql0 >> sh_ql
@@ -28,7 +28,7 @@ namespace app;
     (code0, code1)
 }
 
-@inline(always) @overflow(wrap) priv fn q6kf16_dequant_word(rw: u32, scale2: simd<f16, 2>, magic2: simd<f16, 2>) -> (u32, u32) {
+@inline(always) @overflow(wrap) @device priv fn q6kf16_dequant_word(rw: u32, scale2: simd<f16, 2>, magic2: simd<f16, 2>) -> (u32, u32) {
     let p0 = std.gpu.wave_perm_u32(rw, 1684300900u32, 17104900u32)
     let p1 = std.gpu.wave_perm_u32(rw, 1684300900u32, 50790918u32)
     let p0h = std.gpu.f16x2_from_bits_u32(p0)
@@ -40,7 +40,7 @@ namespace app;
     (std.gpu.f16x2_to_bits_u32(h0), std.gpu.f16x2_to_bits_u32(h1))
 }
 
-@inline(always) @overflow(wrap) priv fn q6kf16_a(raw: simd<i32, 4>, sch: f32, magic2: simd<f16, 2>) -> (simd<f16, 16>, simd<f16, 16>) {
+@inline(always) @overflow(wrap) @device priv fn q6kf16_a(raw: simd<i32, 4>, sch: f32, magic2: simd<f16, 2>) -> (simd<f16, 16>, simd<f16, 16>) {
     let scale2 = std.simd.f16x2.splat(sch.to_f16())
     let (u0_0, u1_0) = q6kf16_dequant_word(raw.lane(0u64).to_u32(), scale2, magic2)
     let (u0_1, u1_1) = q6kf16_dequant_word(raw.lane(1u64).to_u32(), scale2, magic2)
@@ -67,7 +67,7 @@ namespace app;
     (a_lo, a_hi)
 }
 
-@inline(always) @overflow(wrap) priv fn q6kf16_j(acc: simd<f32, 8>, a_lo: simd<f16, 16>, a_hi: simd<f16, 16>, b_first_w: i32, b_second_w: i32, base_w: i32) -> simd<f32, 8> {
+@inline(always) @overflow(wrap) @device priv fn q6kf16_j(acc: simd<f32, 8>, a_lo: simd<f16, 16>, a_hi: simd<f16, 16>, b_first_w: i32, b_second_w: i32, base_w: i32) -> simd<f32, 8> {
     let bv0 = std.gpu.smem32_ld_u32x4(b_first_w + base_w)
     let bv1 = std.gpu.smem32_ld_u32x4(b_first_w + base_w + 516)
     let bv2 = std.gpu.smem32_ld_u32x4(b_second_w + base_w)
@@ -86,7 +86,7 @@ namespace app;
     std.gpu.wmma_f16_f32(a_hi, b_hi, m0)
 }
 
-@inline(always) @overflow(wrap) priv fn q6kf16_act_setup(tid: i32, i: i32, col0: i32, n: i32, live_rows: i32, brow: u64, b: u64) -> (u64, i32, bool) {
+@inline(always) @overflow(wrap) @device priv fn q6kf16_act_setup(tid: i32, i: i32, col0: i32, n: i32, live_rows: i32, brow: u64, b: u64) -> (u64, i32, bool) {
     let achk = tid + i * 256
     let at = achk >> 3
     let asub = achk & 7
@@ -104,7 +104,7 @@ namespace app;
     (abase, act_w, alive)
 }
 
-@inline(always) @overflow(wrap) priv fn q6kf16_epi(acc: simd<f32, 8>, y: u64, m: i32, n: i32, row0: i32, col0: i32, wave_id: i32, half_id: i32, sub_lane: i32, j: i32, live_j: i32) {
+@inline(always) @overflow(wrap) @device priv fn q6kf16_epi(acc: simd<f32, 8>, y: u64, m: i32, n: i32, row0: i32, col0: i32, wave_id: i32, half_id: i32, sub_lane: i32, j: i32, live_j: i32) {
     let ecol = col0 + j * 16 + sub_lane
     let ecol_ok = (live_j > j) && (ecol < n)
     if ecol_ok {
@@ -152,11 +152,11 @@ namespace app;
 }
 
 @overflow(wrap)
-@gpu_kernel("k_q6kf16_moe_wmma_kernel")
+@kernel("k_q6kf16_moe_wmma_kernel")
 pub fn k_q6kf16_moe_wmma(a_in: u64, b: u64, y: u64, tiles: u64, bounds: u64, m: i32, n: i32, k: i32) {
     std.gpu.launch_bounds(256, 1)
     let tid = std.gpu.tid()
-    let row0 = std.gpu.bid_x() * 128
+    let row0 = std.gpu.bid_x().to_i32() * 128
     let tile = std.gpu.ld_i32(tiles, std.gpu.bid_y().to_u64())
     let e_i = tile & 0xFFFF
     let expert = e_i.to_u64()
@@ -330,6 +330,4 @@ pub fn k_q6kf16_moe_wmma(a_in: u64, b: u64, y: u64, tiles: u64, bounds: u64, m: 
     q6kf16_epi(acc7, y, m, n, row0, col0, wave_id, half_id, sub_lane, 7, live_j)
 }
 
-pub fn main() {
-    k_q6kf16_moe_wmma(0u64, 0u64, 0u64, 0u64, 0u64, 0i32, 0i32, 0i32)
-}
+pub fn main() {}

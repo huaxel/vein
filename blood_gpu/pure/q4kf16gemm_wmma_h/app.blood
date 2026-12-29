@@ -1,14 +1,14 @@
 namespace app;
 
-@inline(always) @overflow(wrap) priv fn q4kf16_d(w: u32) -> f32 {
+@inline(always) @overflow(wrap) @device priv fn q4kf16_d(w: u32) -> f32 {
     std.f16.from_bits(w.to_u16()).to_f32()
 }
 
-@inline(always) @overflow(wrap) priv fn q4kf16_dm(w: u32) -> f32 {
+@inline(always) @overflow(wrap) @device priv fn q4kf16_dm(w: u32) -> f32 {
     std.f16.from_bits((w >> 16u32).to_u16()).to_f32()
 }
 
-@inline(always) @overflow(wrap) priv fn q4kf16_scale_bias(hdr: simd<i32, 4>, sb_sh: i32, is_hi: bool, live: bool) -> u32 {
+@inline(always) @overflow(wrap) @device priv fn q4kf16_scale_bias(hdr: simd<i32, 4>, sb_sh: i32, is_hi: bool, live: bool) -> u32 {
     let h0 = hdr.lane(0u64).to_u32()
     let h1 = hdr.lane(1u64).to_u32()
     let h2 = hdr.lane(2u64).to_u32()
@@ -43,7 +43,7 @@ namespace app;
     scale_bits | (bias_bits << 16u32)
 }
 
-@inline(always) @overflow(wrap) priv fn q4kf16_dequant_word(rw: u32, scale2: simd<f16, 2>, bias2: simd<f16, 2>, magic2: simd<f16, 2>) -> (u32, u32) {
+@inline(always) @overflow(wrap) @device priv fn q4kf16_dequant_word(rw: u32, scale2: simd<f16, 2>, bias2: simd<f16, 2>, magic2: simd<f16, 2>) -> (u32, u32) {
     let p0 = std.gpu.wave_perm_u32(rw, 1684300900u32, 17104900u32)
     let p1 = std.gpu.wave_perm_u32(rw, 1684300900u32, 50790918u32)
     let p0h = std.gpu.f16x2_from_bits_u32(p0)
@@ -55,7 +55,7 @@ namespace app;
     (std.gpu.f16x2_to_bits_u32(h0), std.gpu.f16x2_to_bits_u32(h1))
 }
 
-@inline(always) @overflow(wrap) priv fn q4kf16_a(raw: simd<i32, 4>, sbu: u32, kb: i32, magic2: simd<f16, 2>) -> (simd<f16, 16>, simd<f16, 16>) {
+@inline(always) @overflow(wrap) @device priv fn q4kf16_a(raw: simd<i32, 4>, sbu: u32, kb: i32, magic2: simd<f16, 2>) -> (simd<f16, 16>, simd<f16, 16>) {
     let sb = std.gpu.f16x2_from_bits_u32(sbu)
     let scale2 = std.simd.f16x2.splat(sb.lane(0u64))
     let bias2 = std.simd.f16x2.splat(sb.lane(1u64))
@@ -87,7 +87,7 @@ namespace app;
     (a_lo, a_hi)
 }
 
-@inline(always) @overflow(wrap) priv fn q4kf16_j(acc: simd<f32, 8>, a_lo: simd<f16, 16>, a_hi: simd<f16, 16>, b_first_w: i32, b_second_w: i32, base_w: i32) -> simd<f32, 8> {
+@inline(always) @overflow(wrap) @device priv fn q4kf16_j(acc: simd<f32, 8>, a_lo: simd<f16, 16>, a_hi: simd<f16, 16>, b_first_w: i32, b_second_w: i32, base_w: i32) -> simd<f32, 8> {
     let bv0 = std.gpu.smem32_ld_u32x4(b_first_w + base_w)
     let bv1 = std.gpu.smem32_ld_u32x4(b_first_w + base_w + 260)
     let bv2 = std.gpu.smem32_ld_u32x4(b_second_w + base_w)
@@ -106,7 +106,7 @@ namespace app;
     std.gpu.wmma_f16_f32(a_hi, b_hi, m0)
 }
 
-@inline(always) @overflow(wrap) priv fn q4kf16_act_setup(tid: i32, i: i32, col0: i32, n: i32, live_rows: i32, brow: u64, b: u64) -> (u64, i32, bool) {
+@inline(always) @overflow(wrap) @device priv fn q4kf16_act_setup(tid: i32, i: i32, col0: i32, n: i32, live_rows: i32, brow: u64, b: u64) -> (u64, i32, bool) {
     let achk = tid + i * 256
     let at = achk >> 3
     let asub = achk & 7
@@ -124,7 +124,7 @@ namespace app;
     (abase, act_w, alive)
 }
 
-@inline(always) @overflow(wrap) priv fn q4kf16_epi(acc: simd<f32, 8>, y: u64, m: i32, n: i32, row0: i32, col0: i32, wave_id: i32, half_id: i32, sub_lane: i32, u: i32, j: i32, live_j: i32) {
+@inline(always) @overflow(wrap) @device priv fn q4kf16_epi(acc: simd<f32, 8>, y: u64, m: i32, n: i32, row0: i32, col0: i32, wave_id: i32, half_id: i32, sub_lane: i32, u: i32, j: i32, live_j: i32) {
     let ecol = col0 + j * 16 + sub_lane
     let ecol_ok = (live_j > j) && (ecol < n)
     if ecol_ok {
@@ -172,12 +172,12 @@ namespace app;
 }
 
 @overflow(wrap)
-@gpu_kernel("k_q4kf16gemm_wmma_h_kernel")
+@kernel("k_q4kf16gemm_wmma_h_kernel")
 pub fn k_q4kf16gemm_wmma_h(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
     std.gpu.launch_bounds(256, 1)
     let tid = std.gpu.tid()
-    let row0 = std.gpu.bid_x() * 256
-    let col0 = std.gpu.bid_y() * 64
+    let row0 = std.gpu.bid_x().to_i32() * 256
+    let col0 = std.gpu.bid_y().to_i32() * 64
     if m <= 0 || n <= 0 { return }
     let rem = n - col0
     let jr = (rem + 15) >> 4
@@ -343,6 +343,4 @@ pub fn k_q4kf16gemm_wmma_h(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
     q4kf16_epi(acc_u1_3, y, m, n, row0, col0, wave_id, half_id, sub_lane, 1, 3, live_j)
 }
 
-pub fn main() {
-    k_q4kf16gemm_wmma_h(0u64, 0u64, 0u64, 0i32, 0i32, 0i32)
-}
+pub fn main() {}

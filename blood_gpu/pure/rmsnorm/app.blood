@@ -1,11 +1,11 @@
 namespace app;
 
 @overflow(wrap)
-@gpu_kernel("k_rmsnorm_kernel")
+@kernel("k_rmsnorm_kernel")
 pub fn k_rmsnorm(x: u64, w: u64, y: u64, rows: i32, eps: f32) {
     std.gpu.launch_bounds(256, 1)
     let t = std.gpu.tid()
-    let r = std.gpu.bid_x()
+    let r = std.gpu.bid_x().to_i32()
     let v: f32 = if r < rows { std.gpu.ld_f32(x, (r * 256 + t).to_u64()) } else { 0.0f32 }
     std.gpu.smem_st_f32(t, v)
     std.gpu.smem_st_f32(256 + t, v * v)
@@ -29,6 +29,4 @@ pub fn k_rmsnorm(x: u64, w: u64, y: u64, rows: i32, eps: f32) {
     }
 }
 
-pub fn main() {
-    k_rmsnorm(0u64, 0u64, 0u64, 0i32, 0.0f32)
-}
+pub fn main() {}

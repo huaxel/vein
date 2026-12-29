@@ -6,15 +6,15 @@ const PERM_A: u32 = 0x64646464u32
 const PERM_B0: u32 = 0x01050004u32
 const PERM_B1: u32 = 0x03070206u32
 
-@inline(always) @overflow(wrap) priv fn q8f16reg_ld4(byte_off: i32) -> simd<i32, 4> {
+@inline(always) @overflow(wrap) @device priv fn q8f16reg_ld4(byte_off: i32) -> simd<i32, 4> {
     std.gpu.smem32_ld_u32x4(byte_off >> 2)
 }
 
-@inline(always) @overflow(wrap) priv fn q8f16reg_st4(byte_off: i32, v: simd<i32, 4>) {
+@inline(always) @overflow(wrap) @device priv fn q8f16reg_st4(byte_off: i32, v: simd<i32, 4>) {
     std.gpu.smem32_st_u32x4(byte_off >> 2, v)
 }
 
-@inline(always) @overflow(wrap) priv fn q8f16reg_decode(d: u32, q: simd<i32, 4>) -> (simd<i32, 8>, simd<i32, 8>) {
+@inline(always) @overflow(wrap) @device priv fn q8f16reg_decode(d: u32, q: simd<i32, 4>) -> (simd<i32, 8>, simd<i32, 8>) {
     let magic = std.gpu.f16x2_from_bits_u32(MAGIC2)
     let sc = std.simd.f16x2.splat(std.f16.from_bits(d.to_u16()))
     let w0 = q.lane(0u64).to_u32() ^ X80
@@ -48,7 +48,7 @@ const PERM_B1: u32 = 0x03070206u32
     (own, peer)
 }
 
-@inline(always) @overflow(wrap) priv fn q8f16reg_part(
+@inline(always) @overflow(wrap) @device priv fn q8f16reg_part(
     w_own: simd<f16, 16>, w_peer: simd<f16, 16>,
     mut acc0: [simd<f32, 8>], mut acc1: [simd<f32, 8>],
     chunk: i32, cur_buf_off: i32, sub_lane: i32,
@@ -123,7 +123,7 @@ const PERM_B1: u32 = 0x03070206u32
     acc1[7] = std.gpu.wmma_f16_f32(act_7, w_peer, acc1[7])
 }
 
-@inline(always) @overflow(wrap) priv fn q8f16reg_epi_f(
+@inline(always) @overflow(wrap) @device priv fn q8f16reg_epi_f(
     v0: simd<f32, 8>, v1: simd<f32, 8>, half_b: bool,
     y: u64, m64: u64, col0: i32, ch64: u64, n: i32, whole: bool, ch_live: bool, f: i32,
 ) {
@@ -194,12 +194,12 @@ const PERM_B1: u32 = 0x03070206u32
 }
 
 @overflow(wrap)
-@gpu_kernel("k_q8f16reg_wmma_kernel")
+@kernel("k_q8f16reg_wmma_kernel")
 pub fn k_q8f16reg_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32, stride: i32) {
     std.gpu.launch_bounds(256, 1)
     let tid = std.gpu.tid()
-    let bx = std.gpu.bid_x()
-    let by = std.gpu.bid_y()
+    let bx = std.gpu.bid_x().to_i32()
+    let by = std.gpu.bid_y().to_i32()
     if m <= 0 || n <= 0 { return }
     let lane = tid & 31
     let sub_lane = lane & 15
@@ -389,6 +389,4 @@ pub fn k_q8f16reg_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32, stride: i
     q8f16reg_epi_f(acc0[7], acc1[7], half_b, y, m64, col0, ch64, n, whole, ch_live, 7)
 }
 
-pub fn main() {
-    k_q8f16reg_wmma(0u64, 0u64, 0u64, 0i32, 0i32, 0i32, 0i32)
-}
+pub fn main() {}

@@ -1,11 +1,11 @@
 namespace app;
 
-@inline(always) @overflow(wrap) priv fn q8_row_base(base_row: i32, i: i32, m: i32, stride: u64) -> u64 {
+@inline(always) @overflow(wrap) @device priv fn q8_row_base(base_row: i32, i: i32, m: i32, stride: u64) -> u64 {
     let r = base_row + i * 2
     if r < m { r.to_u64() * stride } else { 0u64 }
 }
 
-@inline(always) @overflow(wrap) priv fn q8_load4(base: u64, byte_off: u64) -> simd<i32, 4> {
+@inline(always) @overflow(wrap) @device priv fn q8_load4(base: u64, byte_off: u64) -> simd<i32, 4> {
     std.simd.i32x4.from_array([
         std.gpu.ld_u32_at(base, byte_off).to_i32(),
         std.gpu.ld_u32_at(base, byte_off + 4u64).to_i32(),
@@ -14,7 +14,7 @@ namespace app;
     ])
 }
 
-@inline(always) @overflow(wrap) priv fn q8_a_scales(a: u64, base_row: i32, m: i32, stride: u64, blkoff: u64) -> simd<f32, 8> {
+@inline(always) @overflow(wrap) @device priv fn q8_a_scales(a: u64, base_row: i32, m: i32, stride: u64, blkoff: u64) -> simd<f32, 8> {
     std.simd.f32x8.from_array([
         std.gpu.ld_half_f32(a, (q8_row_base(base_row, 0, m, stride) + blkoff) / 2u64),
         std.gpu.ld_half_f32(a, (q8_row_base(base_row, 1, m, stride) + blkoff) / 2u64),
@@ -29,7 +29,7 @@ namespace app;
 
 /// One 32x32 Q8_0 GEMM tile (2x2 WMMA block) with per-32-block f16 scales. Writes the four
 /// 8-float accumulator fragments to shared memory at smem[lane*32..lane*32+31].
-@inline(always) @overflow(wrap) priv fn q8_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) {
+@inline(always) @overflow(wrap) @device priv fn q8_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) {
     let slot = lane & 15
     let odd = lane >> 4
     let arow0 = row0 + slot
@@ -115,14 +115,14 @@ namespace app;
 /// Both matrices use ggml block_q8_0 layout (34 bytes per 32 values: f16 scale, 32 i8 codes),
 /// row-major; k is a multiple of 32. One 32-lane wave computes a 32x32 output tile.
 @overflow(wrap)
-@gpu_kernel("k_q8gemm_wmma_kernel")
+@kernel("k_q8gemm_wmma_kernel")
 pub fn k_q8gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
     std.gpu.launch_bounds(32, 1)
     let lane = std.gpu.tid()
     let slot = lane & 15
     let odd = lane >> 4
-    let row0 = std.gpu.bid_x() * 32
-    let col0 = std.gpu.bid_y() * 32
+    let row0 = std.gpu.bid_x().to_i32() * 32
+    let col0 = std.gpu.bid_y().to_i32() * 32
     q8_tile(a, b, row0, col0, m, n, k, lane)
     let cbase = lane * 32
     let t: i32 = 0
@@ -145,9 +145,4 @@ pub fn k_q8gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
     }
 }
 
-pub fn main() {
-    let a: u64 = 0u64
-    let b: u64 = 0u64
-    let y: u64 = 0u64
-    k_q8gemm_wmma(a, b, y, 0, 0, 0)
-}
+pub fn main() {}

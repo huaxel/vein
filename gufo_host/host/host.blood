@@ -1017,7 +1017,7 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
 /// root CLI package can have both programs without duplicate `phase0.main`.
 namespace hostentry
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn main() -> u8 needs { std.Unsafe, phase0.CMem, phase0.LibM, phase0.LibLog, phase0.Hip, phase0.Gufo, phase0.Layer, phase0.Model, phase0.Dk, phase0.D2, phase0.Mt, phase0.Graph, phase0.Sock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let args = std.os.args()
     provide { std.Unsafe, phase0.CMem, phase0.LibM, phase0.LibLog, phase0.Hip, phase0.Gufo, phase0.Layer, phase0.Model, phase0.Dk, phase0.D2, phase0.Mt, phase0.Graph, phase0.Sock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
         return phase0.host_cli(args)

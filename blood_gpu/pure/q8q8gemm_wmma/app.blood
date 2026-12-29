@@ -4,23 +4,23 @@ const A_SCALE_H: i32 = 5120
 const B_CODES_I: i32 = 512
 const B_SCALE_H: i32 = 5376
 
-@inline(always) @overflow(wrap) priv fn q8q8_ld4(idx: i32) -> simd<i32, 4> {
+@inline(always) @overflow(wrap) @device priv fn q8q8_ld4(idx: i32) -> simd<i32, 4> {
     std.gpu.smem32_ld_u32x4(idx * 4)
 }
 
-@inline(always) @overflow(wrap) priv fn q8q8_st4(idx: i32, v: simd<i32, 4>) {
+@inline(always) @overflow(wrap) @device priv fn q8q8_st4(idx: i32, v: simd<i32, 4>) {
     std.gpu.smem32_st_u32x4(idx * 4, v)
 }
 
-@inline(always) @overflow(wrap) priv fn q8q8_ld_half(idx: i32) -> f32 {
+@inline(always) @overflow(wrap) @device priv fn q8q8_ld_half(idx: i32) -> f32 {
     std.gpu.smem32_ld_half_f32(idx)
 }
 
-@inline(always) @overflow(wrap) priv fn q8q8_st_half(idx: i32, v: f32) {
+@inline(always) @overflow(wrap) @device priv fn q8q8_st_half(idx: i32, v: f32) {
     std.gpu.smem32_st_half_f32(idx, v)
 }
 
-@inline(always) @overflow(wrap) priv fn q8q8_store_u(
+@inline(always) @overflow(wrap) @device priv fn q8q8_store_u(
     y: u64, acc: simd<f32, 8>, erow_h: i32, erow_base: i32, u: i32,
     m: i32, n64: u64, n2_64: u64, ecol: i32,
 ) {
@@ -46,12 +46,12 @@ const B_SCALE_H: i32 = 5376
 }
 
 @overflow(wrap)
-@gpu_kernel("k_q8q8gemm_wmma_kernel")
+@kernel("k_q8q8gemm_wmma_kernel")
 pub fn k_q8q8gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
     std.gpu.launch_bounds(256, 1)
     let tid = std.gpu.tid()
-    let row0 = std.gpu.bid_x() * 256
-    let col0 = std.gpu.bid_y() * 64
+    let row0 = std.gpu.bid_x().to_i32() * 256
+    let col0 = std.gpu.bid_y().to_i32() * 64
     if m <= 0 || n <= 0 { return }
     let wave_id = tid >> 5
     let lane = tid & 31
@@ -269,6 +269,4 @@ pub fn k_q8q8gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
     }
 }
 
-pub fn main() {
-    k_q8q8gemm_wmma(0u64, 0u64, 0u64, 0i32, 0i32, 0i32)
-}
+pub fn main() {}

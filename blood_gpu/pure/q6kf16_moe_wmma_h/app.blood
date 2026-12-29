@@ -1,6 +1,6 @@
 namespace app;
 
-@inline(always) @overflow(wrap) priv fn dequant_word(rw: u32, scale2: simd<f16, 2>, bias2: simd<f16, 2>, magic2: simd<f16, 2>) -> (u32, u32) {
+@inline(always) @overflow(wrap) @device priv fn dequant_word(rw: u32, scale2: simd<f16, 2>, bias2: simd<f16, 2>, magic2: simd<f16, 2>) -> (u32, u32) {
     let p0 = std.gpu.wave_perm_u32(rw, 1684300900u32, 17104900u32)
     let p1 = std.gpu.wave_perm_u32(rw, 1684300900u32, 50790918u32)
     let p0h = std.gpu.f16x2_from_bits_u32(p0)
@@ -12,7 +12,7 @@ namespace app;
     (std.gpu.f16x2_to_bits_u32(h0), std.gpu.f16x2_to_bits_u32(h1))
 }
 
-@inline(always) @overflow(wrap) priv fn dequant_a(raw: simd<i32, 4>, sbu: u32, magic2: simd<f16, 2>) -> (simd<f16, 16>, simd<f16, 16>) {
+@inline(always) @overflow(wrap) @device priv fn dequant_a(raw: simd<i32, 4>, sbu: u32, magic2: simd<f16, 2>) -> (simd<f16, 16>, simd<f16, 16>) {
     let sb = std.gpu.f16x2_from_bits_u32(sbu)
     let scale2 = std.simd.f16x2.splat(sb.lane(0u64))
     let bias2 = std.simd.f16x2.splat(sb.lane(1u64))
@@ -39,7 +39,7 @@ namespace app;
     (std.simd.i32x8.bitcast_f16x16(aown), std.simd.i32x8.bitcast_f16x16(apeer))
 }
 
-@inline(always) @overflow(wrap) priv fn wmma_j(acc: simd<f32, 8>, a_lo: simd<f16, 16>, a_hi: simd<f16, 16>, sub_lane: i32, kb: i32, j: i32) -> simd<f32, 8> {
+@inline(always) @overflow(wrap) @device priv fn wmma_j(acc: simd<f32, 8>, a_lo: simd<f16, 16>, a_hi: simd<f16, 16>, sub_lane: i32, kb: i32, j: i32) -> simd<f32, 8> {
     let qbase = kb * 2064 + (j * 16 + sub_lane) * 4
     let bv0 = std.gpu.smem32_ld_u32x4(qbase)
     let bv1 = std.gpu.smem32_ld_u32x4(qbase + 516)
@@ -57,7 +57,7 @@ namespace app;
     std.gpu.wmma_f16_f32(a_hi, std.simd.i32x8.bitcast_f16x16(bhi_u), m0)
 }
 
-@inline(always) @overflow(wrap) priv fn act_setup_mapped(tid: i32, i: i32, col0: i32, n: i32, live_rows: i32, brow: u64, b: u64, rows_in: u64) -> (u64, i32, bool) {
+@inline(always) @overflow(wrap) @device priv fn act_setup_mapped(tid: i32, i: i32, col0: i32, n: i32, live_rows: i32, brow: u64, b: u64, rows_in: u64) -> (u64, i32, bool) {
     let achk = tid + i * 256
     let at = achk >> 3
     let asub = achk & 7
@@ -73,7 +73,7 @@ namespace app;
     (aptr, act_w, alive)
 }
 
-@inline(always) @overflow(wrap) priv fn epi_write_j(acc: simd<f32, 8>, jj: i32, live_j: i32, j_abs: i32, sub_lane: i32, lbase: i32) {
+@inline(always) @overflow(wrap) @device priv fn epi_write_j(acc: simd<f32, 8>, jj: i32, live_j: i32, j_abs: i32, sub_lane: i32, lbase: i32) {
     if live_j > j_abs {
         let tb = (jj * 16 + sub_lane) * 136
         std.gpu.smem32_st_half_f32(tb + lbase + 0, acc.lane(0u64))
@@ -87,7 +87,7 @@ namespace app;
     }
 }
 
-@inline(always) @overflow(wrap) priv fn epi_store_chunk(tid: i32, c: i32, col0: i32, col_off: i32, row0: i32, live_rows: i32, n: i32, m: i32, m_al8: bool, y: u64, rows_out: u64) {
+@inline(always) @overflow(wrap) @device priv fn epi_store_chunk(tid: i32, c: i32, col0: i32, col_off: i32, row0: i32, live_rows: i32, n: i32, m: i32, m_al8: bool, y: u64, rows_out: u64) {
     let flat = tid + c * 256
     let tr = flat >> 4
     let ch = flat & 15
@@ -123,31 +123,31 @@ namespace app;
     }
 }
 
-@inline(always) @overflow(wrap) priv fn scw_lane(scw: simd<i32, 4>, g: i32) -> i32 {
+@inline(always) @overflow(wrap) @device priv fn scw_lane(scw: simd<i32, 4>, g: i32) -> i32 {
     if g == 0 { scw.lane(0u64) }
     else if g == 1 { scw.lane(1u64) }
     else if g == 2 { scw.lane(2u64) }
     else { scw.lane(3u64) }
 }
 
-@inline(always) @overflow(wrap) priv fn q6_scale_u32(scw_w: i32, sh: i32, d_f: f32, live: bool) -> u32 {
+@inline(always) @overflow(wrap) @device priv fn q6_scale_u32(scw_w: i32, sh: i32, d_f: f32, live: bool) -> u32 {
     let sc_i8 = ((scw_w >> sh) << 24) >> 24
     let sc_lv = if live { d_f * sc_i8.to_f32() } else { 0.0f32 }
     std.f16.to_bits(sc_lv.to_f16()).to_u32()
 }
 
-@inline(always) @overflow(wrap) priv fn q6_code(w: simd<i32, 4>, qh: simd<i32, 4>, sh_lo: i32, sh_hi: i32) -> simd<i32, 4> {
+@inline(always) @overflow(wrap) @device priv fn q6_code(w: simd<i32, 4>, qh: simd<i32, 4>, sh_lo: i32, sh_hi: i32) -> simd<i32, 4> {
     let mask0f = std.simd.i32x4.splat(0x0F0F0F0F)
     let mask03 = std.simd.i32x4.splat(0x03030303)
     ((w >> sh_lo) & mask0f) | (((qh >> sh_hi) & mask03) << 4)
 }
 
 @overflow(wrap)
-@gpu_kernel("k_q6kf16_moe_wmma_h_kernel")
+@kernel("k_q6kf16_moe_wmma_h_kernel")
 pub fn k_q6kf16_moe_wmma_h(a_in: u64, b: u64, y: u64, tiles: u64, bounds: u64, rows_in: u64, rows_out: u64, m: i32, n: i32, k: i32) {
     std.gpu.launch_bounds(256, 1)
     let tid = std.gpu.tid()
-    let row0 = std.gpu.bid_x() * 128
+    let row0 = std.gpu.bid_x().to_i32() * 128
     let tile = std.gpu.ld_i32(tiles, std.gpu.bid_y().to_u64())
     let expert = (tile & 0xFFFF).to_u64()
     let bucket_begin = std.gpu.ld_i32(bounds, expert)
@@ -297,6 +297,4 @@ pub fn k_q6kf16_moe_wmma_h(a_in: u64, b: u64, y: u64, tiles: u64, bounds: u64, r
     }
 }
 
-pub fn main() {
-    k_q6kf16_moe_wmma_h(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0i32, 0i32, 0i32)
-}
+pub fn main() {}

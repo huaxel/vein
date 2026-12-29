@@ -1,11 +1,11 @@
 namespace app;
 
 @overflow(wrap)
-@gpu_kernel("k_blocksum_wave_kernel")
+@kernel("k_blocksum_wave_kernel")
 pub fn k_blocksum_wave(x: u64, out: u64, n: i32) {
     std.gpu.launch_bounds(256, 1)
     let t = std.gpu.tid()
-    let b = std.gpu.bid_x()
+    let b = std.gpu.bid_x().to_i32()
     let gid = b * 256 + t
     let v = if gid < n { std.gpu.ld_u32(x, gid.to_u64()) } else { 0u32 }
     std.gpu.smem_st_u32(t, 0u32)
@@ -27,6 +27,4 @@ pub fn k_blocksum_wave(x: u64, out: u64, n: i32) {
     }
 }
 
-pub fn main() {
-    k_blocksum_wave(0u64, 0u64, 0i32)
-}
+pub fn main() {}
