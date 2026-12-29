@@ -1045,6 +1045,12 @@ class ServerProtocolTest(unittest.TestCase):
         warm = json.loads(body)
         prefix_n = warm['usage']['prompt_tokens']
         self.assertGreater(prefix_n, 100)
+        st, _, body = self.request('GET', '/slots', timeout=5)
+        self.assertEqual(st, 200)
+        pinned = [s for s in json.loads(body) if s.get('pinned')]
+        self.assertEqual(len(pinned), 1)
+        self.assertEqual(pinned[0]['state'], 'pinned')
+        self.assertEqual(pinned[0]['n_prompt_tokens'], prefix_n)
         # Pin requires a one-token warmup.
         st, _, body = self.post_json('/v1/completions', {
             'prompt': 'hello', 'max_tokens': 2, 'pin_prefix': True})

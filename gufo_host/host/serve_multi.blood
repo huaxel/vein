@@ -367,18 +367,19 @@ priv fn m_slots_body(slots: Vec<MSlot>) -> str {
     let i: u64 = 0u64
     while i < MSLOTS {
         let s = slots[i]
-        if s.active || s.prefilling || s.pending {
+        let pinned_only = s.pinned_prefix && !s.active && !s.prefilling && !s.pending
+        if s.active || s.prefilling || s.pending || pinned_only {
             if !first { b.push(",") }
             first = false
             b.push("{\"id\":")
             b.push_u64(i)
-            let st = if s.active || s.prefilling { "processing" } else { "queued" }
+            let st = if s.active || s.prefilling { "processing" } else if s.pending { "queued" } else { "pinned" }
             b.push(",\"state\":")
             b.push(sr_json_str(st))
             b.push(",\"n_ctx\":32768,\"is_processing\":")
             b.push(if s.active || s.prefilling { "true" } else { "false" })
             b.push(",\"n_past\":")
-            b.push_u64(s.n_prompt + s.produced)
+            b.push_u64(if pinned_only { s.n_prompt } else { s.n_prompt + s.produced })
             b.push(",\"n_prompt_tokens\":")
             b.push_u64(s.n_prompt)
             b.push(",\"n_decoded\":")
@@ -389,6 +390,8 @@ priv fn m_slots_body(slots: Vec<MSlot>) -> str {
             b.push(if s.stream { "true" } else { "false" })
             b.push(",\"anthropic\":")
             b.push(if s.anthropic { "true" } else { "false" })
+            b.push(",\"pinned\":")
+            b.push(if s.pinned_prefix { "true" } else { "false" })
             if s.request_id.len() > 0u64 {
                 b.push(",\"request_id\":")
                 b.push(sr_json_str(s.request_id))
@@ -3039,10 +3042,12 @@ test "m_slots_body lists active slots and omits idle slots" {
     slots[1].request_id = "req-1"
     slots[2].pending = true
     slots[2].n_prompt = 7u64
+    slots[3].pinned_prefix = true
+    slots[3].n_prompt = 23u64
     let body = m_slots_body(slots)
     let parsed = std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?
     match parsed {
-        .List { items } => assert std.buf.len(items) == 2u64,
+        .List { items } => assert std.buf.len(items) == 3u64,
         _ => assert false,
     }
     assert body.contains("\"id\":1")
@@ -3056,6 +3061,10 @@ test "m_slots_body lists active slots and omits idle slots" {
     assert body.contains("\"id\":2")
     assert body.contains("\"state\":\"queued\"")
     assert body.contains("\"is_processing\":false")
+    assert body.contains("\"id\":3")
+    assert body.contains("\"state\":\"pinned\"")
+    assert body.contains("\"n_past\":23")
+    assert body.contains("\"pinned\":true")
     assert !body.contains("\"id\":0")
 }
 

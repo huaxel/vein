@@ -481,7 +481,8 @@ an explicit HIP stream with prefetch disabled during capture:
 - `GET /v1/models`
 - `GET /props` (llama.cpp-compatible Web UI props: context size, default
   sampling params, chat template, modalities, role/model)
-- `GET /slots` (empty list), `POST /tokenize` (`{"content":...,"add_special":true,"parse_special":true}`
+- `GET /slots` (active/queued slots and pinned-prefix slots; `[]` when idle),
+  `POST /tokenize` (`{"content":...,"add_special":true,"parse_special":true}`
   → `{"tokens":[...]}`; missing/non-string content and malformed JSON return 400)
 - static llama.cpp Web UI when `WEBUI_DIR` is passed (e.g. `gufo_host/webui`,
   a copied llama.cpp UI build, MIT): `/` serves its `index.html` and assets
@@ -835,7 +836,9 @@ Shared-prefix benchmark (2026-12-29): `tools/shared_prefix_bench.py` has a
 warmup, plus `seq` and `conc` modes that warm a pinned system prompt. It
 rejects a run unless `cold` requests report `cache_n=0` and
 `prompt_n == prompt_tokens`, and `seq`/`conc` requests report
-`cache_n == prefix_n` with a strictly smaller `prompt_n`. On Qwen4-35B-A3B
+`cache_n == prefix_n` with a strictly smaller `prompt_n`. Warm modes unpin the
+slot they created before exiting, so repeated benchmark runs leave the server
+clean. On Qwen4-35B-A3B
 Q4_K_XL + DFlash2 (Strix Halo gfx1151, 4-slot build, guard paused) with a
 583-token pinned prefix and three agents, `cold` evaluated 603-605 prompt
 tokens while `seq` and `conc` evaluated 20-22 suffix tokens with `cache_n=583`
