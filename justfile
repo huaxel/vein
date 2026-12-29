@@ -5,11 +5,18 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 check:
     PATH="$HOME/.blood/bin:$PATH" blood check
     PATH="$HOME/.blood/bin:$PATH" blood lint
+    PATH="$HOME/.blood/bin:$PATH" blood lint shared
+    PATH="$HOME/.blood/bin:$PATH" blood lint gufo_host/host
     gufo_host/check.sh
     python3 -m py_compile tools/*.py blood_gpu/*.py
     python3 -m unittest discover -s tools -p 'test_*.py'
-    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh blood_gpu/build.sh shaders/build.sh
+    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh shaders/build.sh
     git diff --check
+
+# GPU-free C++/HIP syntax check for standalone shims/kernels, plus the Gufo-
+# dependent host shims when a Gufo checkout is available.
+check-cpp:
+    gufo_host/check-cpp.sh
 
 # Workspace unit tests in the VM (root CLI plus host package).
 test:
@@ -51,4 +58,4 @@ kernels:
 shaders:
     out=$(mktemp -d -t vein-shaders.XXXXXX) && trap 'rm -rf "$out"' EXIT && shaders/build.sh "$out" >/dev/null && for f in shaders/*.spv; do cmp -s "$f" "$out/${f##*/}" || { echo "shader out of sync: $f (rebuild with shaders/build.sh)" >&2; exit 1; }; done
 
-ci: check test test-native kernels shaders
+ci: check test test-native kernels shaders check-cpp
