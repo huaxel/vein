@@ -174,6 +174,11 @@ pub fn q_json_bool(v: std.json.Value, key: str) -> bool {
     }
 }
 
+pub fn q_send_raw_str(fd: std.os.Fd, data: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let b: [u8] = data
+    std.sys.Net.send(fd, b)?
+}
+
 pub fn sse_send(fd: std.os.Fd, data: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     let out = "data: "
     out.push(data)
@@ -182,8 +187,15 @@ pub fn sse_send(fd: std.os.Fd, data: str) -> () needs { std.sys.Net } fails { st
     std.sys.Net.send(fd, b)?
 }
 
-pub fn sse_headers(fd: std.os.Fd) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+pub fn sse_headers(fd: std.os.Fd, origin: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache"
+    let co = http_cors_origin(origin)
+    if co.len() > 0u64 {
+        h.push("\r\nAccess-Control-Allow-Origin: ")
+        h.push(co)
+        h.push("\r\nVary: Origin")
+    }
+    h.push("\r\nConnection: close\r\n\r\n")
     let b: [u8] = h
     std.sys.Net.send(fd, b)?
 }
@@ -231,13 +243,49 @@ pub fn sse_emit_pending(fd: std.os.Fd, model: str, pending: Vec<u8>) needs { std
     }
 }
 
-pub fn q_send_json(fd: std.os.Fd, status: str, body: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+/// llama.cpp-compatible /props payload for Mac single-slot servers.
+pub fn q_props(model_id: str, chat_tmpl: str, total_slots: u64, n_ctx: u64) -> str {
+    let b = "{\"default_generation_settings\":{\"id\":0,\"id_task\":0,\"n_ctx\":"
+    b.push_u64(n_ctx)
+    b.push(",\"speculative\":false,\"is_processing\":false,\"params\":{")
+    b.push("\"n_predict\":-1,\"seed\":-1,\"temperature\":1.0,\"top_k\":0,\"top_p\":1.0,\"min_p\":0.0,\"repeat_last_n\":64,\"repeat_penalty\":1.0,\"presence_penalty\":0.0,\"frequency_penalty\":0.0,")
+    b.push("\"stop\":[],\"max_tokens\":-1,\"n_keep\":0,\"ignore_eos\":false,\"stream\":true,\"reasoning_format\":\"none\",\"chat_format\":\"\",\"speculative.n_max\":0,\"timings_per_token\":true,\"backend_sampling\":false},")
+    b.push("\"prompt\":\"\",\"next_token\":{\"has_next_token\":false,\"has_new_line\":false,\"n_remain\":-1,\"n_decoded\":0,\"stopping_word\":\"\"}},")
+    b.push("\"total_slots\":")
+    b.push_u64(total_slots)
+    b.push(",\"model_path\":")
+    b.push(jstr(model_id))
+    b.push(",\"role\":\"model\",\"modalities\":{\"vision\":false,\"audio\":false,\"video\":false},\"chat_template\":")
+    b.push(jstr(chat_tmpl))
+    b.push(",\"chat_template_caps\":{\"reasoning_effort_levels\":[\"low\",\"high\",\"xhigh\"]},\"bos_token\":\"\",\"eos_token\":\"\",\"build_info\":\"vein\",\"ui_settings\":{}}")
+    b
+}
+
+pub fn q_tokenize_body(ids: [u32]) -> str {
+    let tb = "{\"tokens\":["
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if i > 0u64 { tb.push(",") }
+        tb.push_u64(ids[i].to_u64())
+        i += 1u64
+    }
+    tb.push("]}")
+    tb
+}
+
+pub fn q_send_json(fd: std.os.Fd, status: str, body: str, origin: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     let h = "HTTP/1.1 "
     h.push(status)
     h.push(" ")
     h.push(http_reason(status))
     h.push("\r\nContent-Type: application/json\r\nContent-Length: ")
     h.push_u64(body.len())
+    let co = http_cors_origin(origin)
+    if co.len() > 0u64 {
+        h.push("\r\nAccess-Control-Allow-Origin: ")
+        h.push(co)
+        h.push("\r\nVary: Origin")
+    }
     h.push("\r\nConnection: close\r\n\r\n")
     h.push(body)
     let bytes: [u8] = h
@@ -248,12 +296,117 @@ pub fn q_send_json(fd: std.os.Fd, status: str, body: str) -> () needs { std.sys.
 
 pub struct HttpState {
     pub headers_sent: bool,
+    pub origin: str,
+    pub anthropic: bool,
 }
 
 pub struct HttpRequest {
     pub method: str,
     pub path: str,
     pub body: Vec<u8>,
+    pub host: str,
+    pub origin: str,
+    pub content_type: str,
+    pub acrh: str,
+}
+
+pub struct HttpRefusal {
+    pub status: str,
+    pub message: str,
+}
+
+fn q_printable_header(s: str) -> bool {
+    let b = std.bytes.of_str(s)[..]
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c < 32u8 || c > 126u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn q_host_name_ok(host: str, name: str) -> bool {
+    if host == name { return true }
+    let p = name.clone()
+    p.push(":")
+    host.starts_with(p)
+}
+
+pub fn http_loopback_host(host: str) -> bool {
+    let h = std.text.lower(host)
+    q_host_name_ok(h, "127.0.0.1") || q_host_name_ok(h, "localhost") || q_host_name_ok(h, "[::1]")
+}
+
+fn q_origin_host_ok(o: str, prefix: str) -> bool {
+    if o == prefix { return true }
+    if !o.starts_with(prefix) { return false }
+    let ob = std.bytes.of_str(o)[..]
+    let next = ob[prefix.len()]
+    next == 58u8 || next == 47u8
+}
+
+pub fn http_loopback_origin(origin: str) -> bool {
+    if origin.len() == 0u64 { return true }
+    if !q_printable_header(origin) { return false }
+    let o = std.text.lower(origin)
+    q_origin_host_ok(o, "http://127.0.0.1") || q_origin_host_ok(o, "http://localhost") || q_origin_host_ok(o, "http://[::1]")
+}
+
+pub fn http_cors_origin(origin: str) -> str {
+    if origin.len() == 0u64 || !http_loopback_origin(origin) { return "" }
+    origin.clone()
+}
+
+/// Reject DNS-rebinding hosts, cross-origin browser requests, and non-JSON POSTs.
+pub fn http_access_refusal(method: str, host: str, origin: str, content_type: str) -> Option<HttpRefusal> {
+    if !http_loopback_host(host) {
+        return .Some(HttpRefusal { status: "403", message: "Host header must name 127.0.0.1 or localhost" })
+    }
+    if !http_loopback_origin(origin) {
+        return .Some(HttpRefusal { status: "403", message: "this Origin is not allowed" })
+    }
+    if method == "POST" {
+        let ct = std.text.lower(content_type)
+        let parts = std.text.split(ct, ";")
+        if parts[0].trim() != "application/json" {
+            return .Some(HttpRefusal { status: "415", message: "Content-Type must be application/json" })
+        }
+    }
+    .None
+}
+
+pub fn http_preflight_path(path: str) -> bool {
+    path == "/health" || path == "/v1/models" || path == "/v1/chat/completions" ||
+    path == "/chat/completions" || path == "/v1/completions" || path == "/v1/completion" ||
+    path == "/completion" || path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
+    path == "/props" || path == "/slots" || path == "/tokenize"
+}
+
+pub fn http_preflight_head(origin: str, acrh: str) -> str {
+    let head = "HTTP/1.1 204 No Content\r\n"
+    let co = http_cors_origin(origin)
+    if co.len() > 0u64 {
+        head.push("Access-Control-Allow-Origin: ")
+        head.push(co)
+        head.push("\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+        let allow = if acrh.len() > 0u64 && q_printable_header(acrh) {
+            acrh.trim()
+        } else {
+            "Content-Type, Authorization"
+        }
+        head.push("Access-Control-Allow-Headers: ")
+        head.push(allow)
+        head.push("\r\nAccess-Control-Max-Age: 600\r\n")
+    }
+    head.push("Content-Length: 0\r\nConnection: close\r\n\r\n")
+    head
+}
+
+pub fn q_send_preflight(fd: std.os.Fd, origin: str, acrh: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let h = http_preflight_head(origin, acrh)
+    let b: [u8] = h
+    std.sys.Net.send(fd, b)?
 }
 
 pub fn http_reason(status: str) -> str {
@@ -261,6 +414,42 @@ pub fn http_reason(status: str) -> str {
     if status == "400" { return "Bad Request" }
     if status == "404" { return "Not Found" }
     if status == "500" { return "Internal Server Error" }
+    ""
+}
+
+fn q_header_value(hb: [u8], name: str) -> str {
+    let nb = std.bytes.of_str(name)
+    let nlen = nb.len()
+    let hlen = hb.len
+    let i: u64 = 0
+    while i < hlen {
+        let line_end = i
+        while line_end < hlen && hb[line_end] != 10u8 {
+            line_end += 1u64
+        }
+        if line_end > i + nlen && hb[i + nlen] == 58u8 {
+            let ok = true
+            let k: u64 = 0
+            while k < nlen && ok {
+                let a = hb[i + k]
+                let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+                if al != nb[k] { ok = false }
+                k += 1u64
+            }
+            if ok {
+                let j = i + nlen + 1u64
+                while j < line_end && (hb[j] == 32u8 || hb[j] == 9u8) {
+                    j += 1u64
+                }
+                let e = line_end
+                while e > j && (hb[e - 1u64] == 32u8 || hb[e - 1u64] == 9u8 || hb[e - 1u64] == 13u8) {
+                    e -= 1u64
+                }
+                return std.text.from_utf8_lossy(hb[j..e])
+            }
+        }
+        i = line_end + 1u64
+    }
     ""
 }
 
@@ -298,6 +487,10 @@ pub fn http_parse_request(raw: [u8]) -> HttpRequest fails { std.Malformed } {
         method: std.text.from_utf8_lossy(method[..]),
         path: std.text.from_utf8_lossy(path[..]),
         body: body,
+        host: q_header_value(hb, "host"),
+        origin: q_header_value(hb, "origin"),
+        content_type: q_header_value(hb, "content-type"),
+        acrh: q_header_value(hb, "access-control-request-headers"),
     }
 }
 
@@ -329,11 +522,11 @@ pub fn http_read_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fai
 }
 
 /// Send a JSON error body with the given numeric status (e.g. "400").
-pub fn http_send_error(fd: std.os.Fd, status: str, message: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn http_send_error(fd: std.os.Fd, status: str, message: str, origin: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     let body = "{\"error\":"
     body.push(jstr(message))
     body.push("}")
-    q_send_json(fd, status, body)?
+    q_send_json(fd, status, body, origin)?
 }
 
 /// SSE error event for failures after SSE headers were already sent.
@@ -343,4 +536,204 @@ pub fn sse_error(fd: std.os.Fd, message: str) -> () needs { std.sys.Net } fails 
     ev.push("}")
     sse_send(fd, ev)?
     sse_send(fd, "[DONE]")?
+}
+
+
+test "http_access_refusal and preflight headers enforce loopback JSON requests" {
+    assert http_loopback_host("127.0.0.1:8080") == true
+    assert http_loopback_host("evil.test") == false
+    assert http_loopback_origin("http://localhost:3000") == true
+    assert http_loopback_origin("https://evil.test") == false
+    assert http_access_refusal("GET", "127.0.0.1:8080", "", "") is .None
+    let bad_host = http_access_refusal("GET", "evil.test", "", "") ?? HttpRefusal { status: "", message: "" }
+    assert bad_host.status == "403"
+    let bad_ct = http_access_refusal("POST", "127.0.0.1:8080", "", "text/plain") ?? HttpRefusal { status: "", message: "" }
+    assert bad_ct.status == "415"
+    assert http_access_refusal("POST", "127.0.0.1:8080", "http://localhost:3000", "application/json; charset=utf-8") is .None
+    let head = http_preflight_head("http://localhost:3000", "content-type, x-api-key")
+    assert head.starts_with("HTTP/1.1 204 No Content")
+    assert head.contains("Access-Control-Allow-Origin: http://localhost:3000")
+    assert head.contains("Access-Control-Allow-Headers: content-type, x-api-key")
+    assert http_preflight_head("https://evil.test", "content-type").contains("Access-Control-Allow-Origin") == false
+    assert http_preflight_path("/v1/chat/completions")
+}
+
+
+test "q_props and q_tokenize_body render client-compatible payloads" {
+    let p = q_props("qwen3.6-35b-a3b", "<template>", 1u64, 1024u64)
+    assert p.contains("\"n_ctx\":1024") && p.contains("\"total_slots\":1") && p.contains("\"chat_template\":\"<template>\"")
+    let ids: [u32] = [1u32, 22u32]
+    assert q_tokenize_body(ids[..]) == "{\"tokens\":[1,22]}"
+    assert http_preflight_path("/props") && http_preflight_path("/slots") && http_preflight_path("/tokenize")
+}
+
+
+fn q_g4_find(hay: [u8], from: u64, needle: [u8]) -> i64 {
+    if needle.len() == 0u64 { return from.to_i64() }
+    if hay.len() < needle.len() { return -1i64 }
+    let i = from
+    let last = hay.len() - needle.len()
+    while i <= last {
+        let j: u64 = 0u64
+        let ok = true
+        while j < needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j += 1u64
+        }
+        if ok { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn q_g4_skip_ws(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && (b[i] == 32u8 || b[i] == 10u8 || b[i] == 13u8 || b[i] == 9u8) {
+        i += 1u64
+    }
+    i
+}
+
+fn q_g4_qstr(b: [u8], start: u64) -> (str, u64) fails { std.Malformed } {
+    if start + 5u64 > b.len() { fail std.Malformed { at: 460u64 } }
+    let i = start + 5u64
+    let s = i
+    while i + 5u64 <= b.len() {
+        if b[i] == 60u8 && b[i + 1u64] == 124u8 && b[i + 2u64] == 34u8 && b[i + 3u64] == 124u8 && b[i + 4u64] == 62u8 {
+            return (std.text.from_utf8_lossy(b[s..i]), i + 5u64)
+        }
+        i += 1u64
+    }
+    fail std.Malformed { at: 461u64 }
+}
+
+fn q_g4_parse_value(b: [u8], start: u64) -> (std.json.Value, u64) fails { std.Malformed } {
+    let i = q_g4_skip_ws(b, start)
+    if i >= b.len() { fail std.Malformed { at: 462u64 } }
+    let c = b[i]
+    if c == 60u8 {
+        let (s, ni) = q_g4_qstr(b, i)?
+        return (.Str { value: s }, ni)
+    }
+    if c == 123u8 {
+        let ob = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+        let i2 = i + 1u64
+        let done = false
+        while !done {
+            i2 = q_g4_skip_ws(b, i2)
+            if i2 >= b.len() { fail std.Malformed { at: 463u64 } }
+            if b[i2] == 125u8 {
+                i2 += 1u64
+                done = true
+            } else {
+                let key = ""
+                if b[i2] == 60u8 {
+                    let (s, ni) = q_g4_qstr(b, i2)?
+                    key = s
+                    i2 = ni
+                } else {
+                    let ks = i2
+                    while i2 < b.len() && b[i2] != 58u8 { i2 += 1u64 }
+                    if i2 >= b.len() { fail std.Malformed { at: 464u64 } }
+                    key = std.text.from_utf8_lossy(b[ks..i2]).trim().clone()
+                    if key.len() == 0u64 { fail std.Malformed { at: 465u64 } }
+                }
+                i2 = q_g4_skip_ws(b, i2)
+                if i2 >= b.len() || b[i2] != 58u8 { fail std.Malformed { at: 466u64 } }
+                i2 += 1u64
+                let (v, ni2) = q_g4_parse_value(b, i2)?
+                ob.push(key, v)
+                i2 = q_g4_skip_ws(b, ni2)
+                if i2 < b.len() && b[i2] == 44u8 { i2 += 1u64 }
+            }
+        }
+        return ((move ob).finish(), i2)
+    }
+    if c == 91u8 {
+        let items = std.buf.new<std.json.Value>()
+        let i2 = i + 1u64
+        let done = false
+        while !done {
+            i2 = q_g4_skip_ws(b, i2)
+            if i2 >= b.len() { fail std.Malformed { at: 467u64 } }
+            if b[i2] == 93u8 {
+                i2 += 1u64
+                done = true
+            } else {
+                let (v, ni) = q_g4_parse_value(b, i2)?
+                std.buf.push(mut items, v)
+                i2 = q_g4_skip_ws(b, ni)
+                if i2 < b.len() && b[i2] == 44u8 { i2 += 1u64 }
+            }
+        }
+        return (.List { items: items }, i2)
+    }
+    let s = i
+    while i < b.len() {
+        let d = b[i]
+        if d == 44u8 || d == 125u8 || d == 93u8 || d == 32u8 || d == 10u8 || d == 13u8 || d == 9u8 { break }
+        i += 1u64
+    }
+    let raw = std.text.from_utf8_lossy(b[s..i])
+    let v = try {
+        std.json.Value.parse_bytes(b[s..i])?
+    } catch {
+        std.json.Bad { .. } => .Str { value: raw },
+    }
+    (v, i)
+}
+
+/// Parse Gemma4 `<|tool_call>call:NAME{args}<tool_call|>` blocks.
+pub fn q_g4_parse_tool_calls(text: str) -> (str, Vec<ToolCall>) {
+    let b = std.bytes.of_str(text)
+    let calls: Vec<ToolCall> = Vec.new()
+    let content: Vec<u8> = Vec.new()
+    let cur = 0u64
+    let scanning = true
+    while scanning {
+        let ps = q_g4_find(b[..], cur, std.bytes.of_str("<|tool_call>")[..])
+        if ps < 0i64 { break }
+        let s = ps.to_u64()
+        let pe = q_g4_find(b[..], s + 12u64, std.bytes.of_str("<tool_call|>")[..])
+        if pe < 0i64 { break }
+        let e = pe.to_u64()
+        let ci = cur
+        while ci < s { content.push(b[ci]); ci += 1u64 }
+        let inner = s + 12u64
+        let brace = q_g4_find(b[..], inner, std.bytes.of_str("{")[..])
+        if brace < 0i64 || brace.to_u64() >= e {
+            cur = e + 12u64
+            scanning = cur < b.len()
+            continue
+        }
+        let bs = brace.to_u64()
+        let name = std.text.from_utf8_lossy(b[inner..bs]).trim().clone()
+        let nm = if name.starts_with("call:") { name[5..].clone() } else { name }
+        let parsed = try {
+            q_g4_parse_value(b[..], bs)?
+        } catch {
+            std.Malformed { .. } => (std.json.Value.Null, bs),
+        }
+        let (v, _ni) = parsed
+        let args = std.json.Value.encode(v)
+        if nm.len() > 0u64 {
+            calls.push(ToolCall { name: nm, arguments: args })
+        }
+        cur = e + 12u64
+        scanning = cur < b.len()
+    }
+    let ci = cur
+    while ci < b.len() { content.push(b[ci]); ci += 1u64 }
+    (std.text.from_utf8_lossy(content[..]), calls)
+}
+
+test "q_g4_parse_tool_calls parses gemma4 tool blocks" {
+    let raw = "before <|tool_call>call:weather{city:<|\"|>Paris<|\"|>,days:3,nested:{ok:true,tags:[<|\"|>a<|\"|>,null]}}<tool_call|> after"
+    let (rest, calls) = q_g4_parse_tool_calls(raw)
+    assert rest == "before  after"
+    assert calls.len() == 1u64 && calls[0].name == "weather"
+    let v = std.json.Value.parse_bytes(std.bytes.of_str(calls[0].arguments)[..])?
+    let city = match jget(v.clone(), "city") { .Some(.Str { value }) => value, _ => "" }
+    assert city == "Paris"
+    assert calls[0].arguments.contains("\"days\":3") || calls[0].arguments.contains("\"days\": 3")
 }

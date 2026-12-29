@@ -2684,14 +2684,217 @@ pub fn qwen_generate_text_sampled(mut e: QEngine, st: u64, text: str, n_gen: u64
     QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats }
 }
 
+pub struct QStreamSink {
+    pub anthropic: bool,
+    pub model: str,
+    pub pending: Vec<u8>,
+    pub bytes: Vec<u8>,
+    pub from: u64,
+    pub in_think: bool,
+    pub thinking_open: bool,
+    pub has_tools: bool,
+    pub st: AnthStream,
+    pub generated: u64,
+    pub prompt_n: u64,
+    pub stops: Vec<str>,
+    pub stop_seq: str,
+    pub stopped: bool,
+    pub hold: u64,
+}
+
+fn q_find_sub(hay: [u8], needle: [u8]) -> i64 {
+    if needle.len() == 0u64 { return 0i64 }
+    if hay.len() < needle.len() { return -1i64 }
+    let last = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= last {
+        let j: u64 = 0u64
+        let ok = true
+        while j < needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j += 1u64
+        }
+        if ok { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn q_stops(root: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match jget(root, "stop") {
+        .Some(v) => match v {
+            .Str { value } => out.push(value.clone()),
+            .List { items } => {
+                let i: u64 = 0u64
+                while i < std.buf.len(items) {
+                    match items[i].clone() {
+                        .Str { value } => out.push(value),
+                        _ => (),
+                    }
+                    i += 1u64
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    out
+}
+
+fn q_stop_match(text: [u8], stops: [str]) -> (i64, str) {
+    let best: i64 = -1i64
+    let matched = ""
+    let i: u64 = 0u64
+    while i < stops.len() {
+        let nb = std.bytes.of_str(stops[i])
+        let p = q_find_sub(text, nb[..])
+        if p >= 0i64 && (best < 0i64 || p < best) {
+            best = p
+            matched = stops[i].clone()
+        }
+        i += 1u64
+    }
+    (best, matched)
+}
+
+fn q_apply_stops(text: str, stops: [str]) -> (str, str) {
+    if stops.len() == 0u64 { return (text.clone(), "") }
+    let b = std.bytes.of_str(text)
+    let (pos, matched) = q_stop_match(b[..], stops)
+    if pos < 0i64 { return (text.clone(), "") }
+    (std.text.from_utf8_lossy(b[..pos.to_u64()]), matched)
+}
+
+fn q_stream_hold(stops: [str], base: u64) -> u64 {
+    let m = base
+    let i: u64 = 0u64
+    while i < stops.len() {
+        let nb = std.bytes.of_str(stops[i])
+        if nb.len() > m { m = nb.len() }
+        i += 1u64
+    }
+    m
+}
+
+fn q_stream_check_stop(mut sink: QStreamSink) -> bool {
+    if sink.stopped { return true }
+    if sink.stops.len() == 0u64 { return false }
+    let (pos, matched) = q_stop_match(sink.bytes[..], sink.stops[..])
+    if pos < 0i64 { return false }
+    sink.bytes.truncate(pos.to_u64())
+    sink.stop_seq = matched
+    sink.stopped = true
+    true
+}
+
+fn q_stream_anth_advance(mut sink: QStreamSink) -> str {
+    let hold = if sink.stopped { 0u64 } else { sink.hold }
+    let (nfrom, nthink, out, nst) = sr_anthropic_step(
+        sink.bytes[..], sink.from, hold, sink.in_think, sink.has_tools, mut sink.st)
+    sink.from = nfrom
+    sink.in_think = nthink
+    sink.st = nst
+    out
+}
+
+fn q_stream_anth_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
+    let (reasoning, shown) = sr_split_think(sink.bytes[..], sink.thinking_open)
+    let calls: Vec<ToolCall> = Vec.new()
+    let rest = shown.clone()
+    if sink.has_tools {
+        let (cp, cc) = sr_parse_tool_calls(shown)
+        rest = cp
+        calls = cc
+    }
+    let finish = if sink.stopped { "stop" } else if sink.generated >= n_gen { "length" } else { "stop" }
+    let stop_reason = sr_anthropic_stop(finish, calls.len(), sink.stop_seq.clone())
+    let (out, nst) = sr_anthropic_finish_frames(
+        sink.bytes[..], sink.from, sink.in_think, sink.thinking_open, sink.has_tools,
+        rest, calls[..], stop_reason, sink.stop_seq.clone(), sink.generated, mut sink.st)
+    sink.st = nst
+    out
+}
+
+fn q_has_tools(root: std.json.Value) -> bool {
+    match jget(root, "tools") {
+        .Some(v) => match v { .List { items } => std.buf.len(items) > 0u64, _ => false },
+        .None => false,
+    }
+}
+
+fn q_stream_oai_advance(mut sink: QStreamSink, hold: u64) -> str {
+    let (nfrom, nthink, out) = sr_openai_step(
+        true, sink.model, sink.bytes[..], sink.from, hold, sink.in_think, sink.has_tools)
+    sink.from = nfrom
+    sink.in_think = nthink
+    out
+}
+
+fn q_stream_oai_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
+    let (reasoning, shown) = sr_split_think(sink.bytes[..], sink.thinking_open)
+    let calls: Vec<ToolCall> = Vec.new()
+    let rest = shown.clone()
+    if sink.has_tools {
+        let (cp, cc) = sr_parse_tool_calls(shown)
+        rest = cp
+        calls = cc
+    }
+    let finish = if calls.len() > 0u64 { "tool_calls" } else if sink.stopped { "stop" } else if sink.generated >= n_gen { "length" } else { "stop" }
+    sr_openai_finish_frames(
+        true, sink.model, sink.bytes[..], sink.from, sink.in_think, sink.thinking_open,
+        sink.has_tools, rest, calls[..], finish, sink.prompt_n, 0u64, sink.generated, 0u64, 0u64)
+}
+
+fn q_stream_emit(st: u64, tok: u32, fd: std.os.Fd, mut sink: QStreamSink) -> () needs { std.Unsafe, std.sys.Net, lbt.CAlloc } fails { std.sys.IoError } {
+    if !sink.anthropic && !sink.has_tools && sink.stops.len() == 0u64 {
+        sse_emit_token(st, tok, fd, sink.model, mut sink.pending)?
+        sink.generated += 1u64
+        return ()
+    }
+    if sink.stopped { return () }
+    lbt.token_piece(st, tok, mut sink.pending, false)
+    let i: u64 = 0u64
+    while i < sink.pending.len() {
+        sink.bytes.push(sink.pending[i])
+        i += 1u64
+    }
+    sink.pending.clear()
+    let _ = q_stream_check_stop(mut sink)
+    let out = if sink.anthropic {
+        q_stream_anth_advance(mut sink)
+    } else {
+        let h = if sink.stopped { 0u64 } else { sink.hold }
+        q_stream_oai_advance(mut sink, h)
+    }
+    sink.generated += 1u64
+    if out.len() > 0u64 {
+        q_send_raw_str(fd, out)?
+    }
+}
+
+fn q_stream_finish(st: u64, n_gen: u64, fd: std.os.Fd, mut sink: QStreamSink) -> () needs { std.Unsafe, std.sys.Net, lbt.CAlloc } fails { std.sys.IoError } {
+    if !sink.anthropic && !sink.has_tools && sink.stops.len() == 0u64 {
+        sse_emit_pending(fd, sink.model, sink.pending)?
+        return ()
+    }
+    let out = if sink.anthropic {
+        q_stream_anth_finish_frames(mut sink, n_gen)
+    } else {
+        q_stream_oai_finish_frames(mut sink, n_gen)
+    }
+    if out.len() > 0u64 {
+        q_send_raw_str(fd, out)?
+    }
+}
+
 /// Streaming MTP/decode: emits one SSE content event per generated token delta.
-pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample, fd: std.os.Fd, model: str) -> (u64, u64) needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample, fd: std.os.Fd, mut sink: QStreamSink) -> (u64, u64) needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
     let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
     let stop_id = eos.to_u32()
     let ids = lbt.tokenize_text(st, text[..], false, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 52_300u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_472u64 } }
-    let pending: Vec<u8> = Vec.new()
     q_reset(mut e)?
     MetalSys.vm_cmd_begin(e.ctx.h)
     q_prefill(mut e, ids[..], 0u64)?
@@ -2703,7 +2906,7 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
         let rng = lbs.rng_new(sp.seed)?
         defer lbs.rng_free(rng)
         let mut_id = q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
-        if mut_id != stop_id { sse_emit_token(st, mut_id, fd, model, mut pending)? }
+        if mut_id != stop_id { q_stream_emit(st, mut_id, fd, mut sink)? }
         let generated = 1u64
         let pos = pos0 - 1u64
         let stop_hit = mut_id == stop_id
@@ -2715,7 +2918,7 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
             q_mtp_kv_fill(mut e, ids[..], 0u64)?
             q_sync(mut e)?
         }
-        while generated < n_gen && !stop_hit {
+        while generated < n_gen && !stop_hit && !sink.stopped {
             let remaining = n_gen - generated
             let base_ok = use_mtp && remaining >= 2u64 && (pos + 1u64 + n_draft) < e.max_ctx
             if base_ok {
@@ -2793,13 +2996,13 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
                 let oj: u64 = 0u64
                 while oj < a && !stop_hit {
                     let tok = drafts[oj]
-                    if tok != stop_id { sse_emit_token(st, tok, fd, model, mut pending)? }
+                    if tok != stop_id { q_stream_emit(st, tok, fd, mut sink)? }
                     generated += 1u64
                     if tok == stop_id { stop_hit = true }
                     oj += 1u64
                 }
                 if !stop_hit {
-                    if next_id != stop_id { sse_emit_token(st, next_id, fd, model, mut pending)? }
+                    if next_id != stop_id { q_stream_emit(st, next_id, fd, mut sink)? }
                     generated += 1u64
                     if next_id == stop_id { stop_hit = true }
                 }
@@ -2811,20 +3014,20 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
                 q_forward(mut e, mut_id, next_pos)?
                 q_sync(mut e)?
                 mut_id = q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
-                if mut_id != stop_id { sse_emit_token(st, mut_id, fd, model, mut pending)? }
+                if mut_id != stop_id { q_stream_emit(st, mut_id, fd, mut sink)? }
                 generated += 1u64
                 pos += 1u64
                 if mut_id == stop_id { stop_hit = true }
             }
         }
-        sse_emit_pending(fd, model, pending)?
+        q_stream_finish(st, n_gen, fd, mut sink)?
         return (ids.len(), generated)
     }
     MetalSys.vm_cmd_begin(e.ctx.h)
     q_argmax(mut e)?
     q_sync(mut e)?
     let mut_id = metal_read_u32(e.am_out, 0u64)
-    if mut_id != stop_id { sse_emit_token(st, mut_id, fd, model, mut pending)? }
+    if mut_id != stop_id { q_stream_emit(st, mut_id, fd, mut sink)? }
     let generated = 1u64
     let pos = pos0 - 1u64
     let stop_hit = mut_id == stop_id
@@ -2836,7 +3039,7 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
         q_mtp_kv_fill(mut e, ids[..], 0u64)?
         q_sync(mut e)?
     }
-    while generated < n_gen && !stop_hit {
+    while generated < n_gen && !stop_hit && !sink.stopped {
         let remaining = n_gen - generated
         let base_ok = use_mtp && remaining >= 2u64 && (pos + 1u64 + n_draft) < e.max_ctx
         if base_ok {
@@ -2885,13 +3088,13 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
             let oj: u64 = 0u64
             while oj < a && !stop_hit {
                 let tok = drafts[oj]
-                if tok != stop_id { sse_emit_token(st, tok, fd, model, mut pending)? }
+                if tok != stop_id { q_stream_emit(st, tok, fd, mut sink)? }
                 generated += 1u64
                 if tok == stop_id { stop_hit = true }
                 oj += 1u64
             }
             if !stop_hit {
-                if next_id != stop_id { sse_emit_token(st, next_id, fd, model, mut pending)? }
+                if next_id != stop_id { q_stream_emit(st, next_id, fd, mut sink)? }
                 generated += 1u64
                 if next_id == stop_id { stop_hit = true }
             }
@@ -2904,13 +3107,13 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
             q_argmax(mut e)?
             q_sync(mut e)?
             mut_id = metal_read_u32(e.am_out, 0u64)
-            if mut_id != stop_id { sse_emit_token(st, mut_id, fd, model, mut pending)? }
+            if mut_id != stop_id { q_stream_emit(st, mut_id, fd, mut sink)? }
             generated += 1u64
             if mut_id == stop_id { stop_hit = true }
             pos += 1u64
         }
     }
-    sse_emit_pending(fd, model, pending)?
+    q_stream_finish(st, n_gen, fd, mut sink)?
     (ids.len(), generated)
 }
 
@@ -2918,6 +3121,7 @@ pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) ->
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 52_200u64 } }
+    let chat_tmpl = tokenizer_chat_template_file(model_path) ?? ""
     let mut_e = q_load(model_path, shader_path, max_ctx)?
     let e = mut_e
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 16 })?
@@ -2930,7 +3134,7 @@ pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) ->
     while running {
         let fd = std.sys.Net.accept(listener)?
         let ok = try {
-            q_serve_conn(fd, mut e, st, max_ctx)?
+            q_serve_conn(fd, mut e, st, max_ctx, chat_tmpl)?
             true
         } catch {
             std.sys.IoError { .. } => true,
@@ -2942,13 +3146,13 @@ pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) ->
     q_free(mut e)
 }
 
-priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     let req_opt: Option<HttpRequest> = try {
         .Some(http_read_request(fd)?)
     } catch {
         std.Malformed { .. } => {
             let _ = try {
-                http_send_error(fd, "400", "malformed HTTP request")?
+                http_send_error(fd, "400", "malformed HTTP request", "")?
                 true
             } catch {
                 std.sys.IoError { .. } => true,
@@ -2957,11 +3161,13 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64) -> ()
         },
         std.sys.IoError { .. } => .None,
     }
-    let hs = HttpState { headers_sent: false }
+    let hs = HttpState { headers_sent: false, origin: "", anthropic: false }
     let _ = try {
         match req_opt {
             .Some(req) => {
-                q_handle_request(fd, mut e, st, req, mut hs)?
+                hs.origin = req.origin.clone()
+                hs.anthropic = req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens"
+                q_handle_request(fd, mut e, st, chat_tmpl, req, mut hs)?
             },
             .None => (),
         }
@@ -2970,7 +3176,11 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64) -> ()
         std.Malformed { .. } => {
             let _ = try {
                 if !hs.headers_sent {
-                    http_send_error(fd, "400", "invalid request")?
+                    if hs.anthropic {
+                        q_send_json(fd, "400", sr_anthropic_err_body(400u64, "invalid Anthropic request"), hs.origin)?
+                    } else {
+                        http_send_error(fd, "400", "invalid request", hs.origin)?
+                    }
                 } else {
                     sse_error(fd, "generation failed")?
                 }
@@ -2984,49 +3194,176 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64) -> ()
     }
 }
 
-priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    if http_access_refusal(req.method, req.host, req.origin, req.content_type) is .Some(refused) {
+        http_send_error(fd, refused.status, refused.message, "")?
+        return ()
+    }
+    if req.method == "OPTIONS" && http_preflight_path(req.path) {
+        q_send_preflight(fd, req.origin, req.acrh)?
+        return ()
+    }
+    let origin = hs.origin.clone()
     let m_str = req.method
     let p_str = req.path
     let body = req.body[..]
     if m_str == "GET" && p_str == "/health" {
-        q_send_json(fd, "200", "{\"status\":\"ok\"}")?
+        q_send_json(fd, "200", "{\"status\":\"ok\"}", origin)?
         return ()
     }
     if m_str == "GET" && p_str == "/v1/models" {
-        q_send_json(fd, "200", "{\"object\":\"list\",\"data\":[{\"id\":\"qwen3.6-35b-a3b\",\"object\":\"model\",\"owned_by\":\"vein\"}]}")?
+        q_send_json(fd, "200", "{\"object\":\"list\",\"data\":[{\"id\":\"qwen3.6-35b-a3b\",\"object\":\"model\",\"owned_by\":\"vein\"}]}", origin)?
+        return ()
+    }
+    if m_str == "GET" && p_str == "/props" {
+        q_send_json(fd, "200", q_props("qwen3.6-35b-a3b", chat_tmpl, 1u64, e.max_ctx), origin)?
+        return ()
+    }
+    if m_str == "GET" && p_str == "/slots" {
+        q_send_json(fd, "200", "[]", origin)?
+        return ()
+    }
+    if m_str == "POST" && p_str == "/tokenize" {
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
+        let content = q_json_str(root, "content")
+        let cb = std.bytes.of_str(content)
+        let ids = lbt.tokenize_text(st, cb[..], true, true)?
+        q_send_json(fd, "200", q_tokenize_body(ids[..]), origin)?
+        return ()
+    }
+    if m_str == "POST" && p_str == "/v1/messages/count_tokens" {
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
+        let conv = anthropic_to_openai(root)?
+        let prompt = chat_qwen4_root(conv)?
+        let ids = lbt.tokenize_text(st, prompt[..], false, true)?
+        let resp = "{\"input_tokens\":"
+        resp.push_u64(ids.len())
+        resp.push("}")
+        q_send_json(fd, "200", resp, origin)?
+        return ()
+    }
+    if m_str == "POST" && p_str == "/v1/messages" {
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
+        let conv = anthropic_to_openai(root)?
+        let (prompt, thinking_open) = chat_qwen4_request(conv.clone())?
+        let mt = q_json_u64(conv.clone(), "max_tokens", 128u64)
+        let n_gen = if mt == 0u64 { 128u64 } else if mt > 512u64 { 512u64 } else { mt }
+        let sp = q_gen_sample(conv.clone())
+        let has_tools = q_has_tools(conv.clone())
+        let stops = q_stops(conv.clone())
+        if q_json_bool(conv.clone(), "stream") {
+            let ids = lbt.tokenize_text(st, prompt[..], false, true)?
+            if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 52_203u64 } }
+            sse_headers(fd, origin)?
+            hs.headers_sent = true
+            q_send_raw_str(fd, sr_anth_start_frame("qwen3.6-35b-a3b", ids.len()))?
+            let sink = QStreamSink {
+                anthropic: true,
+                model: "qwen3.6-35b-a3b",
+                pending: Vec.new(),
+                bytes: Vec.new(),
+                from: 0u64,
+                in_think: thinking_open,
+                thinking_open: thinking_open,
+                has_tools: has_tools,
+                st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+                generated: 0u64,
+                prompt_n: ids.len(),
+                stops: stops.clone(),
+                stop_seq: "",
+                stopped: false,
+                hold: q_stream_hold(stops[..], if has_tools { 11u64 } else { 4u64 }),
+            }
+            let (p_tok, g_tok) = qwen_stream_generate(mut e, st, prompt, n_gen, sp, fd, mut sink)?
+            let _ = p_tok
+            let _ = g_tok
+            return ()
+        }
+        let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)? } else { qwen_generate_text(mut e, st, prompt, n_gen)? }
+        let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
+        let rb = std.bytes.of_str(trimmed)
+        let (reasoning, shown0) = sr_split_think(rb[..], thinking_open)
+        let calls: Vec<ToolCall> = Vec.new()
+        let shown = shown0
+        if has_tools {
+            let (rest, cs) = sr_parse_tool_calls(shown)
+            shown = rest
+            calls = cs
+        }
+        let finish = if stop_seq.len() > 0u64 { "stop" } else if r.generated_tokens >= n_gen { "length" } else { "stop" }
+        let stop_reason = sr_anthropic_stop(finish, calls.len(), stop_seq.clone())
+        let resp = sr_anthropic_message(reasoning, shown, calls[..], "qwen3.6-35b-a3b", r.prompt_tokens, r.generated_tokens, stop_reason, stop_seq)
+        q_send_json(fd, "200", resp, origin)?
         return ()
     }
     if m_str == "POST" && (p_str == "/v1/chat/completions" || p_str == "/chat/completions") {
-        let text = chat_qwen4_json(body)?
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
+        let (text, thinking_open) = chat_qwen4_request(root)?
+        let has_tools = q_has_tools(root)
         let mt = q_json_u64(root, "max_tokens", 128u64)
         let mt2 = q_json_u64(root, "n_predict", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
         let sp = q_gen_sample(root)
+        let stops = q_stops(root)
         if q_json_bool(root, "stream") {
             let ids = lbt.tokenize_text(st, text[..], false, true)?
             if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 52_203u64 } }
-            sse_headers(fd)?
+            sse_headers(fd, origin)?
             hs.headers_sent = true
             sse_role(fd, "qwen3.6-35b-a3b")?
-            let (p_tok, g_tok) = qwen_stream_generate(mut e, st, text, n_gen, sp, fd, "qwen3.6-35b-a3b")?
+            let sink = QStreamSink {
+                anthropic: false,
+                model: "qwen3.6-35b-a3b",
+                pending: Vec.new(),
+                bytes: Vec.new(),
+                from: 0u64,
+                in_think: thinking_open,
+                thinking_open: thinking_open,
+                has_tools: has_tools,
+                st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+                generated: 0u64,
+                prompt_n: ids.len(),
+                stops: stops.clone(),
+                stop_seq: "",
+                stopped: false,
+                hold: q_stream_hold(stops[..], if has_tools { 11u64 } else { 4u64 }),
+            }
+            let (p_tok, g_tok) = qwen_stream_generate(mut e, st, text, n_gen, sp, fd, mut sink)?
             let _ = p_tok
             let _ = g_tok
-            sse_finish(fd, "qwen3.6-35b-a3b")?
+            if !has_tools && stops.len() == 0u64 { sse_finish(fd, "qwen3.6-35b-a3b")? }
             return ()
         }
         let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, text, n_gen, sp)? } else { qwen_generate_text(mut e, st, text, n_gen)? }
         if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
+        let (trimmed, _stop_seq) = q_apply_stops(r.text, stops[..])
+        let calls: Vec<ToolCall> = Vec.new()
+        let shown = trimmed.clone()
+        if has_tools {
+            let rb = std.bytes.of_str(trimmed)
+            let (reasoning, shown0) = sr_split_think(rb[..], thinking_open)
+            let (rest, cs) = sr_parse_tool_calls(shown0)
+            if cs.len() > 0u64 {
+                shown = rest
+                calls = cs
+            }
+        }
         let resp = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion\",\"model\":\"qwen3.6-35b-a3b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-        resp.push(jstr(r.text))
-        resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+        resp.push(jstr(shown))
+        if calls.len() > 0u64 {
+            resp.push(",\"tool_calls\":")
+            resp.push(sr_tool_calls_json(calls[..]))
+        }
+        resp.push("},\"finish_reason\":")
+        resp.push(jstr(if calls.len() > 0u64 { "tool_calls" } else { "stop" }))
+        resp.push("}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
         resp.push_u64(r.generated_tokens)
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
         resp.push("}}")
-        q_send_json(fd, "200", resp)?
+        q_send_json(fd, "200", resp, origin)?
         return ()
     }
     if m_str == "POST" && (p_str == "/completion" || p_str == "/v1/completion" || p_str == "/v1/completions") {
@@ -3036,10 +3373,12 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, req: HttpReques
         let mt2 = q_json_u64(root, "max_tokens", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
         let sp = q_gen_sample(root)
+        let stops = q_stops(root)
         let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)? } else { qwen_generate_text(mut e, st, prompt, n_gen)? }
         if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
+        let (trimmed, _stop_seq) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"cmpl-vein\",\"object\":\"text_completion\",\"model\":\"qwen3.6-35b-a3b\",\"choices\":[{\"index\":0,\"text\":"
-        resp.push(jstr(r.text))
+        resp.push(jstr(trimmed))
         resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
@@ -3047,8 +3386,217 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, req: HttpReques
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
         resp.push("}}")
-        q_send_json(fd, "200", resp)?
+        q_send_json(fd, "200", resp, origin)?
         return ()
     }
-    http_send_error(fd, "404", "not found")?
+    http_send_error(fd, "404", "not found", origin)?
+}
+
+
+test "q_stream_anth_advance and finish hold back tool calls" {
+    let raw = "hi <tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+    let b = std.bytes.of_str(raw)
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < b.len() {
+        bytes.push(b[i])
+        i += 1u64
+    }
+    let sink = QStreamSink {
+        anthropic: true,
+        model: "qwen3.6-35b-a3b",
+        pending: Vec.new(),
+        bytes: bytes,
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: true,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 1u64,
+        prompt_n: 5u64,
+        stops: Vec.new(),
+        stop_seq: "",
+        stopped: false,
+        hold: 11u64,
+    }
+    let step = q_stream_anth_advance(mut sink)
+    assert step.contains("tool_call") == false
+    let fin = q_stream_anth_finish_frames(mut sink, 8u64)
+    assert fin.contains("text_delta") && fin.contains("hi ")
+    assert fin.contains("tool_use") && fin.contains("weather") && fin.contains("Paris")
+    assert fin.contains("message_stop")
+}
+
+
+test "q_stream_oai_advance and finish hold back tool calls" {
+    let raw = "hi <tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+    let b = std.bytes.of_str(raw)
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < b.len() {
+        bytes.push(b[i])
+        i += 1u64
+    }
+    let sink = QStreamSink {
+        anthropic: false,
+        model: "qwen3.6-35b-a3b",
+        pending: Vec.new(),
+        bytes: bytes,
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: true,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 1u64,
+        prompt_n: 5u64,
+        stops: Vec.new(),
+        stop_seq: "",
+        stopped: false,
+        hold: 11u64,
+    }
+    let step = q_stream_oai_advance(mut sink, 0u64)
+    assert step.contains("content") && step.contains("hi ")
+    assert step.contains("tool_call") == false
+    let fin = q_stream_oai_finish_frames(mut sink, 8u64)
+    assert fin.contains("tool_calls") && fin.contains("weather") && fin.contains("Paris")
+    assert fin.contains("\"finish_reason\":\"tool_calls\"")
+    assert fin.contains("[DONE]")
+}
+
+
+test "q_stream_anth_advance holds a split tool marker" {
+    let part = std.bytes.of_str("hi <tool_")
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < part.len() {
+        bytes.push(part[i])
+        i += 1u64
+    }
+    let sink = QStreamSink {
+        anthropic: true,
+        model: "qwen3.6-35b-a3b",
+        pending: Vec.new(),
+        bytes: bytes,
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: true,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 1u64,
+        prompt_n: 5u64,
+        stops: Vec.new(),
+        stop_seq: "",
+        stopped: false,
+        hold: 11u64,
+    }
+    let step = q_stream_anth_advance(mut sink)
+    assert step.contains("tool_") == false
+    let rest = std.bytes.of_str("call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")
+    let j: u64 = 0u64
+    while j < rest.len() {
+        sink.bytes.push(rest[j])
+        j += 1u64
+    }
+    let fin = q_stream_anth_finish_frames(mut sink, 8u64)
+    assert fin.contains("text_delta") && fin.contains("hi ")
+    assert fin.contains("tool_use") && fin.contains("Paris")
+}
+
+
+test "q_stops and q_apply_stops trim at earliest stop" {
+    let root = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":[\"STOP\",\"END\"]}")[..])?
+    let stops = q_stops(root)
+    assert stops.len() == 2u64
+    let (out, matched) = q_apply_stops("hello END world", stops[..])
+    assert out == "hello " && matched == "END"
+    let (out2, m2) = q_apply_stops("hello world", stops[..])
+    assert out2 == "hello world" && m2 == ""
+    let one = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":\"X\"}")[..])?
+    let s1 = q_stops(one)
+    assert s1.len() == 1u64 && s1[0] == "X"
+}
+
+test "q_stream_check_stop truncates and records stop" {
+    let raw = "hello STOP world"
+    let b = std.bytes.of_str(raw)
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < b.len() { bytes.push(b[i]); i += 1u64 }
+    let stops: Vec<str> = Vec.new()
+    stops.push("STOP")
+    let sink = QStreamSink {
+        anthropic: true,
+        model: "qwen3.6-35b-a3b",
+        pending: Vec.new(),
+        bytes: bytes,
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: false,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 1u64,
+        prompt_n: 5u64,
+        stops: stops,
+        stop_seq: "",
+        stopped: false,
+        hold: 4u64,
+    }
+    assert q_stream_check_stop(mut sink) == true
+    assert sink.stopped && sink.stop_seq == "STOP"
+    assert std.text.from_utf8_lossy(sink.bytes[..]) == "hello "
+}
+
+
+test "stream stop finish reports stop_sequence and flush prefix" {
+    let raw = "hello "
+    let b = std.bytes.of_str(raw)
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < b.len() { bytes.push(b[i]); i += 1u64 }
+    let stops: Vec<str> = Vec.new()
+    stops.push("STOP")
+    let sink = QStreamSink {
+        anthropic: true,
+        model: "qwen3.6-35b-a3b",
+        pending: Vec.new(),
+        bytes: bytes.clone(),
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: false,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 2u64,
+        prompt_n: 5u64,
+        stops: stops,
+        stop_seq: "STOP",
+        stopped: true,
+        hold: 4u64,
+    }
+    let fin = q_stream_anth_finish_frames(mut sink, 8u64)
+    assert fin.contains("text_delta") && fin.contains("hello ")
+    assert fin.contains("stop_sequence") && fin.contains("STOP")
+    assert fin.contains("message_stop")
+
+    let stops2: Vec<str> = Vec.new()
+    stops2.push("STOP")
+    let sink2 = QStreamSink {
+        anthropic: false,
+        model: "qwen3.6-35b-a3b",
+        pending: Vec.new(),
+        bytes: bytes,
+        from: 0u64,
+        in_think: false,
+        thinking_open: false,
+        has_tools: false,
+        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        generated: 2u64,
+        prompt_n: 5u64,
+        stops: stops2,
+        stop_seq: "STOP",
+        stopped: true,
+        hold: 4u64,
+    }
+    let fin2 = q_stream_oai_finish_frames(mut sink2, 8u64)
+    assert fin2.contains("hello ") && fin2.contains("\"finish_reason\":\"stop\"")
+    assert fin2.contains("[DONE]")
 }

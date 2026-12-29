@@ -488,8 +488,35 @@ an explicit HIP stream with prefetch disabled during capture:
   `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `tools`; with
   `tools`, generated `<tool_call>` blocks become OpenAI `tool_calls` with
   `finish_reason: "tool_calls"`, in JSON responses and as SSE deltas with
-  `stream: true` — tool-enabled requests are buffered rather than streamed
-  token-by-token so the whole block is parsed before sending)
+  `stream: true`. Streaming tool requests stay real-time: reasoning/content
+  deltas stream as produced while a `<tool_call>` marker is held back and
+  parsed into a complete `tool_calls` delta at finish)
+- `POST /v1/messages` (Anthropic Messages API compatibility: translates
+  `system`, `messages`, text/tool_use/tool_result/thinking blocks, `tools`
+  with `input_schema`, `thinking`/`output_config.effort`, and
+  `stop_sequences` into the same Qwen4 request path; responds with Anthropic
+  `message` content blocks (`thinking` with an empty `signature`, `text`,
+  `tool_use`) and `stop_reason` (`end_turn`, `max_tokens`, `tool_use`, or
+  `stop_sequence` with the matched `stop_sequence`). `stream: true` emits the
+  Anthropic SSE event sequence `message_start`, `content_block_start/delta/stop`,
+  `message_delta`, `message_stop` as tokens are produced (thinking and text
+  deltas stream incrementally with stop-sequence/UTF-8 holdback; `<tool_call>`
+  markers are held back and parsed into `tool_use` blocks at finish, so tool
+  calls stream as complete blocks like the OpenAI tool path).
+  Errors on `/v1/messages*` use the Anthropic envelope
+  `{"type":"error","error":{"type":"invalid_request_error|permission_error|overloaded_error|api_error|not_found_error","message":...}}`)
+- `POST /v1/messages/count_tokens` (`{"messages":...}` →
+  `{"input_tokens":N}`, using the same rendered prompt and tokenizer)
+- access checks (before every endpoint): the `Host` header must name
+  `127.0.0.1`, `localhost`, or `[::1]` (optional port), a browser `Origin`
+  header must be one of those loopback origins, and POST requests must use
+  `Content-Type: application/json` (exact media type; charset parameters
+  allowed); violations return JSON errors with 403 or 415 instead of serving
+  cross-origin/DNS-rebinding pages or non-JSON bodies. Loopback origins
+  (`http://127.0.0.1:*`, `http://localhost:*`, `http://[::1]:*`) are allowed
+  and receive `Access-Control-Allow-Origin` + `Vary: Origin` headers; known
+  API paths answer `OPTIONS` preflight with 204 and reflect the requested
+  headers (defaulting to JSON/auth/Anthropic headers)
 - request fields: `max_tokens`/`n_predict`, `temperature`, `top_k`, `top_p`,
   `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`,
   `repeat_last_n`/`penalty_last_n`, `seed`, `stop` (string or list), `ignore_eos`, `stream` (SSE:

@@ -2381,6 +2381,7 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 40_100u64 } }
+    let chat_tmpl = tokenizer_chat_template_file(model_path) ?? ""
     let mut_e = g4_load(model_path, shader_path, max_ctx)?
     let e = mut_e
     if draft_path.len() > 0u64 {
@@ -2397,7 +2398,7 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
         while running {
             let fd = std.sys.Net.accept(listener)?
             let ok = try {
-                g4_serve_conn_spec(fd, mut e, mut d, st, n_draft)?
+                g4_serve_conn_spec(fd, mut e, mut d, st, n_draft, chat_tmpl)?
                 true
             } catch {
                 std.sys.IoError { .. } => true,
@@ -2420,7 +2421,7 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
     while running {
         let fd = std.sys.Net.accept(listener)?
         let ok = try {
-            g4_serve_conn(fd, mut e, st)?
+            g4_serve_conn(fd, mut e, st, chat_tmpl)?
             true
         } catch {
             std.sys.IoError { .. } => true,
@@ -2432,13 +2433,40 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
     g4_free(mut e)
 }
 
-priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+priv fn g4_has_tools(root: std.json.Value) -> bool {
+    match jget(root, "tools") {
+        .Some(v) => match v { .List { items } => std.buf.len(items) > 0u64, _ => false },
+        .None => false,
+    }
+}
+
+priv fn g4_anthropic_result(r: QGenText, conv: std.json.Value, model_id: str, n_gen: u64, stream: bool) -> str {
+    let has_tools = g4_has_tools(conv.clone())
+    let stops = q_stops(conv.clone())
+    let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
+    let calls: Vec<ToolCall> = Vec.new()
+    let shown = trimmed.clone()
+    if has_tools {
+        let (rest, cs) = q_g4_parse_tool_calls(trimmed)
+        shown = rest
+        calls = cs
+    }
+    let finish = if stop_seq.len() > 0u64 { "stop" } else if r.generated_tokens >= n_gen { "length" } else { "stop" }
+    let stop_reason = sr_anthropic_stop(finish, calls.len(), stop_seq.clone())
+    if stream {
+        sr_anthropic_sse("", shown, calls[..], model_id, r.prompt_tokens, r.generated_tokens, stop_reason, stop_seq)
+    } else {
+        sr_anthropic_message("", shown, calls[..], model_id, r.prompt_tokens, r.generated_tokens, stop_reason, stop_seq)
+    }
+}
+
+priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let req_opt: Option<HttpRequest> = try {
         .Some(http_read_request(fd)?)
     } catch {
         std.Malformed { .. } => {
             let _ = try {
-                http_send_error(fd, "400", "malformed HTTP request")?
+                http_send_error(fd, "400", "malformed HTTP request", "")?
                 true
             } catch {
                 std.sys.IoError { .. } => true,
@@ -2447,11 +2475,13 @@ priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64) -> () needs { Met
         },
         std.sys.IoError { .. } => .None,
     }
-    let hs = HttpState { headers_sent: false }
+    let hs = HttpState { headers_sent: false, origin: "", anthropic: false }
     let _ = try {
         match req_opt {
             .Some(req) => {
-                g4_handle_request(fd, mut e, st, req, mut hs)?
+                hs.origin = req.origin.clone()
+                hs.anthropic = req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens"
+                g4_handle_request(fd, mut e, st, chat_tmpl, req, mut hs)?
             },
             .None => (),
         }
@@ -2460,7 +2490,11 @@ priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64) -> () needs { Met
         std.Malformed { .. } => {
             let _ = try {
                 if !hs.headers_sent {
-                    http_send_error(fd, "400", "invalid request")?
+                    if hs.anthropic {
+                        q_send_json(fd, "400", sr_anthropic_err_body(400u64, "invalid Anthropic request"), hs.origin)?
+                    } else {
+                        http_send_error(fd, "400", "invalid request", hs.origin)?
+                    }
                 } else {
                     sse_error(fd, "generation failed")?
                 }
@@ -2474,16 +2508,71 @@ priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64) -> () needs { Met
     }
 }
 
-priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+    if http_access_refusal(req.method, req.host, req.origin, req.content_type) is .Some(refused) {
+        http_send_error(fd, refused.status, refused.message, "")?
+        return ()
+    }
+    if req.method == "OPTIONS" && http_preflight_path(req.path) {
+        q_send_preflight(fd, req.origin, req.acrh)?
+        return ()
+    }
+    let origin = hs.origin.clone()
     let m_str = req.method
     let p_str = req.path
     let body = req.body[..]
     if m_str == "GET" && p_str == "/health" {
-        q_send_json(fd, "200", "{\"status\":\"ok\"}")?
+        q_send_json(fd, "200", "{\"status\":\"ok\"}", origin)?
         return ()
     }
     if m_str == "GET" && p_str == "/v1/models" {
-        q_send_json(fd, "200", "{\"object\":\"list\",\"data\":[{\"id\":\"gemma-4-26b-a4b\",\"object\":\"model\",\"owned_by\":\"vein\"}]}")?
+        q_send_json(fd, "200", "{\"object\":\"list\",\"data\":[{\"id\":\"gemma-4-26b-a4b\",\"object\":\"model\",\"owned_by\":\"vein\"}]}", origin)?
+        return ()
+    }
+    if m_str == "GET" && p_str == "/props" {
+        q_send_json(fd, "200", q_props("gemma-4-26b-a4b", chat_tmpl, 1u64, e.max_ctx), origin)?
+        return ()
+    }
+    if m_str == "GET" && p_str == "/slots" {
+        q_send_json(fd, "200", "[]", origin)?
+        return ()
+    }
+    if m_str == "POST" && p_str == "/tokenize" {
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_103u64 } }
+        let content = q_json_str(root, "content")
+        let cb = std.bytes.of_str(content)
+        let ids = lbt.tokenize_text(st, cb[..], true, true)?
+        q_send_json(fd, "200", q_tokenize_body(ids[..]), origin)?
+        return ()
+    }
+    if m_str == "POST" && p_str == "/v1/messages/count_tokens" {
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_105u64 } }
+        let conv = anthropic_to_openai(root)?
+        let prompt = chat_gemma4_root(conv)?
+        let ids = lbt.tokenize_text(st, prompt[..], false, true)?
+        let resp = "{\"input_tokens\":"
+        resp.push_u64(ids.len())
+        resp.push("}")
+        q_send_json(fd, "200", resp, origin)?
+        return ()
+    }
+    if m_str == "POST" && p_str == "/v1/messages" {
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_106u64 } }
+        let conv = anthropic_to_openai(root)?
+        let prompt = chat_gemma4_root(conv.clone())?
+        let mt = q_json_u64(conv.clone(), "max_tokens", 128u64)
+        let n_gen = if mt == 0u64 { 128u64 } else if mt > 512u64 { 512u64 } else { mt }
+        let sp = q_gen_sample(conv.clone())
+        let r = if sp.temperature > 0.0f32 { gemma4_generate_text_sampled(mut e, st, prompt, n_gen, false, sp)? } else { gemma4_generate_text(mut e, st, prompt, n_gen, false)? }
+        let stream = q_json_bool(conv.clone(), "stream")
+        let body = g4_anthropic_result(r, conv, "gemma-4-26b-a4b", n_gen, stream)
+        if stream {
+            sse_headers(fd, origin)?
+            hs.headers_sent = true
+            q_send_raw_str(fd, body)?
+        } else {
+            q_send_json(fd, "200", body, origin)?
+        }
         return ()
     }
     if m_str == "POST" && (p_str == "/v1/chat/completions" || p_str == "/chat/completions") {
@@ -2496,7 +2585,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, req: HttpRequ
         if q_json_bool(root, "stream") {
             let ids = lbt.tokenize_text(st, text[..], false, true)?
             if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 40_104u64 } }
-            sse_headers(fd)?
+            sse_headers(fd, origin)?
             hs.headers_sent = true
             sse_role(fd, "gemma-4-26b-a4b")?
             let (p_tok, g_tok) = gemma4_stream_generate(mut e, st, text, n_gen, false, sp, fd, "gemma-4-26b-a4b")?
@@ -2515,7 +2604,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, req: HttpRequ
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
         resp.push("}}")
-        q_send_json(fd, "200", resp)?
+        q_send_json(fd, "200", resp, origin)?
         return ()
     }
     if m_str == "POST" && (p_str == "/completion" || p_str == "/v1/completion" || p_str == "/v1/completions") {
@@ -2535,19 +2624,19 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, req: HttpRequ
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
         resp.push("}}")
-        q_send_json(fd, "200", resp)?
+        q_send_json(fd, "200", resp, origin)?
         return ()
     }
-    http_send_error(fd, "404", "not found")?
+    http_send_error(fd, "404", "not found", origin)?
 }
 
-priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
     let req_opt: Option<HttpRequest> = try {
         .Some(http_read_request(fd)?)
     } catch {
         std.Malformed { .. } => {
             let _ = try {
-                http_send_error(fd, "400", "malformed HTTP request")?
+                http_send_error(fd, "400", "malformed HTTP request", "")?
                 true
             } catch {
                 std.sys.IoError { .. } => true,
@@ -2556,11 +2645,13 @@ priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: 
         },
         std.sys.IoError { .. } => .None,
     }
-    let hs = HttpState { headers_sent: false }
+    let hs = HttpState { headers_sent: false, origin: "", anthropic: false }
     let _ = try {
         match req_opt {
             .Some(req) => {
-                g4_handle_request_spec(fd, mut e, mut d, st, n_draft, req, mut hs)?
+                hs.origin = req.origin.clone()
+                hs.anthropic = req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens"
+                g4_handle_request_spec(fd, mut e, mut d, st, n_draft, chat_tmpl, req, mut hs)?
             },
             .None => (),
         }
@@ -2569,7 +2660,11 @@ priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: 
         std.Malformed { .. } => {
             let _ = try {
                 if !hs.headers_sent {
-                    http_send_error(fd, "400", "invalid request")?
+                    if hs.anthropic {
+                        q_send_json(fd, "400", sr_anthropic_err_body(400u64, "invalid Anthropic request"), hs.origin)?
+                    } else {
+                        http_send_error(fd, "400", "invalid request", hs.origin)?
+                    }
                 } else {
                     sse_error(fd, "generation failed")?
                 }
@@ -2583,16 +2678,78 @@ priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: 
     }
 }
 
-priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+    if http_access_refusal(req.method, req.host, req.origin, req.content_type) is .Some(refused) {
+        http_send_error(fd, refused.status, refused.message, "")?
+        return ()
+    }
+    if req.method == "OPTIONS" && http_preflight_path(req.path) {
+        q_send_preflight(fd, req.origin, req.acrh)?
+        return ()
+    }
+    let origin = hs.origin.clone()
     let m_str = req.method
     let p_str = req.path
     let body = req.body[..]
     if m_str == "GET" && p_str == "/health" {
-        q_send_json(fd, "200", "{\"status\":\"ok\"}")?
+        q_send_json(fd, "200", "{\"status\":\"ok\"}", origin)?
         return ()
     }
     if m_str == "GET" && p_str == "/v1/models" {
-        q_send_json(fd, "200", "{\"object\":\"list\",\"data\":[{\"id\":\"gemma-4-26b-a4b\",\"object\":\"model\",\"owned_by\":\"vein\"}]}")?
+        q_send_json(fd, "200", "{\"object\":\"list\",\"data\":[{\"id\":\"gemma-4-26b-a4b\",\"object\":\"model\",\"owned_by\":\"vein\"}]}", origin)?
+        return ()
+    }
+    if m_str == "GET" && p_str == "/props" {
+        q_send_json(fd, "200", q_props("gemma-4-26b-a4b", chat_tmpl, 1u64, e.max_ctx), origin)?
+        return ()
+    }
+    if m_str == "GET" && p_str == "/slots" {
+        q_send_json(fd, "200", "[]", origin)?
+        return ()
+    }
+    if m_str == "POST" && p_str == "/tokenize" {
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_103u64 } }
+        let content = q_json_str(root, "content")
+        let cb = std.bytes.of_str(content)
+        let ids = lbt.tokenize_text(st, cb[..], true, true)?
+        q_send_json(fd, "200", q_tokenize_body(ids[..]), origin)?
+        return ()
+    }
+    if m_str == "POST" && p_str == "/v1/messages/count_tokens" {
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_505u64 } }
+        let conv = anthropic_to_openai(root)?
+        let prompt = chat_gemma4_root(conv)?
+        let ids = lbt.tokenize_text(st, prompt[..], false, true)?
+        let resp = "{\"input_tokens\":"
+        resp.push_u64(ids.len())
+        resp.push("}")
+        q_send_json(fd, "200", resp, origin)?
+        return ()
+    }
+    if m_str == "POST" && p_str == "/v1/messages" {
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_506u64 } }
+        let conv = anthropic_to_openai(root)?
+        let prompt = chat_gemma4_root(conv.clone())?
+        let mt = q_json_u64(conv.clone(), "max_tokens", 128u64)
+        let n_gen = if mt == 0u64 { 128u64 } else if mt > 512u64 { 512u64 } else { mt }
+        let sp = q_gen_sample(conv.clone())
+        let ids = lbt.tokenize_text(st, prompt[..], false, true)?
+        if ids.len() == 0u64 { fail std.Malformed { at: 40_507u64 } }
+        if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_508u64 } }
+        let r = if sp.temperature > 0.0f32 {
+            gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, false, fd, "")?
+        } else {
+            gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, false, fd, "")?
+        }
+        let stream = q_json_bool(conv.clone(), "stream")
+        let body = g4_anthropic_result(r, conv, "gemma-4-26b-a4b", n_gen, stream)
+        if stream {
+            sse_headers(fd, origin)?
+            hs.headers_sent = true
+            q_send_raw_str(fd, body)?
+        } else {
+            q_send_json(fd, "200", body, origin)?
+        }
         return ()
     }
     if m_str == "POST" && (p_str == "/v1/chat/completions" || p_str == "/chat/completions") {
@@ -2608,7 +2765,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             if ids.len() == 0u64 { fail std.Malformed { at: 40_510u64 } }
             if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_512u64 } }
             if streaming {
-                sse_headers(fd)?
+                sse_headers(fd, origin)?
                 hs.headers_sent = true
                 sse_role(fd, "gemma-4-26b-a4b")?
                 let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, true, fd, "gemma-4-26b-a4b")?
@@ -2627,14 +2784,14 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             resp.push(",\"total_tokens\":")
             resp.push_u64(r.prompt_tokens + r.generated_tokens)
             resp.push("}}")
-            q_send_json(fd, "200", resp)?
+            q_send_json(fd, "200", resp, origin)?
             return ()
         }
         let ids = lbt.tokenize_text(st, text[..], false, true)?
         if ids.len() == 0u64 { fail std.Malformed { at: 40_513u64 } }
         if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_514u64 } }
         if streaming {
-            sse_headers(fd)?
+            sse_headers(fd, origin)?
             hs.headers_sent = true
             sse_role(fd, "gemma-4-26b-a4b")?
             let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, true, fd, "gemma-4-26b-a4b")?
@@ -2652,7 +2809,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
         resp.push("}}")
-        q_send_json(fd, "200", resp)?
+        q_send_json(fd, "200", resp, origin)?
         return ()
     }
     if m_str == "POST" && (p_str == "/completion" || p_str == "/v1/completion" || p_str == "/v1/completions") {
@@ -2677,7 +2834,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             resp.push(",\"total_tokens\":")
             resp.push_u64(r.prompt_tokens + r.generated_tokens)
             resp.push("}}")
-            q_send_json(fd, "200", resp)?
+            q_send_json(fd, "200", resp, origin)?
             return ()
         }
         let ids = lbt.tokenize_text(st, prompt[..], true, true)?
@@ -2693,8 +2850,8 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
         resp.push("}}")
-        q_send_json(fd, "200", resp)?
+        q_send_json(fd, "200", resp, origin)?
         return ()
     }
-    http_send_error(fd, "404", "not found")?
+    http_send_error(fd, "404", "not found", origin)?
 }

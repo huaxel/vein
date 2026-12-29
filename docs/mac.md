@@ -339,7 +339,12 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   token counts. `stream: true` switches chat completions to SSE
   (`text/event-stream`, role delta, per-token content deltas, finish chunk,
   `[DONE]`); delta bytes are buffered until valid UTF-8, and concatenated
-  deltas match the non-streaming content exactly.
+  deltas match the non-streaming content exactly. `stop` (string or list) trims
+  output at the earliest match in both streaming and non-streaming routes.
+  Requests with `tools` parse
+  `<tool_call>` blocks into OpenAI `tool_calls` with
+  `finish_reason: "tool_calls"`; streaming holds back `<tool_call>` markers
+  and emits complete `tool_calls` deltas plus a usage-bearing final chunk.
   **Sampling**: requests with `temperature > 0` use the existing llama.cpp-
   compatible CPU sampler chain (top-k default 40, top-p default 0.95, min-p
   default 0, temperature, MT19937 dist; override with `top_k`, `top_p`,
@@ -353,7 +358,27 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   500; unknown paths return 404. Streaming requests are validated before SSE
   headers are sent, and a failure after headers emits an SSE error event
   followed by `[DONE]`. The Gemma4 `serve` server (with or without a DFlash
-  draft) follows the same error contract.
+  draft) follows the same error contract. Both servers enforce loopback
+  `Host` (`127.0.0.1`/`localhost`/`[::1]`), reject non-loopback browser
+  `Origin`s, require `Content-Type: application/json` on POSTs (403/415), and
+  return `Access-Control-Allow-Origin` + `Vary: Origin` for loopback origins
+  with `OPTIONS` preflight (204) on API paths. Both Mac servers also expose
+  llama.cpp-compatible `GET /props` (context size and chat template),
+  `GET /slots` (`[]`), and `POST /tokenize` (`{"content":...}` ->
+  `{"tokens":[...]}`).
+- **Anthropic Messages API on `qwen serve` and `gemma4 serve`**: `POST /v1/messages` translates
+  Anthropic `system`, `messages`, text/thinking/tool_use/tool_result blocks,
+  `tools` with `input_schema`, `thinking`/`output_config.effort`, sampling
+  fields, and `stream` into the same Qwen4 request path, then returns
+  Anthropic `message` content blocks (`thinking`, `text`, `tool_use`) with
+  `stop_reason` (`end_turn`, `max_tokens`, `tool_use`, `stop_sequence` from
+  `stop_sequences`). On `qwen serve`, `stream: true` emits the Anthropic SSE
+  event sequence incrementally as tokens arrive, holding back `<tool_call>`
+  blocks until they parse into `tool_use` blocks; `gemma4 serve` (normal and
+  DFlash speculative) returns the same Anthropic SSE sequence buffered and
+  parses Gemma4 `<|tool_call>call:name{...}<tool_call|>` blocks into
+  `tool_use`. `POST /v1/messages/count_tokens` returns `{"input_tokens":N}` on
+  both servers. Errors on `/v1/messages*` use the Anthropic error envelope.
 - **CLI**: `vein qwen logits MODEL IDS OUT`, `gen MODEL IDS N`,
   `text MODEL PROMPT_FILE N`, `chat MODEL REQUEST.json N`, `bench MODEL
   [reps]`, `profile MODEL`, `debug MODEL IDS OUTDIR LAYER`,

@@ -112,6 +112,9 @@ class ServerProtocolTest(unittest.TestCase):
                              'Content-Length': str(len(body))},
                             timeout=timeout)
 
+    def host_header(self):
+        return f'127.0.0.1:{self.port}'.encode()
+
     def raw_request(self, data, timeout=5):
         with socket.create_connection(('127.0.0.1', self.port), timeout=timeout) as s:
             s.sendall(data)
@@ -153,6 +156,82 @@ class ServerProtocolTest(unittest.TestCase):
         toks = json.loads(body)['tokens']
         self.assertTrue(toks and all(isinstance(t, int) for t in toks))
 
+    def test_access_controls(self):
+        # DNS-rebinding Host values are refused, even on static endpoints.
+        raw = self.raw_request(
+            b'GET /health HTTP/1.1\r\nHost: evil.test\r\n\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 403'), raw[:80])
+        self.assertIn(b'Host header', raw)
+
+        st, _, body = self.request('GET', '/health',
+                                   headers={'Host': f'localhost:{self.port}'})
+        self.assertEqual(st, 200)
+
+        # Cross-origin browser requests are refused unless loopback.
+        raw = self.raw_request(
+            b'GET /health HTTP/1.1\r\nHost: ' + self.host_header() +
+            b'\r\nOrigin: https://evil.test\r\n\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 403'), raw[:80])
+        self.assertIn(b'Origin', raw)
+
+        raw = self.raw_request(
+            b'GET /health HTTP/1.1\r\nHost: ' + self.host_header() +
+            b'\r\nOrigin: http://' + self.host_header() + b'\r\n\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 200'), raw[:80])
+
+        # POSTs must be JSON.
+        body = b'{"prompt":"x","max_tokens":1}'
+        raw = self.raw_request(
+            b'POST /v1/completions HTTP/1.1\r\nHost: ' + self.host_header() +
+            b'\r\nContent-Type: text/plain\r\nContent-Length: ' +
+            str(len(body)).encode() + b'\r\n\r\n' + body)
+        self.assertTrue(raw.startswith(b'HTTP/1.1 415'), raw[:80])
+        self.assertIn(b'Content-Type', raw)
+
+        st, _, _ = self.request(
+            'POST', '/v1/completions',
+            body=b'{"prompt":"x","max_tokens":1}',
+            headers={'Host': f'127.0.0.1:{self.port}',
+                     'Content-Type': 'application/json; charset=utf-8',
+                     'Content-Length': str(len(body))})
+        self.assertEqual(st, 200)
+
+    def test_cors_loopback_origin_and_preflight(self):
+        raw = self.raw_request(
+            b'OPTIONS /v1/messages HTTP/1.1\r\nHost: ' + self.host_header() +
+            b'\r\nOrigin: http://localhost:3000\r\n'
+            b'Access-Control-Request-Method: POST\r\n'
+            b'Access-Control-Request-Headers: content-type, x-api-key\r\n\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 204 No Content'), raw[:80])
+        self.assertIn(b'Access-Control-Allow-Origin: http://localhost:3000', raw)
+        self.assertIn(b'Vary: Origin', raw)
+        self.assertIn(b'Access-Control-Allow-Methods: GET, POST, OPTIONS', raw)
+        self.assertIn(b'Access-Control-Allow-Headers: content-type, x-api-key', raw)
+
+        raw = self.raw_request(
+            b'GET /health HTTP/1.1\r\nHost: ' + self.host_header() +
+            b'\r\nOrigin: http://127.0.0.1:5173\r\n\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 200 OK'), raw[:80])
+        self.assertIn(b'Access-Control-Allow-Origin: http://127.0.0.1:5173', raw)
+        self.assertIn(b'Vary: Origin', raw)
+
+        # Non-loopback origins are still refused and never reflected.
+        raw = self.raw_request(
+            b'OPTIONS /v1/messages HTTP/1.1\r\nHost: ' + self.host_header() +
+            b'\r\nOrigin: https://evil.test\r\n'
+            b'Access-Control-Request-Method: POST\r\n\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 403'), raw[:80])
+        self.assertNotIn(b'Access-Control-Allow-Origin', raw)
+
+        # Non-JSON media types with a JSON prefix are rejected.
+        raw = self.raw_request(
+            b'POST /v1/messages HTTP/1.1\r\nHost: ' + self.host_header() +
+            b'\r\nContent-Type: application/json-patch+json\r\n'
+            b'Content-Length: 2\r\n\r\n{}')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 415'), raw[:80])
+        self.assertIn(b'"type":"error","error":{"type":"invalid_request_error"',
+                      raw)
+
     def test_http_errors(self):
         st, _, body = self.request('GET', '/v1/completions')
         self.assertEqual(st, 404)
@@ -189,18 +268,21 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertTrue(raw.startswith(b'HTTP/1.1 400'), raw[:80])
         self.assertIn(b'malformed request', raw)
 
-        raw = self.raw_request(b'GET /health HTTP/1.1\r\nHost: x\r\n'
-                               b'Content-Length: nope\r\n\r\n')
+        raw = self.raw_request(b'GET /health HTTP/1.1\r\nHost: ' +
+                               self.host_header() +
+                               b'\r\nContent-Length: nope\r\n\r\n')
         self.assertTrue(raw.startswith(b'HTTP/1.1 400'), raw[:80])
 
         headers = b''.join(b'X%d: a\r\n' % i for i in range(300))
-        raw = self.raw_request(b'GET /health HTTP/1.1\r\nHost: x\r\n' +
+        raw = self.raw_request(b'GET /health HTTP/1.1\r\nHost: ' +
+                               self.host_header() + b'\r\n' +
                                headers + b'\r\n')
         self.assertTrue(raw.startswith(b'HTTP/1.1 400'), raw[:80])
 
     def test_partial_request_does_not_block_health(self):
         with socket.create_connection(('127.0.0.1', self.port), timeout=5) as slow:
-            slow.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n')
+            slow.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: ' +
+                         self.host_header() + b'\r\n')
             time.sleep(0.05)
             t0 = time.time()
             st, _, body = self.request('GET', '/health', timeout=2)
@@ -211,8 +293,9 @@ class ServerProtocolTest(unittest.TestCase):
     def test_oversized_request_is_rejected_without_blocking_health(self):
         huge_len = 5 * 1024 * 1024
         with socket.create_connection(('127.0.0.1', self.port), timeout=5) as s:
-            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n'
-                      b'Content-Type: application/json\r\n'
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: ' +
+                      self.host_header() +
+                      b'\r\nContent-Type: application/json\r\n'
                       b'Content-Length: ' + str(huge_len).encode() + b'\r\n\r\n')
             s.settimeout(5)
             try:
@@ -319,8 +402,9 @@ class ServerProtocolTest(unittest.TestCase):
         req = json.dumps({'prompt': 'zebra ' * 200, 'max_tokens': 2,
                           'temperature': 0}).encode()
         with socket.create_connection(('127.0.0.1', self.port), timeout=10) as s:
-            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n'
-                      b'Content-Type: application/json\r\n'
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: ' +
+                      self.host_header() +
+                      b'\r\nContent-Type: application/json\r\n'
                       b'Content-Length: ' + str(len(req)).encode() +
                       b'\r\n\r\n' + req)
             s.shutdown(socket.SHUT_WR)
@@ -401,8 +485,9 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertEqual(st, 200)
         single_text = json.loads(single_body)['choices'][0]['text']
         body = json.dumps(req_obj).encode()
-        req = (b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n'
-               b'Content-Type: application/json\r\n'
+        req = (b'POST /v1/completions HTTP/1.1\r\nHost: ' +
+               self.host_header() +
+               b'\r\nContent-Type: application/json\r\n'
                b'Content-Length: ' + str(len(body)).encode() +
                b'\r\nConnection: close\r\n\r\n' + body)
         socks = [socket.create_connection(('127.0.0.1', self.port), timeout=5)
@@ -464,8 +549,9 @@ class ServerProtocolTest(unittest.TestCase):
                                  'temperature': 0, 'stream': True}).encode()
         s = socket.create_connection(('127.0.0.1', self.port), timeout=10)
         try:
-            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n'
-                      b'Content-Type: application/json\r\n'
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: ' +
+                      self.host_header() +
+                      b'\r\nContent-Type: application/json\r\n'
                       b'Content-Length: ' + str(len(active_req)).encode() +
                       b'\r\n\r\n' + active_req)
             s.settimeout(10)
@@ -537,6 +623,182 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertEqual(json.loads(calls[0]['function']['arguments']),
                          {'city': 'Paris'})
 
+    @staticmethod
+    def parse_anthropic_sse(body):
+        events = []
+        for frame in body.decode().split('\n\n'):
+            if not frame.strip():
+                continue
+            event = None
+            data = None
+            for line in frame.split('\n'):
+                if line.startswith('event: '):
+                    event = line[len('event: '):]
+                elif line.startswith('data: '):
+                    data = json.loads(line[len('data: '):])
+            assert event is not None, frame
+            assert data is not None, frame
+            events.append((event, data))
+        return events
+
+    def test_anthropic_count_tokens(self):
+        st, _, body = self.post_json('/v1/messages/count_tokens', {
+            'model': 'qwen4',
+            'messages': [{'role': 'user', 'content': 'Hello world'}],
+        })
+        self.assertEqual(st, 200)
+        obj = json.loads(body)
+        self.assertGreater(obj['input_tokens'], 0)
+
+        st, _, body = self.post_json('/v1/messages/count_tokens', {
+            'model': 'qwen4',
+            'messages': [{'role': 'user', 'content': [
+                {'type': 'image', 'source': {'type': 'base64', 'data': ''}}]}],
+        })
+        self.assertEqual(st, 400)
+        err = json.loads(body)
+        self.assertEqual(err['type'], 'error')
+        self.assertEqual(err['error']['type'], 'invalid_request_error')
+        self.assertIn('invalid Anthropic request', err['error']['message'])
+
+    def test_anthropic_messages_and_streaming_parity(self):
+        req = {
+            'model': 'qwen4', 'max_tokens': 8, 'temperature': 0,
+            'messages': [{'role': 'user',
+                          'content': 'What is 2+2? Answer with just the number.'}],
+        }
+        st, ctype, body = self.post_json('/v1/messages', req)
+        self.assertEqual(st, 200)
+        self.assertEqual(ctype, 'application/json')
+        obj = json.loads(body)
+        self.assertEqual(obj['type'], 'message')
+        self.assertEqual(obj['role'], 'assistant')
+        self.assertEqual(obj['model'], 'qwen4')
+        self.assertIsInstance(obj['content'], list)
+        text = ''.join(b['text'] for b in obj['content'] if b['type'] == 'text')
+        self.assertIn('4', text)
+        self.assertIn(obj['stop_reason'], ('end_turn', 'max_tokens'))
+        self.assertGreater(obj['usage']['input_tokens'], 0)
+        self.assertGreater(obj['usage']['output_tokens'], 0)
+
+        req['stream'] = True
+        st, ctype, body = self.post_json('/v1/messages', req)
+        self.assertEqual(st, 200)
+        self.assertEqual(ctype, 'text/event-stream')
+        events = self.parse_anthropic_sse(body)
+        self.assertEqual(events[0][0], 'message_start')
+        self.assertEqual(events[-1][0], 'message_stop')
+        deltas = ''.join(
+            ev['delta'].get('text', '')
+            for name, ev in events
+            if name == 'content_block_delta'
+            and ev['delta'].get('type') == 'text_delta')
+        self.assertEqual(deltas, text)
+        message_delta = [ev for name, ev in events if name == 'message_delta'][0]
+        self.assertEqual(message_delta['delta']['stop_reason'], obj['stop_reason'])
+        self.assertEqual(message_delta['usage']['output_tokens'],
+                         obj['usage']['output_tokens'])
+        self.assertTrue(any(name == 'content_block_start' and
+                            ev['content_block']['type'] == 'text'
+                            for name, ev in events))
+
+    def test_anthropic_streaming_starts_before_finish(self):
+        body = json.dumps({
+            'model': 'qwen4', 'max_tokens': 512, 'temperature': 0,
+            'stream': True,
+            'messages': [{'role': 'user',
+                          'content': 'List the integers from 1 to 300, separated by commas.'}],
+        }).encode()
+        with socket.create_connection(('127.0.0.1', self.port), timeout=10) as s:
+            s.sendall(b'POST /v1/messages HTTP/1.1\r\nHost: ' +
+                      self.host_header() +
+                      b'\r\nContent-Type: application/json\r\n'
+                      b'Content-Length: ' + str(len(body)).encode() +
+                      b'\r\n\r\n' + body)
+            s.settimeout(5)
+            first = b''
+            deadline = time.time() + 5.0
+            while b'message_start' not in first and time.time() < deadline:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                first += chunk
+            self.assertIn(b'message_start', first)
+            # A buffered response would have delivered the whole stream at
+            # once; the real-time path must not have finished here yet.
+            self.assertNotIn(b'message_stop', first)
+            rest = b''
+            while b'message_stop' not in rest:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                rest += chunk
+            all_events = self.parse_anthropic_sse(first + rest)
+        self.assertEqual(all_events[0][0], 'message_start')
+        self.assertEqual(all_events[-1][0], 'message_stop')
+
+    def test_anthropic_stop_sequences(self):
+        st, _, body = self.post_json('/v1/messages', {
+            'model': 'qwen4', 'max_tokens': 32, 'temperature': 0,
+            'stop_sequences': ['.'],
+            'messages': [{'role': 'user',
+                          'content': 'What is the capital of France? Answer in a full sentence.'}],
+        })
+        self.assertEqual(st, 200)
+        obj = json.loads(body)
+        text = ''.join(b['text'] for b in obj['content'] if b['type'] == 'text')
+        self.assertIn('Paris', text)
+        self.assertNotIn('.', text)
+        self.assertEqual(obj['stop_reason'], 'stop_sequence')
+        self.assertEqual(obj['stop_sequence'], '.')
+
+    def test_anthropic_tool_use_and_streaming(self):
+        tools = [{
+            'name': 'weather',
+            'description': 'Get the weather',
+            'input_schema': {
+                'type': 'object',
+                'properties': {'city': {'type': 'string'}},
+                'required': ['city'],
+            },
+        }]
+        req = {
+            'model': 'qwen4', 'max_tokens': 64, 'temperature': 0,
+            'messages': [{'role': 'user',
+                          'content': 'What is the weather in Paris?'}],
+            'tools': tools,
+        }
+        st, _, body = self.post_json('/v1/messages', req)
+        self.assertEqual(st, 200)
+        obj = json.loads(body)
+        self.assertEqual(obj['stop_reason'], 'tool_use')
+        blocks = [b for b in obj['content'] if b['type'] == 'tool_use']
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]['name'], 'weather')
+        self.assertEqual(blocks[0]['input'], {'city': 'Paris'})
+
+        req['stream'] = True
+        st, ctype, body = self.post_json('/v1/messages', req)
+        self.assertEqual(st, 200)
+        self.assertEqual(ctype, 'text/event-stream')
+        events = self.parse_anthropic_sse(body)
+        self.assertEqual(events[0][0], 'message_start')
+        self.assertEqual(events[-1][0], 'message_stop')
+        message_delta = [ev for name, ev in events if name == 'message_delta'][0]
+        self.assertEqual(message_delta['delta']['stop_reason'], 'tool_use')
+        starts = [ev for name, ev in events
+                  if name == 'content_block_start'
+                  and ev['content_block']['type'] == 'tool_use']
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]['content_block']['name'], 'weather')
+        idx = starts[0]['index']
+        partial = ''.join(
+            ev['delta'].get('partial_json', '')
+            for name, ev in events
+            if name == 'content_block_delta' and ev['index'] == idx
+            and ev['delta'].get('type') == 'input_json_delta')
+        self.assertEqual(json.loads(partial), {'city': 'Paris'})
+
     def test_penalties_with_long_repeat_window(self):
         st, _, body = self.post_json('/v1/completions', {
             'prompt': 'Say hello', 'max_tokens': 4, 'temperature': 0,
@@ -550,8 +812,9 @@ class ServerProtocolTest(unittest.TestCase):
         req = json.dumps({'prompt': 'Write a long paragraph.',
                           'max_tokens': 256, 'temperature': 0, 'stream': True}).encode()
         with socket.create_connection(('127.0.0.1', self.port), timeout=10) as s:
-            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: x\r\n'
-                      b'Content-Type: application/json\r\n'
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: ' +
+                      self.host_header() +
+                      b'\r\nContent-Type: application/json\r\n'
                       b'Content-Length: ' + str(len(req)).encode() + b'\r\n\r\n' + req)
             s.settimeout(10)
             first = s.recv(4096)

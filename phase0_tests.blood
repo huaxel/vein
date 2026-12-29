@@ -744,6 +744,46 @@ test "chat template renders qwen4 prompt and rejects conflicting thinking" {
     assert outcome == "malformed"
 }
 
+test "anthropic request translates to the same qwen prompt as openai" {
+    let anth_body = "{\"model\":\"qwen4\",\"max_tokens\":64,\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Weather?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":[{\"type\":\"text\",\"text\":\"sunny\"}]}]}],\"tools\":[{\"name\":\"get_weather\",\"description\":\"Get weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"low\"},\"stop_sequences\":[\"END\"],\"stream\":true}"
+    let anth = std.json.Value.parse_bytes(std.bytes.of_str(anth_body)[..])?
+    let conv = anthropic_to_openai(anth)?
+    let (prompt, open) = chat_qwen4_request(conv)?
+    assert open == true
+    let openai_body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tu_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"tu_1\",\"content\":\"sunny\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],\"enable_thinking\":true,\"reasoning_effort\":\"low\"}"
+    let (want, want_open) = chat_qwen4_request(std.json.Value.parse_bytes(std.bytes.of_str(openai_body)[..])?)?
+    assert want_open == true
+    assert prompt == want
+    let _tool = prompt.split_once("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")?
+
+    let off_body = "{\"model\":\"qwen4\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"thinking\":{\"type\":\"disabled\"}}"
+    let off = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(off_body)[..])?)?
+    let (oprompt, oopen) = chat_qwen4_request(off)?
+    assert oopen == false
+    assert oprompt.ends_with("<think></think>") == true
+
+    let bad = std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}]}")[..])?
+    let outcome = try {
+        let _ = anthropic_to_openai(bad)?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert outcome == "malformed"
+}
+
+test "anthropic thinking history maps to openai reasoning_content" {
+    let anth_body = "{\"model\":\"qwen4\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Capital?\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"France.\",\"signature\":\"sig\"},{\"type\":\"text\",\"text\":\"Paris\"}]},{\"role\":\"user\",\"content\":\"Again?\"}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(anth_body)[..])?)?
+    let (prompt, open) = chat_qwen4_request(conv)?
+    assert open == false
+    let openai_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Capital?\"},{\"role\":\"assistant\",\"content\":\"Paris\",\"reasoning_content\":\"France.\"},{\"role\":\"user\",\"content\":\"Again?\"}],\"enable_thinking\":false,\"reasoning_effort\":\"off\"}"
+    let (want, want_open) = chat_qwen4_request(std.json.Value.parse_bytes(std.bytes.of_str(openai_body)[..])?)?
+    assert want_open == false
+    assert prompt == want
+    let _reason = prompt.split_once("<think>France.</think>Paris")?
+}
+
 @tag("native")
 test "native tokenizer BPE whole-word and merges" {
     provide { std.Unsafe, lbt.CAlloc } {

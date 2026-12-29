@@ -8,6 +8,110 @@ pub struct ServeRequest {
     pub method: str,
     pub path: str,
     pub body: Vec<u8>,
+    pub host: str,
+    pub origin: str,
+    pub content_type: str,
+    pub acrh: str,
+}
+
+pub struct SrRefusal {
+    pub status: u64,
+    pub message: str,
+}
+
+fn sr_host_name_ok(host: str, name: str) -> bool {
+    if host == name { return true }
+    let p = name.clone()
+    p.push(":")
+    host.starts_with(p)
+}
+
+pub fn sr_loopback_host(host: str) -> bool {
+    let h = std.text.lower(host)
+    sr_host_name_ok(h, "127.0.0.1") || sr_host_name_ok(h, "localhost") || sr_host_name_ok(h, "[::1]")
+}
+
+fn sr_origin_host_ok(o: str, prefix: str) -> bool {
+    if o == prefix { return true }
+    if !o.starts_with(prefix) { return false }
+    let ob = std.bytes.of_str(o)[..]
+    let next = ob[prefix.len()]
+    next == 58u8 || next == 47u8
+}
+
+pub fn sr_loopback_origin(origin: str) -> bool {
+    if origin.len() == 0u64 { return true }
+    if !sr_printable_header(origin) { return false }
+    let o = std.text.lower(origin)
+    sr_origin_host_ok(o, "http://127.0.0.1") || sr_origin_host_ok(o, "http://localhost") || sr_origin_host_ok(o, "http://[::1]")
+}
+
+/// Origin to reflect in CORS headers, or "" when absent/not loopback.
+pub fn sr_cors_origin(origin: str) -> str {
+    if origin.len() == 0u64 || !sr_loopback_origin(origin) {
+        return ""
+    }
+    origin.clone()
+}
+
+fn sr_printable_header(s: str) -> bool {
+    let b = std.bytes.of_str(s)[..]
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c < 32u8 || c > 126u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Paths that accept browser CORS preflight requests.
+pub fn sr_preflight_path(path: str) -> bool {
+    path == "/health" || path == "/v1/models" || path == "/props" ||
+    path == "/slots" || path == "/tokenize" || path == "/v1/completions" ||
+    path == "/v1/chat/completions" || path == "/v1/messages" ||
+    path == "/v1/messages/count_tokens" || path == "/"
+}
+
+pub fn sr_preflight_head(origin: str, acrh: str) -> str {
+    let head = "HTTP/1.1 204 No Content\r\n"
+    let co = sr_cors_origin(origin)
+    if co.len() > 0u64 {
+        head.push("Access-Control-Allow-Origin: ")
+        head.push(co)
+        head.push("\r\nVary: Origin\r\n")
+        head.push("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+        let allow = if acrh.len() > 0u64 && sr_printable_header(acrh) {
+            acrh.trim()
+        } else {
+            "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta"
+        }
+        head.push("Access-Control-Allow-Headers: ")
+        head.push(allow)
+        head.push("\r\nAccess-Control-Max-Age: 600\r\n")
+    }
+    head.push("Content-Length: 0\r\nConnection: close\r\n\r\n")
+    head
+}
+
+/// Reject DNS-rebinding hosts, cross-origin browser requests, and non-JSON POSTs.
+pub fn sr_access_refusal(method: str, host: str, origin: str, content_type: str) -> Option<SrRefusal> {
+    if !sr_loopback_host(host) {
+        return .Some(SrRefusal { status: 403u64, message: "Host header must name 127.0.0.1 or localhost" })
+    }
+    if !sr_loopback_origin(origin) {
+        return .Some(SrRefusal { status: 403u64, message: "this Origin is not allowed" })
+    }
+    if method == "POST" {
+        let ct = std.text.lower(content_type)
+        let parts = std.text.split(ct, ";")
+        if parts[0].trim() != "application/json" {
+            return .Some(SrRefusal { status: 415u64, message: "Content-Type must be application/json" })
+        }
+    }
+    .None
 }
 
 /// Reset every recurrent/PLE/indexer state before a new request.
@@ -113,7 +217,11 @@ priv fn sr_serve_request(v: [u8], req: http.WireRequest) -> ServeRequest {
     if bend > bstart {
         body.push_bytes(v[bstart..bend])
     }
-    ServeRequest { method, path, body }
+    let host = http.request_header(req, v, "host") ?? ""
+    let origin = http.request_header(req, v, "origin") ?? ""
+    let content_type = http.request_header(req, v, "content-type") ?? ""
+    let acrh = http.request_header(req, v, "access-control-request-headers") ?? ""
+    ServeRequest { method, path, body, host, origin, content_type, acrh }
 }
 
 /// Advance one nonblocking connection read by one recv; returns the updated
@@ -158,10 +266,10 @@ pub fn sr_conn_step(raw: i32, mut rx: std.bytes.Bytes, last_scan_in: u64) -> (u6
 }
 
 priv fn sr_status_text(code: u64) -> str {
-    if code == 200u64 { "OK" } else if code == 400u64 { "Bad Request" } else if code == 404u64 { "Not Found" } else if code == 500u64 { "Internal Server Error" } else if code == 503u64 { "Service Unavailable" } else { "OK" }
+    if code == 200u64 { "OK" } else if code == 204u64 { "No Content" } else if code == 400u64 { "Bad Request" } else if code == 403u64 { "Forbidden" } else if code == 404u64 { "Not Found" } else if code == 415u64 { "Unsupported Media Type" } else if code == 500u64 { "Internal Server Error" } else if code == 503u64 { "Service Unavailable" } else { "OK" }
 }
 
-priv fn sr_http_head(code: u64, ctype: str, body_len: u64) -> str {
+priv fn sr_http_head(code: u64, ctype: str, body_len: u64, origin: str) -> str {
     let head = "HTTP/1.1 "
     head.push_u64(code)
     head.push(" ")
@@ -170,16 +278,30 @@ priv fn sr_http_head(code: u64, ctype: str, body_len: u64) -> str {
     head.push(ctype)
     head.push("\r\nContent-Length: ")
     head.push_u64(body_len)
+    let co = sr_cors_origin(origin)
+    if co.len() > 0u64 {
+        head.push("\r\nAccess-Control-Allow-Origin: ")
+        head.push(co)
+        head.push("\r\nVary: Origin")
+    }
     head.push("\r\nConnection: close\r\n\r\n")
     head
 }
 
-priv fn sr_sse_head() -> str {
-    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+priv fn sr_sse_head(origin: str) -> str {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache"
+    let co = sr_cors_origin(origin)
+    if co.len() > 0u64 {
+        head.push("\r\nAccess-Control-Allow-Origin: ")
+        head.push(co)
+        head.push("\r\nVary: Origin")
+    }
+    head.push("\r\nConnection: close\r\n\r\n")
+    head
 }
 
-priv fn sr_send(fd: std.os.Fd, code: u64, ctype: str, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
-    let head = sr_http_head(code, ctype, body.len())
+priv fn sr_send(fd: std.os.Fd, code: u64, ctype: str, body: str, origin: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = sr_http_head(code, ctype, body.len(), origin)
     std.sys.Net.send(fd, head)?
     std.sys.Net.send(fd, body)?
 }
@@ -190,8 +312,8 @@ priv fn sr_raw_fd(fd: std.os.Fd) -> i32 {
 }
 
 /// Send a complete response with headers to a borrowed socket number.
-priv fn sr_http_raw(raw: i32, code: u64, ctype: str, body: str) -> bool needs { std.sys.Net } {
-    let head = sr_http_head(code, ctype, body.len())
+priv fn sr_http_raw(raw: i32, code: u64, ctype: str, body: str, origin: str) -> bool needs { std.sys.Net } {
+    let head = sr_http_head(code, ctype, body.len(), origin)
     if !sr_send_raw(raw, head) {
         return false
     }
@@ -199,8 +321,13 @@ priv fn sr_http_raw(raw: i32, code: u64, ctype: str, body: str) -> bool needs { 
 }
 
 /// Start an SSE response on a borrowed socket number.
-priv fn sr_sse_headers_raw(raw: i32) -> bool needs { std.sys.Net } {
-    sr_send_raw(raw, sr_sse_head())
+priv fn sr_sse_headers_raw(raw: i32, origin: str) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_sse_head(origin))
+}
+
+/// Answer a CORS preflight request on a borrowed socket number.
+priv fn sr_preflight_raw(raw: i32, origin: str, acrh: str) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_preflight_head(origin, acrh))
 }
 
 /// Send one raw byte buffer to a borrowed socket number without taking ownership.
@@ -413,46 +540,131 @@ priv fn sr_safe_stream_len(bytes: [u8], hold: u64) -> u64 {
     safe
 }
 
+/// Pure OpenAI/chat streaming step: split `<think>...</think>` into
+/// `reasoning_content` vs `content` and (when tools are present) hold back a
+/// `<tool_call>` marker so tool blocks are parsed before any of it is emitted.
+pub fn sr_openai_step(
+    chat: bool, model_id: str, bytes: [u8], from: u64, hold: u64,
+    in_think: bool, has_tools: bool
+) -> (u64, bool, str) {
+    let cur_from = from
+    let cur_think = in_think
+    let out = ""
+    if cur_think {
+        let rel = sr_find(bytes[cur_from..], "</think>")
+        if rel >= 0 {
+            let end_r = cur_from + rel.to_u64()
+            if end_r > cur_from {
+                let txt = std.text.from_utf8_lossy(bytes[cur_from..end_r])
+                out.push(sr_sse_delta_frame(chat, model_id, txt, true))
+            }
+            let next = end_r + 8u64
+            while next < bytes.len && bytes[next] == 10u8 {
+                next += 1u64
+            }
+            cur_from = next
+            cur_think = false
+        } else {
+            let thold = if hold == 0u64 { 0u64 } else if hold > 8u64 { hold } else { 8u64 }
+            let safe = sr_safe_stream_len(bytes, thold)
+            if safe > cur_from {
+                let txt = std.text.from_utf8_lossy(bytes[cur_from..safe])
+                out.push(sr_sse_delta_frame(chat, model_id, txt, true))
+                cur_from = safe
+            }
+            return (cur_from, true, out)
+        }
+    }
+    let limit = bytes.len
+    if has_tools {
+        let mrel = sr_find(bytes[cur_from..], "<tool_call>")
+        if mrel >= 0 {
+            limit = cur_from + mrel.to_u64()
+        }
+    }
+    let safe = if limit == bytes.len {
+        sr_safe_stream_len(bytes, hold)
+    } else {
+        sr_safe_stream_len(bytes[..limit], hold)
+    }
+    if safe > cur_from {
+        let txt = std.text.from_utf8_lossy(bytes[cur_from..safe])
+        out.push(sr_sse_delta_frame(chat, model_id, txt, false))
+        cur_from = safe
+    }
+    (cur_from, false, out)
+}
+
 /// Stream safe bytes from `bytes[from..]`, splitting `<think>...</think>` into
 /// `reasoning_content` vs `content` for chat responses. Returns
 /// `(new_from, new_in_think, client_alive)`.
-priv fn sr_stream_push(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, hold: u64, in_think: bool) -> (u64, bool, bool) needs { std.sys.Net } {
-    if !chat || !in_think {
-        let safe = sr_safe_stream_len(bytes, hold)
-        if safe > from {
-            let ok = sr_sse_delta(raw, chat, model_id, std.text.from_utf8_lossy(bytes[from..safe]), false)
-            return (safe, false, ok)
-        }
-        return (from, false, true)
+priv fn sr_stream_push(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, hold: u64, in_think: bool, has_tools: bool) -> (u64, bool, bool) needs { std.sys.Net } {
+    let (nfrom, nthink, out) = sr_openai_step(chat, model_id, bytes, from, hold, in_think, has_tools)
+    let ok = if out.len() > 0u64 { sr_send_raw(raw, out) } else { true }
+    (nfrom, nthink, ok)
+}
+
+/// Frames for finishing a real-time OpenAI stream, including held-back text
+/// and parsed tool_calls. `rest` is the non-tool text from `sr_parse_tool_calls`.
+pub fn sr_openai_finish_frames(
+    chat: bool, model_id: str, bytes: [u8], from: u64, in_think: bool,
+    thinking_open: bool, has_tools: bool, rest: str, calls: [ToolCall], finish: str,
+    prompt_n: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64
+) -> str {
+    let out = ""
+    if calls.len() == 0u64 {
+        let (nfrom, nthink, o1) = sr_openai_step(chat, model_id, bytes, from, 0u64, in_think, false)
+        out.push(o1)
+        out.push(sr_sse_final_frame(chat, model_id, finish, prompt_n, cache_n, pred_n, prompt_ns, decode_ns))
+        return out
     }
-    let rel = sr_find(bytes[from..], "</think>")
-    if rel >= 0 {
-        let end_r = from + rel.to_u64()
-        let ok = true
-        if end_r > from {
-            ok = sr_sse_delta(raw, chat, model_id, std.text.from_utf8_lossy(bytes[from..end_r]), true)
+    let shown_start = if chat && thinking_open {
+        let rel = sr_find(bytes, "</think>")
+        if rel >= 0 {
+            let end_r = rel.to_u64()
+            let next = end_r + 8u64
+            while next < bytes.len && bytes[next] == 10u8 {
+                next += 1u64
+            }
+            next
+        } else {
+            bytes.len
         }
-        let next = end_r + 8u64
-        while next < bytes.len && bytes[next] == 10u8 {
-            next += 1
-        }
-        if !ok {
-            return (next, false, false)
-        }
-        let safe = sr_safe_stream_len(bytes, hold)
-        if safe > next {
-            let ok2 = sr_sse_delta(raw, chat, model_id, std.text.from_utf8_lossy(bytes[next..safe]), false)
-            return (safe, false, ok2)
-        }
-        return (next, false, true)
+    } else {
+        0u64
     }
-    let thold = if hold > 8u64 { hold } else { 8u64 }
-    let safe = sr_safe_stream_len(bytes, thold)
-    if safe > from {
-        let ok = sr_sse_delta(raw, chat, model_id, std.text.from_utf8_lossy(bytes[from..safe]), true)
-        return (safe, true, ok)
+    let rel = sr_find(bytes[shown_start..], "<tool_call>")
+    let marker_abs = if rel >= 0 { shown_start + rel.to_u64() } else { bytes.len }
+    let (nfrom, nthink, o1) = sr_openai_step(chat, model_id, bytes, from, 0u64, in_think, true)
+    out.push(o1)
+    let prefix_len = if marker_abs >= shown_start { marker_abs - shown_start } else { 0u64 }
+    let rb = std.bytes.of_str(rest)
+    if prefix_len < rb.len() {
+        let extra = std.text.from_utf8_lossy(rb[prefix_len..])
+        if extra.len() > 0u64 {
+            out.push(sr_sse_delta_frame(chat, model_id, extra, false))
+        }
     }
-    (from, true, true)
+    if chat {
+        out.push("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
+        out.push(sr_json_str(model_id))
+        out.push(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":")
+        out.push(sr_tool_calls_delta_json(calls))
+        out.push("},\"finish_reason\":null}]}\n\n")
+    }
+    out.push(sr_sse_final_frame(chat, model_id, finish, prompt_n, cache_n, pred_n, prompt_ns, decode_ns))
+    out
+}
+
+pub fn sr_openai_finish_stream(
+    raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, in_think: bool,
+    thinking_open: bool, has_tools: bool, rest: str, calls: [ToolCall], finish: str,
+    prompt_n: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64
+) -> bool needs { std.sys.Net } {
+    let frames = sr_openai_finish_frames(
+        chat, model_id, bytes, from, in_think, thinking_open, has_tools,
+        rest, calls, finish, prompt_n, cache_n, pred_n, prompt_ns, decode_ns)
+    sr_send_raw(raw, frames)
 }
 
 priv fn sr_stream_flush(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, in_think: bool) -> bool needs { std.sys.Net } {
@@ -555,12 +767,12 @@ priv fn sr_mime_for(path: str) -> str {
 }
 
 /// Serve one static file from the Web UI directory, or 404.
-priv fn sr_serve_file(fd: std.os.Fd, path: str) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+priv fn sr_serve_file(fd: std.os.Fd, path: str, origin: str) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
     let data = try {
         std.sys.Fs.read_regular_bounded(path, 16_777_216u64)?
     } catch {
         std.sys.IoError { .. } => {
-            sr_send(fd, 404u64, "text/plain", "not found")?
+            sr_send(fd, 404u64, "text/plain", "not found", origin)?
             return ()
         },
     }
@@ -569,7 +781,14 @@ priv fn sr_serve_file(fd: std.os.Fd, path: str) needs { std.sys.Fs, std.sys.Net 
     head.push(sr_mime_for(path))
     head.push("\r\nContent-Length: ")
     head.push_u64(v.len)
-    head.push("\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
+    head.push("\r\nCache-Control: no-cache")
+    let co = sr_cors_origin(origin)
+    if co.len() > 0u64 {
+        head.push("\r\nAccess-Control-Allow-Origin: ")
+        head.push(co)
+        head.push("\r\nVary: Origin")
+    }
+    head.push("\r\nConnection: close\r\n\r\n")
     std.sys.Net.send(fd, head)?
     std.sys.Net.send(fd, v)?
 }
@@ -759,6 +978,391 @@ pub fn sr_tool_calls_json(calls: [ToolCall]) -> str {
     out
 }
 
+/// Anthropic Messages API `stop_reason` for the server's finish state.
+pub fn sr_anthropic_stop(finish: str, n_calls: u64, stop_seq: str) -> str {
+    if n_calls > 0u64 {
+        "tool_use"
+    } else if finish == "length" {
+        "max_tokens"
+    } else if stop_seq.len() > 0u64 {
+        "stop_sequence"
+    } else {
+        "end_turn"
+    }
+}
+
+/// Anthropic non-streaming `/v1/messages` response body.
+pub fn sr_anthropic_message(reasoning: str, shown: str, calls: [ToolCall], model_id: str, n_prompt: u64, n_comp: u64, stop_reason: str, stop_seq: str) -> str {
+    let body = "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":"
+    body.push(sr_json_str(model_id))
+    body.push(",\"content\":[")
+    let nb: u64 = 0u64
+    if reasoning.len() > 0u64 {
+        body.push("{\"type\":\"thinking\",\"thinking\":")
+        body.push(sr_json_str(reasoning))
+        body.push(",\"signature\":\"\"}")
+        nb += 1u64
+    }
+    if shown.len() > 0u64 || (nb == 0u64 && calls.len() == 0u64) {
+        if nb > 0u64 { body.push(",") }
+        body.push("{\"type\":\"text\",\"text\":")
+        body.push(sr_json_str(shown))
+        body.push("}")
+        nb += 1u64
+    }
+    let i: u64 = 0
+    while i < calls.len() {
+        if nb > 0u64 { body.push(",") }
+        body.push("{\"type\":\"tool_use\",\"id\":\"toolu_")
+        body.push_u64(i)
+        body.push("\",\"name\":")
+        body.push(sr_json_str(calls[i].name))
+        body.push(",\"input\":")
+        body.push(calls[i].arguments)
+        body.push("}")
+        nb += 1u64
+        i += 1u64
+    }
+    body.push("],\"stop_reason\":")
+    body.push(sr_json_str(stop_reason))
+    body.push(",\"stop_sequence\":")
+    if stop_seq.len() > 0u64 { body.push(sr_json_str(stop_seq)) } else { body.push("null") }
+    body.push(",\"usage\":{\"input_tokens\":")
+    body.push_u64(n_prompt)
+    body.push(",\"output_tokens\":")
+    body.push_u64(n_comp)
+    body.push("}}")
+    body
+}
+
+fn sr_anthropic_push_start(mut out: str, idx: u64, block: str) {
+    out.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
+    out.push_u64(idx)
+    out.push(",\"content_block\":")
+    out.push(block)
+    out.push("}\n\n")
+}
+
+fn sr_anthropic_push_stop(mut out: str, idx: u64) {
+    out.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":")
+    out.push_u64(idx)
+    out.push("}\n\n")
+}
+
+@derive(Copy)
+pub struct AnthStream {
+    pub open: bool,
+    pub kind: u64,
+    pub idx: u64,
+}
+
+pub fn sr_anth_start_frame(model_id: str, n_prompt: u64) -> str {
+    let out = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":"
+    out.push(sr_json_str(model_id))
+    out.push(",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+    out.push_u64(n_prompt)
+    out.push(",\"output_tokens\":0}}}\n\n")
+    out
+}
+
+fn sr_anth_open_frame(idx: u64, kind: u64) -> str {
+    let out = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":"
+    out.push_u64(idx)
+    if kind == 1u64 {
+        out.push(",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n")
+    } else {
+        out.push(",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+    }
+    out
+}
+
+fn sr_anth_delta_frame(idx: u64, reasoning: bool, text: str) -> str {
+    let out = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
+    out.push_u64(idx)
+    if reasoning {
+        out.push(",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":")
+    } else {
+        out.push(",\"delta\":{\"type\":\"text_delta\",\"text\":")
+    }
+    out.push(sr_json_str(text))
+    out.push("}}\n\n")
+    out
+}
+
+fn sr_anth_stop_frame(idx: u64) -> str {
+    let out = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":"
+    out.push_u64(idx)
+    out.push("}\n\n")
+    out
+}
+
+fn sr_anth_tool_frames(idx: u64, call: ToolCall) -> str {
+    let out = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":"
+    out.push_u64(idx)
+    out.push(",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_")
+    out.push_u64(idx)
+    out.push("\",\"name\":")
+    out.push(sr_json_str(call.name))
+    out.push(",\"input\":{}}}\n\n")
+    out.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+    out.push_u64(idx)
+    out.push(",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":")
+    out.push(sr_json_str(call.arguments))
+    out.push("}}\n\n")
+    out.push(sr_anth_stop_frame(idx))
+    out
+}
+
+fn sr_anth_end_frames(stop_reason: str, stop_seq: str, n_comp: u64) -> str {
+    let out = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":"
+    out.push(sr_json_str(stop_reason))
+    out.push(",\"stop_sequence\":")
+    if stop_seq.len() > 0u64 { out.push(sr_json_str(stop_seq)) } else { out.push("null") }
+    out.push("},\"usage\":{\"output_tokens\":")
+    out.push_u64(n_comp)
+    out.push("}}\n\n")
+    out.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    out
+}
+
+fn sr_anthropic_append_text(mut out: str, mut st: AnthStream, text: str, reasoning: bool) -> AnthStream {
+    if text.len() == 0u64 {
+        return st
+    }
+    let want: u64 = if reasoning { 1u64 } else { 2u64 }
+    if st.open && st.kind != want {
+        out.push(sr_anth_stop_frame(st.idx - 1u64))
+        st.open = false
+        st.kind = 0u64
+    }
+    if !st.open {
+        out.push(sr_anth_open_frame(st.idx, want))
+        st.idx += 1u64
+        st.open = true
+        st.kind = want
+    }
+    out.push(sr_anth_delta_frame(st.idx - 1u64, reasoning, text))
+    st
+}
+
+/// Pure state-machine step for Anthropic content_block events. Holds back
+/// stop sequences, partial UTF-8, and (when tools are present) the
+/// `<tool_call>` marker so a tool block is parsed before any of it is emitted.
+pub fn sr_anthropic_step(
+    bytes: [u8], from: u64, hold: u64, in_think: bool, has_tools: bool, mut st: AnthStream
+) -> (u64, bool, str, AnthStream) {
+    let cur_from = from
+    let cur_think = in_think
+    let out = ""
+    if cur_think {
+        let rel = sr_find(bytes[cur_from..], "</think>")
+        if rel >= 0 {
+            let end_r = cur_from + rel.to_u64()
+            if end_r > cur_from {
+                let txt = std.text.from_utf8_lossy(bytes[cur_from..end_r])
+                st = sr_anthropic_append_text(mut out, mut st, txt, true)
+            }
+            if st.open && st.kind == 1u64 {
+                out.push(sr_anth_stop_frame(st.idx - 1u64))
+                st.open = false
+                st.kind = 0u64
+            }
+            let next = end_r + 8u64
+            while next < bytes.len && bytes[next] == 10u8 {
+                next += 1u64
+            }
+            cur_from = next
+            cur_think = false
+        } else {
+            let thold = if hold == 0u64 { 0u64 } else if hold > 8u64 { hold } else { 8u64 }
+            let safe = sr_safe_stream_len(bytes, thold)
+            if safe > cur_from {
+                let txt = std.text.from_utf8_lossy(bytes[cur_from..safe])
+                st = sr_anthropic_append_text(mut out, mut st, txt, true)
+                cur_from = safe
+            }
+            return (cur_from, true, out, st)
+        }
+    }
+    let limit = bytes.len
+    if has_tools {
+        let mrel = sr_find(bytes[cur_from..], "<tool_call>")
+        if mrel >= 0 {
+            limit = cur_from + mrel.to_u64()
+        }
+    }
+    let safe = if limit == bytes.len {
+        sr_safe_stream_len(bytes, hold)
+    } else {
+        sr_safe_stream_len(bytes[..limit], hold)
+    }
+    if safe > cur_from {
+        let txt = std.text.from_utf8_lossy(bytes[cur_from..safe])
+        st = sr_anthropic_append_text(mut out, mut st, txt, false)
+        cur_from = safe
+    }
+    (cur_from, false, out, st)
+}
+
+pub fn sr_anthropic_stream_push(
+    raw: i32, model_id: str, bytes: [u8], from: u64, hold: u64, in_think: bool,
+    has_tools: bool, mut st: AnthStream
+) -> (u64, bool, bool, AnthStream) needs { std.sys.Net } {
+    let (nfrom, nthink, out, nst) = sr_anthropic_step(
+        bytes, from, hold, in_think, has_tools, mut st)
+    let ok = if out.len() > 0u64 { sr_send_raw(raw, out) } else { true }
+    (nfrom, nthink, ok, nst)
+}
+
+pub fn sr_anthropic_start(raw: i32, model_id: str, n_prompt: u64) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_anth_start_frame(model_id, n_prompt))
+}
+
+/// Pure finish step for a real-time Anthropic stream: flush held-back
+/// content, emit any parsed tool_use blocks, close the last content block,
+/// and append the stop events. `rest` is the non-tool text returned by
+/// `sr_parse_tool_calls`.
+pub fn sr_anthropic_finish_frames(
+    bytes: [u8], from: u64, in_think: bool, thinking_open: bool, has_tools: bool,
+    rest: str, calls: [ToolCall], stop_reason: str, stop_seq: str, n_comp: u64,
+    mut st: AnthStream
+) -> (str, AnthStream) {
+    let out = ""
+    if calls.len() == 0u64 {
+        let (nfrom, nthink, o1, nst) = sr_anthropic_step(
+            bytes, from, 0u64, in_think, false, mut st)
+        out.push(o1)
+        st = nst
+        if st.open {
+            out.push(sr_anth_stop_frame(st.idx - 1u64))
+            st.open = false
+            st.kind = 0u64
+        }
+        if st.idx == 0u64 {
+            out.push(sr_anth_open_frame(0u64, 2u64))
+            out.push(sr_anth_stop_frame(0u64))
+            st.idx = 1u64
+        }
+        out.push(sr_anth_end_frames(stop_reason, stop_seq, n_comp))
+        return (out, st)
+    }
+    let shown_start = if thinking_open {
+        let rel = sr_find(bytes, "</think>")
+        if rel >= 0 {
+            let end_r = rel.to_u64()
+            let next = end_r + 8u64
+            while next < bytes.len && bytes[next] == 10u8 {
+                next += 1u64
+            }
+            next
+        } else {
+            bytes.len
+        }
+    } else {
+        0u64
+    }
+    let rel = sr_find(bytes[shown_start..], "<tool_call>")
+    let marker_abs = if rel >= 0 { shown_start + rel.to_u64() } else { bytes.len }
+    let (nfrom, nthink, o1, nst) = sr_anthropic_step(
+        bytes, from, 0u64, in_think, true, mut st)
+    out.push(o1)
+    st = nst
+    let prefix_len = if marker_abs >= shown_start { marker_abs - shown_start } else { 0u64 }
+    let rb = std.bytes.of_str(rest)
+    let extra = ""
+    if prefix_len < rb.len() {
+        extra = std.text.from_utf8_lossy(rb[prefix_len..])
+    }
+    if extra.len() > 0u64 {
+        let o2 = ""
+        st = sr_anthropic_append_text(mut o2, mut st, extra, false)
+        out.push(o2)
+    }
+    if st.open {
+        out.push(sr_anth_stop_frame(st.idx - 1u64))
+        st.open = false
+        st.kind = 0u64
+    }
+    let i: u64 = 0
+    while i < calls.len() {
+        out.push(sr_anth_tool_frames(st.idx, calls[i]))
+        st.idx += 1u64
+        i += 1u64
+    }
+    out.push(sr_anth_end_frames(stop_reason, stop_seq, n_comp))
+    (out, st)
+}
+
+pub fn sr_anthropic_finish_stream(
+    raw: i32, model_id: str, bytes: [u8], from: u64, in_think: bool,
+    thinking_open: bool, has_tools: bool, rest: str, calls: [ToolCall],
+    stop_reason: str, stop_seq: str, n_comp: u64, mut st: AnthStream
+) -> AnthStream needs { std.sys.Net } {
+    let (out, nst) = sr_anthropic_finish_frames(
+        bytes, from, in_think, thinking_open, has_tools, rest, calls,
+        stop_reason, stop_seq, n_comp, mut st)
+    let _ = sr_send_raw(raw, out)
+    nst
+}
+
+/// Anthropic streaming `/v1/messages` SSE body. Emits the documented event
+/// sequence in one buffered response: thinking, text, then tool_use blocks.
+pub fn sr_anthropic_sse(reasoning: str, shown: str, calls: [ToolCall], model_id: str, n_prompt: u64, n_comp: u64, stop_reason: str, stop_seq: str) -> str {
+    let out = ""
+    out.push("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":")
+    out.push(sr_json_str(model_id))
+    out.push(",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+    out.push_u64(n_prompt)
+    out.push(",\"output_tokens\":0}}}\n\n")
+    let idx: u64 = 0u64
+    if reasoning.len() > 0u64 {
+        sr_anthropic_push_start(mut out, idx, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}")
+        out.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+        out.push_u64(idx)
+        out.push(",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":")
+        out.push(sr_json_str(reasoning))
+        out.push("}}\n\n")
+        sr_anthropic_push_stop(mut out, idx)
+        idx += 1u64
+    }
+    if shown.len() > 0u64 || (idx == 0u64 && calls.len() == 0u64) {
+        sr_anthropic_push_start(mut out, idx, "{\"type\":\"text\",\"text\":\"\"}")
+        out.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+        out.push_u64(idx)
+        out.push(",\"delta\":{\"type\":\"text_delta\",\"text\":")
+        out.push(sr_json_str(shown))
+        out.push("}}\n\n")
+        sr_anthropic_push_stop(mut out, idx)
+        idx += 1u64
+    }
+    let i: u64 = 0
+    while i < calls.len() {
+        let block = "{\"type\":\"tool_use\",\"id\":\"toolu_"
+        block.push_u64(i)
+        block.push("\",\"name\":")
+        block.push(sr_json_str(calls[i].name))
+        block.push(",\"input\":{}}")
+        sr_anthropic_push_start(mut out, idx, block)
+        out.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+        out.push_u64(idx)
+        out.push(",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":")
+        out.push(sr_json_str(calls[i].arguments))
+        out.push("}}\n\n")
+        sr_anthropic_push_stop(mut out, idx)
+        idx += 1u64
+        i += 1u64
+    }
+    out.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":")
+    out.push(sr_json_str(stop_reason))
+    out.push(",\"stop_sequence\":")
+    if stop_seq.len() > 0u64 { out.push(sr_json_str(stop_seq)) } else { out.push("null") }
+    out.push("},\"usage\":{\"output_tokens\":")
+    out.push_u64(n_comp)
+    out.push("}}\n\n")
+    out.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    out
+}
+
 /// OpenAI streaming delta `tool_calls` array (indexed, with ids).
 pub fn sr_tool_calls_delta_json(calls: [ToolCall]) -> str {
     let out = "["
@@ -780,6 +1384,27 @@ pub fn sr_tool_calls_delta_json(calls: [ToolCall]) -> str {
     }
     out.push("]")
     out
+}
+
+/// Anthropic API error envelope (`{"type":"error","error":{...}}`).
+pub fn sr_anthropic_err_body(status: u64, msg: str) -> str {
+    let kind = if status == 404u64 {
+        "not_found_error"
+    } else if status == 503u64 {
+        "overloaded_error"
+    } else if status == 403u64 {
+        "permission_error"
+    } else if status >= 500u64 {
+        "api_error"
+    } else {
+        "invalid_request_error"
+    }
+    let body = "{\"type\":\"error\",\"error\":{\"type\":\""
+    body.push(kind)
+    body.push("\",\"message\":")
+    body.push(sr_json_str(msg))
+    body.push("}}")
+    body
 }
 
 test "sr_parse_tool_calls extracts template blocks and keeps surrounding text" {
@@ -814,12 +1439,164 @@ test "sr_find handles boundaries" {
     assert sr_find(std.bytes.of_str("abc")[..], "") == 0
 }
 
+test "sr_anthropic_err_body uses Anthropic error types" {
+    let b400 = sr_anthropic_err_body(400u64, "bad")
+    assert b400.starts_with("{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\"")
+    assert b400.contains("\"message\":\"bad\"")
+    assert sr_anthropic_err_body(503u64, "busy").contains("\"overloaded_error\"")
+    assert sr_anthropic_err_body(403u64, "no").contains("\"permission_error\"")
+    assert sr_anthropic_err_body(500u64, "oops").contains("\"api_error\"")
+    assert sr_anthropic_err_body(404u64, "gone").contains("\"not_found_error\"")
+}
+
 test "sr_status_text names all supported error codes" {
     assert sr_status_text(200u64) == "OK"
+    assert sr_status_text(204u64) == "No Content"
     assert sr_status_text(400u64) == "Bad Request"
+    assert sr_status_text(403u64) == "Forbidden"
     assert sr_status_text(404u64) == "Not Found"
+    assert sr_status_text(415u64) == "Unsupported Media Type"
     assert sr_status_text(500u64) == "Internal Server Error"
     assert sr_status_text(503u64) == "Service Unavailable"
+}
+
+test "sr_preflight_head reflects loopback CORS origin and sanitizes headers" {
+    let h = sr_preflight_head("http://localhost:3000", "content-type, x-api-key")
+    assert h.starts_with("HTTP/1.1 204 No Content")
+    assert h.contains("Access-Control-Allow-Origin: http://localhost:3000")
+    assert h.contains("Vary: Origin")
+    assert h.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS")
+    assert h.contains("Access-Control-Allow-Headers: content-type, x-api-key")
+    let bad = sr_preflight_head("https://evil.test", "content-type")
+    assert !bad.contains("Access-Control-Allow-Origin")
+    let def = sr_preflight_head("http://127.0.0.1:8000", "")
+    assert def.contains("x-api-key")
+    let dirty = sr_preflight_head("http://127.0.0.1:8000", "content-type\r\nX-Evil: 1")
+    assert !dirty.contains("X-Evil")
+    assert dirty.contains("anthropic-version")
+    assert sr_preflight_path("/v1/messages") && sr_preflight_path("/v1/chat/completions")
+    assert !sr_preflight_path("/secret")
+}
+
+test "sr_access_refusal enforces loopback Host, same-origin, and JSON POST" {
+    assert sr_loopback_host("127.0.0.1:8000") == true
+    assert sr_loopback_host("LocalHost:8000") == true
+    assert sr_loopback_host("[::1]:8000") == true
+    assert sr_loopback_host("evil.test:8000") == false
+    assert sr_loopback_host("127.0.0.1.evil.test") == false
+    assert sr_loopback_host("") == false
+    assert sr_loopback_origin("") == true
+    assert sr_loopback_origin("http://127.0.0.1:8000") == true
+    assert sr_loopback_origin("http://localhost:8000") == true
+    assert sr_loopback_origin("https://evil.test") == false
+    assert sr_loopback_origin("null") == false
+    assert sr_loopback_origin("http://localhost.evil.test") == false
+    assert sr_loopback_origin("http://localhost:3000\r\nX-Evil: 1") == false
+    assert sr_cors_origin("http://localhost:3000\r\nX-Evil: 1") == ""
+    assert sr_access_refusal("GET", "127.0.0.1:8000", "", "") is .None
+    let bad_host = sr_access_refusal("GET", "evil.test", "", "") ?? SrRefusal { status: 0u64, message: "" }
+    assert bad_host.status == 403u64
+    let bad_origin = sr_access_refusal("GET", "127.0.0.1:8000", "https://evil.test", "") ?? SrRefusal { status: 0u64, message: "" }
+    assert bad_origin.status == 403u64
+    let bad_ct = sr_access_refusal("POST", "127.0.0.1:8000", "", "text/plain") ?? SrRefusal { status: 0u64, message: "" }
+    assert bad_ct.status == 415u64
+    let jsonish = sr_access_refusal("POST", "127.0.0.1:8000", "", "application/json-patch+json") ?? SrRefusal { status: 0u64, message: "" }
+    assert jsonish.status == 415u64
+    assert sr_access_refusal("POST", "127.0.0.1:8000", "", "application/json; charset=utf-8") is .None
+    assert sr_access_refusal("POST", "127.0.0.1:8000", "", "Application/JSON ; charset=utf-8") is .None
+}
+
+test "sr_openai_step streams thinking/text and holds tool calls" {
+    let b = std.bytes.of_str("Hello world")[..]
+    let (from1, think1, out1) = sr_openai_step(true, "qwen4", b, 0u64, 4u64, false, false)
+    assert from1 == 7u64 && !think1
+    assert out1.contains("content") && out1.contains("\"Hello w\"")
+    let (from2, think2, out2) = sr_openai_step(true, "qwen4", b, from1, 0u64, think1, false)
+    assert from2 == 11u64 && out2.contains("\"orld\"")
+    let tb = std.bytes.of_str("plan</think>\nanswer")[..]
+    let (tf, tthink, tout) = sr_openai_step(true, "qwen4", tb, 0u64, 0u64, true, false)
+    assert tf == tb.len() && !tthink
+    assert tout.contains("reasoning_content") && tout.contains("\"plan\"")
+    assert tout.contains("\"content\"") && tout.contains("\"answer\"")
+    let tool = std.bytes.of_str("hi <tool_call>\n<function=weather>")[..]
+    let (hf, hthink, hout) = sr_openai_step(true, "qwen4", tool, 0u64, 0u64, false, true)
+    assert hf == 3u64 && !hthink && hout.contains("\"hi \"")
+}
+
+test "sr_openai_finish_frames flushes text and emits tool_calls" {
+    let b = std.bytes.of_str("hi <tool_call>\n<function=weather>")[..]
+    let calls: [ToolCall] = [ToolCall { name: "weather", arguments: "{\"city\":\"Paris\"}" }]
+    let out = sr_openai_finish_frames(
+        true, "qwen4", b, 0u64, false, false, true, "", calls[..], "tool_calls",
+        10u64, 0u64, 5u64, 100u64, 200u64)
+    assert out.contains("\"hi \"")
+    assert out.contains("\"tool_calls\"")
+    assert out.contains("\"finish_reason\":\"tool_calls\"")
+    assert out.contains("data: [DONE]")
+    let out2 = sr_openai_finish_frames(
+        true, "qwen4", std.bytes.of_str("abc")[..], 0u64, false, false, false, "abc",
+        calls[0..0], "stop", 10u64, 0u64, 1u64, 100u64, 200u64)
+    assert out2.contains("\"abc\"") && out2.contains("\"finish_reason\":\"stop\"")
+    assert out2.contains("data: [DONE]")
+}
+
+test "sr_anthropic_step streams text, thinking transitions, and holds tool calls" {
+    let i0 = AnthStream { open: false, kind: 0u64, idx: 0u64 }
+    let b = std.bytes.of_str("Hello world")[..]
+    let (from1, think1, out1, st1) = sr_anthropic_step(b, 0u64, 4u64, false, false, mut i0)
+    assert from1 == 7u64
+    assert !think1
+    assert st1.open && st1.kind == 2u64 && st1.idx == 1u64
+    assert out1.contains("text_delta") && out1.contains("\"Hello w\"")
+    let s1 = st1
+    let (from2, think2, out2, st2) = sr_anthropic_step(b, from1, 0u64, think1, false, mut s1)
+    assert from2 == 11u64
+    assert out2.contains("\"orld\"")
+    assert st2.open && st2.idx == 1u64
+
+    let tb = std.bytes.of_str("plan</think>\nanswer")[..]
+    let i1 = AnthStream { open: false, kind: 0u64, idx: 0u64 }
+    let (tf, tthink, tout, tst) = sr_anthropic_step(tb, 0u64, 0u64, true, false, mut i1)
+    assert tf == tb.len() && !tthink
+    assert tout.contains("thinking_delta") && tout.contains("\"plan\"")
+    assert tout.contains("content_block_start\",\"index\":1") || tout.contains("\"index\":1,\"content_block\":{\"type\":\"text\"")
+    assert tst.open && tst.kind == 2u64 && tst.idx == 2u64
+
+    let tool = std.bytes.of_str("hi <tool_call>\n<function=weather>")[..]
+    let i2 = AnthStream { open: false, kind: 0u64, idx: 0u64 }
+    let (hf, hthink, hout, hst) = sr_anthropic_step(tool, 0u64, 0u64, false, true, mut i2)
+    assert hf == 3u64 && !hthink
+    assert hout.contains("\"hi \"")
+    assert hst.open && hst.kind == 2u64 && hst.idx == 1u64
+}
+
+test "sr_anthropic_finish_frames flushes held text and emits tool blocks" {
+    let init = AnthStream { open: false, kind: 0u64, idx: 0u64 }
+    let b = std.bytes.of_str("hi <tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")[..]
+    let calls: [ToolCall] = [ToolCall { name: "weather", arguments: "{\"city\":\"Paris\"}" }]
+    let i0 = init
+    let (out, st) = sr_anthropic_finish_frames(
+        b, 0u64, false, false, true, "", calls[..], "tool_use", "", 5u64, mut i0)
+    assert out.contains("\"hi \"")
+    assert out.contains("\"type\":\"tool_use\"")
+    assert out.contains("\"partial_json\":\"{\\\"city\\\":\\\"Paris\\\"}\"")
+    assert out.contains("\"stop_reason\":\"tool_use\"")
+    assert out.contains("event: message_stop")
+    assert st.idx == 2u64 && !st.open
+
+    let b2 = std.bytes.of_str("abc")[..]
+    let i1 = init
+    let (out2, st2) = sr_anthropic_finish_frames(
+        b2, 0u64, false, false, false, "abc", calls[0..0], "end_turn", "", 1u64, mut i1)
+    assert out2.contains("\"text_delta\"") && out2.contains("\"abc\"")
+    assert out2.contains("event: message_stop")
+    assert st2.idx == 1u64 && !st2.open
+
+    let i2 = init
+    let (out3, st3) = sr_anthropic_finish_frames(
+        b2[0..0], 0u64, false, false, false, "", calls[0..0], "end_turn", "", 0u64, mut i2)
+    assert out3.contains("\"type\":\"text\",\"text\":\"\"")
+    assert st3.idx == 1u64 && !st3.open
 }
 
 test "sr_stops accepts a string or list and sr_stop_at picks the earliest" {
@@ -865,9 +1642,10 @@ test "sr_tool_calls_json renders OpenAI function objects" {
 }
 
 test "sr_http_head and sr_sse_head render protocol headers" {
-    assert sr_http_head(200u64, "application/json", 2u64) == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
-    assert sr_http_head(503u64, "application/json", 0u64) == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    assert sr_sse_head() == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    assert sr_http_head(200u64, "application/json", 2u64, "") == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+    assert sr_http_head(200u64, "application/json", 2u64, "http://localhost:3000") == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\nVary: Origin\r\nConnection: close\r\n\r\n"
+    assert sr_http_head(503u64, "application/json", 0u64, "") == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    assert sr_sse_head("") == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
 }
 
 test "sr_sse_delta_frame emits chat and completion chunks" {
@@ -892,6 +1670,69 @@ test "sr_sse_final_frame includes usage, timings, and DONE" {
     let plain = sr_sse_final_frame(false, "qwen4", "length", 8u64, 0u64, 2u64, 0u64, 0u64)
     assert plain.contains("\"object\":\"text_completion\"") == true
     assert plain.ends_with("data: [DONE]\n\n") == true
+}
+
+test "sr_anthropic_stop maps finish states" {
+    assert sr_anthropic_stop("stop", 0u64, "") == "end_turn"
+    assert sr_anthropic_stop("length", 0u64, "") == "max_tokens"
+    assert sr_anthropic_stop("stop", 2u64, "") == "tool_use"
+    assert sr_anthropic_stop("stop", 0u64, "END") == "stop_sequence"
+}
+
+test "sr_anthropic_message renders content blocks and valid JSON" {
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(ToolCall { name: "f", arguments: "{\"x\":1}" })
+    let body = sr_anthropic_message("why", "hi", calls[..], "qwen4", 12u64, 5u64, "tool_use", "")
+    let v = std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?
+    assert v.is_object()
+    assert body.contains("\"type\":\"message\"") == true
+    assert body.contains("\"role\":\"assistant\"") == true
+    assert body.contains("\"type\":\"thinking\",\"thinking\":\"why\",\"signature\":\"\"") == true
+    assert body.contains("\"type\":\"text\",\"text\":\"hi\"") == true
+    assert body.contains("\"type\":\"tool_use\",\"id\":\"toolu_0\",\"name\":\"f\",\"input\":{\"x\":1}") == true
+    assert body.contains("\"stop_reason\":\"tool_use\"") == true
+    assert body.contains("\"input_tokens\":12") == true
+    assert body.contains("\"output_tokens\":5") == true
+
+    let only_text = sr_anthropic_message("", "hello", calls[..0], "qwen4", 3u64, 1u64, "end_turn", "")
+    let v2 = std.json.Value.parse_bytes(std.bytes.of_str(only_text)[..])?
+    assert v2.is_object()
+    assert only_text.contains("\"type\":\"thinking\"") == false
+    let empty = sr_anthropic_message("", "", calls[..0], "qwen4", 1u64, 0u64, "end_turn", "")
+    let v3 = std.json.Value.parse_bytes(std.bytes.of_str(empty)[..])?
+    assert v3.is_object()
+    assert empty.contains("\"type\":\"text\",\"text\":\"\"") == true
+}
+
+test "sr_anthropic_sse emits ordered event stream" {
+    let calls: Vec<ToolCall> = Vec.new()
+    calls.push(ToolCall { name: "f", arguments: "{\"x\":1}" })
+    let sse = sr_anthropic_sse("why", "hi", calls[..], "qwen4", 7u64, 4u64, "tool_use", "")
+    assert sse.starts_with("event: message_start\ndata: {\"type\":\"message_start\"") == true
+    assert sse.ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n") == true
+    assert sse.contains("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}") == true
+    assert sse.contains("\"type\":\"thinking_delta\",\"thinking\":\"why\"") == true
+    assert sse.contains("\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}") == true
+    assert sse.contains("\"type\":\"text_delta\",\"text\":\"hi\"") == true
+    assert sse.contains("\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_0\",\"name\":\"f\",\"input\":{}}") == true
+    assert sse.contains("\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":1}\"") == true
+    assert sse.contains("\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null}") == true
+    assert sse.contains("\"output_tokens\":4") == true
+    // Every data: line must be valid JSON.
+    let rest = sse.clone()
+    let n_data: u64 = 0u64
+    while rest.contains("data: ") {
+        let p = rest.split_once("data: ")?
+        let tail = p.after.clone()
+        let q = tail.split_once("\n")?
+        let line = q.before.clone()
+        let next = q.after.clone()
+        let v = std.json.Value.parse_bytes(std.bytes.of_str(line)[..])?
+        assert v.is_object()
+        n_data += 1u64
+        rest = next
+    }
+    assert n_data == 12u64
 }
 
 /// llama.cpp-compatible /props response for the Web UI.
