@@ -2049,8 +2049,8 @@ kernel void gemm_tensor_q4_0(
     ct_c.store(tD);
 }
 
-// 64-token x 64-feature TensorOps GEMM with BK=64 (padded shared stride 72).
-// Doubles weight reuse per load and halves barrier count vs the 32-token tile.
+// 128-token x 64-feature TensorOps GEMM with BK=64 (padded shared stride 72).
+// Doubles weight reuse per load vs the 64-token tile (kernel name retained).
 kernel void gemm_tensor_q4_0_n64(
     device const uchar* W [[buffer(0)]],
     device const half* X [[buffer(1)]],
@@ -2066,7 +2066,7 @@ kernel void gemm_tensor_q4_0_n64(
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        64, 128, 32, false, true, true,
+        128, 64, 32, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
     auto tA0 = metal::tensor((device half*)X, extents_t(32, 64), strides_t{1, (int)p.K});
@@ -2080,20 +2080,28 @@ kernel void gemm_tensor_q4_0_n64(
             const uint bk = tid & 1u;
             const uint m = m0 + row;
             const uint blk_idx = b + bk;
+            threadgroup half* srow = sa + row * 72u + bk * 32u;
             if (blk_idx < nblocks) {
-                const device uchar* blk = W + (size_t)m * p.row_stride + (size_t)blk_idx * 18u;
-                const half d = (m < p.M) ? *(const device half*)blk : half(0.0f);
-                const half2 sc = half2(d, d);
-                const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
-                const device ushort* qs = (const device ushort*)(blk + 2u);
-                threadgroup half* srow = sa + row * 72u + bk * 32u;
-                #pragma unroll
-                for (uint i = 0; i < 8u; ++i) {
-                    const ushort q = qs[i];
-                    const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
-                    const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
-                    *((threadgroup half2*)(srow + 2u * i)) = p0;
-                    *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
+                if (m < p.M) {
+                    const device uchar* blk = W + (size_t)m * p.row_stride + (size_t)blk_idx * 18u;
+                    const half d = *(const device half*)blk;
+                    const half2 sc = half2(d, d);
+                    const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
+                    const device ushort* qs = (const device ushort*)(blk + 2u);
+                    #pragma unroll
+                    for (uint i = 0; i < 8u; ++i) {
+                        const ushort q = qs[i];
+                        const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
+                        const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
+                        *((threadgroup half2*)(srow + 2u * i)) = p0;
+                        *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint i = 0; i < 8u; ++i) {
+                        *((threadgroup half2*)(srow + 2u * i)) = half2(0.0f);
+                        *((threadgroup half2*)(srow + 16u + 2u * i)) = half2(0.0f);
+                    }
                 }
             }
         }

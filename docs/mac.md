@@ -96,11 +96,11 @@ for the same fp16 Q4_0 GEMM, 3x faster, and is what llama.cpp's
 `mul_mm_tensor.metal` uses. The prefill path is built on it:
 
 - **Dense GEMM**: `gemm_tensor_q4_0` (32-token tile for N <= 32) and
-  `gemm_tensor_q4_0_n64` (64-token x 64-feature x BK=64 tile with padded
+  `gemm_tensor_q4_0_n64` (128-token x 64-feature x BK=64 tile with padded
   shared stride 72 for N > 32) dequantize Q4_0 tiles into threadgroup memory
-  and run Metal 4 TensorOps matmuls. The 64-token tile doubles weight reuse
-  per load and halves the K-loop barrier count; activations are converted to
-  half by producer kernels (norm epilogues, gelu, attention).
+  and run Metal 4 TensorOps matmuls. The 128-token tile doubles weight reuse
+  per load vs the 64-token tile; activations are converted to half by
+  producer kernels (norm epilogues, gelu, attention).
 - **MoE**: router top-8 -> GPU counting sort (`moe_group`) -> split tile list
   (`moe_tiles`, 16-token tiles for experts with <=16 tokens and 32-token
   tiles for the rest) -> grouped TensorOps gate_up/down
