@@ -31,6 +31,38 @@ DFLASH = os.environ.get(
     'Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf')
 
 
+def json_request(obj):
+    body = json.dumps(obj)
+    return body, {'Content-Type': 'application/json',
+                  'Content-Length': str(len(body))}
+
+
+def sse_frames(body):
+    frames = []
+    for frame in body.decode().split('\n\n'):
+        if not frame.strip():
+            continue
+        event = None
+        data = None
+        for line in frame.split('\n'):
+            if line.startswith('event: '):
+                event = line[len('event: '):]
+            elif line.startswith('data: '):
+                payload = line[len('data: '):]
+                data = payload if payload == '[DONE]' else json.loads(payload)
+        frames.append((event, data))
+    return frames
+
+
+def parse_anthropic_sse_body(body):
+    events = []
+    for event, data in sse_frames(body):
+        assert event is not None, body
+        assert data is not None, body
+        events.append((event, data))
+    return events
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0))
@@ -106,11 +138,8 @@ class ServerProtocolTest(unittest.TestCase):
             conn.close()
 
     def post_json(self, path, obj, timeout=120):
-        body = json.dumps(obj)
-        return self.request('POST', path, body,
-                            {'Content-Type': 'application/json',
-                             'Content-Length': str(len(body))},
-                            timeout=timeout)
+        body, headers = json_request(obj)
+        return self.request('POST', path, body, headers, timeout=timeout)
 
     def host_header(self):
         return f'127.0.0.1:{self.port}'.encode()
@@ -625,21 +654,7 @@ class ServerProtocolTest(unittest.TestCase):
 
     @staticmethod
     def parse_anthropic_sse(body):
-        events = []
-        for frame in body.decode().split('\n\n'):
-            if not frame.strip():
-                continue
-            event = None
-            data = None
-            for line in frame.split('\n'):
-                if line.startswith('event: '):
-                    event = line[len('event: '):]
-                elif line.startswith('data: '):
-                    data = json.loads(line[len('data: '):])
-            assert event is not None, frame
-            assert data is not None, frame
-            events.append((event, data))
-        return events
+        return parse_anthropic_sse_body(body)
 
     def test_anthropic_count_tokens(self):
         st, _, body = self.post_json('/v1/messages/count_tokens', {

@@ -137,21 +137,43 @@ def vein(host, mode, emit):
         for b in (4, 8): run(f'users{b}', 'batch-dflash-gen', S1, S2, D2GGUF, f'{P}/code.i32', BATCH_N, b, BATCH_K, 7, 98304, 0)
 
 
-def report(out):
-    path = out + '/runs.jsonl'
+def load_rows(path):
     if not os.path.isfile(path):
         raise SystemExit(f'no runs file at {path}')
+    rows = []
     with open(path) as f:
-        rows = [json.loads(l) for l in f if l.strip()]
-    cols = [c for c in ('gufo off', 'vein off', 'gufo mtp', 'vein spec', 'gufo dflash2', 'vein dflash') if any(r['engine'] == c for r in rows)]
+        for lineno, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise SystemExit(f'{path}:{lineno}: invalid JSON: {e}') from e
+            if not isinstance(row, dict):
+                raise SystemExit(f'{path}:{lineno}: expected a JSON object')
+            rows.append(row)
+    return rows
+
+
+def fmt_tps(values):
+    v = [x for x in values if x]
+    if not v:
+        return '-'
+    return '%.1f [%.1f-%.1f] n%d' % (st.median(v), min(v), max(v), len(v))
+
+
+def report(out):
+    path = out + '/runs.jsonl'
+    rows = load_rows(path)
+    cols = [c for c in ('gufo off', 'vein off', 'gufo mtp', 'vein spec', 'gufo dflash2', 'vein dflash') if any(r.get('engine') == c for r in rows)]
     print('median tok/s [range] over clean runs'); print('%-8s' % 'case', *['%-22s' % c for c in cols])
     for case in (*SOLO, 'users4', 'users8'):
         print('%-8s' % case, end=' ')
         for c in cols:
-            v = [r['tps'] for r in rows if r['engine'] == c and r['case'] == case and not r['foreign'] and r['tps']]
-            print('%-22s' % ('%.1f [%.1f-%.1f] n%d' % (st.median(v), min(v), max(v), len(v)) if v else '-'), end=' ')
+            v = [r.get('tps') for r in rows if r.get('engine') == c and r.get('case') == case and not r.get('foreign') and r.get('tps')]
+            print('%-22s' % fmt_tps(v), end=' ')
         print()
-    print('shared-GPU runs:', sum(bool(r['foreign']) for r in rows), 'of', len(rows))
+    print('shared-GPU runs:', sum(bool(r.get('foreign')) for r in rows), 'of', len(rows))
 
 
 def main():

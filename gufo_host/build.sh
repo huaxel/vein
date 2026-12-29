@@ -10,7 +10,7 @@ fi
 here=$(cd "$(dirname "$0")" && pwd); out=$(mkdir -p "$1" && cd "$1" && pwd)
 source "$here/pins.sh"
 export PATH="${BLOOD_BIN_DIR:-$HOME/.blood/bin}:$PATH"
-repo=${GUFO:-$here/../../gufo}; pin=$GUFO_PIN
+repo="${GUFO:-$here/../../gufo}"; pin="$GUFO_PIN"
 if [ ! -d "$repo" ]; then
   echo "error: Gufo checkout not found at $repo (set GUFO)" >&2
   exit 1
@@ -22,7 +22,7 @@ fi
 # Build exactly the pinned Gufo qwen sources. If the checkout moved on (or has
 # local edits in those paths), use a temporary detached worktree at the pin so
 # the caller's checkout is never modified.
-g=$repo; tmp_root=""
+g="$repo"; tmp_root=""
 cleanup_gufo() {
   if [ -n "$tmp_root" ]; then
     if [ -d "$tmp_root/wt" ]; then
@@ -52,10 +52,10 @@ mapfile -t nix_outs < <(nix build --no-link --print-out-paths \
 if [ "${#nix_outs[@]}" -ne 7 ]; then
   echo "expected 7 Nix outputs, got ${#nix_outs[@]}" >&2; exit 1
 fi
-clr=${nix_outs[0]}
+clr="${nix_outs[0]}"
 inc=(-isystem "${nix_outs[1]}/include" -isystem "${nix_outs[2]}/include" -isystem "${nix_outs[3]}/include" -isystem "${nix_outs[4]}/include")
-gxx=${nix_outs[6]}/bin/g++
-export HIP_PATH=$clr ROCM_PATH=$clr HIP_DEVICE_LIB_PATH="${nix_outs[5]}/amdgcn/bitcode"
+gxx="${nix_outs[6]}/bin/g++"
+export HIP_PATH="$clr" ROCM_PATH="$clr" HIP_DEVICE_LIB_PATH="${nix_outs[5]}/amdgcn/bitcode"
 # Gufo's own flags (qwen4exp_engine/CMakeLists.txt)
 flags=(--offload-arch=gfx1151 -std=c++20 -fPIC -O3 -ffast-math -fno-finite-math-only -DENGINE_ENABLE_HIP=1
        -Wno-unused-command-line-argument -I"$g" -I"$g/include" "${inc[@]}")
@@ -66,11 +66,11 @@ if [[ ! -f "$sig_file" || "$(cat "$sig_file")" != "$sig" ]]; then
   rm -f "$out"/*.o "$out/libgufokernels.so" "$out/cpp-host" "$out/moe-bench" "$out/capture-check" "$out/blood-host"
   printf '%s\n' "$sig" > "$sig_file"
 fi
-r=$g/src/families/qwen/qwen4exp_engine/rocm; objs=(); pids=(); rebuild=0
+r="$g/src/families/qwen/qwen4exp_engine/rocm"; objs=(); pids=(); rebuild=0
 cc() {
-  local o=$out/$1.o; shift
+  local o="$out/$1.o"; shift
   objs+=("$o")
-  local src="${@: -1}"
+  local src="${*: -1}"
   local need=0
   if [[ ! -f "$o" ]]; then
     need=1
@@ -84,13 +84,13 @@ cc() {
   "$clr/bin/hipcc" -x hip "${flags[@]}" "$@" -c -o "$o" &
   pids+=($!)
 }
-for f in kernels kernels_gemm kernels_moe kernels_routed_gemm kernels_gdn kernels_small_gemm kernels_attention kernels_select kernels_regw_gemm; do cc $f "$r/$f.hip.cpp"; done
+for f in kernels kernels_gemm kernels_moe kernels_routed_gemm kernels_gdn kernels_small_gemm kernels_attention kernels_select kernels_regw_gemm; do cc "$f" "$r/$f.hip.cpp"; done
 cc w8a8_wave64 -mwavefrontsize64 "$r/w8a8_wave64.hip"
 cc dflash2 -Xclang -target-feature -Xclang -real-true16 "$r/dflash2.hip"
 # the Q6_K output head lives in Gufo's vendored llama.cpp tier (C interface)
-m=$g/src/families/qwen/qwen4exp_mmq
+m="$g/src/families/qwen/qwen4exp_mmq"
 for f in qwen4exp_ggml_stubs qwen4exp_mmq mmid head_screen q6k_head_screen mmvq moe_wave32 quantize; do
-  cc mmq_$f -std=c++17 -DGGML_HIP_NO_VMM -Wno-unused-value -isystem "$m" "$m/$f.hip.cpp"
+  cc "mmq_$f" -std=c++17 -DGGML_HIP_NO_VMM -Wno-unused-value -isystem "$m" "$m/$f.hip.cpp"
 done
 cc shim "$here/shim.cpp"
 cc blood_ffn "$here/blood_ffn.hip.cpp"

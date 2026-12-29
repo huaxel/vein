@@ -75,6 +75,12 @@ def gufo_burst(text, toks, reps=3):
     return out
 
 
+def packed_prefill_argv(binary, tok_path, n, b, reps):
+    if n <= 0 or b <= 0 or reps <= 0:
+        raise ValueError(f'packed-prefill needs n>0, b>0 and reps>0, got n={n} b={b} reps={reps}')
+    return [binary, 'packed-prefill', S1, S2, tok_path, str(n), str(b), str(reps)]
+
+
 def vein_burst(host, tok_path, reps=3):
     if reps < 1:
         raise ValueError('reps must be >= 1')
@@ -85,7 +91,7 @@ def vein_burst(host, tok_path, reps=3):
     out = {}
     for n, b in CASES:
         quiet()
-        r = subprocess.run([binary, 'packed-prefill', S1, S2, tok_path, str(n), str(b), str(reps)],
+        r = subprocess.run(packed_prefill_argv(binary, tok_path, n, b, reps),
                            env=env, capture_output=True, text=True, timeout=400)
         o = r.stdout + r.stderr
         if r.returncode: sys.exit(f'vein {b}x{n} rc={r.returncode}\n{o[-600:]}')

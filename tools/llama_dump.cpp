@@ -6,6 +6,7 @@
 // shape. Used to compare vein's forward pass layer by layer.
 #include "llama.h"
 #include "ggml.h"
+#include "llama_dump_args.h"
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -72,15 +73,21 @@ static bool cb(struct ggml_tensor * t, bool ask, void * ud) {
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 5) {
-        fprintf(stderr, "usage: %s MODEL.gguf IDS.u32 OUTDIR NAME_SUBSTR...\n", argv[0]);
+    DumpArgs args;
+    std::string arg_error;
+    if (!parse_dump_args(argc, argv, args, arg_error)) {
+        if (arg_error == "usage") {
+            fprintf(stderr, "usage: %s MODEL.gguf IDS.u32 OUTDIR NAME_SUBSTR...\n", argv[0]);
+            return 2;
+        }
+        fprintf(stderr, "%s\n", arg_error.c_str());
         return 2;
     }
-    const char * model_path = argv[1];
-    const char * ids_path = argv[2];
+    const char * model_path = args.model_path.c_str();
+    const char * ids_path = args.ids_path.c_str();
     Ctx c;
-    c.outdir = argv[3];
-    for (int i = 4; i < argc; ++i) c.filters.push_back(argv[i]);
+    c.outdir = args.outdir;
+    c.filters = args.filters;
 
     FILE * f = fopen(ids_path, "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", ids_path); return 1; }
