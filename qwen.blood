@@ -390,6 +390,10 @@ priv fn q_tensor(tensors: Map<str, TensorInfo>, name: str) -> TensorInfo fails {
     tensors.get(name) ?? fail std.Malformed { at: 52_005u64 }
 }
 
+priv fn q_moe_quant_ok(ty: u64) -> bool {
+    ty == 14u64 || ty == 21u64 || ty == 23u64
+}
+
 priv fn q_row_stride(ty: u64, k: u64) -> u64 fails { std.Malformed, EngineFail } {
     if ty == 8u64 { return (k / 32u64) * 34u64 }
     if ty == 0u64 { return k * 4u64 }
