@@ -485,8 +485,9 @@ an explicit HIP stream with prefetch disabled during capture:
   `{"tokens":[...]}`)
 - static llama.cpp Web UI when `WEBUI_DIR` is passed (e.g. `gufo_host/webui`,
   a copied llama.cpp UI build, MIT): `/` serves its `index.html` and assets
-- `POST /v1/completions` (raw `prompt` text)
-- `POST /v1/chat/completions` (Qwen4 chat template rendered in Blood by
+- `POST /v1/completions` (raw `prompt` text; `/completion` and
+  `/v1/completion` are aliases)
+- `POST /v1/chat/completions` (alias `/chat/completions`; Qwen4 chat template rendered in Blood by
   `chat_template.blood`, then tokenized with `tokenizer.blood`; supports
   `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `tools`; with
   `tools`, generated `<tool_call>` blocks become OpenAI `tool_calls` with

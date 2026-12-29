@@ -1111,7 +1111,9 @@ priv fn m_handle_request(
         m_close_raw(raw)
         return false
     }
-    if req.method != "POST" || (req.path != "/v1/completions" && req.path != "/v1/chat/completions" && !is_anthropic) {
+    let is_completion = req.path == "/v1/completions" || req.path == "/completion" || req.path == "/v1/completion"
+    let is_chat_route = req.path == "/v1/chat/completions" || req.path == "/chat/completions" || is_anthropic
+    if req.method != "POST" || (!is_completion && !is_chat_route) {
         if req.method == "GET" && webui_path.len() > 0u64 {
             if sr_find(std.bytes.of_str(req.path)[..], "..") >= 0 {
                 let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin, rid.clone())
@@ -1134,7 +1136,7 @@ priv fn m_handle_request(
         m_close_raw(raw)
         return false
     }
-    let is_chat = req.path == "/v1/chat/completions" || is_anthropic
+    let is_chat = req.path == "/v1/chat/completions" || req.path == "/chat/completions" || is_anthropic
     let parsed = try {
         std.json.Value.parse_bytes(req.body[..])?
     } catch {

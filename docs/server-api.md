@@ -23,10 +23,10 @@ Every server binds loopback only and enforces the policy in
 | `/slots/unpin` | `POST` `{}` or `{"id":N}` → `{"unpinned":N}`; clears pinned prefix slots | — | — |
 | `/tokenize` | `POST` `{"content":...}` → `{"tokens":[...]}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` |
 | `/v1/completions` | `POST` raw `prompt`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
-| `/completion` | — | `POST`; JSON or OpenAI text-completion SSE | `POST`; JSON or OpenAI text-completion SSE |
-| `/v1/completion` | — | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
+| `/completion` | `POST` alias for `/v1/completions`, JSON or SSE | `POST`; JSON or OpenAI text-completion SSE | `POST`; JSON or OpenAI text-completion SSE |
+| `/v1/completion` | `POST` alias for `/v1/completions`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
 | `/v1/chat/completions` | `POST` OpenAI chat, tools, JSON or real-time SSE | `POST` OpenAI chat, tools, stop, JSON or real-time SSE | `POST` OpenAI chat, tools, stop, JSON or real-time SSE |
-| `/chat/completions` | — | `POST` alias for `/v1/chat/completions` | `POST` alias for `/v1/chat/completions` |
+| `/chat/completions` | `POST` alias for `/v1/chat/completions` | `POST` alias for `/v1/chat/completions` | `POST` alias for `/v1/chat/completions` |
 | `/v1/messages` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` |
 | `/v1/messages/count_tokens` | `POST` → `{"input_tokens":N}` | `POST` → `{"input_tokens":N}` | `POST` → `{"input_tokens":N}` |
 | `/` | `GET` static WebUI index (`index.html` and assets) when `WEBUI_DIR` is set | — | — |

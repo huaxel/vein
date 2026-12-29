@@ -89,7 +89,8 @@ pub fn sr_json_error_body(msg: str) -> str {
 pub fn sr_preflight_path(path: str) -> bool {
     path == "/health" || path == "/v1/models" || path == "/props" ||
     path == "/slots" || path == "/slots/unpin" || path == "/tokenize" || path == "/v1/completions" ||
-    path == "/v1/chat/completions" || path == "/v1/messages" ||
+    path == "/completion" || path == "/v1/completion" ||
+    path == "/v1/chat/completions" || path == "/chat/completions" || path == "/v1/messages" ||
     path == "/v1/messages/count_tokens" || path == "/"
 }
 

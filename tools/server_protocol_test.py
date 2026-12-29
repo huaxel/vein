@@ -383,6 +383,34 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertEqual(final['usage']['completion_tokens'],
                          plain['usage']['completion_tokens'])
 
+    def test_linux_route_aliases(self):
+        req = {'prompt': 'Say hello', 'max_tokens': 2, 'temperature': 0}
+        st, _, base_body = self.post_json('/v1/completions', req)
+        self.assertEqual(st, 200)
+        base = json.loads(base_body)
+        for path in ('/completion', '/v1/completion'):
+            st, _, body = self.post_json(path, req)
+            self.assertEqual(st, 200, path)
+            got = json.loads(body)
+            self.assertEqual(got['choices'][0]['text'], base['choices'][0]['text'], path)
+            self.assertEqual(got['object'], 'text_completion', path)
+
+        chat = {'messages': [{'role': 'user', 'content': 'Say hello'}],
+                'max_tokens': 2, 'temperature': 0}
+        st, _, base_chat = self.post_json('/v1/chat/completions', chat)
+        self.assertEqual(st, 200)
+        st, _, alias_chat = self.post_json('/chat/completions', chat)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(alias_chat)['choices'][0]['message']['content'],
+                         json.loads(base_chat)['choices'][0]['message']['content'])
+
+        raw = self.raw_request(
+            b'OPTIONS /completion HTTP/1.1\r\nHost: ' + self.host_header() +
+            b'\r\nOrigin: http://localhost:3000\r\n'
+            b'Access-Control-Request-Method: POST\r\n\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 204 No Content'), raw[:80])
+        self.assertIn(b'Access-Control-Allow-Origin: http://localhost:3000', raw)
+
     def test_chat_tool_call_and_stop_sequence(self):
         st, _, body = self.post_json('/v1/completions', {
             'prompt': 'What is the capital of France? Answer in one word.',
