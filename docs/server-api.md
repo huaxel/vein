@@ -69,7 +69,9 @@ slot is pinned or busy, requests return `503`. `pin_prefix` requires
 `cache_prompt` to remain enabled; a request with `"cache_prompt": false` skips
 both cache reads and snapshot writes, so it can be used as a cold baseline.
 Set `VEIN_PROMPT_CACHE_DIR=<dir>` on the Linux server to persist pinned-prefix
-snapshots to disk and reload the longest matching prefix after a restart.
+snapshots to disk and reload the longest matching prefix after a restart. Saves
+rename a temporary file into place and prune oldest snapshots above
+`VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk saves).
 
 ## Error shapes
 

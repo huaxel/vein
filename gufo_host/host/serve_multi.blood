@@ -46,6 +46,8 @@ struct MSlot {
     cache_prompt: bool,
     /// Optional directory for disk-persisted pinned prompt snapshots.
     disk_dir: str,
+    /// Maximum total bytes of persisted prompt snapshots; 0 disables disk saves.
+    disk_max: u64,
     /// Prompt tokens whose recurrent state and raw logits are saved in snap_*.
     pcache: Vec<u8>,
     pcache_valid: bool,
@@ -92,7 +94,7 @@ priv fn m_slot_new() -> MSlot {
         out_bytes: Vec.new(), sent_bytes: 0u64, in_think: false, hold: 0u64,
         produced: 0u64, finish: "length", stop_seq: "", alive: true,
         prompt_ns: 0u64, decode_start_ns: 0u64, rng: 0u64,
-        cache: Vec.new(), cache_valid: false, cache_prompt: true, disk_dir: "", pcache: Vec.new(), pcache_valid: false,
+        cache: Vec.new(), cache_valid: false, cache_prompt: true, disk_dir: "", disk_max: 0u64, pcache: Vec.new(), pcache_valid: false,
         pin_requested: false, pinned_prefix: false,
         snap_conv: Vec.new(), snap_state: Vec.new(), snap_ple: Vec.new(), snap_logits: 0u64,
         full_logits: false, d2_ready: false, d2_avail: false,
@@ -495,6 +497,66 @@ priv fn m_prompt_hash(bytes: [u8]) -> u64 {
     h
 }
 
+struct MDiskFile {
+    modified: i64,
+    size: u64,
+    path: str,
+}
+
+priv fn m_disk_max_from_mb(raw: str) -> u64 {
+    if raw.len() == 0u64 { return 512u64 * 1024u64 * 1024u64 }
+    let mb = try {
+        std.num.parse_u64(raw.clone())?
+    } catch {
+        std.Malformed { .. } => 512u64,
+        std.Overflow { .. } => 512u64,
+    }
+    if mb > 1_000_000u64 { return 1_000_000u64 * 1024u64 * 1024u64 }
+    mb * 1024u64 * 1024u64
+}
+
+priv fn m_disk_tmp_path(path: str) -> str {
+    let t = path.clone()
+    t.push(".tmp")
+    t
+}
+
+priv fn m_disk_prune(dir: str, max_bytes: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir.clone()) ?? Vec.new()
+    let files: Vec<MDiskFile> = Vec.new()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(".bin") {
+            let path = std.path.join(dir, e.name.clone())
+            let st = try {
+                std.sys.Fs.stat(path.clone())?
+            } catch {
+                std.sys.IoError { .. } => {
+                    i += 1u64
+                    continue
+                },
+            }
+            files.push(MDiskFile { modified: st.modified.ns, size: st.len, path: path })
+            total += st.len
+        }
+        i += 1u64
+    }
+    files.sort_by { a, b => if a.modified < b.modified { std.Ordering.Less } else if a.modified > b.modified { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let j: u64 = 0u64
+    while total > max_bytes && j < files.len() {
+        let _ = try {
+            std.sys.Fs.remove(files[j].path.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        total -= files[j].size
+        j += 1u64
+    }
+}
+
 priv fn m_disk_path(dir: str, hash: u64) -> str {
     let p = dir.clone()
     p.push("/p")
@@ -609,7 +671,7 @@ priv fn m_disk_find(dir: str, pids: [u32]) -> (u64, str) needs { std.sys.Fs } {
 
 priv fn m_disk_save(si: u64, sts_all: [LState], slots: Vec<MSlot>) needs { std.Unsafe, Hip, std.sys.Fs } {
     let dir = slots[si].disk_dir.clone()
-    if dir.len() == 0u64 { return () }
+    if dir.len() == 0u64 || slots[si].disk_max == 0u64 { return () }
     let n = slots[si].n_prompt
     if n == 0u64 || slots[si].pcache.len() != n * 4u64 { return () }
     let header = m_disk_header(slots[si].pcache[..], n)
@@ -651,10 +713,34 @@ priv fn m_disk_save(si: u64, sts_all: [LState], slots: Vec<MSlot>) needs { std.U
     }
     ptrs.push(slots[si].snap_logits)
     sizes.push(VOCAB * 4u64)
-    let path = m_disk_path(dir, m_prompt_hash(slots[si].pcache[..]))
-    let pb = std.bytes.of_str(path)
+    let path = m_disk_path(dir.clone(), m_prompt_hash(slots[si].pcache[..]))
+    let tmp = m_disk_tmp_path(path.clone())
+    let pb = std.bytes.of_str(tmp.clone())
     let rc = Hip.write_device_segments(pb[..], header[..], ptrs[..], sizes[..])
-    let _ = rc
+    if rc == 0i32 {
+        let renamed = try {
+            std.sys.Fs.rename(tmp.clone(), path.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !renamed {
+            let _ = try {
+                std.sys.Fs.remove(tmp.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    } else {
+        let _ = try {
+            std.sys.Fs.remove(tmp.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    m_disk_prune(dir, slots[si].disk_max)
 }
 
 priv fn m_disk_load(
@@ -900,7 +986,7 @@ priv fn m_prompt_text(parsed: std.json.Value, is_chat: bool) -> (str, bool) fail
 /// Handle one parsed request; static endpoints are answered directly.
 priv fn m_handle_request(
     req: ServeRequest, raw: i32, tok: u64, eos: u64, think_end_id: u64, model_id: str,
-    chat_tmpl: str, webui_path: str, cache_dir: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
+    chat_tmpl: str, webui_path: str, cache_dir: str, cache_max: u64, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work
@@ -1339,6 +1425,7 @@ priv fn m_handle_request(
     slots[si].pcache_valid = false
     slots[si].cache_prompt = cache_prompt
     slots[si].disk_dir = cache_dir.clone()
+    slots[si].disk_max = cache_max
     slots[si].pin_requested = pin_prefix
     slots[si].pinned_prefix = false
     slots[si].d2_ready = use_d2_prompt
@@ -1660,7 +1747,7 @@ priv fn m_admit_pending(
 priv fn m_step_conns(
     listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<SrConn>,
     tok: u64, eos: u64, think_end_id: u64, model_id: str,
-    chat_tmpl: str, webui_path: str, cache_dir: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
+    chat_tmpl: str, webui_path: str, cache_dir: str, cache_max: u64, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work
@@ -1734,7 +1821,7 @@ priv fn m_step_conns(
                     std.sys.IoError { .. } => false,
                 }
                 sr_prepare_write(c.raw)
-                let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, cache_dir, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
+                let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, cache_dir, cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
                 did = true
             },
             .Bad => {
@@ -1903,6 +1990,7 @@ priv fn m_prefill_step(
 
 pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let prompt_cache_dir = std.sys.Env.var("VEIN_PROMPT_CACHE_DIR") ?? ""
+    let prompt_cache_max = m_disk_max_from_mb(std.sys.Env.var("VEIN_PROMPT_CACHE_MAX_MB") ?? "")
     if prompt_cache_dir.len() > 0u64 {
         let _ = try {
             std.sys.Fs.make_dir_all(prompt_cache_dir.clone())?
@@ -2152,7 +2240,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         }
         let ne = std.sys.Poll.wait(mut poller, mut evs, timeout)?
         let did_conn = if ne > 0u64 || conns.len() > 0u64 {
-            m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+            m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
         } else {
             false
         }
@@ -2183,7 +2271,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                         let rem = deadline - now
                         let ne2 = std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?
                         if ne2 > 0u64 || conns.len() > 0u64 {
-                            let _ = m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+                            let _ = m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
                         }
                     }
                 }
@@ -2879,4 +2967,17 @@ test "m_unpin_prefix_slots clears one or all pinned prefixes" {
     assert slots[2].pinned_prefix && slots[2].pcache_valid
     assert m_unpin_prefix_slots(mut slots, -1i64) == 1u64
     assert !slots[2].pinned_prefix && !slots[2].pcache_valid
+}
+
+
+test "m_disk_max_from_mb defaults clamps and parses" {
+    assert m_disk_max_from_mb("") == 512u64 * 1024u64 * 1024u64
+    assert m_disk_max_from_mb("1") == 1024u64 * 1024u64
+    assert m_disk_max_from_mb("0") == 0u64
+    assert m_disk_max_from_mb("bad") == 512u64 * 1024u64 * 1024u64
+    assert m_disk_max_from_mb("1000001") == 1_000_000u64 * 1024u64 * 1024u64
+}
+
+test "m_disk_tmp_path appends suffix" {
+    assert m_disk_tmp_path("/tmp/cache/p42.bin") == "/tmp/cache/p42.bin.tmp"
 }
