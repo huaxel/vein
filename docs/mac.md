@@ -111,8 +111,14 @@ for the same fp16 Q4_0 GEMM, 3x faster, and is what llama.cpp's
   output is stored in sorted order and the
   combine kernel reads it through an inverse map, avoiding a scatter pass.
   `moe_gelu_mul_batch` writes only the f16 activation consumed by the grouped
-  down kernels, and `rms_norm_epilogue_moe_batch` caches combined partials in
-  registers.
+  down kernels and uses `float4`/`half4` vector loads when `n_ff_exp` is
+  divisible by 4. `rms_norm_epilogue_moe_fused_batch` fuses the MoE combine,
+  post-FFN norm, layer residual, and next-layer norm into one prefill dispatch,
+  keeping the three-stage normalization order. `rms_norm_epilogue3_batch`
+  writes `xn2` directly as half, so `moe_gather_x_half` copies half-to-half
+  with 16-byte `uint4` loads. Quiet paired profile total falls about 1.15%
+  normalized by the unchanged dense reference; logits stay bit-identical at
+  N=32 and N=512.
 - **Router**: `rms_norm_epilogue3_batch` also writes the normalized half
   router activation in the same pass as the FFN norms; router weights are
   converted once at load to f16 (`router_w_h`, reused by decode and prefill)
@@ -215,9 +221,15 @@ decoding against the target engine:
   DFlash spec prompt this cut the profile total from 532 ms to 521 ms (~2%)
   with identical greedy output; the router half GEMM stayed on the 32-token
   tile because the 64-token half kernel was slightly slower at N=512.
-- **Adaptive fallback**: if accepted drafts per round fall below 0.9 after
-  8 rounds, the loop switches to plain `g4_forward` decode (reusing the same
-  target KV cache) instead of continuing to lose to verification overhead.
+- **Adaptive fallback**: the loop switches to plain `g4_forward` decode
+  (reusing the same target KV cache) once observed acceptance shows
+  speculation is not paying: after 3 rounds if fewer than one draft per round
+  was accepted, or after 4 rounds below 1.5 per round. Target features for
+  accepted drafts plus the bonus token are injected inside the next draft
+  command buffer instead of a separate commit, and only `acc + 1` rows are
+  injected. On low-acceptance prompts this cuts rounds from 8 to 3-5 and
+  raises throughput from 40.7 to 46.3 t/s (fr) and 42.6 to 46.2 t/s (hc2),
+  with identical greedy output; count stays neutral near 59 t/s.
 - **Sampled DFlash**: for `temperature > 0` the draft logits rows are turned
   into normalized top-k/top-p/min-p/temperature distributions on the CPU and
   draft tokens are drawn from them; target verification applies speculative
@@ -313,9 +325,12 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
     MoE down outputs are stored as half partials and combined in float, halving
     the combine kernel's read traffic (12 ms -> 6 ms). IQ4_XS quant bytes are
     loaded as four `uint` words per block instead of 16 byte loads (~1.4-1.7 ms
-    per 512-token prefill). Prefill is now ~512-516 ms (~993-1000 t/s), matching
-    mlx-lm (1001 t/s) within run noise; logits remain bit-identical at N=32
-    (maxdiff 0.0).
+    per 512-token prefill). Routed IQ4_XS expert rows are repacked at load into
+    aligned quant and scale blocks (exact quant values and scales preserved);
+    decode GEMVs and grouped prefill kernels read the aligned layout with
+    `uint4` loads (~1.7-2.5 ms less per 512-token prefill, decode neutral).
+    IQ3_S expert repacking was tried and reverted because the loss of block
+    locality slowed both decode and prefill.
   - **Router**: F32 router weights converted once to half at load and run with
     a device-weight TensorOps GEMM; router selection runs one threadgroup per
     token. Alpha/beta F32 projections use a batched F32 GEMM.
@@ -327,15 +342,19 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
     both f32 and half attention-norm views in one pass.
   - **Full attention**: batched Q/K norm+RoPE, KV store and online-softmax
     attention over an f16 KV cache for all 512 tokens (same f16 KV for the
-    MTP layer). KV memory halved vs f32; vectorized half4 loads; each
-    simdgroup processes four query tokens together, loading each K/V row once
-    for the group (attention 20 ms -> 15 ms). 512-token prefill is ~527-543
-    ms (~940-1000 t/s) on a quiet host (dense double-K saves ~4-5 ms;
-    4-query attention saves ~4-9 ms; half2 MoE dequant saves ~1-3 ms; half
-    MoE down partials save ~7 ms; IQ4_XS word loads save ~1-3 ms), random-512 prefill vs sequential top-1
-    agreement with 10/10 top-10 overlap and MAE 0.060; 17/32/100-token
-    chunks also agree on top-1 with 10/10 top-10 overlap; greedy and MTP chat
-    output unchanged.
+    MTP layer). KV memory halved vs f32; vectorized half4 loads. For prompts
+    of 64 tokens or more a TensorOps path (`q_attn_qk_tensor` 32x32 tiles,
+    `q_attn_softmax` causal row softmax, `q_attn_pv_tensor` 32x64 tiles,
+    `q_attn_gate_half`) replaces the 4-query scalar kernel, cutting attention
+    from about 15.6 to 6.6 ms per 512-token prefill; shorter prompts keep the
+    4-query path. The TensorOps attention uses half precision for P, so N=512
+    top-1 is unchanged while top-10 order can differ slightly (maxdiff 0.38);
+    N=32 logits stay bit-identical. 512-token prefill is estimated at
+    ~502-504 ms (~1015-1020 t/s) from paired kernel deltas; a clean wall
+    measurement was blocked by host contention. Random-512 prefill vs
+    sequential agrees on top-1 with 10/10 top-10 overlap and MAE 0.060;
+    17/32/100-token chunks also agree on top-1 with 10/10 top-10 overlap;
+    greedy and MTP chat output unchanged.
   - **Fallback**: `VEIN_Q4 != 31` (or `VEIN_PREFILL=0`) takes the sequential
     decode loop for prefill, useful for debugging and exact dense-Q8 runs.
 - **MTP speculative decode (greedy)**: the local GGUF's `blk.40` nextn block

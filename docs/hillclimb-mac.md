@@ -125,3 +125,23 @@ MoE 32 gu 120.0 -> 115.5, down 58.2 -> 56.6; MoE 16 gu 40.3 -> 37.4, down
 within-run spread ~0.5%. **Wall target >=+3% is not met** (profile target met;
 wall gain +1.78%). Earlier contended wall runs ranged 975-1068 tps and were
 not used for the verdict.
+
+
+## Climb 3: parallel Mac kernel tracks (2026-12-30)
+
+Three workers ran in isolated worktrees with a shared `/tmp/vein-gpu.lock`
+so only one model was resident at a time. Host contention (unrelated cargo,
+pytest, and llama-server jobs) made wall timings unreliable, so verdicts use
+paired kernel-level profiles and exact parity checks.
+
+| Track | Kept changes | Measured mechanism delta | Reverted |
+|---|---|---|---|
+| Qwen3.6 MoE/attention | IQ4_XS expert row repack into aligned quant/scale blocks; TensorOps prefill attention for prompts >= 64 tokens | `moe_t_iq4xs` ~44.5->44.0 ms, `moe_t16_iq4xs` ~35.7->34.5 ms; attention ~15.6->6.6 ms per 512 tokens; decode neutral | IQ3_S repack (decode and prefill slower), two-K-block MoE barriers (neutral), explicit float4 dense decode rewrite (neutral) |
+| Gemma-4 prefill/decode | Fused MoE prefill epilogue, half `xn2` with vectorized `moe_gather_x_half`, vectorized GELU kernels | Quiet paired profile total/dense 2.856->2.823 (~-1.15%); gather 7.64->5.32 ms, epilogue pair 13.82->11.87 ms, epi3 7.13->6.29 ms, gelu 2.16->1.99 ms | Paired MoE sub-tiles, 64-token MoE descriptor, three-bucket MoE, stride-72 padding, fused gate_up+gelu (all neutral or slower) |
+| Gemma-4 DFlash | Earlier adaptive fallback, deferred/reduced injection inside next draft command buffer, streaming double-free fix | Quiet window: `fr` 40.7->46.3 t/s (+13.6%), `hc2` 42.6->46.2 t/s (+8.6%), `count` neutral ~59 t/s; greedy output token-identical | Fused draft kernels, pair-loaded Q4 head, hoisted float2 nibble conversion, half2 Q4 head, 8-simdgroup head, prompt-injection chunking (neutral/slower) |
+
+Guardrails: prefill logits maxdiff 0.0 for Gemma-4 at N=32/512; Qwen greedy
+output token-identical and N=32 logits exact; DFlash greedy/sampled/streaming
+parity preserved; build ok, `blood lint` 0 findings on changed files,
+`just check-metal` passes, VM tests 251/251. Clean wall numbers remain
+pending a quiet host window.
