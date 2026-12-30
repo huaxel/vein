@@ -39,41 +39,67 @@ void CleanupDense() {
   g_dense.arg_size = 0;
 }
 
+bool LoadDenseKernel(const std::string& dir, const char* name, const char* sym, const char* who,
+                     hipModule_t* mod, hipFunction_t* fn) {
+  const bool embedded = dir.empty() || access((dir + "/" + name).c_str(), R_OK) != 0;
+  hipError_t e;
+  if (embedded) {
+    const unsigned char* data = nullptr;
+    std::size_t len = 0;
+    if (!vein_blood_embedded_kernel(name, &data, &len)) {
+      std::fprintf(stderr, "%s: kernel %s not found\n", who, name);
+      return false;
+    }
+    e = hipModuleLoadData(mod, data);
+    if (e != hipSuccess) {
+      std::fprintf(stderr, "%s: hipModuleLoadData(%s) failed: %s\n", who, name,
+                   hipGetErrorString(e));
+      (void)hipGetLastError();
+      return false;
+    }
+  } else {
+    const std::string path = dir + "/" + name;
+    e = hipModuleLoad(mod, path.c_str());
+    if (e != hipSuccess) {
+      std::fprintf(stderr, "%s: hipModuleLoad(%s) failed: %s\n", who, path.c_str(),
+                   hipGetErrorString(e));
+      (void)hipGetLastError();
+      return false;
+    }
+  }
+  e = hipModuleGetFunction(fn, *mod, sym);
+  if (e != hipSuccess) {
+    std::fprintf(stderr, "%s: hipModuleGetFunction(%s) failed: %s\n", who, sym,
+                 hipGetErrorString(e));
+    (void)hipModuleUnload(*mod);
+    *mod = nullptr;
+    *fn = nullptr;
+    (void)hipGetLastError();
+    return false;
+  }
+  return true;
+}
+
 bool EnsureInit() {
   if (g_dense.init_state != 0) {
     return g_dense.init_state == 1;
   }
   const std::string dir = vein_blood::KernelDir("VEIN_BLOOD_DENSE_DIR");
-  if (dir.empty()) {
+  if (dir.empty() && !vein_blood::HasKernel(dir, "q8f16reg_wmma.hsaco")) {
     g_dense.init_state = -1;
     return false;
   }
-  const std::string path = dir + "/q8f16reg_wmma.hsaco";
-  const int ksize = vein_blood::ReadKernargSize(path);
+  const int ksize = vein_blood::KernelKernargSize(dir, "q8f16reg_wmma.hsaco");
   if (ksize != 36 && ksize != 40) {
     std::fprintf(stderr,
-                 "blood_dense: %s has kernarg size %d, expected 36 or 40 (incompatible Blood "
-                 "kernel ABI; rebuild with blood_gpu/build_pure.sh); disabling Blood dense\n",
-                 path.c_str(), ksize);
+                 "blood_dense: q8f16reg_wmma.hsaco has kernarg size %d, expected 36 or 40 "
+                 "(incompatible Blood kernel ABI; rebuild with blood_gpu/build_pure.sh); "
+                 "disabling Blood dense\n", ksize);
     g_dense.init_state = -1;
     return false;
   }
-  hipError_t e = hipModuleLoad(&g_dense.mod, path.c_str());
-  if (e != hipSuccess) {
-    std::fprintf(stderr, "blood_dense: hipModuleLoad(%s) failed: %s\n", path.c_str(),
-                 hipGetErrorString(e));
-    (void)hipGetLastError();
-    g_dense.init_state = -1;
-    return false;
-  }
-  e = hipModuleGetFunction(&g_dense.fn, g_dense.mod, "k_q8f16reg_wmma_kernel");
-  if (e != hipSuccess) {
-    std::fprintf(stderr, "blood_dense: hipModuleGetFunction failed: %s\n", hipGetErrorString(e));
-    (void)hipModuleUnload(g_dense.mod);
-    g_dense.mod = nullptr;
-    g_dense.fn = nullptr;
-    g_dense.arg_size = 0;
-    (void)hipGetLastError();
+  if (!LoadDenseKernel(dir, "q8f16reg_wmma.hsaco", "k_q8f16reg_wmma_kernel", "blood_dense",
+                       &g_dense.mod, &g_dense.fn)) {
     g_dense.init_state = -1;
     return false;
   }
@@ -88,37 +114,23 @@ bool EnsureW8A8Init() {
     return g_w8a8.init_state == 1;
   }
   const std::string dir = vein_blood::KernelDir("VEIN_BLOOD_DENSE_DIR");
-  if (dir.empty()) {
+  if (dir.empty() && !vein_blood::HasKernel(dir, "w8a8gemm_wmma.hsaco")) {
     g_w8a8.init_state = -1;
     return false;
   }
-  const std::string path = dir + "/w8a8gemm_wmma.hsaco";
-  const int ksize = vein_blood::ReadKernargSize(path);
+  const int ksize = vein_blood::KernelKernargSize(dir, "w8a8gemm_wmma.hsaco");
   if (ksize != 36) {
     if (ksize >= 0) {
       std::fprintf(stderr,
-                   "blood_w8a8: %s has kernarg size %d, expected 36 (incompatible Blood kernel "
-                   "ABI; rebuild with blood_gpu/build_pure.sh); disabling Blood W8A8\n",
-                   path.c_str(), ksize);
+                   "blood_w8a8: w8a8gemm_wmma.hsaco has kernarg size %d, expected 36 "
+                   "(incompatible Blood kernel ABI; rebuild with blood_gpu/build_pure.sh); "
+                   "disabling Blood W8A8\n", ksize);
     }
     g_w8a8.init_state = -1;
     return false;
   }
-  hipError_t e = hipModuleLoad(&g_w8a8.mod, path.c_str());
-  if (e != hipSuccess) {
-    std::fprintf(stderr, "blood_w8a8: hipModuleLoad(%s) failed: %s\n", path.c_str(),
-                 hipGetErrorString(e));
-    (void)hipGetLastError();
-    g_w8a8.init_state = -1;
-    return false;
-  }
-  e = hipModuleGetFunction(&g_w8a8.fn, g_w8a8.mod, "k_w8a8gemm_wmma_kernel");
-  if (e != hipSuccess) {
-    std::fprintf(stderr, "blood_w8a8: hipModuleGetFunction failed: %s\n", hipGetErrorString(e));
-    (void)hipModuleUnload(g_w8a8.mod);
-    g_w8a8.mod = nullptr;
-    g_w8a8.fn = nullptr;
-    (void)hipGetLastError();
+  if (!LoadDenseKernel(dir, "w8a8gemm_wmma.hsaco", "k_w8a8gemm_wmma_kernel", "blood_w8a8",
+                       &g_w8a8.mod, &g_w8a8.fn)) {
     g_w8a8.init_state = -1;
     return false;
   }

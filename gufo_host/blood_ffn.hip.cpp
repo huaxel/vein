@@ -225,8 +225,49 @@ bool LoadKernel(const std::string& path, const char* sym, hipModule_t* mod, hipF
   return true;
 }
 
-bool CheckAbi(const std::string& path, int want, const char* what) {
-  const int got = vein_blood::ReadKernargSize(path);
+bool LoadKernelBytes(const char* name, const unsigned char* data, const char* sym,
+                     hipModule_t* mod, hipFunction_t* fn, bool quiet = false) {
+  hipError_t e = hipModuleLoadData(mod, data);
+  if (e != hipSuccess) {
+    if (!quiet) {
+      std::fprintf(stderr, "blood_ffn: hipModuleLoadData(%s) failed: %s\n", name,
+                   hipGetErrorString(e));
+    }
+    (void)hipGetLastError();
+    return false;
+  }
+  e = hipModuleGetFunction(fn, *mod, sym);
+  if (e != hipSuccess) {
+    if (!quiet) {
+      std::fprintf(stderr, "blood_ffn: hipModuleGetFunction(%s, %s) failed: %s\n", name, sym,
+                   hipGetErrorString(e));
+    }
+    (void)hipModuleUnload(*mod);
+    *mod = nullptr;
+    *fn = nullptr;
+    (void)hipGetLastError();
+    return false;
+  }
+  return true;
+}
+
+bool LoadKernelFor(const std::string& base, const char* name, const char* sym,
+                   hipModule_t* mod, hipFunction_t* fn, bool quiet = false) {
+  if (!base.empty()) {
+    const std::string path = base + "/" + name;
+    if (access(path.c_str(), R_OK) == 0) return LoadKernel(path, sym, mod, fn, quiet);
+  }
+  const unsigned char* data = nullptr;
+  std::size_t len = 0;
+  if (vein_blood_embedded_kernel(name, &data, &len)) {
+    return LoadKernelBytes(name, data, sym, mod, fn, quiet);
+  }
+  if (!quiet) std::fprintf(stderr, "blood_ffn: kernel %s not found\n", name);
+  return false;
+}
+
+bool CheckAbi(const std::string& base, const char* name, int want, const char* what) {
+  const int got = vein_blood::KernelKernargSize(base, name);
   if (got != want) {
     std::fprintf(stderr,
                  "blood_ffn: %s has kernarg size %d, expected %d (incompatible Blood kernel ABI; "
@@ -242,34 +283,34 @@ bool EnsureInit(BloodFfnState& s) {
     return s.init_state == 1;
   }
   const std::string base = vein_blood::KernelDir("VEIN_BLOOD_FFN_DIR");
-  if (base.empty()) {
+  if (base.empty() && !vein_blood::HasKernel(base, "q4kf16_moe_gate_up_swiglu_h.hsaco")) {
     s.init_state = -1;
     return false;
   }
   // Validate the slot-mapped kernel ABI (gate: 8 ptrs + 3 i32 = 76 B;
   // down: 7 ptrs + 3 i32 = 68 B) before loading, so stale .hsaco dirs fall
   // back to Gufo instead of launching with a mismatched kernarg buffer.
-  if (!CheckAbi(base + "/q4kf16_moe_gate_up_swiglu_h.hsaco", 76, "q4kf16_moe_gate_up_swiglu_h") ||
-      !CheckAbi(base + "/q5kf16_moe_wmma_h.hsaco", 68, "q5kf16_moe_wmma_h") ||
-      !CheckAbi(base + "/q6kf16_moe_wmma_h.hsaco", 68, "q6kf16_moe_wmma_h")) {
+  if (!CheckAbi(base, "q4kf16_moe_gate_up_swiglu_h.hsaco", 76, "q4kf16_moe_gate_up_swiglu_h") ||
+      !CheckAbi(base, "q5kf16_moe_wmma_h.hsaco", 68, "q5kf16_moe_wmma_h") ||
+      !CheckAbi(base, "q6kf16_moe_wmma_h.hsaco", 68, "q6kf16_moe_wmma_h")) {
     s.init_state = -1;
     return false;
   }
-  if (!LoadKernel(base + "/q4kf16_moe_gate_up_swiglu_h.hsaco",
-                  "k_q4kf16_moe_gate_up_swiglu_h_kernel", &s.mod_gate, &s.fn_gate) ||
-      !LoadKernel(base + "/q5kf16_moe_wmma_h.hsaco", "k_q5kf16_moe_wmma_h_kernel",
-                  &s.mod_q5, &s.fn_q5) ||
-      !LoadKernel(base + "/q6kf16_moe_wmma_h.hsaco", "k_q6kf16_moe_wmma_h_kernel",
-                  &s.mod_q6, &s.fn_q6)) {
+  if (!LoadKernelFor(base, "q4kf16_moe_gate_up_swiglu_h.hsaco",
+                     "k_q4kf16_moe_gate_up_swiglu_h_kernel", &s.mod_gate, &s.fn_gate) ||
+      !LoadKernelFor(base, "q5kf16_moe_wmma_h.hsaco", "k_q5kf16_moe_wmma_h_kernel",
+                     &s.mod_q5, &s.fn_q5) ||
+      !LoadKernelFor(base, "q6kf16_moe_wmma_h.hsaco", "k_q6kf16_moe_wmma_h_kernel",
+                     &s.mod_q6, &s.fn_q6)) {
     Cleanup(s);
     s.init_state = -1;
     return false;
   }
-  const std::string q5_gate = base + "/q5kf16_moe_gate_up_swiglu_h.hsaco";
-  const int q5_gate_abi = vein_blood::ReadKernargSize(q5_gate);
+  const int q5_gate_abi = vein_blood::KernelKernargSize(base, "q5kf16_moe_gate_up_swiglu_h.hsaco");
   if (q5_gate_abi == 76) {
-    s.have_q5_gate = LoadKernel(q5_gate, "k_q5kf16_moe_gate_up_swiglu_h_kernel",
-                                      &s.mod_q5_gate, &s.fn_q5_gate, true);
+    s.have_q5_gate = LoadKernelFor(base, "q5kf16_moe_gate_up_swiglu_h.hsaco",
+                                   "k_q5kf16_moe_gate_up_swiglu_h_kernel",
+                                   &s.mod_q5_gate, &s.fn_q5_gate, true);
     if (!s.have_q5_gate) {
       std::fprintf(stderr,
                    "blood_ffn: q5kf16_moe_gate_up_swiglu_h module failed to load; Q5_K gate "
@@ -289,20 +330,20 @@ bool EnsureInit(BloodFfnState& s) {
   // Optional in-place expert-order panel path: gate writes panels into uppad,
   // down reads panels without a slot map and scatters F16 output to slots.
   const bool panel_ok =
-      vein_blood::ReadKernargSize(base + "/q4kf16_moe_gate_up_panel_h.hsaco") == 76 &&
-      vein_blood::ReadKernargSize(base + "/q5kf16_moe_gate_up_panel_h.hsaco") == 76 &&
-      vein_blood::ReadKernargSize(base + "/q5kf16_moe_panel_h.hsaco") == 68 &&
-      vein_blood::ReadKernargSize(base + "/q6kf16_moe_panel_h.hsaco") == 68 &&
-      LoadKernel(base + "/q4kf16_moe_gate_up_panel_h.hsaco",
-                 "k_q4kf16_moe_gate_up_panel_h_kernel", &s.mod_gate_panel,
-                 &s.fn_gate_panel, true) &&
-      LoadKernel(base + "/q5kf16_moe_gate_up_panel_h.hsaco",
-                 "k_q5kf16_moe_gate_up_panel_h_kernel", &s.mod_q5_gate_panel,
-                 &s.fn_q5_gate_panel, true) &&
-      LoadKernel(base + "/q5kf16_moe_panel_h.hsaco", "k_q5kf16_moe_panel_h_kernel",
-                 &s.mod_q5_panel, &s.fn_q5_panel, true) &&
-      LoadKernel(base + "/q6kf16_moe_panel_h.hsaco", "k_q6kf16_moe_panel_h_kernel",
-                 &s.mod_q6_panel, &s.fn_q6_panel, true);
+      vein_blood::KernelKernargSize(base, "q4kf16_moe_gate_up_panel_h.hsaco") == 76 &&
+      vein_blood::KernelKernargSize(base, "q5kf16_moe_gate_up_panel_h.hsaco") == 76 &&
+      vein_blood::KernelKernargSize(base, "q5kf16_moe_panel_h.hsaco") == 68 &&
+      vein_blood::KernelKernargSize(base, "q6kf16_moe_panel_h.hsaco") == 68 &&
+      LoadKernelFor(base, "q4kf16_moe_gate_up_panel_h.hsaco",
+                    "k_q4kf16_moe_gate_up_panel_h_kernel", &s.mod_gate_panel,
+                    &s.fn_gate_panel, true) &&
+      LoadKernelFor(base, "q5kf16_moe_gate_up_panel_h.hsaco",
+                    "k_q5kf16_moe_gate_up_panel_h_kernel", &s.mod_q5_gate_panel,
+                    &s.fn_q5_gate_panel, true) &&
+      LoadKernelFor(base, "q5kf16_moe_panel_h.hsaco", "k_q5kf16_moe_panel_h_kernel",
+                    &s.mod_q5_panel, &s.fn_q5_panel, true) &&
+      LoadKernelFor(base, "q6kf16_moe_panel_h.hsaco", "k_q6kf16_moe_panel_h_kernel",
+                    &s.mod_q6_panel, &s.fn_q6_panel, true);
   if (panel_ok) {
     s.use_panel = true;
   } else {

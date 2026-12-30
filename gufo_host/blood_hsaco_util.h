@@ -11,6 +11,9 @@
 #include <unistd.h>
 #include <vector>
 
+extern "C" bool vein_blood_embedded_kernel(const char* name, const unsigned char** data,
+                                         std::size_t* len);
+
 namespace vein_blood {
 
 /// Directory holding compiled Blood kernels: the environment override when set,
@@ -31,32 +34,29 @@ inline std::string KernelDir(const char* env_name) {
   if (slash == std::string::npos) {
     return std::string();
   }
-  return exe.substr(0, slash) + "/kernels";
+  const std::string path = exe.substr(0, slash) + "/kernels";
+  if (access(path.c_str(), F_OK) != 0) {
+    return std::string();
+  }
+  return path;
 }
 
+/// Whether `name` exists either in `base` (when non-empty) or in the embedded table.
+inline bool HasKernel(const std::string& base, const char* name) {
+  if (!base.empty() && access((base + "/" + name).c_str(), R_OK) == 0) {
+    return true;
+  }
+  const unsigned char* data = nullptr;
+  std::size_t len = 0;
+  return vein_blood_embedded_kernel(name, &data, &len);
+}
 
-/// Reads the kernel's kernarg_segment_size from the AMDGPU .note msgpack
-/// metadata anywhere in the .hsaco file. Returns -1 if not found/unreadable.
-inline int ReadKernargSize(const std::string& path) {
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (f == nullptr) {
-    return -1;
-  }
-  std::vector<unsigned char> buf;
-  unsigned char chunk[16384];
-  for (;;) {
-    const std::size_t got = std::fread(chunk, 1, sizeof(chunk), f);
-    if (got == 0) {
-      break;
-    }
-    buf.insert(buf.end(), chunk, chunk + got);
-  }
-  const bool read_error = std::ferror(f) != 0;
-  std::fclose(f);
-  if (read_error) {
-    return -1;
-  }
-  const std::size_t n = buf.size();
+/// Kernarg size of `name` from `base` when present there, otherwise embedded bytes.
+inline int KernelKernargSize(const std::string& base, const char* name);
+inline int ReadKernargSize(const std::string& path);
+
+/// Kernarg size from an in-memory HSACO image.
+inline int ReadKernargSizeBytes(const unsigned char* buf, std::size_t n) {
   if (n == 0) {
     return -1;
   }
@@ -100,6 +100,46 @@ inline int ReadKernargSize(const std::string& path) {
     return -1;
   }
   return -1;
+}
+
+inline int KernelKernargSize(const std::string& base, const char* name) {
+  if (!base.empty()) {
+    const std::string path = base + "/" + name;
+    if (access(path.c_str(), R_OK) == 0) {
+      return ReadKernargSize(path);
+    }
+  }
+  const unsigned char* data = nullptr;
+  std::size_t len = 0;
+  if (vein_blood_embedded_kernel(name, &data, &len)) {
+    return ReadKernargSizeBytes(data, len);
+  }
+  return -1;
+}
+
+
+/// Reads the kernel's kernarg_segment_size from the AMDGPU .note msgpack
+/// metadata anywhere in the .hsaco file. Returns -1 if not found/unreadable.
+inline int ReadKernargSize(const std::string& path) {
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) {
+    return -1;
+  }
+  std::vector<unsigned char> buf;
+  unsigned char chunk[16384];
+  for (;;) {
+    const std::size_t got = std::fread(chunk, 1, sizeof(chunk), f);
+    if (got == 0) {
+      break;
+    }
+    buf.insert(buf.end(), chunk, chunk + got);
+  }
+  const bool read_error = std::ferror(f) != 0;
+  std::fclose(f);
+  if (read_error) {
+    return -1;
+  }
+  return ReadKernargSizeBytes(buf.data(), buf.size());
 }
 
 }  // namespace vein_blood

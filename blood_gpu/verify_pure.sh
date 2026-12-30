@@ -31,8 +31,10 @@ export LD_LIBRARY_PATH="$CLR/lib:$RUNTIME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PAT
 "$CLR/bin/hipcc" -O2 -ffp-contract=off "$here/native/run_native.cpp" -o "$out/run_native"
 "$CLR/bin/hipcc" -O2 -ffp-contract=off "$here/native/moe_group_bench.cpp" -o "$out/moe_group_bench"
 "$CLR/bin/hipcc" -O2 -ffp-contract=off "$here/../gufo_host/blood_dense.hip.cpp" \
+  "$here/../gufo_host/kernels_embedded_stub.cpp" \
   "$here/native/dense_host_test.cpp" -o "$out/dense_host_test"
 "$CLR/bin/hipcc" -O2 -ffp-contract=off "$here/../gufo_host/blood_ffn.hip.cpp" \
+  "$here/../gufo_host/kernels_embedded_stub.cpp" \
   "$here/native/ffn_host_test.cpp" -o "$out/ffn_host_test"
 
 run() {
