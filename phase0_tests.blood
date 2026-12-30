@@ -1779,3 +1779,248 @@ test "native tokenizer token_count and special_id_list" {
         assert sp[0] + sp[1] == 1u32
     }
 }
+
+
+priv fn t_fixture_check(st: u64, text: str, add_special: bool, parse_special: bool, want: [u32]) needs { std.Unsafe, lbt.CAlloc } fails { std.Malformed, lbt.OutOfMemory } {
+    let ids = lbt.tokenize_text(st, std.bytes.of_str(text)[..], add_special, parse_special)?
+    assert ids.len() == want.len()
+    let i: u64 = 0u64
+    while i < want.len() {
+        assert ids[i] == want[i]
+        i += 1u64
+    }
+}
+
+priv fn t_fixture_roundtrip(st: u64, text: str) needs { std.Unsafe, lbt.CAlloc } fails { std.Malformed, lbt.OutOfMemory } {
+    let raw = std.bytes.of_str(text)
+    let ids = lbt.tokenize_text(st, raw[..], false, false)?
+    let back = lbt.detokenize(st, ids[..], false)
+    assert back.len() == raw.len()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        assert back[i] == raw[i]
+        i += 1u64
+    }
+}
+
+@tag("native")
+test "native tokenizer multi-family llama.cpp golden fixture" {
+    provide { std.Unsafe, lbt.CAlloc, std.sys.SystemFs } {
+    // qwen4
+    let st_qwen4 = tokenizer_open_file("tools/fixtures/tokenizer/qwen4.gguf")?
+    defer lbt.destroy(st_qwen4)
+    t_fixture_check(st_qwen4, "", false, true, [])?
+    t_fixture_check(st_qwen4, "ab", false, true, [256u32])?
+    t_fixture_check(st_qwen4, "ab ab", false, true, [256u32, 32u32, 97u32, 98u32])?
+    t_fixture_check(st_qwen4, "hello world", false, true, [260u32, 32u32, 264u32])?
+    t_fixture_check(st_qwen4, "hello, world! 123", false, true, [260u32, 44u32, 32u32, 264u32, 33u32, 32u32, 49u32, 50u32, 51u32])?
+    t_fixture_check(st_qwen4, "aaaaaaaa", false, true, [97u32, 97u32, 97u32, 97u32, 97u32, 97u32, 97u32, 97u32])?
+    t_fixture_check(st_qwen4, "we're she'll I'M they've", false, true, [119u32, 101u32, 39u32, 114u32, 101u32, 32u32, 115u32, 257u32, 39u32, 108u32, 108u32, 32u32, 73u32, 39u32, 77u32, 32u32, 116u32, 257u32, 121u32, 39u32, 118u32, 101u32])?
+    t_fixture_check(st_qwen4, "café naïve 日本語 😀", false, true, [266u32, 267u32, 32u32, 110u32, 97u32, 195u32, 175u32, 118u32, 101u32, 32u32, 230u32, 151u32, 165u32, 230u32, 156u32, 172u32, 232u32, 170u32, 158u32, 32u32, 240u32, 159u32, 152u32, 128u32])?
+    t_fixture_check(st_qwen4, "  multiple   spaces \t and\r\nnewlines\n", false, true, [32u32, 32u32, 109u32, 117u32, 108u32, 116u32, 105u32, 112u32, 108u32, 101u32, 32u32, 32u32, 32u32, 115u32, 112u32, 97u32, 99u32, 101u32, 115u32, 32u32, 9u32, 32u32, 97u32, 110u32, 100u32, 13u32, 10u32, 110u32, 101u32, 119u32, 108u32, 105u32, 110u32, 101u32, 115u32, 10u32])?
+    t_fixture_check(st_qwen4, "a<s>x</s>b[X]c<|im_start|>d", false, true, [97u32, 271u32, 270u32, 98u32, 273u32, 99u32, 272u32, 100u32])?
+    t_fixture_check(st_qwen4, "a<s>x</s>b[X]c<|im_start|>d", false, false, [97u32, 60u32, 115u32, 62u32, 120u32, 60u32, 47u32, 115u32, 62u32, 98u32, 91u32, 88u32, 93u32, 99u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 100u32])?
+    t_fixture_check(st_qwen4, "", true, true, [269u32, 270u32])?
+    t_fixture_check(st_qwen4, "ab", true, true, [269u32, 256u32, 270u32])?
+    t_fixture_check(st_qwen4, "a<s>x</s>b[X]c<|im_start|>d", true, true, [269u32, 97u32, 271u32, 270u32, 98u32, 273u32, 99u32, 272u32, 100u32, 270u32])?
+    t_fixture_check(st_qwen4, "a<s>x</s>b[X]c<|im_start|>d", true, false, [269u32, 97u32, 60u32, 115u32, 62u32, 120u32, 60u32, 47u32, 115u32, 62u32, 98u32, 91u32, 88u32, 93u32, 99u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 100u32, 270u32])?
+
+    // qwen35
+    let st_qwen35 = tokenizer_open_file("tools/fixtures/tokenizer/qwen35.gguf")?
+    defer lbt.destroy(st_qwen35)
+    t_fixture_check(st_qwen35, "", false, true, [])?
+    t_fixture_check(st_qwen35, "ab", false, true, [97u32, 98u32])?
+    t_fixture_check(st_qwen35, "ab ab", false, true, [97u32, 98u32, 32u32, 97u32, 98u32])?
+    t_fixture_check(st_qwen35, "hello world", false, true, [260u32, 32u32, 264u32])?
+    t_fixture_check(st_qwen35, "hello, world! 123", false, true, [260u32, 44u32, 32u32, 264u32, 33u32, 32u32, 49u32, 50u32, 51u32])?
+    t_fixture_check(st_qwen35, "aaaaaaaa", false, true, [97u32, 97u32, 97u32, 97u32, 97u32, 97u32, 97u32, 97u32])?
+    t_fixture_check(st_qwen35, "we're she'll I'M they've", false, true, [119u32, 101u32, 39u32, 114u32, 101u32, 32u32, 115u32, 257u32, 39u32, 108u32, 108u32, 32u32, 73u32, 39u32, 77u32, 32u32, 116u32, 257u32, 121u32, 39u32, 118u32, 101u32])?
+    t_fixture_check(st_qwen35, "café naïve 日本語 😀", false, true, [266u32, 267u32, 32u32, 110u32, 97u32, 195u32, 175u32, 118u32, 101u32, 32u32, 230u32, 151u32, 165u32, 230u32, 156u32, 172u32, 232u32, 170u32, 158u32, 32u32, 240u32, 159u32, 152u32, 128u32])?
+    t_fixture_check(st_qwen35, "  multiple   spaces \t and\r\nnewlines\n", false, true, [32u32, 32u32, 109u32, 117u32, 108u32, 116u32, 105u32, 112u32, 108u32, 101u32, 32u32, 32u32, 32u32, 115u32, 112u32, 97u32, 99u32, 101u32, 115u32, 32u32, 9u32, 32u32, 97u32, 110u32, 100u32, 13u32, 10u32, 110u32, 101u32, 119u32, 108u32, 105u32, 110u32, 101u32, 115u32, 10u32])?
+    t_fixture_check(st_qwen35, "a<s>x</s>b[X]c<|im_start|>d", false, true, [97u32, 271u32, 270u32, 98u32, 273u32, 99u32, 272u32, 100u32])?
+    t_fixture_check(st_qwen35, "a<s>x</s>b[X]c<|im_start|>d", false, false, [97u32, 60u32, 115u32, 62u32, 120u32, 60u32, 47u32, 115u32, 62u32, 98u32, 91u32, 88u32, 93u32, 99u32, 60u32, 124u32, 105u32, 109u32, 95u32, 115u32, 116u32, 97u32, 114u32, 116u32, 124u32, 62u32, 100u32])?
+
+    // gemma4
+    let st_gemma4 = tokenizer_open_file("tools/fixtures/tokenizer/gemma4.gguf")?
+    defer lbt.destroy(st_gemma4)
+    t_fixture_check(st_gemma4, "", false, true, [])?
+    t_fixture_check(st_gemma4, "ab", false, true, [270u32])?
+    t_fixture_check(st_gemma4, "hello world", false, true, [274u32, 256u32, 278u32])?
+    t_fixture_check(st_gemma4, "hello, world! 123", false, true, [274u32, 44u32, 256u32, 278u32, 33u32, 256u32, 49u32, 50u32, 51u32])?
+    t_fixture_check(st_gemma4, "aaaaaaaa", false, true, [258u32, 258u32, 258u32, 258u32, 258u32, 258u32, 258u32, 258u32])?
+    t_fixture_check(st_gemma4, "we're she'll I'M they've", false, true, [269u32, 261u32, 39u32, 266u32, 261u32, 256u32, 267u32, 271u32, 39u32, 264u32, 264u32, 256u32, 73u32, 39u32, 77u32, 256u32, 268u32, 271u32, 121u32, 39u32, 118u32, 261u32])?
+    t_fixture_check(st_gemma4, "café naïve 日本語 😀", false, true, [280u32, 195u32, 169u32, 256u32, 110u32, 258u32, 195u32, 175u32, 118u32, 261u32, 256u32, 230u32, 151u32, 165u32, 230u32, 156u32, 172u32, 232u32, 170u32, 158u32, 256u32, 240u32, 159u32, 152u32, 128u32])?
+    t_fixture_check(st_gemma4, "  multiple   spaces \t and\r\nnewlines\n", false, true, [257u32, 109u32, 117u32, 264u32, 268u32, 105u32, 112u32, 264u32, 261u32, 257u32, 256u32, 267u32, 112u32, 258u32, 260u32, 261u32, 267u32, 256u32, 9u32, 288u32, 110u32, 100u32, 13u32, 10u32, 110u32, 261u32, 269u32, 264u32, 105u32, 110u32, 261u32, 267u32, 10u32])?
+    t_fixture_check(st_gemma4, "\n\nab\n\n", false, true, [10u32, 10u32, 270u32, 10u32, 10u32])?
+    t_fixture_check(st_gemma4, "a<s>x</s>b<bos>c", false, true, [258u32, 297u32, 60u32, 47u32, 267u32, 62u32, 259u32, 293u32, 260u32])?
+    t_fixture_check(st_gemma4, "a<s>x</s>b<bos>c", false, false, [258u32, 60u32, 267u32, 62u32, 120u32, 60u32, 47u32, 267u32, 62u32, 259u32, 60u32, 259u32, 265u32, 267u32, 62u32, 260u32])?
+    t_fixture_check(st_gemma4, "", true, true, [293u32])?
+    t_fixture_check(st_gemma4, "ab", true, true, [293u32, 270u32])?
+    t_fixture_check(st_gemma4, "hello world", true, true, [293u32, 274u32, 256u32, 278u32])?
+    t_fixture_check(st_gemma4, "a<s>x</s>b<bos>c", true, true, [293u32, 258u32, 297u32, 60u32, 47u32, 267u32, 62u32, 259u32, 293u32, 260u32])?
+    t_fixture_check(st_gemma4, "a<s>x</s>b<bos>c", true, false, [293u32, 258u32, 60u32, 267u32, 62u32, 120u32, 60u32, 47u32, 267u32, 62u32, 259u32, 60u32, 259u32, 265u32, 267u32, 62u32, 260u32])?
+
+        // Detokenization round-trips arbitrary bytes for each family fixture.
+        t_fixture_roundtrip(st_qwen4, "ab ab café 日本語 😀 \r\n")?
+        t_fixture_roundtrip(st_qwen35, "ab ab café 日本語 😀 \r\n")?
+        t_fixture_roundtrip(st_gemma4, "hello world\n\n<bos> café 😀")?
+    }
+}
+
+priv fn t_repeat_byte(b: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+@tag("native")
+test "native tokenizer adversarial megabyte runs stay bounded" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let n: u64 = 1_000_000u64
+        // Long single-letter run with a merge chain (heap BPE + byte fallback).
+        let toks = ["a"]
+        let mrg = ["a a", "aa a", "aa aa"]
+        let ty = [1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let a = t_repeat_byte(97u8, n)
+        let t0 = std.perf.now_ns()
+        let ids = lbt.tokenize_text(st, a[..], false, false)?
+        let t1 = std.perf.now_ns()
+        assert ids.len() == n
+        assert (t1 - t0) / 1_000_000u64 < 3000u64
+    }
+    provide { std.Unsafe, lbt.CAlloc } {
+        let n: u64 = 1_000_000u64
+        // Long whitespace run exercises the qwen pre-tokenizer whitespace branch.
+        let toks = ["Ġ"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let sp = t_repeat_byte(32u8, n)
+        let t0 = std.perf.now_ns()
+        let ids = lbt.tokenize_text(st, sp[..], false, false)?
+        let t1 = std.perf.now_ns()
+        assert ids.len() == n
+        assert (t1 - t0) / 1_000_000u64 < 3000u64
+    }
+    provide { std.Unsafe, lbt.CAlloc } {
+        let n: u64 = 1_000_000u64
+        // Many specials sharing a first byte: a megabyte of '[' must not scan all 290 per byte.
+        let toks: Vec<str> = Vec.new()
+        let ty: Vec<i64> = Vec.new()
+        toks.push("[")
+        ty.push(1i64)
+        let p: u64 = 0u64
+        while p < 290u64 {
+            toks.push("[PAD${p}]")
+            ty.push(3i64)
+            p += 1u64
+        }
+        let mrg: Vec<str> = Vec.new()
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let br = t_repeat_byte(91u8, n)
+        let t0 = std.perf.now_ns()
+        let ids = lbt.tokenize_text(st, br[..], false, true)?
+        let t1 = std.perf.now_ns()
+        assert ids.len() == n
+        assert (t1 - t0) / 1_000_000u64 < 2500u64
+    }
+    provide { std.Unsafe, lbt.CAlloc } {
+        let n: u64 = 1_000_000u64
+        // Gemma byte fallback over long merged runs uses one reusable hex buffer.
+        let toks = ["a", "<0x61>", "<0xFF>"]
+        let mrg = ["a a"]
+        let ty = [1i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, false, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        lbt.set_gemma(st)
+        let a = t_repeat_byte(97u8, n)
+        let t0 = std.perf.now_ns()
+        let ids = lbt.tokenize_text(st, a[..], false, false)?
+        let t1 = std.perf.now_ns()
+        assert ids.len() == n
+        assert (t1 - t0) / 1_000_000u64 < 3000u64
+        let raw = t_repeat_byte(0xFFu8, n)
+        let t0 = std.perf.now_ns()
+        let ids2 = lbt.tokenize_text(st, raw[..], false, false)?
+        let t1 = std.perf.now_ns()
+        assert ids2.len() == n
+        assert (t1 - t0) / 1_000_000u64 < 3000u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_zero_alloc_encode(st: u64, text: [u8], out: u64, cap: u64) -> i64 needs { std.Unsafe, lbt.CAlloc } fails { std.Malformed, lbt.OutOfMemory } {
+    lbt.tokenize_into(st, text, true, true, out, cap)?
+}
+
+@tag("native")
+test "native tokenizer warmed encode_into performs zero heap allocations" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["<s>", "</s>", "a", "b", "ab", "Ġ"]
+        let mrg = ["a b"]
+        let ty = [3i64, 3i64, 1i64, 1i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], true, true, 0u64, 1u64, true, true)?
+        defer lbt.destroy(st)
+        let text: Vec<u8> = Vec.with_capacity(8192u64)
+        let i: u64 = 0u64
+        while i < 1024u64 {
+            for b in std.bytes.of_str("ab a b <s> \r\n ")[..] {
+                text.push(b)
+            }
+            i += 1u64
+        }
+        let cap = text.len() + 32u64
+        let out = lbt.CAlloc.malloc(cap * 4u64)
+        defer lbt.CAlloc.free(out)
+        let warm = lbt.tokenize_into(st, text[..], true, true, out, cap)?
+        assert warm > 0i64
+        let expect = lbt.tokenize_text(st, text[..], true, true)?
+        assert expect.len() == warm.to_u64()
+        let j: u64 = 0u64
+        while j < expect.len() {
+            assert std.ffi.Ptr<u32>.from_raw(out + j * 4u64).read() == expect[j]
+            j += 1u64
+        }
+        let a0 = std.perf.heap_allocs()
+        let got = t_zero_alloc_encode(st, text[..], out, cap)?
+        assert got == warm
+        assert std.perf.heap_allocs() == a0
+    }
+}
+
+@tag("native")
+test "native tokenizer tokenize_into reports needed capacity" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["a", "b", "c"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [1i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let text = "abcabc"
+        let miss = lbt.tokenize_into(st, std.bytes.of_str(text)[..], false, false, 0u64, 0u64)?
+        assert miss < -1i64
+        let need = ((0i64 - miss) - 1i64).to_u64()
+        assert need == 6u64
+        let out = lbt.CAlloc.malloc(need * 4u64)
+        defer lbt.CAlloc.free(out)
+        let small = lbt.tokenize_into(st, std.bytes.of_str(text)[..], false, false, out, 2u64)?
+        assert small == -(need.to_i64()) - 1i64
+        let got = lbt.tokenize_into(st, std.bytes.of_str(text)[..], false, false, out, need)?
+        assert got == need.to_i64()
+        let plain = lbt.tokenize_text(st, std.bytes.of_str(text)[..], false, false)?
+        assert plain.len() == need
+        let i: u64 = 0u64
+        while i < need {
+            assert std.ffi.Ptr<u32>.from_raw(out + i * 4u64).read() == plain[i]
+            i += 1u64
+        }
+    }
+}

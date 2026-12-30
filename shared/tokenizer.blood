@@ -26,18 +26,18 @@ pub extern service CAlloc {
 
 // ---- raw memory helpers (C-like state, so the layout is explicit) ----
 
-@inline @overflow(wrap) priv fn get_u64(p: u64, off: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr<u64>.from_raw(p + off).read() }
-@inline @overflow(wrap) priv fn set_u64(p: u64, off: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr<u64>.from_raw(p + off).write(v) }
-@inline @overflow(wrap) priv fn byte_at(p: u64, i: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr<u8>.from_raw(p + i).read() }
-@inline @overflow(wrap) priv fn set_byte(p: u64, i: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr<u8>.from_raw(p + i).write(v) }
-@inline @overflow(wrap) priv fn u16_at(p: u64, i: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr<u16>.from_raw(p + 2 * i).read() }
-@inline @overflow(wrap) priv fn set_u16(p: u64, i: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr<u16>.from_raw(p + 2 * i).write(v) }
-@inline @overflow(wrap) priv fn u32_at(p: u64, i: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr<u32>.from_raw(p + 4 * i).read() }
-@inline @overflow(wrap) priv fn set_u32(p: u64, i: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr<u32>.from_raw(p + 4 * i).write(v) }
-@inline @overflow(wrap) priv fn i32_at(p: u64, i: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr<i32>.from_raw(p + 4 * i).read() }
-@inline @overflow(wrap) priv fn set_i32(p: u64, i: u64, v: i32) needs { std.Unsafe } { std.ffi.MutPtr<i32>.from_raw(p + 4 * i).write(v) }
-@inline @overflow(wrap) priv fn u64_at(p: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr<u64>.from_raw(p + 8 * i).read() }
-@inline @overflow(wrap) priv fn set_arr_u64(p: u64, i: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr<u64>.from_raw(p + 8 * i).write(v) }
+@inline(always) @overflow(wrap) priv fn get_u64(p: u64, off: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr<u64>.from_raw(p + off).read() }
+@inline(always) @overflow(wrap) priv fn set_u64(p: u64, off: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr<u64>.from_raw(p + off).write(v) }
+@inline(always) @overflow(wrap) priv fn byte_at(p: u64, i: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr<u8>.from_raw(p + i).read() }
+@inline(always) @overflow(wrap) priv fn set_byte(p: u64, i: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr<u8>.from_raw(p + i).write(v) }
+@inline(always) @overflow(wrap) priv fn u16_at(p: u64, i: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr<u16>.from_raw(p + 2 * i).read() }
+@inline(always) @overflow(wrap) priv fn set_u16(p: u64, i: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr<u16>.from_raw(p + 2 * i).write(v) }
+@inline(always) @overflow(wrap) priv fn u32_at(p: u64, i: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr<u32>.from_raw(p + 4 * i).read() }
+@inline(always) @overflow(wrap) priv fn set_u32(p: u64, i: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr<u32>.from_raw(p + 4 * i).write(v) }
+@inline(always) @overflow(wrap) priv fn i32_at(p: u64, i: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr<i32>.from_raw(p + 4 * i).read() }
+@inline(always) @overflow(wrap) priv fn set_i32(p: u64, i: u64, v: i32) needs { std.Unsafe } { std.ffi.MutPtr<i32>.from_raw(p + 4 * i).write(v) }
+@inline(always) @overflow(wrap) priv fn u64_at(p: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr<u64>.from_raw(p + 8 * i).read() }
+@inline(always) @overflow(wrap) priv fn set_arr_u64(p: u64, i: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr<u64>.from_raw(p + 8 * i).write(v) }
 
 priv fn alloc(n: u64) -> u64 needs { CAlloc, std.Unsafe } fails { OutOfMemory } {
     let p = CAlloc.malloc(if n == 0 { 1u64 } else { n })
@@ -45,9 +45,13 @@ priv fn alloc(n: u64) -> u64 needs { CAlloc, std.Unsafe } fails { OutOfMemory } 
         fail OutOfMemory { at: 90_001u64 }
     }
     let i: u64 = 0
+    while i + 8u64 <= n {
+        set_arr_u64(p, i / 8u64, 0u64)
+        i += 8u64
+    }
     while i < n {
         set_byte(p, i, 0u8)
-        i += 1
+        i += 1u64
     }
     p
 }
@@ -55,7 +59,7 @@ priv fn alloc(n: u64) -> u64 needs { CAlloc, std.Unsafe } fails { OutOfMemory } 
 // ---- UTF-8 ----
 
 /// Bytes of the UTF-8 character starting with `b` (unicode_len_utf8).
-@inline
+@inline(always)
 priv fn utf8_len(b: u8) -> u64 {
     let hi = (b.to_u32() >> 4).to_u64()
     if hi < 12u64 { 1u64 } else if hi < 14u64 { 2u64 } else if hi < 15u64 { 3u64 } else { 4u64 }
@@ -202,7 +206,10 @@ priv fn fold_contraction(cpt: u32) -> u32 {
 // 168 cpts     176 boffs            184 cpt_cap
 // 192 sym_off  200 sym_len          208 sym_next  216 sym_prev  224 sym_cap
 // 232 wstart   240 wlen             248 word_cap
-// 256 heap_rank 264 heap_left 272 heap_size 280 heap_len 288 heap_cap
+// 256 heap_keys (u64) 264 sym_rank (u32) 280 heap_len 288 heap_cap
+// 520 input   528 input_cap        536 hextmp
+// 544 trie_byte 552 trie_child 560 trie_sibling 568 trie_id
+// 576 pair2 (u32[65536], rank+1; 0 none)
 
 priv const S_TOKENS: u64 = 0
 priv const S_NTOK: u64 = 8
@@ -238,9 +245,8 @@ priv const S_SYM_CAP: u64 = 224
 priv const S_WSTART: u64 = 232
 priv const S_WLEN: u64 = 240
 priv const S_WCAP: u64 = 248
-priv const S_HEAP_RANK: u64 = 256
-priv const S_HEAP_LEFT: u64 = 264
-priv const S_HEAP_SIZE: u64 = 272
+priv const S_HEAP_KEYS: u64 = 256
+priv const S_SYM_RANK: u64 = 264
 priv const S_HEAP_LEN: u64 = 280
 priv const S_HEAP_CAP: u64 = 288
 priv const S_U_STARTS: u64 = 296
@@ -251,12 +257,8 @@ priv const S_WCAP2: u64 = 328
 priv const S_SYM_CAP2: u64 = 336
 priv const S_SYM_CAP3: u64 = 344
 priv const S_SYM_CAP4: u64 = 352
-priv const S_HEAP_CAP_R: u64 = 360
-priv const S_HEAP_CAP_L: u64 = 368
-priv const S_HEAP_CAP_S: u64 = 376
-priv const S_POP_RANK: u64 = 384
-priv const S_POP_LEFT: u64 = 392
-priv const S_POP_SIZE: u64 = 400
+priv const S_SYM_RANK_CAP: u64 = 368
+priv const S_POP_KEY: u64 = 384
 priv const S_WS_LIST: u64 = 408
 priv const S_WS_COUNT: u64 = 416
 // Special-token list (ids sorted longest text first) and BOS/EOS settings.
@@ -268,7 +270,15 @@ priv const S_ADD_BOS: u64 = 488
 priv const S_ADD_EOS: u64 = 496
 priv const S_SPEC_START: u64 = 504
 priv const S_MODE: u64 = 512
-priv const S_SIZE: u64 = 520
+priv const S_INPUT: u64 = 520
+priv const S_INPUT_CAP: u64 = 528
+priv const S_HEXTMP: u64 = 536
+priv const S_TRIE_BYTE: u64 = 544
+priv const S_TRIE_CHILD: u64 = 552
+priv const S_TRIE_SIBLING: u64 = 560
+priv const S_TRIE_ID: u64 = 568
+priv const S_PAIR2: u64 = 576
+priv const S_SIZE: u64 = 584
 
 /// Ensure the buffer at `ptr_slot` (capacity at `cap_slot`) holds `bytes`.
 priv fn ensure(st: u64, ptr_slot: u64, cap_slot: u64, bytes: u64) needs { CAlloc, std.Unsafe } fails { std.Malformed, OutOfMemory } {
@@ -280,9 +290,13 @@ priv fn ensure(st: u64, ptr_slot: u64, cap_slot: u64, bytes: u64) needs { CAlloc
     let nc = if cap * 2 > bytes { cap * 2 } else { bytes + 64u64 }
     let fresh = alloc(nc)?
     let i: u64 = 0
+    while i + 8u64 <= cap {
+        set_arr_u64(fresh, i / 8u64, u64_at(old, i / 8u64))
+        i += 8u64
+    }
     while i < cap {
         set_byte(fresh, i, byte_at(old, i))
-        i += 1
+        i += 1u64
     }
     if old != 0u64 { CAlloc.free(old) }
     set_u64(st, ptr_slot, fresh)
@@ -309,7 +323,7 @@ priv fn key_room(st: u64, len: u64) -> u64 needs { CAlloc, std.Unsafe } fails { 
     used
 }
 
-@overflow(wrap)
+@inline(always) @overflow(wrap)
 priv fn hash_bytes(p: u64, len: u64) -> u64 needs { std.Unsafe } {
     let h = 0xCBF29CE484222325u64
     let i: u64 = 0
@@ -320,6 +334,7 @@ priv fn hash_bytes(p: u64, len: u64) -> u64 needs { std.Unsafe } {
     h
 }
 
+@inline(always)
 priv fn key_eq(kb: u64, off: u64, len: u64, p: u64, plen: u64) -> bool needs { std.Unsafe } {
     if len != plen { return false }
     let i: u64 = 0
@@ -381,6 +396,7 @@ priv fn build_tokens_strs(st: u64, tokens: [str]) needs { CAlloc, std.Unsafe } f
 }
 
 /// Token id for the bytes `p[0..len]`, or -1.
+@inline(always)
 priv fn find_token(st: u64, p: u64, len: u64) -> i64 needs { std.Unsafe } {
     let slots_n = get_u64(st, S_TOK_MASK) + 1
     if slots_n <= 1u64 { return -1i64 }
@@ -407,6 +423,7 @@ priv fn find_token(st: u64, p: u64, len: u64) -> i64 needs { std.Unsafe } {
 }
 
 /// Hash of `p[0..len]` (same function as hash_bytes).
+@inline(always)
 priv fn hash_of(p: u64, len: u64) -> u64 needs { std.Unsafe } { hash_bytes(p, len) }
 
 // ---- creation ----
@@ -642,9 +659,19 @@ priv fn encode_word(st: u64, start: u64, len: u64) -> u64 needs { CAlloc, std.Un
 priv fn st_byte_encode(st: u64) -> bool needs { std.Unsafe } { get_u64(st, S_BYTE_ENCODE) != 0u64 }
 
 /// Rank of the merge of `left` and `right` (bytes at `lp`/`rp`), or -1.
+@inline(always)
 priv fn find_rank(st: u64, lp: u64, llen: u64, rp: u64, rlen: u64) -> i64 needs { std.Unsafe } {
     let mask = get_u64(st, S_MRG_MASK)
     if mask == 0u64 { return -1i64 }
+    if llen == 1u64 && rlen == 1u64 {
+        let pair2 = get_u64(st, S_PAIR2)
+        if pair2 != 0u64 {
+            let idx = (byte_at(lp, 0u64).to_u64() << 8) | byte_at(rp, 0u64).to_u64()
+            let v = u32_at(pair2, idx)
+            if v == 0u32 { return -1i64 }
+            return (v - 1u32).to_i64()
+        }
+    }
     let slots = get_u64(st, S_MRG_SLOTS)
     let kb = get_u64(st, S_KEYBUF)
     let offs = get_u64(st, S_MRG_OFF)
@@ -672,7 +699,7 @@ priv fn find_rank(st: u64, lp: u64, llen: u64, rp: u64, rlen: u64) -> i64 needs 
     -1i64
 }
 
-@overflow(wrap)
+@inline(always) @overflow(wrap)
 priv fn hash_pair(lp: u64, llen: u64, rp: u64, rlen: u64) -> u64 needs { std.Unsafe } {
     let h = 0xCBF29CE484222325u64
     let i: u64 = 0
@@ -689,6 +716,7 @@ priv fn hash_pair(lp: u64, llen: u64, rp: u64, rlen: u64) -> u64 needs { std.Uns
     h
 }
 
+@inline(always)
 priv fn pair_eq(kb: u64, off: u64, lp: u64, llen: u64, rp: u64, rlen: u64) -> bool needs { std.Unsafe } {
     let i: u64 = 0
     while i < llen {
@@ -755,6 +783,22 @@ priv fn build_merges_strs(st: u64, merges: [str]) needs { CAlloc, std.Unsafe } f
         }
         i += 1u64
     }
+    if n > 0u64 {
+        let pair2 = alloc(65536u64 * 4u64)?
+        set_u64(st, S_PAIR2, pair2)
+        let kb = get_u64(st, S_KEYBUF)
+        let q: u64 = 0
+        while q < n {
+            let off = u64_at(offs, q)
+            if u32_at(lens, q) == 3u32 && byte_at(kb, off + 1u64) == 0u8 {
+                let idx = (byte_at(kb, off).to_u64() << 8) | byte_at(kb, off + 2u64).to_u64()
+                if u32_at(pair2, idx) == 0u32 {
+                    set_u32(pair2, idx, (q + 1u64).to_u32())
+                }
+            }
+            q += 1u64
+        }
+    }
 }
 
 @overflow(wrap)
@@ -769,74 +813,54 @@ priv fn hash_merge_key(kb: u64, off: u64, llen: u64, len: u64) -> u64 needs { st
 }
 
 // ---- BPE merges (llm_bigram_bpe queue order: rank, then left index) ----
+// Heap entries pack (rank << 32) | left in one u64, matching the old
+// (rank, left) order while avoiding a 3-array swap per sift step. The current
+// rank per symbol invalidates stale entries.
 
-@inline
-priv fn heap_less(rank_a: u32, left_a: i32, rank_b: u32, left_b: i32) -> bool {
-    rank_a < rank_b || (rank_a == rank_b && left_a < left_b)
-}
-
-priv fn heap_push(st: u64, rank: u32, left: i32, size: u64) needs { std.Unsafe } {
-    let hr = get_u64(st, S_HEAP_RANK)
-    let hl = get_u64(st, S_HEAP_LEFT)
-    let hs = get_u64(st, S_HEAP_SIZE)
+priv fn heap_push(st: u64, key: u64) needs { std.Unsafe } {
+    let keys = get_u64(st, S_HEAP_KEYS)
     let n = get_u64(st, S_HEAP_LEN)
-    set_u32(hr, n, rank)
-    set_i32(hl, n, left)
-    set_arr_u64(hs, n, size)
     set_u64(st, S_HEAP_LEN, n + 1)
-    // sift up
     let c = n
     while c > 0 {
         let pa = (c - 1) / 2
-        if heap_less(u32_at(hr, c), i32_at(hl, c), u32_at(hr, pa), i32_at(hl, pa)) {
-            swap_slot(hr, hl, hs, c, pa)
+        let pk = u64_at(keys, pa)
+        if key < pk {
+            set_arr_u64(keys, c, pk)
             c = pa
         } else {
             break
         }
     }
+    set_arr_u64(keys, c, key)
 }
 
-priv fn swap_slot(hr: u64, hl: u64, hs: u64, i: u64, j: u64) needs { std.Unsafe } {
-    let r = u32_at(hr, i)
-    set_u32(hr, i, u32_at(hr, j))
-    set_u32(hr, j, r)
-    let l = i32_at(hl, i)
-    set_i32(hl, i, i32_at(hl, j))
-    set_i32(hl, j, l)
-    let s = u64_at(hs, i)
-    set_arr_u64(hs, i, u64_at(hs, j))
-    set_arr_u64(hs, j, s)
-}
-
-/// Pop the smallest (rank, left) into heap_rank/left/size[0]; returns false if empty.
+/// Pop the smallest (rank, left) key into S_POP_KEY; returns false if empty.
 priv fn heap_pop(st: u64) -> bool needs { std.Unsafe } {
-    let hr = get_u64(st, S_HEAP_RANK)
-    let hl = get_u64(st, S_HEAP_LEFT)
-    let hs = get_u64(st, S_HEAP_SIZE)
+    let keys = get_u64(st, S_HEAP_KEYS)
     let n = get_u64(st, S_HEAP_LEN)
     if n == 0u64 { return false }
-    // the popped entry leaves heap slot 0: keep it before the heap is reshaped
-    set_u64(st, S_POP_RANK, u32_at(hr, 0).to_u64())
-    set_u64(st, S_POP_LEFT, i32_at(hl, 0).to_i64().to_u64())
-    set_u64(st, S_POP_SIZE, u64_at(hs, 0))
-    set_u64(st, S_HEAP_LEN, n - 1)
-    if n > 1u64 {
-        swap_slot(hr, hl, hs, 0, n - 1)
-        let len = n - 1
+    let top = u64_at(keys, 0)
+    set_u64(st, S_POP_KEY, top)
+    let len = n - 1
+    set_u64(st, S_HEAP_LEN, len)
+    if len > 0u64 {
+        let x = u64_at(keys, len)
         let c: u64 = 0
         loop {
             let l = 2 * c + 1
             if l >= len { break }
             let r = l + 1
-            let w = if r < len && heap_less(u32_at(hr, r), i32_at(hl, r), u32_at(hr, l), i32_at(hl, l)) { r } else { l }
-            if heap_less(u32_at(hr, w), i32_at(hl, w), u32_at(hr, c), i32_at(hl, c)) {
-                swap_slot(hr, hl, hs, w, c)
+            let w = if r < len && u64_at(keys, r) < u64_at(keys, l) { r } else { l }
+            let k = u64_at(keys, w)
+            if k < x {
+                set_arr_u64(keys, c, k)
                 c = w
             } else {
                 break
             }
         }
+        set_arr_u64(keys, c, x)
     }
     true
 }
@@ -846,6 +870,7 @@ priv fn add_bigram(st: u64, left: i32, right: i32) needs { CAlloc, std.Unsafe } 
     let word = get_u64(st, S_WORDBUF)
     let so = get_u64(st, S_SYM_OFF)
     let sl = get_u64(st, S_SYM_LEN)
+    let sr = get_u64(st, S_SYM_RANK)
     let l = left.to_u64()
     let r = right.to_u64()
     let lo = u64_at(so, l)
@@ -853,9 +878,12 @@ priv fn add_bigram(st: u64, left: i32, right: i32) needs { CAlloc, std.Unsafe } 
     let ro = u64_at(so, r)
     let rl = u64_at(sl, r)
     let rank = find_rank(st, word + lo, ll, word + ro, rl)
-    if rank < 0i64 { return () }
-    ensure(st, S_HEAP_RANK, S_HEAP_CAP_R, 128u64)?
-    heap_push(st, rank.to_u32(), left, ll + rl)
+    if rank < 0i64 {
+        set_u32(sr, l, 0xFFFFFFFFu32)
+        return ()
+    }
+    set_u32(sr, l, rank.to_u32())
+    heap_push(st, (rank.to_u64() << 32) | l)
 }
 
 /// BPE over the encoded word in wordbuf[0..wlen]; appends token ids to
@@ -885,15 +913,15 @@ priv fn bpe_word(st: u64, wlen: u64, out: u64, n: u64, cap: u64) -> u64 needs { 
     ensure(st, S_SYM_LEN, S_SYM_CAP2, (nchars + 2) * 8)?
     ensure(st, S_SYM_NEXT, S_SYM_CAP3, (nchars + 2) * 4)?
     ensure(st, S_SYM_PREV, S_SYM_CAP4, (nchars + 2) * 4)?
+    ensure(st, S_SYM_RANK, S_SYM_RANK_CAP, (nchars + 2) * 4)?
     // each merge pushes at most two bigrams and removes one symbol, so the
     // queue holds fewer than 3 * nchars entries in total
-    ensure(st, S_HEAP_RANK, S_HEAP_CAP_R, (3 * nchars + 8) * 4)?
-    ensure(st, S_HEAP_LEFT, S_HEAP_CAP_L, (3 * nchars + 8) * 4)?
-    ensure(st, S_HEAP_SIZE, S_HEAP_CAP_S, (3 * nchars + 8) * 8)?
+    ensure(st, S_HEAP_KEYS, S_HEAP_CAP, (3 * nchars + 8) * 8)?
     let so = get_u64(st, S_SYM_OFF)
     let sl = get_u64(st, S_SYM_LEN)
     let sn = get_u64(st, S_SYM_NEXT)
     let sp = get_u64(st, S_SYM_PREV)
+    let sr = get_u64(st, S_SYM_RANK)
     let o: u64 = 0
     let i: u64 = 0
     while o < wlen {
@@ -903,6 +931,7 @@ priv fn bpe_word(st: u64, wlen: u64, out: u64, n: u64, cap: u64) -> u64 needs { 
         set_arr_u64(sl, i, l)
         set_i32(sn, i, if o + l >= wlen { -1i32 } else { (i + 1).to_i32() })
         set_i32(sp, i, if i == 0u64 { -1i32 } else { (i - 1).to_i32() })
+        set_u32(sr, i, 0xFFFFFFFFu32)
         o += l
         i += 1
     }
@@ -913,27 +942,25 @@ priv fn bpe_word(st: u64, wlen: u64, out: u64, n: u64, cap: u64) -> u64 needs { 
         k += 1
     }
     while heap_pop(st) {
-        let rank = get_u64(st, S_POP_RANK).to_u32()
-        let left = get_u64(st, S_POP_LEFT).to_i32()
-        let size = get_u64(st, S_POP_SIZE)
-        if rank == 0xFFFFFFFFu32 { continue }
-        let lu = left.to_u64()
-        if left < 0i32 { continue }
+        let key = get_u64(st, S_POP_KEY)
+        let rank = (key >> 32).to_u32()
+        let lu = key & 0xFFFFFFFFu64
+        if u32_at(sr, lu) != rank { continue }
         let right = i32_at(sn, lu)
         if right < 0i32 { continue }
         let ru = right.to_u64()
-        if u64_at(sl, lu) == 0u64 || u64_at(sl, ru) == 0u64 || u64_at(sl, lu) + u64_at(sl, ru) != size {
-            continue
-        }
-        set_arr_u64(sl, lu, u64_at(sl, lu) + u64_at(sl, ru))
+        let llen = u64_at(sl, lu)
+        let rlen = u64_at(sl, ru)
+        if llen == 0u64 || rlen == 0u64 { continue }
+        set_arr_u64(sl, lu, llen + rlen)
         set_arr_u64(sl, ru, 0u64)
         let nxt = i32_at(sn, ru)
         set_i32(sn, lu, nxt)
         if nxt >= 0i32 {
-            set_i32(sp, nxt.to_u64(), left)
+            set_i32(sp, nxt.to_u64(), lu.to_i32())
         }
-        add_bigram(st, i32_at(sp, lu), left)?
-        add_bigram(st, left, i32_at(sn, lu))?
+        add_bigram(st, i32_at(sp, lu), lu.to_i32())?
+        add_bigram(st, lu.to_i32(), i32_at(sn, lu))?
     }
     // emit tokens in order
     let idx: i64 = if nchars == 0u64 { -1i64 } else { 0i64 }
@@ -951,8 +978,7 @@ priv fn bpe_word(st: u64, wlen: u64, out: u64, n: u64, cap: u64) -> u64 needs { 
             } else {
                 // byte fallback: one-byte string (GPT-2 byte map) or <0xXX> (Gemma4)
                 if st_gemma(st) {
-                    let tmp = alloc(8u64)?
-                    defer CAlloc.free(tmp)
+                    let tmp = get_u64(st, S_HEXTMP)
                     let hex: [u8] = "0123456789ABCDEF"
                     let b: u64 = 0
                     while b < len {
@@ -1005,6 +1031,8 @@ priv fn init_tokenizer(ignore_merges: bool, byte_encode: bool) -> u64 needs { st
         set_u64(st, S_IGNORE_MERGES, if ignore_merges { 1u64 } else { 0u64 })
         set_u64(st, S_BYTE_ENCODE, if byte_encode { 1u64 } else { 0u64 })
         build_byte_map(st)?
+        let hextmp = alloc(8u64)?
+        set_u64(st, S_HEXTMP, hextmp)
         let starts = vein.unicode_flags.unicode_starts()
         let flags = vein.unicode_flags.unicode_flags()
         let n = starts.len
@@ -1047,9 +1075,10 @@ pub fn destroy(st: u64) needs { CAlloc, std.Unsafe } {
         S_MRG_SLOTS, S_MRG_OFF, S_MRG_LEN, S_MRG_RANK,
         S_KEYBUF, S_BYTE_OFF, S_BYTE_UTF8,
         S_WORDBUF, S_CPTS, S_BOFFS,
-        S_SYM_OFF, S_SYM_LEN, S_SYM_NEXT, S_SYM_PREV,
+        S_SYM_OFF, S_SYM_LEN, S_SYM_NEXT, S_SYM_PREV, S_SYM_RANK,
         S_WSTART, S_WLEN,
-        S_HEAP_RANK, S_HEAP_LEFT, S_HEAP_SIZE,
+        S_HEAP_KEYS, S_INPUT, S_HEXTMP,
+        S_TRIE_BYTE, S_TRIE_CHILD, S_TRIE_SIBLING, S_TRIE_ID, S_PAIR2,
         S_U_STARTS, S_U_FLAGS, S_WS_LIST, S_SPEC_IDS, S_SPEC_START,
     ]
     let i: u64 = 0
@@ -1124,7 +1153,7 @@ priv fn gemma_tokenize(st: u64, text: u64, len: u64, out: u64, cap: u64) -> u64 
 }
 
 /// Tokenize `text[0..len]` into `out[0..cap]`; returns the token count, or
-/// -(needed) when cap is too small.
+/// -(needed + 1) when cap is too small (-1 stays malformed).
 priv fn tokenize_span(st: u64, text: u64, len: u64, out: u64, cap: u64) -> i64 needs { std.Unsafe, CAlloc } fails { OutOfMemory } {
     try {
         
@@ -1134,7 +1163,7 @@ priv fn tokenize_span(st: u64, text: u64, len: u64, out: u64, cap: u64) -> i64 n
             set_u64(st, S_TEXT, text)
             if st_gemma(st) {
                 let gcount = gemma_tokenize(st, text, len, out, cap)?
-                if gcount > cap { return -(gcount.to_i64()) }
+                if gcount > cap { return -(gcount.to_i64()) - 1i64 }
                 return gcount.to_i64()
             }
             let n = decode_cpts(st, text, len)?
@@ -1148,7 +1177,7 @@ priv fn tokenize_span(st: u64, text: u64, len: u64, out: u64, cap: u64) -> i64 n
                 count = bpe_word(st, enc, out, count, cap)?
                 w += 1
             }
-            if count > cap { return -(count.to_i64()) }
+            if count > cap { return -(count.to_i64()) - 1i64 }
             count.to_i64()
         
     } catch {
@@ -1236,6 +1265,7 @@ pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, b
         i += 1
     }
     set_u64(st, S_SPEC_N, j)
+    build_special_trie(st)?
     ok = true
     st
 }
@@ -1258,11 +1288,91 @@ priv fn grow_u32(buf: u64, cap: u64, need: u64) -> (u64, u64) needs { CAlloc, st
     (fresh, nc)
 }
 
-/// Append one u32 id to a growable buffer: returns (ptr, cap, len).
-priv fn push_id(buf: u64, cap: u64, n: u64, v: u32) -> (u64, u64, u64) needs { CAlloc, std.Unsafe } fails { std.Malformed, OutOfMemory } {
-    let (b, c) = grow_u32(buf, cap, n + 1u64)?
-    set_u32(b, n, v)
-    (b, c, n + 1u64)
+/// Copy `text` into the tokenizer's reusable input buffer (C heap, not Blood
+/// heap) and return its raw pointer. Empty input stays (0, 0).
+priv fn copy_text(st: u64, text: [u8]) -> (u64, u64) needs { CAlloc, std.Unsafe } fails { std.Malformed, OutOfMemory } {
+    let len = text.len
+    if len == 0u64 {
+        return (0u64, 0u64)
+    }
+    ensure(st, S_INPUT, S_INPUT_CAP, len + 1u64)?
+    let buf = get_u64(st, S_INPUT)
+    let i: u64 = 0
+    while i < len {
+        set_byte(buf, i, text[i])
+        i += 1u64
+    }
+    (buf, len)
+}
+
+priv fn trie_child(bytes: u64, child: u64, sibling: u64, node: u64, b: u8) -> u64 needs { std.Unsafe } {
+    let c = u32_at(child, node).to_u64()
+    while c != 0u64 {
+        if byte_at(bytes, c) == b {
+            return c
+        }
+        c = u32_at(sibling, c).to_u64()
+    }
+    0u64
+}
+
+/// Build a trie over the sorted special-token texts so `special_at` costs
+/// O(longest match) instead of scanning every special for every candidate
+/// first byte (qwen35 has ~290 `[PAD...]` specials, so repeated `[` input
+/// made a linear scan quadratic in the special count).
+priv fn build_special_trie(st: u64) needs { CAlloc, std.Unsafe } fails { std.Malformed, OutOfMemory } {
+    let ns = get_u64(st, S_SPEC_N)
+    if ns == 0u64 {
+        return ()
+    }
+    let ids = get_u64(st, S_SPEC_IDS)
+    let tlen = get_u64(st, S_TOK_LEN)
+    let toff = get_u64(st, S_TOK_OFF)
+    let kb = get_u64(st, S_KEYBUF)
+    let total: u64 = 0
+    let j: u64 = 0
+    while j < ns {
+        let id = u32_at(ids, j).to_u64()
+        total += u32_at(tlen, id).to_u64()
+        j += 1u64
+    }
+    let cap = total + 1u64
+    let bytes = alloc(cap)?
+    set_u64(st, S_TRIE_BYTE, bytes)
+    let child = alloc(cap * 4u64)?
+    set_u64(st, S_TRIE_CHILD, child)
+    let sibling = alloc(cap * 4u64)?
+    set_u64(st, S_TRIE_SIBLING, sibling)
+    let sid = alloc(cap * 4u64)?
+    set_u64(st, S_TRIE_ID, sid)
+    let nodes: u64 = 1
+    j = 0
+    while j < ns {
+        let id = u32_at(ids, j).to_u64()
+        let len = u32_at(tlen, id).to_u64()
+        let off = u64_at(toff, id)
+        let node: u64 = 0
+        let k: u64 = 0
+        while k < len {
+            let b = byte_at(kb, off + k)
+            let c = trie_child(bytes, child, sibling, node, b)
+            if c != 0u64 {
+                node = c
+            } else {
+                let nn = nodes
+                nodes += 1u64
+                set_byte(bytes, nn, b)
+                set_u32(sibling, nn, u32_at(child, node))
+                set_u32(child, node, nn.to_u32())
+                node = nn
+            }
+            k += 1u64
+        }
+        if u32_at(sid, node) == 0u32 {
+            set_u32(sid, node, (id + 1u64).to_u32())
+        }
+        j += 1u64
+    }
 }
 
 /// Id of the longest special token matching `tbuf[pos..len]`, or 0xFFFF_FFFF.
@@ -1276,61 +1386,44 @@ priv fn special_at(st: u64, tbuf: u64, pos: u64, len: u64) -> u32 needs { std.Un
     if (u64_at(starts, b >> 6) & (1u64 << (b & 63))) == 0u64 {
         return 0xFFFF_FFFFu32
     }
-    let kb = get_u64(st, S_KEYBUF)
-    let toff = get_u64(st, S_TOK_OFF)
-    let tlen = get_u64(st, S_TOK_LEN)
-    let ids = get_u64(st, S_SPEC_IDS)
-    let k: u64 = 0
-    while k < ns {
-        let id = u32_at(ids, k).to_u64()
-        let l = u32_at(tlen, id).to_u64()
-        if l == 0u64 {
-            k += 1
-            continue
+    let bytes = get_u64(st, S_TRIE_BYTE)
+    let child = get_u64(st, S_TRIE_CHILD)
+    let sibling = get_u64(st, S_TRIE_SIBLING)
+    let sid = get_u64(st, S_TRIE_ID)
+    let node: u64 = 0
+    let best = 0xFFFF_FFFFu32
+    let p = pos
+    while p < len {
+        let c = trie_child(bytes, child, sibling, node, byte_at(tbuf, p))
+        if c == 0u64 {
+            break
         }
-        if pos + l <= len {
-            let off = u64_at(toff, id)
-            let m: u64 = 0
-            let ok = true
-            while m < l && ok {
-                if byte_at(kb, off + m) != byte_at(tbuf, pos + m) {
-                    ok = false
-                }
-                m += 1
-            }
-            if ok {
-                return id.to_u32()
-            }
+        node = c
+        let hit = u32_at(sid, node)
+        if hit != 0u32 {
+            best = hit - 1u32
         }
-        k += 1
+        p += 1u64
     }
-    0xFFFF_FFFFu32
+    best
 }
 
-/// llama.cpp-compatible tokenization of `text`: when `parse_special`, split
-/// out special tokens (longest match first, as the C++ special-token cache),
-/// then BPE-tokenize each raw fragment. `add_special` prepends BOS and appends
-/// EOS per the model's `add_bos_token` / `add_eos_token` flags.
-pub fn tokenize_text(st: u64, text: [u8], add_special: bool, parse_special: bool) -> Vec<u32> needs { CAlloc, std.Unsafe } fails { std.Malformed, OutOfMemory } {
+/// Raw-output tokenizer core: partitions special tokens when `parse_special`,
+/// tokenizes each fragment, prepends/appends BOS/EOS per `add_special`, and
+/// writes u32 ids to `out[0..cap]`. Returns the token count, or -(needed + 1)
+/// when cap is too small. Uses only tokenizer scratch buffers (CAlloc), never
+/// Blood heap memory.
+priv fn tokenize_raw(st: u64, text: [u8], add_special: bool, parse_special: bool, out: u64, cap: u64) -> i64 needs { CAlloc, std.Unsafe } fails { std.Malformed, OutOfMemory } {
     let len = text.len
-    let tbuf = if len > 0 { alloc(len)? } else { 0u64 }
-    defer if tbuf != 0u64 { CAlloc.free(tbuf) }
-    let i: u64 = 0
-    while i < len {
-        set_byte(tbuf, i, text[i])
-        i += 1
-    }
-    let out: u64 = 0
-    defer if out != 0u64 { CAlloc.free(out) }
-    let cap: u64 = 0
-    let n: u64 = 0
+    let (tbuf, _) = copy_text(st, text)?
+    let mut_n: u64 = 0
     if add_special && get_u64(st, S_ADD_BOS) != 0u64 {
         let b = get_u64(st, S_BOS)
         if b != 0xFFFF_FFFFu64 {
-            let (p, c, nn) = push_id(out, cap, n, b.to_u32())?
-            out = p
-            cap = c
-            n = nn
+            if mut_n < cap {
+                set_u32(out, mut_n, b.to_u32())
+            }
+            mut_n += 1u64
         }
     }
     let spec_n = get_u64(st, S_SPEC_N)
@@ -1344,10 +1437,10 @@ pub fn tokenize_text(st: u64, text: [u8], add_special: bool, parse_special: bool
             if std.bytes.ByteSet.contains(spec_set, text[pos]) {
                 let sid = special_at(st, tbuf, pos, len)
                 if sid != 0xFFFF_FFFFu32 {
-                    let (p, c, nn) = push_id(out, cap, n, sid)?
-                    out = p
-                    cap = c
-                    n = nn
+                    if mut_n < cap {
+                        set_u32(out, mut_n, sid)
+                    }
+                    mut_n += 1u64
                     let sl = u32_at(get_u64(st, S_TOK_LEN), sid.to_u64()).to_u64()
                     pos += sl
                     continue
@@ -1379,39 +1472,71 @@ pub fn tokenize_text(st: u64, text: [u8], add_special: bool, parse_special: bool
             q = len
         }
         let flen = q - pos
-        let done = false
-        while !done {
-            let (p2, c2) = grow_u32(out, cap, n + flen + 16u64)?
-            out = p2
-            cap = c2
-            let got = tokenize_span(st, tbuf + pos, flen, out + n * 4, cap - n)?
-            if got >= 0 {
-                n += got.to_u64()
-                done = true
-            } else if got == -1i64 {
-                fail std.Malformed { at: 2u64 }
-            } else {
-                let need = (0i64 - got).to_u64()
-                let (p3, c3) = grow_u32(out, cap, n + need)?
-                out = p3
-                cap = c3
-            }
+        let fout = if mut_n < cap { out + mut_n * 4u64 } else { out }
+        let fcap = if mut_n < cap { cap - mut_n } else { 0u64 }
+        let got = tokenize_span(st, tbuf + pos, flen, fout, fcap)?
+        if got >= 0 {
+            mut_n += got.to_u64()
+        } else if got == -1i64 {
+            fail std.Malformed { at: 2u64 }
+        } else {
+            mut_n += ((0i64 - got) - 1i64).to_u64()
         }
         pos = q
     }
     if add_special && get_u64(st, S_ADD_EOS) != 0u64 {
         let e = get_u64(st, S_EOS)
         if e != 0xFFFF_FFFFu64 {
-            let (p, c, nn) = push_id(out, cap, n, e.to_u32())?
-            out = p
-            cap = c
-            n = nn
+            if mut_n < cap {
+                set_u32(out, mut_n, e.to_u32())
+            }
+            mut_n += 1u64
         }
     }
-    let res: Vec<u32> = Vec.with_capacity(n)
+    if mut_n > cap {
+        return -(mut_n.to_i64()) - 1i64
+    }
+    mut_n.to_i64()
+}
+
+/// Tokenize into caller-owned u32 storage with a reusable encoder path.
+/// `out_ptr` is a raw pointer to at least `out_cap` u32 slots. Returns the
+/// token count, or `-(needed) - 1` when `out_cap` is too small. After the first
+/// call long enough to grow scratch, repeated calls never allocate Blood heap
+/// memory; only caller buffers and the tokenizer's C scratch are touched.
+pub fn tokenize_into(st: u64, text: [u8], add_special: bool, parse_special: bool, out_ptr: u64, out_cap: u64) -> i64 needs { CAlloc, std.Unsafe } fails { std.Malformed, OutOfMemory } {
+    tokenize_raw(st, text, add_special, parse_special, out_ptr, out_cap)?
+}
+
+/// llama.cpp-compatible tokenization of `text`: when `parse_special`, split
+/// out special tokens (longest match first, as the C++ special-token cache),
+/// then BPE-tokenize each raw fragment. `add_special` prepends BOS and appends
+/// EOS per the model's `add_bos_token` / `add_eos_token` flags.
+pub fn tokenize_text(st: u64, text: [u8], add_special: bool, parse_special: bool) -> Vec<u32> needs { CAlloc, std.Unsafe } fails { std.Malformed, OutOfMemory } {
+    let len = text.len
+    let mut_cap: u64 = if len + 16u64 < 4u64 { 4u64 } else { len + 16u64 }
+    let mut_out = alloc(mut_cap * 4u64)?
+    defer if mut_out != 0u64 { CAlloc.free(mut_out) }
+    let mut_n: u64 = 0
+    let done = false
+    while !done {
+        let got = tokenize_raw(st, text, add_special, parse_special, mut_out, mut_cap)?
+        if got >= 0 {
+            mut_n = got.to_u64()
+            done = true
+        } else if got == -1i64 {
+            fail std.Malformed { at: 2u64 }
+        } else {
+            let need = ((0i64 - got) - 1i64).to_u64()
+            let (p, c) = grow_u32(mut_out, mut_cap, need)?
+            mut_out = p
+            mut_cap = c
+        }
+    }
+    let res: Vec<u32> = Vec.with_capacity(mut_n)
     let j: u64 = 0
-    while j < n {
-        res.push(u32_at(out, j))
+    while j < mut_n {
+        res.push(u32_at(mut_out, j))
         j += 1
     }
     res
