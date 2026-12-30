@@ -106,19 +106,22 @@ for the same fp16 Q4_0 GEMM, 3x faster, and is what llama.cpp's
   tiles for the rest) -> grouped TensorOps gate_up/down
   (`moe_gu_grouped_tensor16`/`moe_gu_grouped_tensor`,
   `moe_down_grouped_tensor16`/`moe_down_grouped_tensor`) reading each expert's
-  weights once per tile. The down output is stored in sorted order and the
+  weights once per tile. Each kernel batches two K blocks per threadgroup
+  barrier with two threads per weight row dequantizing in parallel. The down
+  output is stored in sorted order and the
   combine kernel reads it through an inverse map, avoiding a scatter pass.
   `moe_gelu_mul_batch` writes only the f16 activation consumed by the grouped
   down kernels, and `rms_norm_epilogue_moe_batch` caches combined partials in
   registers.
-- **Router**: `router_prep_batch` computes the normalized half activation once
-  per token; router weights are converted once at load to f16
-  (`router_w_h`, reused by decode and prefill) and a TensorOps half GEMM
-  (`gemm_tensor_half` / `gemm_tensor_half_n64` with `half4` loads and BK=64)
-  produces all 128 expert logits.
+- **Router**: `rms_norm_epilogue3_batch` also writes the normalized half
+  router activation in the same pass as the FFN norms; router weights are
+  converted once at load to f16 (`router_w_h`, reused by decode and prefill)
+  and a TensorOps half GEMM (`gemm_tensor_half` / `gemm_tensor_half_n64` with
+  `half4` loads and BK=64) produces all 128 expert logits.
 - **QKV post**: one 1024-thread threadgroup per token with one simdgroup per
   head (no threadgroup barriers); norm + Q/K norm + weightless V norm + RoPE +
-  KV/qh store. RoPE cos/sin tables (`rope_table_batch`) are computed once per
+  KV/qh store. Head vectors are loaded with `float4`, KV/qh are written with
+  `half4`, and RoPE cos/sin tables (`rope_table_batch`) are computed once per
   layer per token instead of recomputing `pow`/`cos`/`sin` per head.
 - **Attention**: TensorOps 3-kernel attention (`attn_qk_tensor` 32x32 tiles,
   `attn_softmax` causal row softmax, `attn_pv_tensor` 32x64 tiles) with an
@@ -144,6 +147,12 @@ Steady-state prefill on gemma-4-26B-A4B Q4_0 (warm GPU clock,
 | 32 | 75.9 | 421.6 | 110.7 | 289.1 | **1.46x faster** |
 | 128 | 154.2 | 830.3 | 175.2 | 730.6 | **1.14x faster** |
 | 512 | 463.4 | 1105.0 | 488.7 | 1047.7 | **1.05x faster** |
+
+Follow-up prefill climb: paired profile total 478.1 -> 460.9 ms (about
++3.7% kernel-sum tps) with logits bit-identical at N=32/100/128/512; quiet
+wall ABBA median 1098.2 -> 1117.8 tps (+1.78%), with host-contended runs
+ranging 975-1068 tps. Details and reverted trials are in
+[`docs/hillclimb-mac.md`](hillclimb-mac.md).
 
 Decode with the Q4_0 head (fanless M5 clock varies with heat; run in a cool
 window): **20.5 ms/token (48.7 t/s, GPU 19.7 ms / 50.7 t/s)** vs llama.cpp
@@ -260,22 +269,28 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   their original GGUF block layouts, shared expert and dense projections in
   Q8_0/Q4_0. Experts use the same `(rows, K, expert_id)` slot GEMV interface.
 - **Kernels**: dedicated IQ3_S / IQ4_XS / Q6_K dequant-dot GEMVs specialized
-  for K=2048/512 block counts (4/16 lanes per 256-weight block);
-  f32-activation Q8/Q4 GEMVs; vectorized float4 F32 GEMV for the router;
-  dual alpha/beta projection; fused shared-expert gate + FFN residual kernel;
-  parallel 256-thread router softmax/top-8; GDN recurrence kernel keeping the
-  128x128 state per head coalesced; full-attention decode with online softmax.
+  for K=2048/512 block counts (4/16 lanes per 256-weight block); the K=512
+  IQ4_XS down projection loads qs with `uint2` and activations with `float4`;
+  vectorized Q4 GEMV over the repacked dense/head rows; half4 router GEMV
+  over the half router weights; dual alpha/beta projection; fused
+  shared-expert gate + FFN residual kernel; parallel 256-thread router
+  softmax/top-8; GDN recurrence kernel keeping the 128x128 state per head
+  coalesced; full-attention decode with online softmax.
 - **Weight conversion at load**: dense Q8_0 weights are converted once to
   Q4_0 (2-pass least-squares block scale) and the Q6_K output head to Q4_0
   (also 2-pass least squares), cutting token weight traffic from ~2.54 GB to
-  ~1.61 GB. `VEIN_Q4` selects dense Q4 groups by bitmask (default 31 = all;
+  ~1.61 GB; dense/head rows are stored with 16-byte q blocks followed by
+  their half scales so decode loads `uint4` weight blocks contiguously. `VEIN_Q4` selects dense Q4 groups by bitmask (default 31 = all;
   `0` keeps dense Q8_0) and `VEIN_HEAD=q8` selects a Q8_0 head (default Q4_0
   head).
 - **Batched prefill** (chunks of 512 tokens; triggered by `qwen logits` and
   `gen`, and `prefill-bench` / `prefill-profile`):
   - **Dense Q4 GEMM**: Metal 4 TensorOps tile 64 features x 128 tokens x K=32,
-    dequantizing Q4_0 blocks into shared half. Dense weights are read once per
-    128 tokens.
+    dequantizing Q4_0 blocks into shared half with `uint4` loads and `half2`
+    stores. Both 64-thread halves of the 128-thread group dequantize two K
+    blocks per barrier into a doubled shared tile, and the TensorOps op runs
+    twice before the next barrier (dense kernel 141-143 ms -> 137-138 ms per
+    512-token prefill). Dense weights are read once per 128 tokens.
   - **GDN recurrence**: one 512-thread threadgroup per head; each thread owns
     32 elements of its value column of the 128x128 state (kept in registers
     across the whole chunk), with 4-lane simdgroup reductions for the delta
@@ -290,17 +305,37 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
     dequantize IQ3_S / IQ4_XS / Q6_K blocks into shared half and compute
     gate/up/down on sorted slot rows. Gate/up input is gathered to sorted
     slot order once; an inverse `q_pos` map combines outputs without a scatter
-    pass. SwiGLU and down output are consumed in sorted order.
+    pass. SwiGLU and down output are consumed in sorted order. IQ3_S/IQ4_XS/Q6_K
+    block headers and scales are hoisted out of the per-value loop, IQ3_S
+    quant bytes are loaded as ushort pairs, and IQ3_S/IQ4_XS dequant writes
+    use half2 math and stores (MoE kernels ~5 ms faster per 512-token
+    prefill; N=32 top-1/top-10 unchanged, MAE ~0.001 vs float dequant).
+    MoE down outputs are stored as half partials and combined in float, halving
+    the combine kernel's read traffic (12 ms -> 6 ms). IQ4_XS quant bytes are
+    loaded as four `uint` words per block instead of 16 byte loads (~1.4-1.7 ms
+    per 512-token prefill). Prefill is now ~512-516 ms (~993-1000 t/s), matching
+    mlx-lm (1001 t/s) within run noise; logits remain bit-identical at N=32
+    (maxdiff 0.0).
   - **Router**: F32 router weights converted once to half at load and run with
     a device-weight TensorOps GEMM; router selection runs one threadgroup per
     token. Alpha/beta F32 projections use a batched F32 GEMM.
+  - **Fused half outputs**: layer norms, the post-attention residual+norm,
+    GDN norm/gate, batched attention, SwiGLU, and the shared-expert SwiGLU
+    write their half-precision consumer buffers directly, removing separate
+    f32-to-half passes and dispatches. `q_rmsnorm_add_batch_h` fuses the
+    residual add into the post-attention RMSNorm; `q_rmsnorm_batch_h` writes
+    both f32 and half attention-norm views in one pass.
   - **Full attention**: batched Q/K norm+RoPE, KV store and online-softmax
     attention over an f16 KV cache for all 512 tokens (same f16 KV for the
-    MTP layer). KV memory halved vs f32; vectorized half4 loads in the
-    attention kernels; 512-token prefill is ~546 ms (~937 t/s), random-512
-    prefill vs sequential top-1 agreement with 10/10 top-10 overlap and
-    MAE 0.060; 17/32/100-token chunks also agree on top-1 with 10/10 top-10
-    overlap; greedy and MTP chat output unchanged.
+    MTP layer). KV memory halved vs f32; vectorized half4 loads; each
+    simdgroup processes four query tokens together, loading each K/V row once
+    for the group (attention 20 ms -> 15 ms). 512-token prefill is ~527-543
+    ms (~940-1000 t/s) on a quiet host (dense double-K saves ~4-5 ms;
+    4-query attention saves ~4-9 ms; half2 MoE dequant saves ~1-3 ms; half
+    MoE down partials save ~7 ms; IQ4_XS word loads save ~1-3 ms), random-512 prefill vs sequential top-1
+    agreement with 10/10 top-10 overlap and MAE 0.060; 17/32/100-token
+    chunks also agree on top-1 with 10/10 top-10 overlap; greedy and MTP chat
+    output unchanged.
   - **Fallback**: `VEIN_Q4 != 31` (or `VEIN_PREFILL=0`) takes the sequential
     decode loop for prefill, useful for debugging and exact dense-Q8 runs.
 - **MTP speculative decode (greedy)**: the local GGUF's `blk.40` nextn block
@@ -473,18 +508,45 @@ tg64 41.95 ± 0.03 t/s, pp512 877.74 ± 3.67 t/s):
 
 | | ms | t/s | note |
 |---|---:|---:|---|
-| **vein decode (default)** | **18.8/token** | **53.1** | Q4 dense + Q4 head + f16 GDN state; 1.26x llama.cpp |
+| **vein decode (default)** | **17.5/token** | **57.2** | repacked Q4 dense/head + half router + f16 GDN + vectorized IQ4_XS; 1.36x llama.cpp |
 | llama.cpp tg64 | 23.8/token | 42.0 | same window |
-| vein decode (`VEIN_HEAD=q8`) | 20.9/token | 47.9 | Q4 dense + Q8 head |
-| vein decode (`VEIN_Q4=0`) | ~27.3/token | ~36.7 | dense Q8_0 + Q8 head |
-| **vein prefill 512 (random prompt)** | **546.5** | **936.6** | 3 reps; 1.07x llama.cpp |
+| vein decode (`VEIN_HEAD=q8`) | 19.5/token | 51.2 | Q4 dense + Q8 head |
+| vein decode (`VEIN_Q4=0`) | 23.0/token | 43.4 | dense Q8_0 + Q8 head |
+| **vein prefill 512 (random prompt)** | **512-543** | **940-1000** | quiet-host range after dense double-K + 4-query attention + half2 MoE dequant + half MoE down partials + IQ4_XS word loads (paired vectorized run 513.6 ms / 996.9 t/s vs 516.1 ms / 992.1 t/s; quiet run 511.9 ms / 1000.2 t/s; dense 137 ms vs 141 ms; attention 15.5 ms vs 19.5 ms; combine 6 ms vs 12 ms); host-loaded runs 915-950 t/s |
 | vein prefill 512 (tiled prompt) | 513.5 | 997.0 | 3 reps; more skewed expert mix |
 | llama.cpp pp512 | 583.3 | 877.7 | same window |
 
 Prefill kernel breakdown for the random 512-token prompt (profile): dense Q4
-141 ms, MoE IQ3_S 162 ms (91 ms NT32 + 72 ms NT16), MoE IQ4_XS 87 ms (48 + 39),
-GDN step 46 ms, attention 19 ms, combine 11 ms, conv 9 ms, Q6_K 9 ms,
-to_half 8 ms, F32 alpha/beta 8 ms, SwiGLU 8 ms, finish 6 ms.
+137 ms, MoE IQ3_S 166 ms (94 ms NT32 + 73 ms NT16), MoE IQ4_XS 90 ms (51 + 39),
+GDN step 47 ms, attention 15 ms, combine 6 ms, conv 9 ms, Q6_K 9 ms,
+F32 alpha/beta 8 ms, SwiGLU half 7 ms, finish 6 ms, fused norm/add ~6 ms;
+separate `to_half` dispatches are gone. Dense double-K is bit-identical at
+N=32 (maxdiff 0.0). The 4-query attention changes summation scheduling
+slightly: N=32 maxdiff 0.0027 vs baseline (top-1 and top-10 equal), N=512
+mean diff 0.017, top-1 and top-10 equal. Prefill matches sequential decode
+(N=32 mean abs logit diff 0.041, top-1 equal, top-10 10/10); N=512 logits show
+the existing run-to-run variation from atomic slot scatter (mean ~0.04-0.08,
+top-1 stable), and greedy output matches baseline token-for-token; half MoE down partials
+add slight rounding (N=32 vs sequential MAE 0.013, N=512 top-1 equal and
+top-10 9/10). Decode is unchanged (57.2 t/s default).
+
+**MLX / oMLX comparison (Qwen3.6-35B-A3B, 4-bit)** — matching
+`mlx-community/Qwen3.6-35B-A3B-4bit` (20.4 GB, MLX 4-bit g64) on the same
+M5 Air; not the same quiet window, so prefill numbers are approximate:
+
+| engine | quant / size | decode t/s | pp512 t/s |
+|---|---|---:|---:|
+| **vein** | GGUF UD-IQ4_XS, 18.2 GB | 57.2 (MTP chat ~61) | 936.6 (earlier quiet run; 473-700 with host/file-cache contention) |
+| oMLX server | MLX 4-bit g64, 20.4 GB | 56.9 (54.7-59.0) | ~686 (507-token prompt, 655-760) |
+| mlx-lm | MLX 4-bit g64, 20.4 GB | 54.1 | 1001 |
+
+`mlx-lm.benchmark -p 512 -g 64 -n 3` (peak 20.18 GB); oMLX `serve --no-cache`
+warmed completion requests (507 prompt tokens, 64 generated; server
+`prompt_tokens_per_second` / `generation_tokens_per_second`). Qwen3.6 decode
+is close to MLX/oMLX; MTP speculative decoding puts vein's chat throughput
+ahead of their plain decode, while mlx-lm's prefill is faster. The 20.4 GB
+MLX model also competes with the GGUF model for macOS page cache, so run
+prefill benchmarks separately when comparing them.
 
 MTP speculative decode (`VEIN_MTP_STATS=1`): on the 32-token prompt with 64
 fixed generated tokens, MTP wall time is 1.84 s vs 2.14 s with `VEIN_MTP=0`

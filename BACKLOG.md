@@ -154,18 +154,23 @@ wrapper count keeps growing.
 Open items from the Mac engine work; measurements and architecture are in
 [`docs/mac.md`](docs/mac.md). Keep the GPU-free `just ci` gate green.
 
-- **Gemma-4 pp512 gap vs oMLX:** vein is at ~1027 t/s vs oMLX 1051 avg
-  (1167 warmed); dense/MoE kernels are near the fp16 TensorOps limit. Closing
-  the gap needs a repacked MoE layout with 16-byte vector loads or a NAX-style
-  register-fragment loader (do not re-try 48/64-token MoE tiles; measured
-  slower).
-- **Qwen3.6 comparison with MLX/oMLX:** the matching
-  `mlx-community/Qwen3.6-35B-A3B-4bit` download previously stalled; benchmark
-  it against `vein qwen` once available.
+- **Gemma-4 pp512 gap vs oMLX:** vein paired profile improved from 478.1 to
+  460.9 ms (~3.7% tps, ~1105-1110 t/s in quiet windows) vs oMLX 1051 avg
+  (1167 warmed); dense/MoE kernels are near the fp16 TensorOps limit with the
+  repacked MoE layout in place. Closing the warmed gap needs a NAX-style
+  register-fragment loader or further MoE TensorOps tuning (do not re-try
+  48/64-token MoE tiles; measured slower).
+- **Qwen3.6 comparison with MLX/oMLX:** benchmarked the matching
+  `mlx-community/Qwen3.6-35B-A3B-4bit` (20.4 GB) on the same M5: mlx-lm
+  pp512 1001 t/s / decode 54.1 t/s; oMLX server (507-token prompt) ~686 t/s /
+  ~57 t/s; vein prefill ~940-955 t/s on a quiet host (473-700 with host/page
+  cache contention; fused half outputs and dense double-K added 2026-12-30) /
+  decode 57.2 t/s after Q4 dense/head repacking, half router GEMV, and
+  vectorized IQ4_XS down decode (MTP chat ~61 t/s). Plain
+  decode is now at parity with oMLX.
 - **Serving completeness:** Mac servers remain loopback-only and
   single-connection. OpenAI chat and Anthropic streaming are implemented, while
-  `/completion` remains non-streaming; add streaming completions or concurrency
-  only if needed for a concrete workload.
+  `/completion` remains non-streaming; add streaming completions or concurrency  only if needed for a concrete workload.
 - **Server hardening landed (2026-12-29):** prompt-`max_ctx` guards, JSON HTTP
   error responses, loopback `Host`/`Origin`/`Content-Type` checks, CORS and
   preflight, Anthropic Messages API, and llama.cpp-compatible `/props`,

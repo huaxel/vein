@@ -87,3 +87,41 @@ Best kept: **Round 2** (dense TensorOps tile 128 tokens x 64 features, descripto
   - Dense tile screen (standalone, quiet M5): current 64-feature x 128-token
     4-simdgroup kernel remains fastest (~10.5-11.2 TFLOPS across Q/O/FFN
     shapes) vs 128x64, 128x128-8sg, 192/256-feature shapes.
+
+
+## Climb 2: Gemma-4 pp512 after dense/MoE tuning (2026-12-30)
+
+- **Metric:** Gemma-4-26B-A4B Q4_0 pp512 t/s, M5 Air 32 GB, macOS 27.3.
+- **Frozen command:** `vein gemma4 prefill-bench MODEL /tmp/g_ids512.u32 SHADER 0 3`
+  with `/tmp/g_ids512.u32` = seeded random prompt (seed 1234, 512 tokens).
+- **Target:** >= +3% tps over baseline (profile total as mechanism check),
+  stretch oMLX warmed ~1167 t/s.
+- **Guardrails:** prefill logits maxdiff 0.0 vs baseline at N=32/100/128/512;
+  `gemma4 chat` and `spec-chat` output match baseline; `just check`,
+  `just test` (58/58), `just check-metal`; `git diff --check`.
+- **Noise:** concurrent agents (`blood test`, TinyASR smoke, node benches)
+  and M5 Air thermal variation made absolute wall timings swing 400-1300 tps;
+  paired interleaved profile runs plus kernel times were used for verdicts.
+  Clean baseline profile total 478.1/480.6 ms; a second pair hit 611 ms
+  during host load.
+
+| Round | Hypothesis and change | Before -> after | Noise | Guardrails | Verdict |
+|---|---|---|---|---|---|
+| 1 | Batch 4 K blocks per dense n64 barrier (2 blocks/thread, 64x136 shared) | dense 162.0 -> 164.8 ms (3/3 slower), total 469 -> 471 ms | paired profile, thermometer drift | logits N=512 maxdiff 0.0 | REVERT |
+| 2 | Batch 2 K blocks per barrier in 32-token grouped MoE (all 128 threads dequant, 64x64 shared) | gu 127.7 -> 121.7 ms (-4.7%), down 60.3 -> 59.6, total 488.6 -> 480.5 (pair 2; late pair 513 -> 500) | profile noise ~3% | logits N=512/100 maxdiff 0.0 | KEEP |
+| 3 | Batch 2 K blocks per barrier in 16-token grouped MoE | gu16 40.3 -> 38.0 ms (-5.5%), down16 18.7 -> 17.95 (-2.5%), total lower 3/3 | profile noise ~3% | logits N=100 maxdiff 0.0 | KEEP |
+| 4 | Fuse router norm+scale into `rms_norm_epilogue3_batch` (remove `router_prep_batch`); separate reduction to match original rounding | epi3+router 8.92 -> 6.87 ms; clean paired total 478.1 -> 460.9 (with r2/r3/r5) | rounding initially flipped routes; fixed by separate reduction | logits N=32/100/128/512 maxdiff 0.0; exact inv_sqrt bits passed from host | KEEP |
+| 5 | Vectorize `qkv_post_batch` Q/K/V/weight vectors (float4 loads, half4 stores; scalar weight loop to preserve multiply order) | qkv 10.26 -> 6.77 ms (-34%) | profile | logits N=32/100/128/512 maxdiff 0.0 | KEEP |
+
+**Result (clean paired profile):** baseline total 478.1 ms (spread 470.7-480.6
+in quiet windows) -> final 460.9 ms, **3.6% less time (~+3.7% tps)** on the
+profiled kernel sum. Final kernel changes: qkv_post 10.26 -> 6.77 ms;
+MoE 32 gu 120.0 -> 115.5, down 58.2 -> 56.6; MoE 16 gu 40.3 -> 37.4, down
+18.9 -> 18.2; epi3+router 8.92 -> 6.87 ms.
+
+**Quiet wall ABBA (A B B A, reps=3):** baseline 1103.0 / 1093.3 tps
+(median 1098.2); final 1117.0 / 1118.6 tps (median 1117.8) -> **+1.78% tps**
+(final 458.0 ms vs baseline 466.2 ms median, -1.8% time). Host was quiet;
+within-run spread ~0.5%. **Wall target >=+3% is not met** (profile target met;
+wall gain +1.78%). Earlier contended wall runs ranged 975-1068 tps and were
+not used for the verdict.
