@@ -122,6 +122,8 @@ pub struct QMtp {
     pub s_shexp_down: u64,
 }
 
+const Q_CACHE_MAX: u64 = 4096
+
 pub struct QEngine {
     pub cfg: QConfig,
     pub ctx: MetalCtx,
@@ -321,6 +323,15 @@ pub struct QEngine {
     pub kv_v: Vec<MetalBuf>,
     pub gstate: MetalBuf,
     pub gconv: MetalBuf,
+    pub cache_valid: bool,
+    pub cache_reused: u64,
+    pub cache_ids: Vec<u32>,
+    pub cache_k: Vec<MetalBuf>,
+    pub cache_v: Vec<MetalBuf>,
+    pub cache_gstate: MetalBuf,
+    pub cache_gconv: MetalBuf,
+    pub cache_h: MetalBuf,
+    pub cache_logits: MetalBuf,
     pub max_ctx: u64,
     pub profile: bool,
     pub prof: Map<u64, f64>,
@@ -884,7 +895,14 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
         router_logits, router_ids, router_wts, dummy_ids,
         gate_buf, up_buf, act_buf, moe_part, moe_out, shexp1, shexp2,
         shexp_down_buf, gate_scalar, logits, am_vals, am_idxs, am_out,
-        kv_k, kv_v, gstate, gconv, max_ctx,
+        kv_k, kv_v, gstate, gconv,
+        cache_valid: false, cache_reused: 0u64, cache_ids: Vec.new(),
+        cache_k: Vec.new(), cache_v: Vec.new(),
+        cache_gstate: MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 },
+        cache_gconv: MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 },
+        cache_h: MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 },
+        cache_logits: MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 },
+        max_ctx,
         profile: false, prof: Map.new(),
         dump_dir: "", dump_pos: 0u64, dump_layer: 0u64,
     }
@@ -1160,6 +1178,12 @@ pub fn q_free(mut e: QEngine) needs { MetalSys } {
     metal_buf_free(e.gconv)
     for b in e.kv_k { metal_buf_free(b) }
     for b in e.kv_v { metal_buf_free(b) }
+    for b in e.cache_k { if b.h != 0u64 { metal_buf_free(b) } }
+    for b in e.cache_v { if b.h != 0u64 { metal_buf_free(b) } }
+    if e.cache_gstate.h != 0u64 { metal_buf_free(e.cache_gstate) }
+    if e.cache_gconv.h != 0u64 { metal_buf_free(e.cache_gconv) }
+    if e.cache_h.h != 0u64 { metal_buf_free(e.cache_h) }
+    if e.cache_logits.h != 0u64 { metal_buf_free(e.cache_logits) }
     metal_lib_free(e.lib)
     metal_buf_free(e.wbuf)
     metal_unmap_file(e.wbuf.ptr, e.mapped)
@@ -2279,6 +2303,122 @@ pub fn qwen_debug(model_path: str, ids_path: str, outdir: str, shader_path: str,
 }
 
 /// Reset per-sequence GDN and conv state so an engine can serve a new request.
+pub fn q_cache_match(cached: [u32], ids: [u32]) -> u64 {
+    if cached.len() == 0u64 || cached.len() > ids.len() { return 0u64 }
+    let i: u64 = 0
+    while i < cached.len() {
+        if cached[i] != ids[i] { return 0u64 }
+        i += 1u64
+    }
+    cached.len()
+}
+
+priv fn q_cache_alloc(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    if e.cache_k.len() > 0u64 { return () }
+    let il: u64 = 0
+    while il < e.cfg.n_layer {
+        let L = e.layers[il]
+        if L.is_recr {
+            e.cache_k.push(MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 })
+            e.cache_v.push(MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 })
+        } else {
+            let bytes = e.cfg.n_head_kv * Q_CACHE_MAX * e.cfg.head_dim * 2u64
+            e.cache_k.push(metal_buf_new(e.ctx, bytes)?)
+            e.cache_v.push(metal_buf_new(e.ctx, bytes)?)
+        }
+        il += 1u64
+    }
+    e.cache_gstate = metal_buf_new(e.ctx, e.gstate.len)?
+    e.cache_gconv = metal_buf_new(e.ctx, e.gconv.len)?
+    e.cache_h = metal_buf_new(e.ctx, Q_CACHE_MAX * e.cfg.n_embd * 4u64)?
+    e.cache_logits = metal_buf_new(e.ctx, e.logits.len)?
+}
+
+priv fn q_cache_save(mut e: QEngine, ids: [u32]) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let n = ids.len()
+    if n == 0u64 || n > Q_CACHE_MAX {
+        e.cache_valid = false
+        e.cache_ids.clear()
+        return ()
+    }
+    q_cache_alloc(mut e)?
+    MetalSys.vm_copy_bytes(e.cache_gstate.ptr, e.gstate.ptr, e.gstate.len)
+    MetalSys.vm_copy_bytes(e.cache_gconv.ptr, e.gconv.ptr, e.gconv.len)
+    MetalSys.vm_copy_bytes(e.cache_h.ptr, e.pre_h_all.ptr, n * e.cfg.n_embd * 4u64)
+    MetalSys.vm_copy_bytes(e.cache_logits.ptr, e.logits.ptr, e.logits.len)
+    let hd = e.cfg.head_dim
+    let maxc = e.max_ctx
+    let il: u64 = 0
+    while il < e.cfg.n_layer {
+        let L = e.layers[il]
+        if !L.is_recr {
+            let h: u64 = 0
+            while h < e.cfg.n_head_kv {
+                let src_off = h * maxc * hd * 2u64
+                let dst_off = h * Q_CACHE_MAX * hd * 2u64
+                let bytes = n * hd * 2u64
+                MetalSys.vm_copy_bytes(e.cache_k[il].ptr + dst_off, e.kv_k[il].ptr + src_off, bytes)
+                MetalSys.vm_copy_bytes(e.cache_v[il].ptr + dst_off, e.kv_v[il].ptr + src_off, bytes)
+                h += 1u64
+            }
+        }
+        il += 1u64
+    }
+    e.cache_ids.clear()
+    let i: u64 = 0
+    while i < n {
+        e.cache_ids.push(ids[i])
+        i += 1u64
+    }
+    e.cache_valid = true
+}
+
+priv fn q_cache_restore(mut e: QEngine, ids: [u32]) -> u64 needs { MetalSys } {
+    if !e.cache_valid { return 0u64 }
+    let n = q_cache_match(e.cache_ids[..], ids[..])
+    if n == 0u64 { return 0u64 }
+    MetalSys.vm_copy_bytes(e.gstate.ptr, e.cache_gstate.ptr, e.gstate.len)
+    MetalSys.vm_copy_bytes(e.gconv.ptr, e.cache_gconv.ptr, e.gconv.len)
+    MetalSys.vm_copy_bytes(e.pre_h_all.ptr, e.cache_h.ptr, n * e.cfg.n_embd * 4u64)
+    MetalSys.vm_copy_bytes(e.logits.ptr, e.cache_logits.ptr, e.logits.len)
+    let hd = e.cfg.head_dim
+    let maxc = e.max_ctx
+    let il: u64 = 0
+    while il < e.cfg.n_layer {
+        let L = e.layers[il]
+        if !L.is_recr {
+            let h: u64 = 0
+            while h < e.cfg.n_head_kv {
+                let src_off = h * Q_CACHE_MAX * hd * 2u64
+                let dst_off = h * maxc * hd * 2u64
+                let bytes = n * hd * 2u64
+                MetalSys.vm_copy_bytes(e.kv_k[il].ptr + dst_off, e.cache_k[il].ptr + src_off, bytes)
+                MetalSys.vm_copy_bytes(e.kv_v[il].ptr + dst_off, e.cache_v[il].ptr + src_off, bytes)
+                h += 1u64
+            }
+        }
+        il += 1u64
+    }
+    n
+}
+
+priv fn q_prepare_prompt(mut e: QEngine, ids: [u32]) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
+    let reused = q_cache_restore(mut e, ids[..])
+    e.cache_reused = reused
+    if reused == ids.len() && reused > 0u64 { return () }
+    if reused > 0u64 {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_prefill(mut e, ids[reused..], reused)?
+        q_sync(mut e)?
+    } else {
+        q_reset(mut e)?
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_prefill(mut e, ids[..], 0u64)?
+        q_sync(mut e)?
+    }
+    q_cache_save(mut e, ids[..])?
+}
+
 pub fn q_reset(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     MetalSys.vm_cmd_begin(e.ctx.h)
     let stride = 4096u64 * 256u64
@@ -2304,10 +2444,7 @@ pub fn qwen_generate(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, 
     if ids.len() == 0u64 { fail std.Malformed { at: 52_466u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_467u64 } }
     let out_ids: Vec<u32> = Vec.new()
-    q_reset(mut e)?
-    MetalSys.vm_cmd_begin(e.ctx.h)
-    q_prefill(mut e, ids[..], 0u64)?
-    q_sync(mut e)?
+    q_prepare_prompt(mut e, ids[..])?
     let pos0 = ids.len()
     // first argmax needs its own command buffer
     MetalSys.vm_cmd_begin(e.ctx.h)
@@ -2637,10 +2774,7 @@ pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos
     if ids.len() == 0u64 { fail std.Malformed { at: 52_468u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_469u64 } }
     let out_ids: Vec<u32> = Vec.new()
-    q_reset(mut e)?
-    MetalSys.vm_cmd_begin(e.ctx.h)
-    q_prefill(mut e, ids[..], 0u64)?
-    q_sync(mut e)?
+    q_prepare_prompt(mut e, ids[..])?
     let pos0 = ids.len()
     let mut_work = lbs.work_new()
     defer lbs.work_free(move mut_work)
@@ -3089,10 +3223,7 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
     let ids = lbt.tokenize_text(st, text[..], false, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 52_300u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_472u64 } }
-    q_reset(mut e)?
-    MetalSys.vm_cmd_begin(e.ctx.h)
-    q_prefill(mut e, ids[..], 0u64)?
-    q_sync(mut e)?
+    q_prepare_prompt(mut e, ids[..])?
     let pos0 = ids.len()
     if sp.temperature > 0.0f32 {
         let mut_work = lbs.work_new()
@@ -3596,6 +3727,10 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         resp.push_u64(r.generated_tokens)
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
+        resp.push("},\"timings\":{\"cache_n\":")
+        resp.push_u64(e.cache_reused)
+        resp.push(",\"prompt_n\":")
+        resp.push_u64(r.prompt_tokens - e.cache_reused)
         resp.push("}}")
         q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
@@ -3650,6 +3785,10 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         resp.push_u64(r.generated_tokens)
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
+        resp.push("},\"timings\":{\"cache_n\":")
+        resp.push_u64(e.cache_reused)
+        resp.push(",\"prompt_n\":")
+        resp.push_u64(r.prompt_tokens - e.cache_reused)
         resp.push("}}")
         q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
@@ -4182,4 +4321,20 @@ test "q_stream_completion_finish_frames flushes text and done" {
     assert fin.contains("\"object\":\"text_completion\"")
     assert fin.contains("\"finish_reason\":\"stop\"")
     assert fin.contains("data: [DONE]\n\n")
+}
+
+
+test "q_cache_match requires the whole cached prompt prefix" {
+    let cached: Vec<u32> = Vec.new()
+    cached.push(1u32); cached.push(2u32); cached.push(3u32)
+    let ids: Vec<u32> = Vec.new()
+    ids.push(1u32); ids.push(2u32); ids.push(3u32); ids.push(4u32)
+    assert q_cache_match(cached[..], ids[..]) == 3u64
+    assert q_cache_match(cached[..], cached[..]) == 3u64
+    let shorter: Vec<u32> = Vec.new()
+    shorter.push(1u32); shorter.push(2u32)
+    assert q_cache_match(cached[..], shorter[..]) == 0u64
+    let diverged: Vec<u32> = Vec.new()
+    diverged.push(1u32); diverged.push(9u32); diverged.push(3u32); diverged.push(4u32)
+    assert q_cache_match(cached[..], diverged[..]) == 0u64
 }

@@ -343,7 +343,8 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   with `add_generation_prompt` defaulting to true), use `n_predict`,
   `max_tokens`, or `max_completion_tokens` capped at 512, honor `stop`
   sequences, report `finish_reason` (`stop` or `length`), run greedy MTP/decode, and return JSON with usage
-  token counts. `stream: true` switches chat completions to SSE
+  token counts and `timings.cache_n` / `timings.prompt_n` on completion routes.
+  `stream: true` switches chat completions to SSE
   (`text/event-stream`, role delta, per-token content deltas, finish chunk,
   `[DONE]`); delta bytes are buffered until valid UTF-8, and concatenated
   deltas match the non-streaming content exactly. `stop` (string or list) trims
@@ -358,8 +359,12 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   `min_p`, `seed` default `0xBEEF`) and probabilistic MTP speculation. Same
   seed is deterministic; temperature 0 / omitted keeps the GPU-argmax greedy
   + MTP fast path. Sampling applies to `/v1/chat/completions` (streaming and
-  non-streaming) and completion routes. Per-request GDN/conv state is reset before
-  prompt prefill; KV entries are overwritten by the new prompt. Handles one
+  non-streaming) and completion routes. The Qwen server snapshots the last
+  prompt's GDN/conv state, full-attention KV prefix rows, prompt hidden states,
+  and logits (up to 4,096 prompt tokens). A request whose tokenized prompt
+  starts with that cached prompt restores the snapshot and prefills only the
+  suffix; an exact prompt match skips prefill. Other prompts reset GDN/conv
+  state before prompt prefill and overwrite KV entries. Handles one
   connection at a time. Malformed HTTP/JSON, empty prompts, and prompts over
   `max_ctx` return HTTP 400 with `{"error": ...}`; engine/GPU failures return
   500 with the failing step logged; unknown paths return 404, and known paths
