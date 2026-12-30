@@ -284,6 +284,9 @@ std::int32_t gk_expand_res16(const std::uint16_t* src, F* dst, std::uint64_t cou
   return FinishLaunch();
 }
 std::int32_t gk_hc_down(const void* w, const void* xn_q8, H* out, std::uint32_t n) {
+  const int bw = blood_w8a8_hcdown(w, xn_q8, out, n, kRank, kHc, g_stream);
+  if (bw == 1) return 0;
+  if (bw < 0) return -1;
   return q::HcDownF16Gemm(w, xn_q8, out, n, kRank, kHc, g_stream) ? 0 : -1;
 }
 std::int32_t gk_hc_mix(const void* up, const H* lo, const H* xn, H* mixed, void* mixed_q8,

@@ -51,6 +51,7 @@ Package {
         Dep { name: "q8q8gemm_wmma", source: .Path { path: "../../blood_gpu/pure/q8q8gemm_wmma" }, allow_ffi: true }
         Dep { name: "rmsnorm", source: .Path { path: "../../blood_gpu/pure/rmsnorm" }, allow_ffi: true }
         Dep { name: "w8a8gemm_wmma", source: .Path { path: "../../blood_gpu/pure/w8a8gemm_wmma" }, allow_ffi: true }
+        Dep { name: "w8a8_hcdown_wmma", source: .Path { path: "../../blood_gpu/pure/w8a8_hcdown_wmma" }, allow_ffi: true }
         Dep { name: "shared", source: .Path { path: "../../shared" }, allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

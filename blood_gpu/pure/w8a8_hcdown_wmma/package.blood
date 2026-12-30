@@ -1,0 +1,6 @@
+Package {
+    name: "w8a8_hcdown_wmma"
+    version: "0.1.0"
+    entry: "w8a8_hcdown_wmma.main"
+    ffi: Ffi { symbols: ["__blood_gpu_*"] }
+}
