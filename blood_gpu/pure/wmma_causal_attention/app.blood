@@ -1,0 +1,915 @@
+namespace wmma_causal_attention;
+
+// Pure-Blood WMMA causal attention for Qwen4 (16 query heads, 2 KV heads,
+// head_dim 256, selection-block ratio 4, FP16 KV cache).
+//
+// Two kernels share the fragment geometry:
+//   k_wmma_causal_attention_dense_kernel  (mask == 0, 16 queries x 2 heads)
+//   k_wmma_causal_attention_sparse_kernel (block mask, 4 queries x 8 heads)
+//
+// 256 threads / 8 waves.  A block owns 32 WMMA rows: two 16-row blocks.
+// Waves 0..3 compute S = Q K^T (two waves per row block, splitting the 256
+// head dim into two 8-step halves).  Waves 0..1 run the online softmax with
+// two lanes per row (lane xor 16 exchange via v_permlanex16).  All 8 waves
+// accumulate O += P V, each wave owning dimension tiles wave and wave + 8.
+// K and V share one LDS buffer sequentially so the whole block fits the
+// 16 KiB + 4 KiB shared-memory tiers (28,672 B including the trap slots),
+// allowing two resident blocks per CU.
+
+const KV_W: i32 = 0       // smem16: K [16 x 132 words] or V [256 x 12 words]
+const S16_W: i32 = 3072   // smem16 word 3072: scores [2][2][16][16] f32
+const P_W: i32 = 0        // smem word 0: probabilities [32 x 12 words] f16
+const ROWSUM_W: i32 = 384
+const ROWSCALE_W: i32 = 416
+const RESCALED_W: i32 = 448
+const UNION_W: i32 = 450
+
+@inline(always) @overflow(wrap) @device priv fn load_frag16(w: i32) -> simd<f16, 16> {
+    let lo = std.gpu.smem16_ld_u32x4(w)
+    let hi = std.gpu.smem16_ld_u32x4(w + 4)
+    let u = std.simd.i32x8.from_array([
+        lo.lane(0u64), lo.lane(1u64), lo.lane(2u64), lo.lane(3u64),
+        hi.lane(0u64), hi.lane(1u64), hi.lane(2u64), hi.lane(3u64),
+    ])
+    u.bitcast_f16x16()
+}
+
+@inline(always) @overflow(wrap) @device priv fn load_frag_p(w: i32) -> simd<f16, 16> {
+    let lo = std.gpu.smem_ld_u32x4(w)
+    let hi = std.gpu.smem_ld_u32x4(w + 4)
+    let u = std.simd.i32x8.from_array([
+        lo.lane(0u64), lo.lane(1u64), lo.lane(2u64), lo.lane(3u64),
+        hi.lane(0u64), hi.lane(1u64), hi.lane(2u64), hi.lane(3u64),
+    ])
+    u.bitcast_f16x16()
+}
+
+@inline(always) @overflow(wrap) @device priv fn s16_f32x4(w: i32) -> simd<f32, 4> {
+    let v = std.gpu.smem16_ld_u32x4(w)
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(v.lane(0u64).to_u32()),
+        std.f32.from_bits(v.lane(1u64).to_u32()),
+        std.f32.from_bits(v.lane(2u64).to_u32()),
+        std.f32.from_bits(v.lane(3u64).to_u32()),
+    ])
+}
+
+@inline(always) @overflow(wrap) @device priv fn pack2(a: f32, b: f32) -> u32 {
+    std.f16.to_bits(a.to_f16()).to_u32()
+        | (std.f16.to_bits(b.to_f16()).to_u32() << 16u32)
+}
+
+@inline(always) @overflow(wrap) @device priv fn pack16(
+    a0: f32, a1: f32, a2: f32, a3: f32, a4: f32, a5: f32, a6: f32, a7: f32,
+    a8: f32, a9: f32, a10: f32, a11: f32, a12: f32, a13: f32, a14: f32, a15: f32,
+) -> simd<f16, 16> {
+    let u = std.simd.i32x8.from_array([
+        pack2(a0, a1).to_i32(), pack2(a2, a3).to_i32(),
+        pack2(a4, a5).to_i32(), pack2(a6, a7).to_i32(),
+        pack2(a8, a9).to_i32(), pack2(a10, a11).to_i32(),
+        pack2(a12, a13).to_i32(), pack2(a14, a15).to_i32(),
+    ])
+    u.bitcast_f16x16()
+}
+
+@inline(always) @overflow(wrap) @device priv fn load_qfrag(
+    q: u64, row_byte: u64, d0_byte: u64, live: bool,
+) -> simd<f16, 16> {
+    let z = std.simd.i32x8.splat(0).bitcast_f16x16()
+    if live {
+        let base = row_byte + d0_byte
+        let a = std.gpu.ld_u32x4_at2(q, base)
+        let b = std.gpu.ld_u32x4_at2(q, base + 16u64)
+        let c = std.gpu.ld_u32x4_at2(q, base + 32u64)
+        let d = std.gpu.ld_u32x4_at2(q, base + 48u64)
+        let sc = 0.0625f32
+        pack16(
+            std.f32.from_bits(a.lane(0u64).to_u32()) * sc,
+            std.f32.from_bits(a.lane(1u64).to_u32()) * sc,
+            std.f32.from_bits(a.lane(2u64).to_u32()) * sc,
+            std.f32.from_bits(a.lane(3u64).to_u32()) * sc,
+            std.f32.from_bits(b.lane(0u64).to_u32()) * sc,
+            std.f32.from_bits(b.lane(1u64).to_u32()) * sc,
+            std.f32.from_bits(b.lane(2u64).to_u32()) * sc,
+            std.f32.from_bits(b.lane(3u64).to_u32()) * sc,
+            std.f32.from_bits(c.lane(0u64).to_u32()) * sc,
+            std.f32.from_bits(c.lane(1u64).to_u32()) * sc,
+            std.f32.from_bits(c.lane(2u64).to_u32()) * sc,
+            std.f32.from_bits(c.lane(3u64).to_u32()) * sc,
+            std.f32.from_bits(d.lane(0u64).to_u32()) * sc,
+            std.f32.from_bits(d.lane(1u64).to_u32()) * sc,
+            std.f32.from_bits(d.lane(2u64).to_u32()) * sc,
+            std.f32.from_bits(d.lane(3u64).to_u32()) * sc,
+        )
+    } else {
+        z
+    }
+}
+
+@inline(always) @overflow(wrap) @device priv fn pack_lo(e: u32, o: u32) -> u32 {
+    (e & 0xFFFFu32) | ((o & 0xFFFFu32) << 16u32)
+}
+
+@inline(always) @overflow(wrap) @device priv fn pack_hi(e: u32, o: u32) -> u32 {
+    ((e >> 16u32) & 0xFFFFu32) | (o & 0xFFFF0000u32)
+}
+
+@inline(always) @overflow(wrap) @device priv fn mul_acc(a: simd<f32, 8>, rb: i32, half_id: i32) -> simd<f32, 8> {
+    let base = ROWSCALE_W + rb * 16 + half_id
+    let s = std.simd.f32x8.from_array([
+        std.gpu.smem_ld_f32(base + 0),
+        std.gpu.smem_ld_f32(base + 2),
+        std.gpu.smem_ld_f32(base + 4),
+        std.gpu.smem_ld_f32(base + 6),
+        std.gpu.smem_ld_f32(base + 8),
+        std.gpu.smem_ld_f32(base + 10),
+        std.gpu.smem_ld_f32(base + 12),
+        std.gpu.smem_ld_f32(base + 14),
+    ])
+    a * s
+}
+
+// One lane's scalar causal-tail contribution for a row owned by this lane.
+@inline(always) @overflow(wrap) @device priv fn tail_row(
+    old: f32, next: f32, rb: i32, i: i32, half_id: i32, key_start: i32,
+    start_pos: i32, query_start: i32, dim: i32,
+) -> f32 {
+    let row = 2 * i + half_id
+    let abs_q = start_pos + query_start + row
+    if abs_q >= key_start + 15 {
+        next
+    } else {
+        let acc = old
+        let p_row = P_W + (rb * 16 + row) * 12
+        let v_base = KV_W + dim * 12
+        let key = 0i32
+        while key < 16 && key_start + key <= abs_q {
+            let pv = std.gpu.smem_ld_half_f32(p_row * 2 + key)
+            let vv = std.gpu.smem16_ld_half_f32(v_base * 2 + key)
+            acc = std.f32.fma(pv, vv, acc)
+            key += 1
+        }
+        acc
+    }
+}
+
+@inline(always) @overflow(wrap) @device priv fn tail_correct(
+    old: simd<f32, 8>, next: simd<f32, 8>, rb: i32, half_id: i32,
+    key_start: i32, start_pos: i32, query_start: i32, dim: i32,
+) -> simd<f32, 8> {
+    if key_start + 15 <= start_pos + query_start {
+        next
+    } else {
+        let r0 = tail_row(old.lane(0u64), next.lane(0u64), rb, 0, half_id, key_start, start_pos, query_start, dim)
+        let r1 = tail_row(old.lane(1u64), next.lane(1u64), rb, 1, half_id, key_start, start_pos, query_start, dim)
+        let r2 = tail_row(old.lane(2u64), next.lane(2u64), rb, 2, half_id, key_start, start_pos, query_start, dim)
+        let r3 = tail_row(old.lane(3u64), next.lane(3u64), rb, 3, half_id, key_start, start_pos, query_start, dim)
+        let r4 = tail_row(old.lane(4u64), next.lane(4u64), rb, 4, half_id, key_start, start_pos, query_start, dim)
+        let r5 = tail_row(old.lane(5u64), next.lane(5u64), rb, 5, half_id, key_start, start_pos, query_start, dim)
+        let r6 = tail_row(old.lane(6u64), next.lane(6u64), rb, 6, half_id, key_start, start_pos, query_start, dim)
+        let r7 = tail_row(old.lane(7u64), next.lane(7u64), rb, 7, half_id, key_start, start_pos, query_start, dim)
+        std.simd.f32x8.from_array([r0, r1, r2, r3, r4, r5, r6, r7])
+    }
+}
+
+@inline(always) @overflow(wrap) @device priv fn dense_store_row(
+    acc: simd<f32, 8>, i: i32, rb: i32, t: i32, query_start: i32,
+    first_head: i32, start_pos: i32, n_tokens: i32, wave: i32, sub: i32,
+    half_id: i32, gate: u64, out: u64,
+) {
+    let row = 2 * i + half_id
+    let local_q = query_start + row
+    if local_q < n_tokens {
+        let denom = std.gpu.smem_ld_f32(ROWSUM_W + rb * 16 + row)
+        let head = first_head + rb
+        let dim_tile = wave + t * 8
+        let off = (local_q * 4096 + head * 256 + dim_tile * 16 + sub).to_u64()
+        let val = 0.0f32
+        if denom > 0.0f32 {
+            val = acc.lane(i.to_u64()) / denom
+        }
+        if gate != 0u64 {
+            let g = std.gpu.ld_f32(gate, off)
+            let neg_log2e = std.f32.from_bits(0xBFB8AA3Bu32)
+            val = val / (1.0f32 + std.gpu.exp2_f32(g * neg_log2e))
+        }
+        std.gpu.st_f32(out, off, val)
+    }
+}
+
+@inline(always) @overflow(wrap) @device priv fn dense_epi_acc(
+    acc: simd<f32, 8>, rb: i32, t: i32, query_start: i32,
+    first_head: i32, start_pos: i32, n_tokens: i32, wave: i32, sub: i32,
+    half_id: i32, gate: u64, out: u64,
+) {
+    dense_store_row(acc, 0, rb, t, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+    dense_store_row(acc, 1, rb, t, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+    dense_store_row(acc, 2, rb, t, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+    dense_store_row(acc, 3, rb, t, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+    dense_store_row(acc, 4, rb, t, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+    dense_store_row(acc, 5, rb, t, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+    dense_store_row(acc, 6, rb, t, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+    dense_store_row(acc, 7, rb, t, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+}
+
+@inline(always) @overflow(wrap) @device priv fn sparse_store_row(
+    acc: simd<f32, 8>, i: i32, rb: i32, t: i32, query_start: i32,
+    first_head: i32, n_tokens: i32, wave: i32, sub: i32, half_id: i32,
+    gate: u64, out: u64,
+) {
+    let row = 2 * i + half_id
+    let ridx = rb * 16 + row
+    let local_q = query_start + (ridx >> 3)
+    if local_q < n_tokens {
+        let denom = std.gpu.smem_ld_f32(ROWSUM_W + ridx)
+        let head = first_head + (ridx & 7)
+        let dim_tile = wave + t * 8
+        let off = (local_q * 4096 + head * 256 + dim_tile * 16 + sub).to_u64()
+        let val = 0.0f32
+        if denom > 0.0f32 {
+            val = acc.lane(i.to_u64()) / denom
+        }
+        if gate != 0u64 {
+            let g = std.gpu.ld_f32(gate, off)
+            let neg_log2e = std.f32.from_bits(0xBFB8AA3Bu32)
+            val = val / (1.0f32 + std.gpu.exp2_f32(g * neg_log2e))
+        }
+        std.gpu.st_f32(out, off, val)
+    }
+}
+
+@inline(always) @overflow(wrap) @device priv fn sparse_epi_acc(
+    acc: simd<f32, 8>, rb: i32, t: i32, query_start: i32,
+    first_head: i32, n_tokens: i32, wave: i32, sub: i32, half_id: i32,
+    gate: u64, out: u64,
+) {
+    sparse_store_row(acc, 0, rb, t, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+    sparse_store_row(acc, 1, rb, t, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+    sparse_store_row(acc, 2, rb, t, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+    sparse_store_row(acc, 3, rb, t, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+    sparse_store_row(acc, 4, rb, t, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+    sparse_store_row(acc, 5, rb, t, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+    sparse_store_row(acc, 6, rb, t, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+    sparse_store_row(acc, 7, rb, t, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+}
+
+@inline(always) @overflow(wrap) @device priv fn sparse_tile_active(
+    mask: u64, mask_words: i32, query_start: i32, n_tokens: i32,
+    start_pos: i32, key_start: i32,
+) -> bool {
+    let block_base = key_start >> 2
+    let nib_sh = block_base & 31
+    let active = false
+    let r = 0i32
+    while r < 4 {
+        let lq = query_start + r
+        if lq < n_tokens && !active {
+            let abs_q = start_pos + lq
+            if key_start <= abs_q {
+                let cb = (abs_q + 1) >> 2
+                if block_base >= cb {
+                    active = true
+                } else {
+                    if block_base + 3 >= cb && (cb << 2) <= abs_q {
+                        active = true
+                    } else {
+                        let count = if cb - block_base < 4 { cb - block_base } else { 4 }
+                        let valid_mask = (1u32 << count.to_u32()) - 1u32
+                        let w = std.gpu.ld_u32(
+                            mask,
+                            (lq * mask_words + (block_base >> 5)).to_u64(),
+                        )
+                        let nib = (w >> nib_sh.to_u32()) & 0xFu32
+                        if (nib & valid_mask) != 0u32 {
+                            active = true
+                        }
+                    }
+                }
+            }
+        }
+        r += 1
+    }
+    active
+}
+
+@overflow(wrap)
+@kernel("k_wmma_causal_attention_dense_kernel")
+pub fn k_wmma_causal_attention_dense(
+    q: u64, gate: u64, k_cache: u64, v_cache: u64, mask: u64, out: u64,
+    mask_words: i32, start_pos: i32, n_tokens: i32, first_group: i32,
+) {
+    std.gpu.launch_bounds(256, 1)
+    let tid = std.gpu.tid()
+    let lane = tid & 31
+    let wave = tid >> 5
+    let sub = lane & 15
+    let half_id = lane >> 4
+
+    let query_group = first_group + std.gpu.bid_x().to_i32()
+    let query_start = query_group * 16
+    let head_pair = std.gpu.bid_y().to_i32()
+    let kv_head = head_pair >> 2
+    let pair_in_group = head_pair & 3
+    let first_head = kv_head * 8 + pair_in_group * 2
+
+    let zero16 = std.simd.i32x8.splat(0).bitcast_f16x16()
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let q0 = zero16
+    let q1 = zero16
+    let q2 = zero16
+    let q3 = zero16
+    let q4 = zero16
+    let q5 = zero16
+    let q6 = zero16
+    let q7 = zero16
+    if wave < 4 {
+        let s_rb = wave & 1
+        let s_kh = wave >> 1
+        let lq = query_start + sub
+        let live = lq < n_tokens
+        let sq = if live { lq } else { 0 }
+        let head = first_head + s_rb
+        let qrow = ((sq * 4096 + head * 256) * 4).to_u64()
+        let dbase = (s_kh * 512).to_u64()
+        q0 = load_qfrag(q, qrow, dbase + 0u64, live)
+        q1 = load_qfrag(q, qrow, dbase + 64u64, live)
+        q2 = load_qfrag(q, qrow, dbase + 128u64, live)
+        q3 = load_qfrag(q, qrow, dbase + 192u64, live)
+        q4 = load_qfrag(q, qrow, dbase + 256u64, live)
+        q5 = load_qfrag(q, qrow, dbase + 320u64, live)
+        q6 = load_qfrag(q, qrow, dbase + 384u64, live)
+        q7 = load_qfrag(q, qrow, dbase + 448u64, live)
+    }
+
+    let acc00 = zero8
+    let acc01 = zero8
+    let acc10 = zero8
+    let acc11 = zero8
+    let rmax = std.f32.NEG_INFINITY
+    let rsum = 0.0f32
+
+    if tid < 2 {
+        std.gpu.smem_st_u32(RESCALED_W + tid, 0u32)
+    }
+
+    let context_end = start_pos + n_tokens
+    let mv1 = start_pos + query_start + 16
+    let max_visible = if mv1 < context_end { mv1 } else { context_end }
+
+    let k_base_head = kv_head * 256
+    let kp = lane & 7
+    let kg = lane >> 3
+    let chunk = wave * 4 + kg
+    let key_even = kp * 2
+    let key_odd = key_even + 1
+    let dim0 = chunk * 8
+    let step = 1i32
+    let key_start = 0i32
+
+    while key_start < max_visible {
+        // Global K (2 x 16 B) and V (2 x 16 B) prefetches.
+        let krow0 = wave
+        let krow1 = wave + 8
+        let kp0 = key_start + krow0
+        let kp1 = key_start + krow1
+        let kd = lane * 8
+        let k0 = if kp0 < context_end {
+            std.gpu.ld_u32x4_at2(k_cache, ((kp0 * 512 + k_base_head + kd) * 2).to_u64())
+        } else {
+            std.simd.i32x4.splat(0)
+        }
+        let k1 = if kp1 < context_end {
+            std.gpu.ld_u32x4_at2(k_cache, ((kp1 * 512 + k_base_head + kd) * 2).to_u64())
+        } else {
+            std.simd.i32x4.splat(0)
+        }
+        let ve_pos = key_start + key_even
+        let vo_pos = key_start + key_odd
+        let ve = if ve_pos < context_end {
+            std.gpu.ld_u32x4_at2(v_cache, ((ve_pos * 512 + k_base_head + dim0) * 2).to_u64())
+        } else {
+            std.simd.i32x4.splat(0)
+        }
+        let vo = if vo_pos < context_end {
+            std.gpu.ld_u32x4_at2(v_cache, ((vo_pos * 512 + k_base_head + dim0) * 2).to_u64())
+        } else {
+            std.simd.i32x4.splat(0)
+        }
+
+        std.gpu.smem16_st_u32x4(KV_W + krow0 * 132 + lane * 4, k0)
+        std.gpu.smem16_st_u32x4(KV_W + krow1 * 132 + lane * 4, k1)
+        std.gpu.sync()
+
+        // S = Q K^T, waves 0..3.
+        if wave < 4 {
+            let s_rb = wave & 1
+            let s_kh = wave >> 1
+            let s_acc = zero8
+            s_acc = std.gpu.wmma_f16_f32(q0, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 0) * 8), s_acc)
+            s_acc = std.gpu.wmma_f16_f32(q1, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 1) * 8), s_acc)
+            s_acc = std.gpu.wmma_f16_f32(q2, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 2) * 8), s_acc)
+            s_acc = std.gpu.wmma_f16_f32(q3, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 3) * 8), s_acc)
+            s_acc = std.gpu.wmma_f16_f32(q4, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 4) * 8), s_acc)
+            s_acc = std.gpu.wmma_f16_f32(q5, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 5) * 8), s_acc)
+            s_acc = std.gpu.wmma_f16_f32(q6, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 6) * 8), s_acc)
+            s_acc = std.gpu.wmma_f16_f32(q7, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 7) * 8), s_acc)
+            let sbase = S16_W + (s_kh * 2 + s_rb) * 256 + sub
+            let i = 0i32
+            while i < 8 {
+                let row = 2 * i + half_id
+                std.gpu.smem16_st_f32(sbase + row * 16, s_acc.lane(i.to_u64()))
+                i += 1
+            }
+        }
+        std.gpu.sync()
+
+        // Overwrite the KV buffer with V (K is no longer needed).
+        let e0 = ve.lane(0u64).to_u32()
+        let e1 = ve.lane(1u64).to_u32()
+        let e2 = ve.lane(2u64).to_u32()
+        let e3 = ve.lane(3u64).to_u32()
+        let o0 = vo.lane(0u64).to_u32()
+        let o1 = vo.lane(1u64).to_u32()
+        let o2 = vo.lane(2u64).to_u32()
+        let o3 = vo.lane(3u64).to_u32()
+        let dbase_w = KV_W + (chunk * 8) * 12 + kp
+        std.gpu.smem16_st_u32(dbase_w + 0 * 12, pack_lo(e0, o0))
+        std.gpu.smem16_st_u32(dbase_w + 1 * 12, pack_hi(e0, o0))
+        std.gpu.smem16_st_u32(dbase_w + 2 * 12, pack_lo(e1, o1))
+        std.gpu.smem16_st_u32(dbase_w + 3 * 12, pack_hi(e1, o1))
+        std.gpu.smem16_st_u32(dbase_w + 4 * 12, pack_lo(e2, o2))
+        std.gpu.smem16_st_u32(dbase_w + 5 * 12, pack_hi(e2, o2))
+        std.gpu.smem16_st_u32(dbase_w + 6 * 12, pack_lo(e3, o3))
+        std.gpu.smem16_st_u32(dbase_w + 7 * 12, pack_hi(e3, o3))
+
+
+        // Online softmax: waves 0..1, two lanes per row (seg 0/1).
+        if wave < 2 {
+            let rb = wave
+            let r = lane & 15
+            let seg = lane >> 4
+            let local_q = query_start + r
+            let live_row = local_q < n_tokens
+            let abs_q = start_pos + local_q
+            let col0 = seg * 8
+            let wbase = S16_W + ((0 * 2 + rb) * 16 + r) * 16 + col0
+            let a0 = s16_f32x4(wbase)
+            let a1 = s16_f32x4(wbase + 4)
+            let wbase1 = S16_W + ((1 * 2 + rb) * 16 + r) * 16 + col0
+            let b0 = s16_f32x4(wbase1)
+            let b1 = s16_f32x4(wbase1 + 4)
+            let v0 = a0 + b0
+            let v1 = a1 + b1
+            let vals0 = v0.lane(0u64)
+            let vals1 = v0.lane(1u64)
+            let vals2 = v0.lane(2u64)
+            let vals3 = v0.lane(3u64)
+            let vals4 = v1.lane(0u64)
+            let vals5 = v1.lane(1u64)
+            let vals6 = v1.lane(2u64)
+            let vals7 = v1.lane(3u64)
+            let neg_inf = std.f32.NEG_INFINITY
+            let k0p = key_start + col0 + 0
+            let k1p = key_start + col0 + 1
+            let k2p = key_start + col0 + 2
+            let k3p = key_start + col0 + 3
+            let k4p = key_start + col0 + 4
+            let k5p = key_start + col0 + 5
+            let k6p = key_start + col0 + 6
+            let k7p = key_start + col0 + 7
+            if !(live_row && k0p <= abs_q && k0p < context_end) { vals0 = neg_inf }
+            if !(live_row && k1p <= abs_q && k1p < context_end) { vals1 = neg_inf }
+            if !(live_row && k2p <= abs_q && k2p < context_end) { vals2 = neg_inf }
+            if !(live_row && k3p <= abs_q && k3p < context_end) { vals3 = neg_inf }
+            if !(live_row && k4p <= abs_q && k4p < context_end) { vals4 = neg_inf }
+            if !(live_row && k5p <= abs_q && k5p < context_end) { vals5 = neg_inf }
+            if !(live_row && k6p <= abs_q && k6p < context_end) { vals6 = neg_inf }
+            if !(live_row && k7p <= abs_q && k7p < context_end) { vals7 = neg_inf }
+            let pmax = std.f32.maximum(vals0, vals1)
+            pmax = std.f32.maximum(pmax, vals2)
+            pmax = std.f32.maximum(pmax, vals3)
+            pmax = std.f32.maximum(pmax, vals4)
+            pmax = std.f32.maximum(pmax, vals5)
+            pmax = std.f32.maximum(pmax, vals6)
+            pmax = std.f32.maximum(pmax, vals7)
+            let omax = std.f32.from_bits(std.gpu.wave_permlanex16_u32(pmax.to_bits()))
+            let tmax = std.f32.maximum(pmax, omax)
+            let prev_max = rmax
+            let next_max = std.f32.maximum(prev_max, tmax)
+            let log2e = std.f32.from_bits(0x3FB8AA3Bu32)
+            let prior_scale = if prev_max.is_finite() {
+                std.gpu.exp2_f32((prev_max - next_max) * log2e)
+            } else { 0.0f32 }
+            let w0 = 0.0f32
+            let w1 = 0.0f32
+            let w2 = 0.0f32
+            let w3 = 0.0f32
+            let w4 = 0.0f32
+            let w5 = 0.0f32
+            let w6 = 0.0f32
+            let w7 = 0.0f32
+            if vals0.is_finite() { w0 = std.gpu.exp2_f32((vals0 - next_max) * log2e) }
+            if vals1.is_finite() { w1 = std.gpu.exp2_f32((vals1 - next_max) * log2e) }
+            if vals2.is_finite() { w2 = std.gpu.exp2_f32((vals2 - next_max) * log2e) }
+            if vals3.is_finite() { w3 = std.gpu.exp2_f32((vals3 - next_max) * log2e) }
+            if vals4.is_finite() { w4 = std.gpu.exp2_f32((vals4 - next_max) * log2e) }
+            if vals5.is_finite() { w5 = std.gpu.exp2_f32((vals5 - next_max) * log2e) }
+            if vals6.is_finite() { w6 = std.gpu.exp2_f32((vals6 - next_max) * log2e) }
+            if vals7.is_finite() { w7 = std.gpu.exp2_f32((vals7 - next_max) * log2e) }
+            let psum = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7
+            let osum = std.f32.from_bits(std.gpu.wave_permlanex16_u32(psum.to_bits()))
+            let total = psum + osum
+            rmax = next_max
+            rsum = std.f32.fma(prior_scale, rsum, total)
+            let pv = std.simd.i32x4.from_array([
+                pack2(w0, w1).to_i32(), pack2(w2, w3).to_i32(),
+                pack2(w4, w5).to_i32(), pack2(w6, w7).to_i32(),
+            ])
+            std.gpu.smem_st_u32x4(P_W + (rb * 16 + r) * 12 + seg * 4, pv)
+            if seg == 0 {
+                std.gpu.smem_st_f32(ROWSCALE_W + rb * 16 + r, prior_scale)
+                if prev_max.is_finite() && prior_scale != 1.0f32 {
+                    std.gpu.smem_st_u32(RESCALED_W + rb, step.to_u32())
+                }
+            }
+        }
+        std.gpu.sync()
+
+        // O += P V (all 8 waves), with dense causal-tail scalar correction.
+        if std.gpu.smem_ld_u32(RESCALED_W + 0) == step.to_u32() {
+            acc00 = mul_acc(acc00, 0, half_id)
+            acc01 = mul_acc(acc01, 0, half_id)
+        }
+        if std.gpu.smem_ld_u32(RESCALED_W + 1) == step.to_u32() {
+            acc10 = mul_acc(acc10, 1, half_id)
+            acc11 = mul_acc(acc11, 1, half_id)
+        }
+        let vf0 = load_frag16(KV_W + (wave * 16 + sub) * 12)
+        let vf1 = load_frag16(KV_W + ((wave + 8) * 16 + sub) * 12)
+        let pf0 = load_frag_p(P_W + sub * 12)
+        let pf1 = load_frag_p(P_W + (16 + sub) * 12)
+        let o00 = acc00
+        let n00 = std.gpu.wmma_f16_f32(pf0, vf0, o00)
+        acc00 = tail_correct(o00, n00, 0, half_id, key_start, start_pos, query_start, wave * 16 + sub)
+        let o01 = acc01
+        let n01 = std.gpu.wmma_f16_f32(pf0, vf1, o01)
+        acc01 = tail_correct(o01, n01, 0, half_id, key_start, start_pos, query_start, (wave + 8) * 16 + sub)
+        let o10 = acc10
+        let n10 = std.gpu.wmma_f16_f32(pf1, vf0, o10)
+        acc10 = tail_correct(o10, n10, 1, half_id, key_start, start_pos, query_start, wave * 16 + sub)
+        let o11 = acc11
+        let n11 = std.gpu.wmma_f16_f32(pf1, vf1, o11)
+        acc11 = tail_correct(o11, n11, 1, half_id, key_start, start_pos, query_start, (wave + 8) * 16 + sub)
+        std.gpu.sync()
+
+        step += 1
+        key_start += 16
+    }
+
+    if wave < 2 {
+        let r = lane & 15
+        let seg = lane >> 4
+        if seg == 0 {
+            std.gpu.smem_st_f32(ROWSUM_W + wave * 16 + r, rsum)
+        }
+    }
+    std.gpu.sync()
+
+    dense_epi_acc(acc00, 0, 0, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+    dense_epi_acc(acc01, 0, 1, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+    dense_epi_acc(acc10, 1, 0, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+    dense_epi_acc(acc11, 1, 1, query_start, first_head, start_pos, n_tokens, wave, sub, half_id, gate, out)
+}
+
+@overflow(wrap)
+@kernel("k_wmma_causal_attention_sparse_kernel")
+pub fn k_wmma_causal_attention_sparse(
+    q: u64, gate: u64, k_cache: u64, v_cache: u64, mask: u64, out: u64,
+    mask_words: i32, start_pos: i32, n_tokens: i32, first_group: i32,
+) {
+    std.gpu.launch_bounds(256, 1)
+    let tid = std.gpu.tid()
+    let lane = tid & 31
+    let wave = tid >> 5
+    let sub = lane & 15
+    let half_id = lane >> 4
+
+    let linear = std.gpu.bid_x().to_i32()
+    let query_group = first_group + (linear >> 1)
+    let query_start = query_group * 4
+    let kv_head = linear & 1
+    let first_head = kv_head * 8
+
+    let zero16 = std.simd.i32x8.splat(0).bitcast_f16x16()
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let q0 = zero16
+    let q1 = zero16
+    let q2 = zero16
+    let q3 = zero16
+    let q4 = zero16
+    let q5 = zero16
+    let q6 = zero16
+    let q7 = zero16
+    if wave < 4 {
+        let s_rb = wave & 1
+        let s_kh = wave >> 1
+        let ridx = s_rb * 16 + sub
+        let lq = query_start + (ridx >> 3)
+        let live = lq < n_tokens
+        let sq = if live { lq } else { 0 }
+        let head = first_head + (ridx & 7)
+        let qrow = ((sq * 4096 + head * 256) * 4).to_u64()
+        let dbase = (s_kh * 512).to_u64()
+        q0 = load_qfrag(q, qrow, dbase + 0u64, live)
+        q1 = load_qfrag(q, qrow, dbase + 64u64, live)
+        q2 = load_qfrag(q, qrow, dbase + 128u64, live)
+        q3 = load_qfrag(q, qrow, dbase + 192u64, live)
+        q4 = load_qfrag(q, qrow, dbase + 256u64, live)
+        q5 = load_qfrag(q, qrow, dbase + 320u64, live)
+        q6 = load_qfrag(q, qrow, dbase + 384u64, live)
+        q7 = load_qfrag(q, qrow, dbase + 448u64, live)
+    }
+
+    let acc00 = zero8
+    let acc01 = zero8
+    let acc10 = zero8
+    let acc11 = zero8
+    let rmax = std.f32.NEG_INFINITY
+    let rsum = 0.0f32
+
+    if tid < 2 {
+        std.gpu.smem_st_u32(RESCALED_W + tid, 0u32)
+    }
+
+    let context_end = start_pos + n_tokens
+    let mv1 = start_pos + query_start + 4
+    let max_visible = if mv1 < context_end { mv1 } else { context_end }
+    let n_blocks = (max_visible + 3) >> 2
+    let word_count = (n_blocks + 31) >> 5
+    let tail_block = (start_pos + query_start + 1) >> 2
+    if word_count <= 512 {
+        let w = tid
+        while w < word_count {
+            let bits = std.gpu.ld_u32(mask, (query_start * mask_words + w).to_u64())
+                | std.gpu.ld_u32(mask, ((query_start + 1) * mask_words + w).to_u64())
+                | std.gpu.ld_u32(mask, ((query_start + 2) * mask_words + w).to_u64())
+                | std.gpu.ld_u32(mask, ((query_start + 3) * mask_words + w).to_u64())
+            let b = if w * 32 >= tail_block {
+                0xFFFFFFFFu32
+            } else if (w + 1) * 32 > tail_block {
+                bits | (0xFFFFFFFFu32 << (tail_block & 31).to_u32())
+            } else {
+                bits
+            }
+            let nrem = n_blocks & 31
+            let clipped = if (w + 1) * 32 > n_blocks {
+                if nrem == 0 { 0u32 } else { b & ((1u32 << nrem.to_u32()) - 1u32) }
+            } else {
+                b
+            }
+            std.gpu.smem_st_u32(UNION_W + w, clipped)
+            w += 256
+        }
+    }
+    std.gpu.sync()
+
+    let k_base_head = kv_head * 256
+    let kp = lane & 7
+    let kg = lane >> 3
+    let chunk = wave * 4 + kg
+    let key_even = kp * 2
+    let key_odd = key_even + 1
+    let dim0 = chunk * 8
+    let step = 1i32
+    let key_start = 0i32
+
+    while key_start < max_visible {
+        let block_base = key_start >> 2
+        let active = if word_count <= 512 {
+            let uw = std.gpu.smem_ld_u32(UNION_W + (block_base >> 5))
+            (((uw >> (block_base & 31).to_u32()) & 0xFu32) != 0u32)
+        } else {
+            sparse_tile_active(mask, mask_words, query_start, n_tokens, start_pos, key_start)
+        }
+        if active {
+            let krow0 = wave
+            let krow1 = wave + 8
+            let kp0 = key_start + krow0
+            let kp1 = key_start + krow1
+            let kd = lane * 8
+            let k0 = if kp0 < context_end {
+                std.gpu.ld_u32x4_at2(k_cache, ((kp0 * 512 + k_base_head + kd) * 2).to_u64())
+            } else {
+                std.simd.i32x4.splat(0)
+            }
+            let k1 = if kp1 < context_end {
+                std.gpu.ld_u32x4_at2(k_cache, ((kp1 * 512 + k_base_head + kd) * 2).to_u64())
+            } else {
+                std.simd.i32x4.splat(0)
+            }
+            let ve_pos = key_start + key_even
+            let vo_pos = key_start + key_odd
+            let ve = if ve_pos < context_end {
+                std.gpu.ld_u32x4_at2(v_cache, ((ve_pos * 512 + k_base_head + dim0) * 2).to_u64())
+            } else {
+                std.simd.i32x4.splat(0)
+            }
+            let vo = if vo_pos < context_end {
+                std.gpu.ld_u32x4_at2(v_cache, ((vo_pos * 512 + k_base_head + dim0) * 2).to_u64())
+            } else {
+                std.simd.i32x4.splat(0)
+            }
+
+            std.gpu.smem16_st_u32x4(KV_W + krow0 * 132 + lane * 4, k0)
+            std.gpu.smem16_st_u32x4(KV_W + krow1 * 132 + lane * 4, k1)
+            std.gpu.sync()
+
+            if wave < 4 {
+                let s_rb = wave & 1
+                let s_kh = wave >> 1
+                let s_acc = zero8
+                s_acc = std.gpu.wmma_f16_f32(q0, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 0) * 8), s_acc)
+                s_acc = std.gpu.wmma_f16_f32(q1, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 1) * 8), s_acc)
+                s_acc = std.gpu.wmma_f16_f32(q2, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 2) * 8), s_acc)
+                s_acc = std.gpu.wmma_f16_f32(q3, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 3) * 8), s_acc)
+                s_acc = std.gpu.wmma_f16_f32(q4, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 4) * 8), s_acc)
+                s_acc = std.gpu.wmma_f16_f32(q5, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 5) * 8), s_acc)
+                s_acc = std.gpu.wmma_f16_f32(q6, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 6) * 8), s_acc)
+                s_acc = std.gpu.wmma_f16_f32(q7, load_frag16(KV_W + sub * 132 + (s_kh * 8 + 7) * 8), s_acc)
+                let sbase = S16_W + (s_kh * 2 + s_rb) * 256 + sub
+                let i = 0i32
+                while i < 8 {
+                    let row = 2 * i + half_id
+                    std.gpu.smem16_st_f32(sbase + row * 16, s_acc.lane(i.to_u64()))
+                    i += 1
+                }
+            }
+            std.gpu.sync()
+
+            let e0 = ve.lane(0u64).to_u32()
+            let e1 = ve.lane(1u64).to_u32()
+            let e2 = ve.lane(2u64).to_u32()
+            let e3 = ve.lane(3u64).to_u32()
+            let o0 = vo.lane(0u64).to_u32()
+            let o1 = vo.lane(1u64).to_u32()
+            let o2 = vo.lane(2u64).to_u32()
+            let o3 = vo.lane(3u64).to_u32()
+            let dbase_w = KV_W + (chunk * 8) * 12 + kp
+            std.gpu.smem16_st_u32(dbase_w + 0 * 12, pack_lo(e0, o0))
+            std.gpu.smem16_st_u32(dbase_w + 1 * 12, pack_hi(e0, o0))
+            std.gpu.smem16_st_u32(dbase_w + 2 * 12, pack_lo(e1, o1))
+            std.gpu.smem16_st_u32(dbase_w + 3 * 12, pack_hi(e1, o1))
+            std.gpu.smem16_st_u32(dbase_w + 4 * 12, pack_lo(e2, o2))
+            std.gpu.smem16_st_u32(dbase_w + 5 * 12, pack_hi(e2, o2))
+            std.gpu.smem16_st_u32(dbase_w + 6 * 12, pack_lo(e3, o3))
+            std.gpu.smem16_st_u32(dbase_w + 7 * 12, pack_hi(e3, o3))
+
+            if wave < 2 {
+                let rb = wave
+                let r = lane & 15
+                let seg = lane >> 4
+                let ridx = rb * 16 + r
+                let local_q = query_start + (ridx >> 3)
+                let live_row = local_q < n_tokens
+                let abs_q = start_pos + local_q
+                let col0 = seg * 8
+                let wbase = S16_W + ((0 * 2 + rb) * 16 + r) * 16 + col0
+                let a0 = s16_f32x4(wbase)
+                let a1 = s16_f32x4(wbase + 4)
+                let wbase1 = S16_W + ((1 * 2 + rb) * 16 + r) * 16 + col0
+                let b0 = s16_f32x4(wbase1)
+                let b1 = s16_f32x4(wbase1 + 4)
+                let v0 = a0 + b0
+                let v1 = a1 + b1
+                let vals0 = v0.lane(0u64)
+                let vals1 = v0.lane(1u64)
+                let vals2 = v0.lane(2u64)
+                let vals3 = v0.lane(3u64)
+                let vals4 = v1.lane(0u64)
+                let vals5 = v1.lane(1u64)
+                let vals6 = v1.lane(2u64)
+                let vals7 = v1.lane(3u64)
+                let neg_inf = std.f32.NEG_INFINITY
+                let block_base = key_start >> 2
+                let cb = (abs_q + 1) >> 2
+                let tail_start = cb << 2
+                let mask_w = if live_row {
+                    std.gpu.ld_u32(mask, (local_q * mask_words + (block_base >> 5)).to_u64())
+                } else { 0u32 }
+                let b0 = block_base + seg * 2
+                let b1 = b0 + 1
+                let sel0 = if b0 >= cb {
+                    true
+                } else if live_row {
+                    ((mask_w >> (b0 & 31).to_u32()) & 1u32) != 0u32
+                } else { false }
+                let sel1 = if b1 >= cb {
+                    true
+                } else if live_row {
+                    ((mask_w >> (b1 & 31).to_u32()) & 1u32) != 0u32
+                } else { false }
+                let k0p = key_start + col0 + 0
+                let k1p = key_start + col0 + 1
+                let k2p = key_start + col0 + 2
+                let k3p = key_start + col0 + 3
+                let k4p = key_start + col0 + 4
+                let k5p = key_start + col0 + 5
+                let k6p = key_start + col0 + 6
+                let k7p = key_start + col0 + 7
+                if !(live_row && sel0 && k0p <= abs_q && k0p < context_end) { vals0 = neg_inf }
+                if !(live_row && sel0 && k1p <= abs_q && k1p < context_end) { vals1 = neg_inf }
+                if !(live_row && sel0 && k2p <= abs_q && k2p < context_end) { vals2 = neg_inf }
+                if !(live_row && sel0 && k3p <= abs_q && k3p < context_end) { vals3 = neg_inf }
+                if !(live_row && sel1 && k4p <= abs_q && k4p < context_end) { vals4 = neg_inf }
+                if !(live_row && sel1 && k5p <= abs_q && k5p < context_end) { vals5 = neg_inf }
+                if !(live_row && sel1 && k6p <= abs_q && k6p < context_end) { vals6 = neg_inf }
+                if !(live_row && sel1 && k7p <= abs_q && k7p < context_end) { vals7 = neg_inf }
+                let pmax = std.f32.maximum(vals0, vals1)
+                pmax = std.f32.maximum(pmax, vals2)
+                pmax = std.f32.maximum(pmax, vals3)
+                pmax = std.f32.maximum(pmax, vals4)
+                pmax = std.f32.maximum(pmax, vals5)
+                pmax = std.f32.maximum(pmax, vals6)
+                pmax = std.f32.maximum(pmax, vals7)
+                let omax = std.f32.from_bits(std.gpu.wave_permlanex16_u32(pmax.to_bits()))
+                let tmax = std.f32.maximum(pmax, omax)
+                let prev_max = rmax
+                let next_max = std.f32.maximum(prev_max, tmax)
+                let log2e = std.f32.from_bits(0x3FB8AA3Bu32)
+                let prior_scale = if prev_max.is_finite() {
+                    std.gpu.exp2_f32((prev_max - next_max) * log2e)
+                } else { 0.0f32 }
+                let w0 = 0.0f32
+                let w1 = 0.0f32
+                let w2 = 0.0f32
+                let w3 = 0.0f32
+                let w4 = 0.0f32
+                let w5 = 0.0f32
+                let w6 = 0.0f32
+                let w7 = 0.0f32
+                if vals0.is_finite() { w0 = std.gpu.exp2_f32((vals0 - next_max) * log2e) }
+                if vals1.is_finite() { w1 = std.gpu.exp2_f32((vals1 - next_max) * log2e) }
+                if vals2.is_finite() { w2 = std.gpu.exp2_f32((vals2 - next_max) * log2e) }
+                if vals3.is_finite() { w3 = std.gpu.exp2_f32((vals3 - next_max) * log2e) }
+                if vals4.is_finite() { w4 = std.gpu.exp2_f32((vals4 - next_max) * log2e) }
+                if vals5.is_finite() { w5 = std.gpu.exp2_f32((vals5 - next_max) * log2e) }
+                if vals6.is_finite() { w6 = std.gpu.exp2_f32((vals6 - next_max) * log2e) }
+                if vals7.is_finite() { w7 = std.gpu.exp2_f32((vals7 - next_max) * log2e) }
+                let psum = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7
+                let osum = std.f32.from_bits(std.gpu.wave_permlanex16_u32(psum.to_bits()))
+                let total = psum + osum
+                rmax = next_max
+                rsum = std.f32.fma(prior_scale, rsum, total)
+                let pv = std.simd.i32x4.from_array([
+                    pack2(w0, w1).to_i32(), pack2(w2, w3).to_i32(),
+                    pack2(w4, w5).to_i32(), pack2(w6, w7).to_i32(),
+                ])
+                std.gpu.smem_st_u32x4(P_W + (rb * 16 + r) * 12 + seg * 4, pv)
+                if seg == 0 {
+                    std.gpu.smem_st_f32(ROWSCALE_W + rb * 16 + r, prior_scale)
+                    if prev_max.is_finite() && prior_scale != 1.0f32 {
+                        std.gpu.smem_st_u32(RESCALED_W + rb, step.to_u32())
+                    }
+                }
+            }
+            std.gpu.sync()
+
+            if std.gpu.smem_ld_u32(RESCALED_W + 0) == step.to_u32() {
+                acc00 = mul_acc(acc00, 0, half_id)
+                acc01 = mul_acc(acc01, 0, half_id)
+            }
+            if std.gpu.smem_ld_u32(RESCALED_W + 1) == step.to_u32() {
+                acc10 = mul_acc(acc10, 1, half_id)
+                acc11 = mul_acc(acc11, 1, half_id)
+            }
+            let vf0 = load_frag16(KV_W + (wave * 16 + sub) * 12)
+            let vf1 = load_frag16(KV_W + ((wave + 8) * 16 + sub) * 12)
+            let pf0 = load_frag_p(P_W + sub * 12)
+            let pf1 = load_frag_p(P_W + (16 + sub) * 12)
+            acc00 = std.gpu.wmma_f16_f32(pf0, vf0, acc00)
+            acc01 = std.gpu.wmma_f16_f32(pf0, vf1, acc01)
+            acc10 = std.gpu.wmma_f16_f32(pf1, vf0, acc10)
+            acc11 = std.gpu.wmma_f16_f32(pf1, vf1, acc11)
+            std.gpu.sync()
+
+            step += 1
+        }
+        key_start += 16
+    }
+
+    if wave < 2 {
+        let r = lane & 15
+        let seg = lane >> 4
+        if seg == 0 {
+            std.gpu.smem_st_f32(ROWSUM_W + wave * 16 + r, rsum)
+        }
+    }
+    std.gpu.sync()
+
+    sparse_epi_acc(acc00, 0, 0, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+    sparse_epi_acc(acc01, 0, 1, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+    sparse_epi_acc(acc10, 1, 0, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+    sparse_epi_acc(acc11, 1, 1, query_start, first_head, n_tokens, wave, sub, half_id, gate, out)
+}
+
+pub fn main() {}

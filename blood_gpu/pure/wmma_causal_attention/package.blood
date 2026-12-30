@@ -1,0 +1,6 @@
+Package {
+    name: "wmma_causal_attention"
+    version: "0.1.0"
+    entry: "wmma_causal_attention.main"
+    ffi: Ffi { symbols: ["k_*"] }
+}
