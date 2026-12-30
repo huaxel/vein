@@ -1097,7 +1097,7 @@ class ServerProtocolTest(unittest.TestCase):
         prefix = marker + ' ' + ('The quick brown fox jumps over the lazy dog.\n' * 24)
         prompt = prefix + ' Again'
         st, _, body = self.post_json('/v1/completions', {
-            'prompt': prompt, 'max_tokens': 8, 'temperature': 0,
+            'prompt': prompt, 'max_tokens': 1, 'temperature': 0,
             'cache_prompt': False})
         self.assertEqual(st, 200, body[:300])
         cold = json.loads(body)
@@ -1114,7 +1114,7 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertEqual(st, 200, body[:300])
         prefix_n = json.loads(body)['usage']['prompt_tokens']
         st, _, body = self.post_json('/v1/completions', {
-            'prompt': prompt, 'max_tokens': 8, 'temperature': 0})
+            'prompt': prompt, 'max_tokens': 1, 'temperature': 0})
         self.assertEqual(st, 200, body[:300])
         warm = json.loads(body)
         self.assertEqual(warm['timings']['cache_n'], prefix_n)
