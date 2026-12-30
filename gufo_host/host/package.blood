@@ -19,6 +19,7 @@ Package {
         Dep { name: "blocksum", source: .Path { path: "../../blood_gpu/pure/blocksum" }, allow_ffi: true }
         Dep { name: "blocksum_wave", source: .Path { path: "../../blood_gpu/pure/blocksum_wave" }, allow_ffi: true }
         Dep { name: "f32gemm", source: .Path { path: "../../blood_gpu/pure/f32gemm" }, allow_ffi: true }
+        Dep { name: "f16gemm_wmma", source: .Path { path: "../../blood_gpu/pure/f16gemm_wmma" }, allow_ffi: true }
         Dep { name: "f32sum", source: .Path { path: "../../blood_gpu/pure/f32sum" }, allow_ffi: true }
         Dep { name: "i8gemm", source: .Path { path: "../../blood_gpu/pure/i8gemm" }, allow_ffi: true }
         Dep { name: "i8gemm_wmma", source: .Path { path: "../../blood_gpu/pure/i8gemm_wmma" }, allow_ffi: true }

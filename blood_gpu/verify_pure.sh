@@ -17,7 +17,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 for k in blocksum blocksum_wave i8gemm f32sum f32gemm rmsnorm bf16gemm_wmma \
   i8gemm_wmma q8gemm_wmma q4kgemm_wmma q6kgemm_wmma q8f16gemm_wmma q8f16reg_wmma \
   q8q8gemm_wmma w8a8gemm_wmma q4kf16gemm_wmma q5kf16gemm_wmma q6kf16gemm_wmma \
-  q4kf16gemm_wmma_h q5kf16gemm_wmma_h q6kf16gemm_wmma_h; do
+  q4kf16gemm_wmma_h q5kf16gemm_wmma_h q6kf16gemm_wmma_h f16gemm_wmma; do
   if [ ! -f "$out/$k.hsaco" ]; then
     echo "error: missing kernel $out/$k.hsaco (run blood_gpu/build_pure.sh first)" >&2
     exit 2
@@ -55,6 +55,12 @@ run q6kgemm_wmma.hsaco q6kwmma 64 64 512
 run q8f16gemm_wmma.hsaco q8f16wmma 256 64 256
 run q8f16reg_wmma.hsaco q8f16regwmma 256 128 256
 run q8f16reg_wmma.hsaco q8f16regwmma 271 77 512
+run f16gemm_wmma.hsaco f16wmma 1 1 32
+run f16gemm_wmma.hsaco f16wmma 3 5 32
+run f16gemm_wmma.hsaco f16wmma 17 23 64
+run f16gemm_wmma.hsaco f16wmma 64 128 256
+run f16gemm_wmma.hsaco f16wmma 65 129 96
+run f16gemm_wmma.hsaco f16wmma 257 77 256
 run q8q8gemm_wmma.hsaco q8q8wmma 256 64 256
 run w8a8gemm_wmma.hsaco w8a8wmma 128 128 64
 run q4kf16gemm_wmma.hsaco q4kf16wmma 256 64 256

@@ -1,9 +1,10 @@
 // Optional Blood GPU dense prefill paths.
 // Loads q8f16reg_wmma.hsaco (Q8_0 x F16 dense, k multiple of 64, contiguous or
-// padded F16 rows) and w8a8gemm_wmma.hsaco (Q8_0 x Gufo tiled-Q8, k multiple
-// of 32) from VEIN_BLOOD_DENSE_DIR, kernels/ beside the executable, or the
-// Blood BLDGPU01 table embedded in the host executable. Falls
-// back to Gufo's DenseF16Gemm / W8A8Gemm otherwise.
+// padded F16 rows), w8a8gemm_wmma.hsaco (Q8_0 x Gufo tiled-Q8, k multiple of
+// 32), and f16gemm_wmma.hsaco (F16 x F16 small projections, k multiple of 32)
+// from VEIN_BLOOD_DENSE_DIR, kernels/ beside the executable, or the Blood
+// BLDGPU01 table embedded in the host executable. Falls back to Gufo's
+// DenseF16Gemm / W8A8Gemm / UnquantizedF16Gemm otherwise.
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
@@ -25,6 +26,7 @@ struct BloodDenseState {
 
 BloodDenseState g_dense;
 BloodDenseState g_w8a8;
+BloodDenseState g_small;
 
 void CleanupDense() {
   if (g_dense.mod != nullptr) {
@@ -35,9 +37,15 @@ void CleanupDense() {
     (void)hipModuleUnload(g_w8a8.mod);
     g_w8a8.mod = nullptr;
   }
+  if (g_small.mod != nullptr) {
+    (void)hipModuleUnload(g_small.mod);
+    g_small.mod = nullptr;
+  }
   g_dense.fn = nullptr;
   g_w8a8.fn = nullptr;
+  g_small.fn = nullptr;
   g_dense.arg_size = 0;
+  g_small.arg_size = 0;
 }
 
 bool LoadDenseKernel(const std::string& dir, const char* name, const char* sym, const char* who,
@@ -140,6 +148,37 @@ bool EnsureW8A8Init() {
   return true;
 }
 
+bool EnsureSmallInit() {
+  if (g_small.init_state != 0) {
+    return g_small.init_state == 1;
+  }
+  const std::string dir = vein_blood::KernelDir("VEIN_BLOOD_DENSE_DIR");
+  if (dir.empty() && !vein_blood::HasKernel(dir, "f16gemm_wmma.hsaco")) {
+    g_small.init_state = -1;
+    return false;
+  }
+  const int ksize = vein_blood::KernelKernargSize(dir, "f16gemm_wmma.hsaco");
+  if (ksize != 36) {
+    if (ksize >= 0) {
+      std::fprintf(stderr,
+                   "blood_f16: f16gemm_wmma.hsaco has kernarg size %d, expected 36 "
+                   "(incompatible Blood kernel ABI; rebuild with blood_gpu/build_pure.sh); "
+                   "disabling Blood small F16\n", ksize);
+    }
+    g_small.init_state = -1;
+    return false;
+  }
+  if (!LoadDenseKernel(dir, "f16gemm_wmma.hsaco", "k_f16gemm_wmma_kernel", "blood_f16",
+                       &g_small.mod, &g_small.fn)) {
+    g_small.init_state = -1;
+    return false;
+  }
+  g_small.arg_size = ksize;
+  g_small.init_state = 1;
+  std::atexit(CleanupDense);
+  return true;
+}
+
 struct DenseArgs {
   const void* a;
   const void* b;
@@ -228,6 +267,34 @@ extern "C" int blood_w8a8_gemm(const void* w, const void* x_tiled, void* out,
       hipModuleLaunchKernel(g_w8a8.fn, gx, gy, 1, 256, 1, 1, 0, stream, nullptr, cfg);
   if (e != hipSuccess) {
     std::fprintf(stderr, "blood_w8a8: launch failed: %s\n", hipGetErrorString(e));
+    return -1;
+  }
+  return 1;
+}
+
+// F16 weights x F16 activations -> token-major F32 [batch][m] for the small
+// router / ssm_ab projections. Returns 1 if handled, 0 if unsupported/disabled
+// (fall back to Gufo's UnquantizedF16Gemm), -1 on error.
+extern "C" int blood_small_f16(const void* w, const void* x, void* out, std::uint64_t n,
+                               std::uint64_t m, std::uint64_t k, hipStream_t stream) {
+  if ((k & 31u) != 0 || m == 0 || n == 0 || k == 0 || m > 0x7fffffffu ||
+      n > 0x7fffffffu || k > 0x7fffffffu) {
+    return 0;
+  }
+  if (!EnsureSmallInit()) {
+    return 0;
+  }
+  DenseArgs args{w, x, out, static_cast<std::int32_t>(m), static_cast<std::int32_t>(n),
+                 static_cast<std::int32_t>(k)};
+  std::size_t arg_sz = 36;  // 3 pointers + 3 int32
+  void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_sz,
+                 HIP_LAUNCH_PARAM_END};
+  const unsigned gx = static_cast<unsigned>((m + 63u) / 64u);
+  const unsigned gy = static_cast<unsigned>((n + 127u) / 128u);
+  const hipError_t e =
+      hipModuleLaunchKernel(g_small.fn, gx, gy, 1, 256, 1, 1, 0, stream, nullptr, cfg);
+  if (e != hipSuccess) {
+    std::fprintf(stderr, "blood_f16: launch failed: %s\n", hipGetErrorString(e));
     return -1;
   }
   return 1;
