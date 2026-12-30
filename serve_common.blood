@@ -224,6 +224,264 @@ pub fn q_sample_next(mut w: lbs.Work, ptr: u64, n: u64, sp: GenSample, rng: u64)
     lbs.sample_raw_ws(mut w, ptr, n, sp.temperature, sp.top_k, sp.top_p, sp.min_p, rng)?
 }
 
+// ---- constrained decoding (OpenAI response_format / GBNF grammar) ----
+
+pub struct QConstraintSpec {
+    pub present: bool,
+    pub schema: str,
+    pub error: str,
+    pub gbnf: bool,
+}
+
+/// Parse `response_format` (OpenAI or translated Anthropic format) or `grammar`.
+pub fn q_constraint_spec(root: std.json.Value) -> QConstraintSpec {
+    if vein.chat_template.jget(root, "grammar") is .Some(gv) {
+        match gv {
+            .Str { value } => if value.len() > 0u64 {
+                return QConstraintSpec { present: true, schema: value.clone(), error: "", gbnf: true }
+            },
+            _ => return QConstraintSpec { present: false, schema: "", error: "grammar must be a string", gbnf: false },
+        }
+    }
+    let rf = match vein.chat_template.jget(root, "response_format") {
+        .Some(v) => v,
+        .None => return QConstraintSpec { present: false, schema: "", error: "", gbnf: false },
+    }
+    match rf {
+        .Object { .. } => (),
+        _ => return QConstraintSpec { present: false, schema: "", error: "response_format must be an object", gbnf: false },
+    }
+    let ty = match vein.chat_template.jget(rf, "type") {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+    if ty == "text" {
+        return QConstraintSpec { present: false, schema: "", error: "", gbnf: false }
+    }
+    if ty == "json_object" {
+        return QConstraintSpec { present: true, schema: "{\"type\":\"object\"}", error: "", gbnf: false }
+    }
+    if ty != "json_schema" {
+        return QConstraintSpec { present: false, schema: "", error: "response_format type must be text, json_object, or json_schema", gbnf: false }
+    }
+    let js = match vein.chat_template.jget(rf, "json_schema") {
+        .Some(v) => v,
+        .None => return QConstraintSpec { present: false, schema: "", error: "response_format json_schema requires json_schema", gbnf: false },
+    }
+    let schema = match vein.chat_template.jget(js, "schema") {
+        .Some(v) => v,
+        .None => return QConstraintSpec { present: false, schema: "", error: "response_format json_schema requires json_schema.schema", gbnf: false },
+    }
+    match schema {
+        .Object { .. } => (),
+        _ => return QConstraintSpec { present: false, schema: "", error: "json_schema.schema must be an object", gbnf: false },
+    }
+    QConstraintSpec { present: true, schema: vein.chat_template.j_tojson(schema), error: "", gbnf: false }
+}
+
+/// Tokenizer vocabulary CSR cached across requests for one Mac server.
+pub struct QVocabCsr {
+    pub valid: bool,
+    pub n: u64,
+    pub offsets: Vec<u32>,
+    pub data: Vec<u8>,
+    pub stops: Vec<u32>,
+    pub specials: Vec<u32>,
+}
+
+pub fn q_vocab_csr_init() -> QVocabCsr {
+    QVocabCsr { valid: false, n: 0u64, offsets: Vec.new(), data: Vec.new(), stops: Vec.new(), specials: Vec.new() }
+}
+
+pub fn q_vocab_csr_ensure(st: u64, mut cache: QVocabCsr) -> bool needs { std.Unsafe } {
+    if cache.valid { return true }
+    let n = lbt.token_count(st)
+    if n == 0u64 || n > 0x7FFF_FFFFu64 { return false }
+    cache.offsets = Vec.with_capacity<u32>(n + 1u64)
+    cache.data = Vec.new()
+    cache.offsets.push(0u32)
+    let i: u64 = 0
+    while i < n {
+        let tmp: Vec<u8> = Vec.new()
+        lbt.token_piece(st, i.to_u32(), mut tmp, false)
+        let j: u64 = 0
+        while j < tmp.len() {
+            cache.data.push(tmp[j])
+            j += 1u64
+        }
+        cache.offsets.push(cache.data.len().to_u32())
+        i += 1u64
+    }
+    cache.stops = Vec.new()
+    let sp = lbt.special_ids(st)
+    if sp.1 != 0xFFFF_FFFFu64 {
+        cache.stops.push(sp.1.to_u32())
+    }
+    cache.specials = lbt.special_id_list(st)
+    cache.n = n
+    cache.valid = true
+    true
+}
+
+pub struct QConstraint {
+    engine: Option<vein.grammar.GrammarEngine>,
+    ids: Vec<u32>,
+    allowed_n: u64,
+    active: bool,
+    wait_kind: u8,
+    wait_token: u32,
+    marker: str,
+    seen: Vec<u8>,
+}
+
+pub fn q_constraint_init() -> QConstraint {
+    QConstraint {
+        engine: .None,
+        ids: Vec.new(),
+        allowed_n: 0u64,
+        active: false,
+        wait_kind: 0u8,
+        wait_token: 0u32,
+        marker: "",
+        seen: Vec.new(),
+    }
+}
+
+priv fn q_constraint_refresh(mut c: QConstraint) {
+    let g_opt = std.mem.replace(mut c.engine, .None)
+    if g_opt is .Some(g) {
+        let n = g.compute_allowed_ids(mut c.ids.view_of_mut()) catch {
+            vein.grammar.Error.GrammarError { .. } => 0u64,
+        }
+        c.allowed_n = n
+        c.engine = .Some(g)
+    } else {
+        c.allowed_n = 0u64
+    }
+}
+
+pub fn q_constraint_build(st: u64, spec: QConstraintSpec, mut cache: QVocabCsr, mut c: QConstraint) -> bool needs { std.Unsafe } {
+    if !q_vocab_csr_ensure(st, mut cache) { return false }
+    let kind = if spec.gbnf { vein.grammar.ConstraintKind.Gbnf } else { vein.grammar.ConstraintKind.JsonSchema }
+    let g_opt: Option<vein.grammar.GrammarEngine> = try {
+        let g = vein.grammar.GrammarEngine.compile(
+            cache.offsets.view_of(), cache.data.view_of(), cache.stops.view_of(), cache.specials.view_of(),
+            cache.n.to_u32(), kind, spec.schema
+        )?
+        .Some(g)
+    } catch {
+        vein.grammar.Error.GrammarError { .. } => .None,
+    }
+    if g_opt is .Some(g) {
+        c.engine = .Some(g)
+        c.active = true
+        c.ids = Vec.filled<u32>(cache.n, 0u32)
+        c.allowed_n = 0u64
+        c.wait_kind = 0u8
+        c.seen.clear()
+        q_constraint_refresh(mut c)
+        true
+    } else {
+        false
+    }
+}
+
+/// Defer constraints until the `</think>` token is generated (Qwen thinking).
+pub fn q_constraint_wait_token(mut c: QConstraint, token_id: u32) {
+    if !c.active { return }
+    c.wait_kind = 1u8
+    c.wait_token = token_id
+    c.allowed_n = 0u64
+}
+
+/// Defer constraints until `marker` appears in generated bytes (Gemma4 thought channel).
+pub fn q_constraint_wait_marker(mut c: QConstraint, marker: str) {
+    if !c.active { return }
+    c.wait_kind = 2u8
+    c.marker = marker.clone()
+    c.seen.clear()
+    c.allowed_n = 0u64
+}
+
+/// Mask disallowed logits in place on a shared-storage Metal logits buffer.
+pub fn q_constraint_apply(mut c: QConstraint, logits_ptr: u64, vocab: u64) needs { std.Unsafe } {
+    if !c.active || c.wait_kind != 0u8 { return () }
+    let lp = std.ffi.MutPtr<f32>.from_raw(logits_ptr)
+    let n = c.allowed_n
+    let ai: u64 = 0
+    let tid: u64 = 0
+    while tid < vocab {
+        if ai < n && c.ids[ai].to_u64() == tid {
+            ai += 1u64
+        } else {
+            lp.write_at(tid, std.f32.NEG_INFINITY)
+        }
+        tid += 1u64
+    }
+}
+
+/// Advance the constraint after emitting `id`; `piece` is its token bytes.
+pub fn q_constraint_advance(mut c: QConstraint, id: u32, piece: [u8]) {
+    if !c.active { return () }
+    if c.wait_kind == 1u8 {
+        if id == c.wait_token {
+            c.wait_kind = 0u8
+            q_constraint_refresh(mut c)
+        }
+        return ()
+    }
+    if c.wait_kind == 2u8 {
+        let j: u64 = 0
+        while j < piece.len() {
+            c.seen.push(piece[j])
+            j += 1u64
+        }
+        let mb = std.bytes.of_str(c.marker)
+        if q_find_bytes(c.seen[..], mb[..]) != 0xFFFF_FFFFu64 {
+            c.wait_kind = 0u8
+            c.seen.clear()
+            q_constraint_refresh(mut c)
+        }
+        return ()
+    }
+    let g_opt = std.mem.replace(mut c.engine, .None)
+    if g_opt is .Some(g) {
+        let _ = g.accept_token(id) catch {
+            vein.grammar.Error.GrammarError { .. } => false,
+        }
+        c.engine = .Some(g)
+    }
+    q_constraint_refresh(mut c)
+}
+
+/// CPU argmax over shared-storage logits, used after grammar masking.
+pub fn q_argmax_host(ptr: u64, n: u64) -> u32 needs { std.Unsafe } {
+    let p = std.ffi.Ptr<f32>.from_raw(ptr)
+    let best = p.read_at(0u64)
+    let bi: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        let v = p.read_at(i)
+        if v > best {
+            best = v
+            bi = i
+        }
+        i += 1u64
+    }
+    bi.to_u32()
+}
+
+pub fn q_send_bad_request(fd: std.os.Fd, anthropic: bool, message: str, origin: str, request_id: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    if anthropic {
+        q_send_json_req(fd, "400", vein.api_core.sr_anthropic_err_body(400u64, message), origin, request_id, false)?
+    } else {
+        q_send_error_req(fd, "400", message, origin, request_id)?
+    }
+}
+
 pub fn q_json_bool_or(v: std.json.Value, key: str, default: bool) -> bool {
     match vein.chat_template.jget(v, key) {
         .Some(x) => match x {
@@ -1588,4 +1846,56 @@ test "q_g4_parse_tool_calls handles empty nested quoted and malformed inputs" {
     let bad_args = "pre <|tool_call>call:bad{<tool_call|> post"
     let (rest3, calls3) = q_g4_parse_tool_calls(bad_args)
     assert calls3.len() == 0u64 && rest3 == bad_args
+}
+
+test "Mac constraint spec parses response_format and GBNF variants" {
+    let none = q_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[]}")[..])?)
+    assert !none.present && none.error.len() == 0u64
+    let obj = q_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"response_format\":{\"type\":\"json_object\"}}")[..])?)
+    assert obj.present && !obj.gbnf && obj.schema == "{\"type\":\"object\"}"
+    let js = q_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}}")[..])?)
+    assert js.present && !js.gbnf && js.schema.contains("\"ok\"")
+    let text = q_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"response_format\":{\"type\":\"text\"}}")[..])?)
+    assert !text.present && text.error.len() == 0u64
+    let bad_type = q_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"response_format\":{\"type\":\"yaml\"}}")[..])?)
+    assert !bad_type.present && bad_type.error.len() > 0u64
+    let missing = q_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{}}}")[..])?)
+    assert !missing.present && missing.error.len() > 0u64
+    let gram = q_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"grammar\":\"root ::= \\\"a\\\"\"}")[..])?)
+    assert gram.present && gram.gbnf && gram.error.len() == 0u64
+    let bad_gram = q_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"grammar\":123}")[..])?)
+    assert !bad_gram.present && bad_gram.error.len() > 0u64
+}
+
+test "Mac constraint wait token and marker transitions refresh allowed ids" {
+    let offsets: Vec<u32> = [0u32]
+    let data: Vec<u8> = []
+    for b in b"<eos>" { data.push(b) }
+    offsets.push(data.len().to_u32())
+    for b in 0u32..128u32 {
+        data.push(b.to_u8())
+        offsets.push(data.len().to_u32())
+    }
+    let stops: Vec<u32> = [0u32]
+    let specials: Vec<u32> = []
+    let vocab_size = 130u32
+    let g = vein.grammar.GrammarEngine.compile(
+        offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+        vocab_size, .Gbnf, "root ::= \"a\""
+    )?
+    let c = q_constraint_init()
+    c.engine = .Some(g)
+    c.active = true
+    c.ids = Vec.filled<u32>(vocab_size.to_u64(), 0u32)
+    q_constraint_wait_token(mut c, 5u32)
+    assert c.wait_kind == 1u8 && c.allowed_n == 0u64
+    q_constraint_advance(mut c, 5u32, b"")
+    assert c.wait_kind == 0u8 && c.allowed_n > 0u64
+    q_constraint_wait_marker(mut c, "<channel|>")
+    q_constraint_advance(mut c, 6u32, b"<chan")
+    assert c.wait_kind == 2u8
+    q_constraint_advance(mut c, 7u32, b"nel|>")
+    assert c.wait_kind == 0u8 && c.allowed_n > 0u64
+    q_constraint_advance(mut c, 98u32, b"a")
+    assert c.allowed_n > 0u64
 }

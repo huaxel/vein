@@ -1,0 +1,15 @@
+/// Pure-Blood constrained-decoding engine for vein.
+///
+/// Adapted from `elberacasa/llama.blood` (MIT, commit
+/// fbf0b83665714bd52cba25ded4c6f941c228468d), files `core/grammar_json.blood`,
+/// `core/grammar_regex.blood`, and `core/constrained.blood`; see LICENSE in this
+/// directory. The engine is capability-free and keeps decode-time masking
+/// allocation-free.
+namespace vein.grammar
+
+/// Typed errors for constrained grammar compilation and matching.
+@derive(Eq, Show)
+pub enum Error {
+    /// Grammar compilation, vocabulary validation, or token transition failed.
+    GrammarError { code: i32 },
+}

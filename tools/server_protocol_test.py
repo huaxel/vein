@@ -1337,6 +1337,107 @@ class ServerProtocolTest(unittest.TestCase):
             st, _, body = self.post_json('/v1/completions', payload)
             self.assertEqual(st, 400, (bad, body[:200]))
 
+    def test_constrained_decoding(self):
+        schema = {
+            'type': 'object',
+            'properties': {
+                'name': {'type': 'string'},
+                'age': {'type': 'integer'},
+                'ok': {'type': 'boolean'},
+            },
+            'required': ['name', 'age', 'ok'],
+            'additionalProperties': False,
+        }
+        prompt = 'Return a JSON object with name, age, and ok. Keep it short.'
+
+        def check_text(text):
+            obj = json.loads(text)
+            self.assertIsInstance(obj, dict)
+            self.assertIsInstance(obj['name'], str)
+            self.assertIsInstance(obj['age'], int)
+            self.assertIsInstance(obj['ok'], bool)
+            return obj
+
+        base = {
+            'model': 'qwen4',
+            'messages': [{'role': 'user', 'content': prompt}],
+            'max_tokens': 128,
+            'temperature': 0,
+            'enable_thinking': False,
+        }
+        req = dict(base, response_format={'type': 'json_object'})
+        st, _, body = self.post_json('/v1/chat/completions', req)
+        self.assertEqual(st, 200, body[:300])
+        obj = json.loads(body)
+        self.assertIsInstance(json.loads(obj['choices'][0]['message']['content']), dict)
+
+        schema_req = dict(base, response_format={
+            'type': 'json_schema',
+            'json_schema': {'name': 'person', 'strict': True, 'schema': schema},
+        })
+        st, _, body = self.post_json('/v1/chat/completions', schema_req)
+        self.assertEqual(st, 200, body[:300])
+        obj = json.loads(body)
+        check_text(obj['choices'][0]['message']['content'])
+
+        stream_req = dict(schema_req, stream=True)
+        st, ctype, body = self.post_json('/v1/chat/completions', stream_req)
+        self.assertEqual(st, 200)
+        self.assertEqual(ctype, 'text/event-stream')
+        text = ''
+        for _, payload in sse_frames(body):
+            if payload == '[DONE]':
+                continue
+            delta = payload['choices'][0].get('delta', {})
+            text += delta.get('content', '') or ''
+        check_text(text)
+
+        think_req = dict(schema_req, enable_thinking=True,
+                         reasoning_effort='low', max_tokens=256)
+        st, _, body = self.post_json('/v1/chat/completions', think_req)
+        self.assertEqual(st, 200, body[:300])
+        obj = json.loads(body)
+        check_text(obj['choices'][0]['message']['content'])
+
+        anth = {
+            'model': 'qwen4',
+            'max_tokens': 128,
+            'messages': [{'role': 'user', 'content': prompt}],
+            'output_config': {'format': {'type': 'json_schema', 'schema': schema}},
+        }
+        st, _, body = self.post_json('/v1/messages', anth)
+        self.assertEqual(st, 200, body[:300])
+        obj = json.loads(body)
+        text = ''.join(b.get('text', '') for b in obj['content']
+                       if b.get('type') == 'text')
+        check_text(text)
+
+        bad = dict(base, response_format={
+            'type': 'json_schema',
+            'json_schema': {'name': 'bad', 'schema': {'type': 'nope'}},
+        })
+        st, _, body = self.post_json('/v1/chat/completions', bad)
+        self.assertEqual(st, 400, body[:200])
+        bad_any = dict(base, response_format={
+            'type': 'json_schema',
+            'json_schema': {'name': 'bad', 'schema': {
+                'type': 'object',
+                'properties': {'x': {'anyOf': [{'type': 'string'}, {'type': 'null'}]}},
+            }},
+        })
+        st, _, body = self.post_json('/v1/chat/completions', bad_any)
+        self.assertEqual(st, 400, body[:200])
+        gram = dict(base, grammar='root ::= "yes" | "no"',
+                    messages=[{'role': 'user', 'content': 'Answer yes or no.'}],
+                    max_tokens=8)
+        st, _, body = self.post_json('/v1/chat/completions', gram)
+        self.assertEqual(st, 200, body[:300])
+        obj = json.loads(body)
+        self.assertIn(obj['choices'][0]['message']['content'].strip(), ('yes', 'no'))
+        bad_gram = dict(base, grammar='root ::= (')
+        st, _, body = self.post_json('/v1/chat/completions', bad_gram)
+        self.assertEqual(st, 400, body[:200])
+
     def test_aborted_nonstream_cleans_up(self):
         req = json.dumps({'prompt': 'Write a long paragraph.',
                           'max_tokens': 256, 'temperature': 0}).encode()

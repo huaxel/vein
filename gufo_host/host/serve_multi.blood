@@ -104,6 +104,11 @@ struct MSlot {
     pf_t0: u64,
     pf_seed: u64,
     pf_raw: u64,
+    constraint: Option<vein.grammar.GrammarEngine>,
+    constraint_wait_think: bool,
+    constraint_ids: Vec<u32>,
+    constraint_allowed_n: u64,
+    constraint_mask: Vec<u32>,
 }
 
 priv fn m_slot_new() -> MSlot {
@@ -130,6 +135,8 @@ priv fn m_slot_new() -> MSlot {
         prefilling: false, pf_exact: false, pf_base: 0u64, pf_at: 0u64, pf_short: false,
         pf_use_d2: false, pf_d2: 0u64, pf_feats: 0u64, pf_last_len: 0u64,
         pf_t0: 0u64, pf_seed: 0u64, pf_raw: 0u64,
+        constraint: .None, constraint_wait_think: false, constraint_ids: Vec.new(),
+        constraint_allowed_n: 0u64, constraint_mask: Vec.new(),
     }
 }
 
@@ -526,6 +533,9 @@ priv fn m_snapshot_cache(mut slots: Vec<MSlot>, si: u64) {
 priv fn m_finish_slot(mut slots: Vec<MSlot>, si: u64, model_id: str, decode_ns: u64) needs { std.sys.Net, lbs.CAlloc } {
     m_send_final(slots[si].raw, slots[si].is_chat, slots[si].thinking_open, slots[si].out_bytes[..], slots[si].finish, slots[si].stop_seq.clone(), model_id, slots[si].n_prompt, slots[si].base, slots[si].produced, slots[si].prompt_ns, decode_ns, slots[si].realtime, slots[si].stream, slots[si].alive, slots[si].sent_bytes, slots[si].in_think, slots[si].has_tools, slots[si].anthropic, slots[si].anth, slots[si].origin, slots[si].request_id.clone())
     lbs.rng_free(slots[si].rng)
+    slots[si].constraint = .None
+    slots[si].constraint_wait_think = false
+    slots[si].constraint_allowed_n = 0u64
     if slots[si].cache_prompt && slots[si].alive && slots[si].produced > 0u64 {
         m_snapshot_cache(mut slots, si)
     } else {
@@ -1271,6 +1281,202 @@ priv fn m_restage_gdn(
 
 
 
+/// Request-level constrained-decoding specification.
+priv struct MConstraintSpec {
+    present: bool,
+    schema: str,
+    error: str,
+    gbnf: bool,
+}
+
+/// Parse `response_format` (OpenAI) or translated Anthropic format into a JSON
+/// Schema string. Returns `present=false` with an empty error when absent.
+priv fn m_constraint_spec(root: std.json.Value) -> MConstraintSpec {
+    if vein.chat_template.jget(root, "grammar") is .Some(gv) {
+        match gv {
+            .Str { value } => if value.len() > 0u64 {
+                return MConstraintSpec { present: true, schema: value.clone(), error: "", gbnf: true }
+            },
+            _ => return MConstraintSpec { present: false, schema: "", error: "grammar must be a string", gbnf: false },
+        }
+    }
+    let rf = match vein.chat_template.jget(root, "response_format") {
+        .Some(v) => v,
+        .None => return MConstraintSpec { present: false, schema: "", error: "", gbnf: false },
+    }
+    match rf {
+        .Object { .. } => (),
+        _ => return MConstraintSpec { present: false, schema: "", error: "response_format must be an object", gbnf: false },
+    }
+    let ty = match vein.chat_template.jget(rf, "type") {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+    if ty == "text" {
+        return MConstraintSpec { present: false, schema: "", error: "", gbnf: false }
+    }
+    if ty == "json_object" {
+        return MConstraintSpec { present: true, schema: "{\"type\":\"object\"}", error: "", gbnf: false }
+    }
+    if ty != "json_schema" {
+        return MConstraintSpec { present: false, schema: "", error: "response_format type must be text, json_object, or json_schema", gbnf: false }
+    }
+    let js = match vein.chat_template.jget(rf, "json_schema") {
+        .Some(v) => v,
+        .None => return MConstraintSpec { present: false, schema: "", error: "response_format json_schema requires json_schema", gbnf: false },
+    }
+    let schema = match vein.chat_template.jget(js, "schema") {
+        .Some(v) => v,
+        .None => return MConstraintSpec { present: false, schema: "", error: "response_format json_schema requires json_schema.schema", gbnf: false },
+    }
+    match schema {
+        .Object { .. } => (),
+        _ => return MConstraintSpec { present: false, schema: "", error: "json_schema.schema must be an object", gbnf: false },
+    }
+    MConstraintSpec { present: true, schema: vein.chat_template.j_tojson(schema), error: "", gbnf: false }
+}
+
+/// Tokenizer vocabulary CSR cached for the lifetime of the server. The
+/// tokenizer is immutable after load, so constrained requests reuse it instead
+/// of calling `token_piece` once per vocabulary entry.
+priv struct MVocabCsr {
+    valid: bool,
+    n: u64,
+    offsets: Vec<u32>,
+    data: Vec<u8>,
+    stops: Vec<u32>,
+    specials: Vec<u32>,
+}
+
+priv fn m_vocab_csr_init() -> MVocabCsr {
+    MVocabCsr { valid: false, n: 0u64, offsets: Vec.new(), data: Vec.new(), stops: Vec.new(), specials: Vec.new() }
+}
+
+priv fn m_ensure_vocab_csr(tok: u64, mut cache: MVocabCsr) -> bool needs { std.Unsafe } {
+    if cache.valid { return true }
+    let n = lbt.token_count(tok)
+    if n == 0u64 || n > 0x7FFF_FFFFu64 { return false }
+    cache.offsets = Vec.with_capacity<u32>(n + 1u64)
+    cache.data = Vec.new()
+    cache.offsets.push(0u32)
+    let i: u64 = 0
+    while i < n {
+        let tmp: Vec<u8> = Vec.new()
+        lbt.token_piece(tok, i.to_u32(), mut tmp, false)
+        let j: u64 = 0
+        while j < tmp.len() {
+            cache.data.push(tmp[j])
+            j += 1u64
+        }
+        cache.offsets.push(cache.data.len().to_u32())
+        i += 1u64
+    }
+    cache.stops = Vec.new()
+    let sp = lbt.special_ids(tok)
+    if sp.1 != 0xFFFF_FFFFu64 {
+        cache.stops.push(sp.1.to_u32())
+    }
+    cache.specials = lbt.special_id_list(tok)
+    cache.n = n
+    cache.valid = true
+    true
+}
+
+/// Compile a JSON Schema or GBNF grammar against the cached tokenizer vocabulary CSR.
+priv fn m_build_constraint(tok: u64, schema: str, gbnf: bool, mut cache: MVocabCsr) -> Option<vein.grammar.GrammarEngine> needs { std.Unsafe } {
+    if !m_ensure_vocab_csr(tok, mut cache) { return .None }
+    let kind = if gbnf { vein.grammar.ConstraintKind.Gbnf } else { vein.grammar.ConstraintKind.JsonSchema }
+    try {
+        let g = vein.grammar.GrammarEngine.compile(
+            cache.offsets.view_of(), cache.data.view_of(), cache.stops.view_of(), cache.specials.view_of(),
+            cache.n.to_u32(), kind, schema
+        )?
+        .Some(g)
+    } catch {
+        vein.grammar.Error.GrammarError { .. } => .None,
+    }
+}
+
+/// Recompute the slot's allowed token set from its current grammar state.
+priv fn m_refresh_constraint(si: u64, mut slots: Vec<MSlot>) {
+    if slots[si].constraint_ids.len() < VOCAB {
+        slots[si].constraint_ids = Vec.filled<u32>(VOCAB, 0u32)
+    }
+    let g_opt = std.mem.replace(mut slots[si].constraint, .None)
+    if g_opt is .Some(g) {
+        let n = g.compute_allowed_ids(mut slots[si].constraint_ids.view_of_mut()) catch {
+            vein.grammar.Error.GrammarError { .. } => 0u64,
+        }
+        slots[si].constraint_allowed_n = n
+        slots[si].constraint = .Some(g)
+        if !slots[si].full_logits {
+            let words = (VOCAB + 31u64) / 32u64
+            if slots[si].constraint_mask.len() < words {
+                slots[si].constraint_mask = Vec.filled<u32>(words, 0u32)
+            }
+            let m = slots[si].constraint_mask.view_of_mut()
+            let wi: u64 = 0
+            while wi < words {
+                m[wi] = 0u32
+                wi += 1u64
+            }
+            let k: u64 = 0
+            while k < n {
+                let id = slots[si].constraint_ids.view_of()[k].to_u64()
+                m[id / 32u64] |= 1u32 << (id % 32u64).to_u32()
+                k += 1u64
+            }
+        }
+    } else {
+        slots[si].constraint_allowed_n = 0u64
+    }
+}
+
+/// Mask host logits in place with the slot's active grammar, if any.
+priv fn m_apply_constraint(si: u64, logits_host: u64, mut slots: Vec<MSlot>) needs { std.Unsafe } {
+    if slots[si].constraint_wait_think { return () }
+    let g_opt = std.mem.replace(mut slots[si].constraint, .None)
+    if g_opt is .Some(g) {
+        let lp = std.ffi.MutPtr<f32>.from_raw(logits_host)
+        let allowed = slots[si].constraint_ids.view_of()
+        let n = slots[si].constraint_allowed_n
+        let ai: u64 = 0
+        let tid: u64 = 0
+        while tid < VOCAB {
+            if ai < n && allowed[ai].to_u64() == tid {
+                ai += 1u64
+            } else {
+                lp.write_at(tid, std.f32.NEG_INFINITY)
+            }
+            tid += 1u64
+        }
+        slots[si].constraint = .Some(g)
+    }
+}
+
+/// Advance the slot's grammar state after emitting token `id`; thinking tokens
+/// before `</think>` stay unconstrained and are not fed to the grammar.
+priv fn m_advance_constraint(si: u64, id: u32, think_end_id: u64, mut slots: Vec<MSlot>) {
+    if slots[si].constraint_wait_think {
+        if think_end_id != 0u64 && id.to_u64() == think_end_id {
+            slots[si].constraint_wait_think = false
+            m_refresh_constraint(si, mut slots)
+        }
+        return ()
+    }
+    let g_opt = std.mem.replace(mut slots[si].constraint, .None)
+    if g_opt is .Some(g) {
+        let _ = g.accept_token(id) catch {
+            vein.grammar.Error.GrammarError { .. } => false,
+        }
+        slots[si].constraint = .Some(g)
+    }
+    m_refresh_constraint(si, mut slots)
+}
+
 /// Apply llama.cpp penalties (repeat, presence, frequency) to host logits over
 /// the last `last_n` tokens of `seq` (bytes of u32 token IDs).
 priv fn m_apply_penalties(logits_host: u64, seq: [u8], rep: f32, pres: f32, freq: f32, last_n: i64, mut counts: Vec<u32>, mut touched: Vec<u64>) needs { std.Unsafe } {
@@ -1298,6 +1504,7 @@ priv fn m_sample_row(mut sw: lbs.Work, logits_host: u64, seq: [u8], rep: f32, pr
 
 /// Append one decoded token to the slot and stream it when realtime mode is on.
 priv fn m_emit_token(tok: u64, si: u64, id: u32, think_end_id: u64, model_id: str, mut slots: Vec<MSlot>) needs { std.Unsafe, std.sys.Net } {
+    m_advance_constraint(si, id, think_end_id, mut slots)
     vein.api_core.push_u32(mut slots[si].seq, id)
     sr_append_piece(tok, id, think_end_id, slots[si].thinking_open, mut slots[si].out_bytes)
     slots[si].produced += 1u64
@@ -1374,7 +1581,7 @@ priv fn m_handle_request(
     chat_tmpl: str, webui_path: str, cache_dir: str, cache_max: u64, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
-    mut sw: lbs.Work
+    mut sw: lbs.Work, mut vcache: MVocabCsr
 ) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let is_count = req.path == "/v1/messages/count_tokens"
     let is_anthropic = is_count || req.path == "/v1/messages"
@@ -1566,6 +1773,13 @@ priv fn m_handle_request(
     } else {
         parsed.clone()
     }
+    let cspec = m_constraint_spec(req_root)
+    if cspec.error.len() > 0u64 {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, cspec.error), req.origin, rid)
+        m_close_raw(raw)
+        return false
+    }
+    let has_constraint = cspec.present
     let pt = try {
         m_prompt_text(req_root, is_chat)?
     } catch {
@@ -1758,6 +1972,19 @@ priv fn m_handle_request(
         m_send_final(raw, is_chat, thinking_open, empty[..], "length", "", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false, has_tools, is_anthropic, vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 }, req.origin, rid)
         return false
     }
+    let constraint_engine: Option<vein.grammar.GrammarEngine> = if has_constraint {
+        match m_build_constraint(tok, cspec.schema, cspec.gbnf, mut vcache) {
+            .Some(g) => .Some(g),
+            .None => {
+                let msg = if cspec.gbnf { "invalid GBNF grammar" } else { "invalid or unsupported JSON schema" }
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, msg), req.origin, rid)
+                m_close_raw(raw)
+                return false
+            },
+        }
+    } else {
+        .None
+    }
     let si = MSLOTS
     let best_cached: u64 = 0u64
     let best_mode: u64 = 0u64
@@ -1847,7 +2074,7 @@ priv fn m_handle_request(
         best_mode = 4u64
     }
     let d2_here = if si < d2_slots.len() { d2_slots[si] } else { 0u64 }
-    let use_d2_prompt = d2_here != 0u64
+    let use_d2_prompt = d2_here != 0u64 && !has_constraint
     let realtime = stream && mt > 0u64 && n_prompt > 0u64
     let sel_mode = best_mode
     let sel_cached = best_cached
@@ -1985,6 +2212,11 @@ priv fn m_handle_request(
     slots[si].frequency_penalty = frequency_penalty
     slots[si].penalty_last_n = penalty_last_n
     slots[si].full_logits = temp != 0.0f32 || penalties_on
+    slots[si].constraint = constraint_engine
+    slots[si].constraint_wait_think = has_constraint && thinking_open && think_end_id != 0u64
+    if has_constraint && !slots[si].constraint_wait_think {
+        m_refresh_constraint(si, mut slots)
+    }
     slots[si].ignore_eos = ignore_eos
     slots[si].stops = stops
     slots[si].stop_bytes = stop_bytes
@@ -2057,6 +2289,7 @@ priv fn m_prefill_finalize(
             return false
         },
     }
+    m_apply_constraint(si, logits_host, mut slots)
     let id0 = try {
         m_sample_row(mut sw, logits_host, ub[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, rng, mut pen_counts, mut pen_touched)?
     } catch {
@@ -2351,7 +2584,7 @@ priv fn m_step_conns(
     chat_tmpl: str, webui_path: str, cache_dir: str, cache_max: u64, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
-    mut sw: lbs.Work
+    mut sw: lbs.Work, mut vcache: MVocabCsr
 ) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, Sock } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let did = false
     let accepting = true
@@ -2423,7 +2656,7 @@ priv fn m_step_conns(
                 }
                 sr_prepare_write(c.raw)
                 let close_needed = try {
-                    let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, cache_dir, cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
+                    let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, cache_dir, cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw, mut vcache)?
                     false
                 } catch {
                     std.Malformed { .. } => {
@@ -2485,6 +2718,9 @@ priv fn m_prefill_error(mut slots: Vec<MSlot>, si: u64, status: u64, msg: str) n
     slots[si].cache_valid = false
     slots[si].pcache_valid = false
     slots[si].pin_requested = false
+    slots[si].constraint = .None
+    slots[si].constraint_wait_think = false
+    slots[si].constraint_allowed_n = 0u64
 }
 
 /// Advance one prefilling slot by one chunk and return whether work was done.
@@ -2789,6 +3025,8 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     let hq = dev(Model.q8_1_bytes(32i32, HID.to_i32()))?
     let plogits_dev = dev(VOCAB * 4)?
     let logits_host = host_mem(MSLOTS * VOCAB * 4)?
+    let screen_mask_words = (VOCAB + 31u64) / 32u64
+    let screen_masks_host = host_mem(MSLOTS * screen_mask_words * 4u64)?
     let pos_dev = dev(MSLOTS * 8)?
     let pack_logits_dev = dev(MSLOTS * VOCAB * 4)?
     let pack_res_dev = dev(MSLOTS * HC * 4)?
@@ -2912,6 +3150,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     let evs: Vec<std.sys.PollEvent> = Vec.new()
     let conns: Vec<SrConn> = Vec.new()
     let pack = m_pack_new()
+    let vcache = m_vocab_csr_init()
     std.sys.Stdio.write_out("vein serve: listening on 127.0.0.1:$port ($MSLOTS slots)\n")?
     while true {
         let counts0 = m_slot_counts(slots)
@@ -2937,7 +3176,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         }
         let ne = std.sys.Poll.wait(mut poller, mut evs, timeout)?
         let did_conn = if ne > 0u64 || conns.len() > 0u64 {
-            m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+            m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw, mut vcache)?
         } else {
             false
         }
@@ -2968,7 +3207,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                         let rem = deadline - now
                         let ne2 = std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?
                         if ne2 > 0u64 || conns.len() > 0u64 {
-                            let _ = m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+                            let _ = m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw, mut vcache)?
                         }
                     }
                 }
@@ -3104,6 +3343,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             while ok {
                 let ri = keep
                 let id = if full_logits {
+                    m_apply_constraint(si, logits_host + ri * VOCAB * 4, mut slots)
                     m_sample_row(mut sw, logits_host + ri * VOCAB * 4, slots[si].seq[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, slots[si].rng, mut pen_counts, mut pen_touched)?
                 } else {
                     ids_p.read_at(ri)
@@ -3404,6 +3644,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                 while ok {
                     let ri = keep
                     let id = if all_full {
+                        m_apply_constraint(si, logits_host + ri * VOCAB * 4, mut slots)
                         m_sample_row(mut sw, logits_host + ri * VOCAB * 4, slots[si].seq[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, slots[si].rng, mut pen_counts, mut pen_touched)?
                     } else {
                         tp.read_at(off + ri)
@@ -3530,23 +3771,59 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             }
             m_restage_gdn(ws[..], sts_all[..], act[..], b, d, ghost, gdn_items, item_bytes)?
         }
+        let all_forced = true
+        let afi: u64 = 0
+        while afi < b {
+            let si = act[afi]
+            if slots[si].constraint_wait_think || slots[si].constraint_allowed_n != 1u64 {
+                all_forced = false
+            }
+            afi += 1u64
+        }
         decode_layers_batch(d, ws[..], act_sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, 0u64, 0u64, Dk.attn_batch_sess_bytes(), b)?
-        if all_screened {
-            decode_heads(d, h, tok_host)?
-        } else {
-            decode_head(d, h)?
+        if !all_forced {
+            if all_screened {
+                let jm: u64 = 0
+                while jm < b {
+                    let si = act[jm]
+                    let mp = std.ffi.MutPtr<u32>.from_raw(screen_masks_host + jm * screen_mask_words * 4u64)
+                    let have_mask = !slots[si].constraint_wait_think
+                        && slots[si].constraint_allowed_n > 0u64
+                        && slots[si].constraint_mask.len() >= screen_mask_words
+                    let wi: u64 = 0
+                    if have_mask {
+                        let cm = slots[si].constraint_mask.view_of()
+                        while wi < screen_mask_words {
+                            mp.write_at(wi, cm[wi])
+                            wi += 1u64
+                        }
+                    } else {
+                        while wi < screen_mask_words {
+                            mp.write_at(wi, 0xFFFF_FFFFu32)
+                            wi += 1u64
+                        }
+                    }
+                    jm += 1u64
+                }
+                decode_heads_mask(d, h, tok_host, screen_masks_host, screen_mask_words)?
+            } else {
+                decode_head(d, h)?
+            }
         }
         sync()?
-        if !all_screened {
+        if !all_forced && !all_screened {
             hip_ok(Hip.hipMemcpy(logits_host, d.logits, b * VOCAB * 4, 2i32), 85)?
         }
         let tp2 = std.ffi.Ptr<u32>.from_raw(tok_host)
         let jj2: u64 = 0
         while jj2 < b {
             let si = act[jj2]
-            let id = if all_screened {
+            let id = if all_forced {
+                slots[si].constraint_ids[0]
+            } else if all_screened {
                 tp2.read_at(jj2)
             } else {
+                m_apply_constraint(si, logits_host + jj2 * VOCAB * 4, mut slots)
                 m_sample_row(mut sw, logits_host + jj2 * VOCAB * 4, slots[si].seq[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, slots[si].rng, mut pen_counts, mut pen_touched)?
             }
             let _ = m_emit_and_stop(tok, si, id, eos, think_end_id, model_id, mut slots)
@@ -3740,4 +4017,64 @@ test "m_disk_stale_tmp expires old temp files only" {
     let hour = 3_600_000_000_000i64
     assert m_disk_stale_tmp(10u64.to_i64() * hour, 8u64.to_i64() * hour)
     assert !m_disk_stale_tmp(10u64.to_i64() * hour, 10u64.to_i64() * hour - 1000i64)
+}
+
+test "m_constraint_spec parses response_format variants and rejects bad shapes" {
+    let none = m_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[]}")[..])?)
+    assert !none.present && none.error.len() == 0u64
+
+    let obj = m_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"response_format\":{\"type\":\"json_object\"}}")[..])?)
+    assert obj.present && obj.error.len() == 0u64
+    assert obj.schema == "{\"type\":\"object\"}"
+
+    let js = m_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}}")[..])?)
+    assert js.present && js.error.len() == 0u64
+    assert js.schema.contains("\"ok\"")
+
+    let text = m_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"response_format\":{\"type\":\"text\"}}")[..])?)
+    assert !text.present && text.error.len() == 0u64
+
+    let bad_type = m_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"response_format\":{\"type\":\"yaml\"}}")[..])?)
+    assert !bad_type.present && bad_type.error.len() > 0u64
+
+    let missing = m_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{}}}")[..])?)
+    assert !missing.present && missing.error.len() > 0u64
+
+    let gram = m_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"grammar\":\"root ::= \\\"a\\\"\"}")[..])?)
+    assert gram.present && gram.error.len() == 0u64 && gram.gbnf
+    let bad_gram = m_constraint_spec(std.json.Value.parse_bytes(std.bytes.of_str("{\"grammar\":123}")[..])?)
+    assert !bad_gram.present && bad_gram.error.len() > 0u64
+}
+
+test "m_refresh_constraint tracks forced tokens and advances" {
+    let offsets: Vec<u32> = [0u32]
+    let data: Vec<u8> = []
+    for b in b"<eos>" { data.push(b) }
+    offsets.push(data.len().to_u32())
+    data.push(123u8)
+    offsets.push(data.len().to_u32())
+    data.push(125u8)
+    offsets.push(data.len().to_u32())
+    let stops: Vec<u32> = [0u32]
+    let specials: Vec<u32> = []
+    let g = vein.grammar.GrammarEngine.compile(
+        offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+        3u32, .JsonSchema,
+        "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
+    )?
+    let slots: Vec<MSlot> = Vec.new()
+    slots.push(m_slot_new())
+    slots[0].constraint = .Some(g)
+    m_refresh_constraint(0u64, mut slots)
+    assert slots[0].constraint_allowed_n == 1u64
+    assert slots[0].constraint_ids[0] == 1u32
+    assert slots[0].constraint_mask[0] == 2u32
+    m_advance_constraint(0u64, 1u32, 0u64, mut slots)
+    assert slots[0].constraint_allowed_n == 1u64
+    assert slots[0].constraint_ids[0] == 2u32
+    assert slots[0].constraint_mask[0] == 4u32
+    m_advance_constraint(0u64, 2u32, 0u64, mut slots)
+    assert slots[0].constraint_allowed_n == 1u64
+    assert slots[0].constraint_ids[0] == 0u32
+    assert slots[0].constraint_mask[0] == 1u32
 }

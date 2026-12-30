@@ -172,6 +172,195 @@ Open items from the Mac engine work; measurements and architecture are in
   `/slots`, and `/tokenize` are in the tree. See
   [`docs/server-api.md`](docs/server-api.md).
 
+### 14. Peer-borrow candidates (2026-12-30 scan)
+
+Ideas from the refreshed `../blood-ecosystem` peer clones. No peer code was
+copied; read-only peers (`systole`, `dsengine-blood`, `blood-mlx`, `0xZKnw/*`)
+are references only unless a compatible license is confirmed. Each item below
+is a proposal, not a measured claim; pick them by expected value and keep
+`just ci` green.
+
+- **Constrained decoding + grammar-guided sparse head (partially landed
+  2026-12-30):** Linux `serve_multi.blood` now accepts `response_format`
+  `json_object`/`json_schema` and Anthropic `output_config.format`, compiles a
+  pure-Blood JSON-Schema PDA (`libs/grammar`, adapted from
+  `elberacasa/llama.blood` MIT), masks full-head logits per token, and defers
+  constraints until after `</think>` when thinking is open; DFlash2 is disabled
+  for constrained slots. `grammar` GBNF and unsupported schema keywords are
+  rejected with 400. Live GPU smoke tests and
+  `tools/server_protocol_test.py::test_constrained_decoding` pass for
+  `json_object`, `json_schema`, streaming, thinking-enabled output, Anthropic
+  `output_config.format`, and invalid requests. Constrained greedy now uses
+  Gufo's grammar-masked screened head (only allowed rows nominate) and skips
+  the head when every active slot has one forced token; constrained sampled
+  or penalized requests still use full-head masking. The tokenizer vocabulary
+  CSR is cached for the server lifetime instead of being rebuilt per request.
+  Request-level GBNF `grammar` is now supported via a pure-Blood parser and
+  follower adapted from `blama` (MIT); JSON Schema and GBNF share the same
+  masking, forced-token, and screened-head paths. Mac parity is implemented
+  in `serve_common.blood` plus the Qwen and Gemma4 normal/DFlash handlers:
+  constrained Mac requests parse `response_format`/`grammar`/Anthropic
+  `output_config.format`, cache the tokenizer vocabulary CSR per server, mask
+  shared-storage logits, defer Qwen until `</think>` and Gemma4 until
+  `<channel|>` when thinking is enabled, and take a plain AR path (no MTP or
+  DFlash speculation). GPU-free VM tests cover the shared parser and
+  wait/advance transitions; live macOS hardware verification remains.
+- **Quantized KV for long context:** Linux KV is f16 only; peers run Q8 KV
+  (`qwen4-blood-ring`) and int8/int16 windowed KV with per-head scales
+  (`systole`, read-only) behind default-off flags. Acceptance: opt-in Q8 or
+  int16 KV path leaves default logits byte-identical, passes pinned long-prompt
+  parity vs f16 (argmax/token agreement reported, like the existing restore
+  gates), and reduces long-context KV bytes plus disk snapshot size by ~2×.
+- **Prompt-cache-friendly late tools and model unload:** `p4cs-974/puli-blood`
+  (MIT) lists tools where they were added instead of rewriting the system
+  block (verified cached prefixes with real weights) and exposes
+  `POST /models/unload`, idle unload, and loaded/busy state. vein has prefix
+  boundaries and `VEIN_PROMPT_CACHE_DIR`, but mid-chat tool changes still
+  invalidate the system prefix and there is no unload path. Acceptance: a
+  request gaining a tool mid-conversation still reports the prior `cache_n` and
+  only prefills the new tool span; unload frees GPU state and resumes with
+  normal prefill. Verified: vein's leading prefix renders `tools` inside the
+  system block (`chat_qwen4_leading_prefix`), and `serve_multi.blood` has no
+  model teardown path, so both halves need host changes.
+- **Host hot-reload while weights stay pinned:** `gakonst/dsengine-blood`
+  (no license, read-only) rebuilds host logic as a dylib and hot-reloads it
+  with weights resident. vein already hot-swaps kernel directories, but every
+  host change pays a full 35 GB model load. Acceptance (only if load time
+  dominates iteration): keep model state resident across a host-logic rebuild,
+  with a frozen `@repr(C)` host↔shim plan ABI and a clean fallback to normal
+  startup.
+- **Graceful shutdown and client docs:** `serve_multi.blood` has `/health` but
+  no `SIGINT`/`SIGTERM` handling I could find. `hemoptx` (MIT) documents
+  graceful signals and OpenCode/Hermes client setup; `blama` (MIT) ships a
+  llama-server drop-in check script and flag-mapping doc. Acceptance: signal
+  during an active stream drains or aborts cleanly, releases GPU resources, and
+  removes stale prompt-cache `.tmp` files; add client setup snippets only for
+  verified clients.
+- **`vein doctor` and distribution script:** peers ship `run.sh
+  start/check/status/logs/restart/stop`, model-free GPU self-tests, and
+  SHA256-pinned archives (`qwen4-blood-spark`, `blama`, `blood-inference-engine`).
+  vein has probes and `just kernels-verify` but no single hardware/self-test
+  entry point, and no GitHub releases yet (README still lists distribution as
+  open). Acceptance: one GPU-free-checkable (or clearly gated on gfx1151)
+  command reports driver, Vulkan device, kernel build/spill status, free GTT/RAM,
+  and a smoke token, with a nonzero exit on failure; release artifacts remain
+  blocked on explicit publishing approval.
+- **Independent quant oracle in CI:** add `JellyPork/blood-ggmlq` (MIT) or a
+  checked-in ggml oracle as a GPU-free gate for `libs/gguf_quant` decode, plus
+  dot products where available. Verified peer coverage: ggmlq decodes
+  Q4_K/Q5_K/Q6_K but only multiplies Q8_0/Q4_0/Q4_K (`can_dot`), so Q5_K/Q6_K
+  matvec would still need a separate oracle; its offline tests compare against
+  checked-in ggml-derived hashes, and it was checked on Blood 0.0.26 while vein
+  uses 0.0.28 (compat needs a check). Include adversarial NaN/Inf and
+  scale-range inputs. Acceptance: the oracle runs in `just check` without GPU
+  and catches a deliberately broken scale decode.
+- **Differential fuzzing and scheduler determinism:** `dsengine-blood` pairs an
+  FP64 oracle with a fused-vs-unfused differential fuzzer; `blood-inference-engine`
+  (MIT) asserts concurrent requests return their solo results. Acceptance:
+  randomized kernel shape/scale fuzz agrees with the reference within stated
+  tolerances, and a multi-slot test admits slots in different orders and shows
+  identical token outputs per request.
+- **Tokenizer hardening:** `superintelligenceco/bpe` (MIT) and `platelet` (MIT)
+  use table-driven pre-tokenizers, adversarial long-run handling, reusable
+  encoders, and bit-exact parity across many tokenizer families. Acceptance:
+  adversarial megabyte runs finish without pathological slowdown, encoding has
+  a `@budget(max_heap_allocs: 0)` check where applicable, and a multi-family
+  fixture matches llama.cpp/HF token-for-token.
+- **Sustained-load serving bench and trace:** `qwen4-blood-ring` reports
+  `--replenish` steady/aggregate rates and tail drain time and has an opt-in
+  wave trace. vein's `shared_prefix_bench.py` covers cold/seq/conc, not queue
+  replenishment. Acceptance: a replenishing bench mode reports steady_tps,
+  agg_tps, and tail_s on the Linux server, and the opt-in trace distinguishes
+  prefill stalls from decode waves without changing output.
+- **Smaller/format-specific:** `qwen3.blood` (MIT) removes redundant MLX 4-bit
+  scale+bias metadata losslessly (5.6% fewer bytes read/token); useful only if
+  vein adds its own packed formats where metadata is derivable, not for
+  GGUF-fixed layouts. `blood-mlx` (NOASSERTION) enforces GPU handle/KV/SSE
+  lifetimes with Blood `linear struct` plus leak property tests; applicable to
+  vein's `std.Unsafe` FFI/shim handles as a design idea. Mac-specific peer
+  moves (`qwen3.blood` Neural Engine prompt read and GPU+CPU prompt split;
+  ring's `Quest-RoPE`/cascade QSA and mixed KV; `malm` NVMe Engram paging and
+  S3-FIFO prefix eviction) go under item 13 when picked up, not the Linux path.
+
+Gap audit (2026-12-30): rechecked the bullets above against the tree — no
+signal handling, model unload/teardown, quantized KV mode, request-side
+`response_format`/grammar enforcement, replenish benchmark, `doctor` command,
+or tokenizer adversarial suite was found. Property/fuzz tests exist only in the
+vendored `gguf` package, not in `libs/gguf_quant` or the tokenizer.
+
+Primary-source check (2026-12-30): the two peer mechanisms behind the top items
+are real in their trees — `elberacasa/llama.blood` has a ~2.3k-line pure-Blood
+JSON-Schema PDA/regex NFA with greedy and stochastic sparse-head parity tests,
+and `s-smits/qwen4-blood-ring` has explicit BF16/Q4/Q8/TQ4/Q84 KV modes keeping
+the last layer unquantized. On vein's side, Linux attention KV is written and
+read by Gufo HIP kernels (`gk_attn_in` / `AttentionF16Gemm` and
+`PrepareAttention`, 512 f16 halves per position), so quantized KV is a kernel
+change plus quality gates, not a serving-only flag; budget it accordingly.
+
+### 15. Roofline tooling and workload-driven task inventory
+
+The full first-principles roofline model covering Strix Halo (`gfx1151`)
+prefill, single-user/speculative decode, multi-user serving, Apple M5 Metal
+(Gemma-4 and Qwen3.6), and future model onboarding — along with the complete
+`RF-01`–`RF-18` task inventory, acceptance gates, and kill criteria — lives
+in [`docs/roofline.md`](docs/roofline.md). Items overlapping with 11, 12,
+13, and 14 are cross-referenced there; new roofline-driven tasks not tracked
+above:
+
+- **`RF-01` (`vein roofline` CLI — DONE 2026-12-30):** landed in
+  `libs/gguf_quant/gguf.blood` (`PrefillBytes`, `RooflineHw`, `RooflineResult`,
+  `compute_roofline`, `ModelMeta`/`parse_meta` with per-layer KV heads,
+  sliding-window pattern/key_length_swa and indexer top_k, `StateEstimate`/
+  `estimate_state` with sparse-indexer and sliding-window caps,
+  `BatchRoofline`/`compute_batch_roofline`, `SpecWidthResult`/
+  `compute_spec_width`) and `main.blood` (`vein roofline SHARD... [--hw
+  gfx1151|m5] [--mode all|prefill|decode|batch|spec] [--tokens N] [--batch B]
+  [--width W] [--context S] [--max-width N] [--accept P] [--draft-ms X]`),
+  with VM tests including automated Qwen4/Gemma4 metadata fixtures in
+  `gguf_quant_tests.blood` and `docs/cli.md` entry. Prints per-class
+  params/bytes, `I*`, ridge points, prefill/decode roofs, per-layer KV/GDN
+  state estimate, `S*`, batch/spec tick roof, `W*`, and Amdahl cap.
+  Real-model CLI validation done 2026-12-30 on Qwen4-35B-A3B Q4_K_XL,
+  Qwen3.6-35B-A3B Q4_K_XL, and Gemma-4-26B-A4B Q4_K_M (see
+  `docs/roofline.md` §1–§4).
+- **`RF-02` (Strix Halo `B_LLC` calibration — DONE 2026-12-30):** measured
+  `./vein read-bw 10` on quiet `gfx1151` (`VEIN_VK_MEM=host` and device-local):
+  16 MiB LLC is **1,064.5-1,088.4 GB/s slope** (1,005.4-1,024.7 GB/s long),
+  1024 MiB DRAM is **238.8-242.1 GB/s slope** (234.6-237.0 GB/s long), checksum
+  PASS. LLC is ~4.5-4.8x DRAM, so `BM=256` traffic (~288 GB/s at 38.7 TF:
+  ~159 GB/s LLC + ~129 GB/s DRAM) uses ~15% of LLC and ~58% of DRAM, and
+  `BM=64` (~640 GB/s LLC + ~130 GB/s DRAM) uses ~60% of LLC and ~58% of DRAM;
+  LLC bandwidth is not the prefill blocker.
+- **`RF-03` (pure-Blood host `rocprofv3` profile — DONE 2026-12-30):** profiled
+  `vein-host-check` embedded pure kernels on Qwen4 Q4_K_XL. `pp1024`: host
+  `compute_ms=359.6` (2,847 t/s), kernel-busy 369.2 ms/pass, pure-Blood 43.4%
+  / Gufo 55.6%. `pp4096`: host `compute_ms=1,073.8` (3,814 t/s, ~21.96 TF),
+  kernel-busy 1,081.7 ms/pass, pure-Blood 34.6% / Gufo 65.0%, dense 45.5%,
+  routed MoE 24.4%, mixers/combine 13.4%, GDN 6.9%, attention 5.5%.
+  `decode-gen`: 18.74 ms/step (53.36 t/s device; kernel-busy 16.59 ms/step:
+  dense Q8 GEMV 36.3%, HcMixQ8Fused 16.6%, MoE GEMV 22.0%, GDN 4.7%).
+  `batch-gen B=4`: 27.68 ms/step (141.8 t/s; MoE grouped+down 42.7%, dense
+  batch Q8 GEMV 23.6%). `batch-gen B=8`: 34.96 ms/step (226.2 t/s;
+  kernel-busy 33.94 ms/step: dense Q8 GEMV 20.4%, MoE grouped+down 37.0%,
+  GDN 14.2%, HcMixQ8Fused 11.2%). `dflash-gen depth=3`: 25.3 ms/pass =
+  59.1 t/s (verify 20.68 ms 82%, draft 2.98 ms 12%, input 1.51 ms 6%,
+  rollback 0.13 ms). All RF-03 traces complete.
+- **`RF-08` (Linux f16/bf16 GDN recurrent state):** opt-in half-precision
+  GDN state on `gufo_host` to halve per-slot state traffic (`~120 -> ~60 MiB`
+  per token/slot, `-504 MB/tick` at `B=8`), gated on `decode-check` through
+  29k context and needle recall.
+- **`RF-09` (Strix Halo Q4/IQ4 dense decode study):** prototype opt-in
+  Q8->Q4 dense projections (matching Mac `qwen.blood` 2-pass least-squares)
+  to test whether plain `B=1` decode can move past the ~70 t/s Q8 DRAM roof
+  while passing KL/needle/greedy quality gates.
+- **`RF-16` / `RF-17` (Mac batched decode + ANE FFN offload):** implement
+  `B=2..8` batched Metal decode with batch-adaptive DFlash/MTP width
+  (`K=8` at `B=1`, `K=4` at `B=2`, `K<=2`/AR at `B=8`), followed by ANE FFN
+  offload for `B>=4` once MoE repacking (`RF-14`) lands.
+- **`RF-18` (New-model roofline intake gate):** run hardware probes +
+  `vein roofline` + pinned baseline comparison before writing model-specific
+  kernels for any future architecture or accelerator.
+
 ## Already addressed in the cleanup batches
 
 - Strix multi-slot server request reads: accepted sockets are nonblocking and

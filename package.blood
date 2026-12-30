@@ -20,6 +20,7 @@ Package {
         Dep { name: "ledger", source: .Path { path: "libs/ledger" } }
         Dep { name: "chat_template", source: .Path { path: "libs/chat_template" } }
         Dep { name: "api_core", source: .Path { path: "libs/api_core" } }
+        Dep { name: "grammar", source: .Path { path: "libs/grammar" } }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

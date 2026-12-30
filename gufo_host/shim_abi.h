@@ -70,4 +70,5 @@ std::int32_t gk_moe_gated(std::uint64_t, const void*, const void*, std::uint32_t
 std::int32_t gk_moe_down(std::uint64_t, const void*, std::uint32_t, const __half*,
                          const std::int32_t*, std::uint32_t, const std::int32_t*,
                          const std::int32_t*, __half*);
+std::int32_t gk_head_screen_masks(const void*, int, int, int, const unsigned*, int);
 }

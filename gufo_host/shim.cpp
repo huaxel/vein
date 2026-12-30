@@ -963,12 +963,13 @@ int gk_head_screen_prep(int M, int K) {
     g_screen_kept_dev = nullptr;
     return -1;
   };
+  const int mask_words = (M + 31) / 32;
   if (hipMalloc(&g_screen_scratch, scratch) != hipSuccess ||
       hipMemset(g_screen_scratch, 0, scratch) != hipSuccess ||
       hipMalloc(&g_screen_bounds, static_cast<std::size_t>(M) * kScreenRows * sizeof(float)) != hipSuccess ||
       hipMalloc(&g_screen_selections, kScreenRows * sizeof(*g_screen_selections)) != hipSuccess ||
-      hipMalloc(&g_screen_masks, 8 * sizeof(unsigned)) != hipSuccess ||
-      hipMemset(g_screen_masks, 0, 8 * sizeof(unsigned)) != hipSuccess)
+      hipMalloc(&g_screen_masks, static_cast<std::size_t>(kScreenRows) * mask_words * sizeof(unsigned)) != hipSuccess ||
+      hipMemset(g_screen_masks, 0, static_cast<std::size_t>(kScreenRows) * mask_words * sizeof(unsigned)) != hipSuccess)
     return fail();
   qwen4exp_mmq_screen_selection hs[kScreenRows] = {};
   for (int i = 0; i < kScreenRows; ++i) hs[i] = {1U, -1, -1, 0.0F, 0.0F};
@@ -985,8 +986,22 @@ int gk_head_screen_prep(int M, int K) {
   g_screen_kept_dev = static_cast<qwen4exp_mmq_screen_entry*>(dev);
   return 0;
 }
-int gk_head_screen(const void* xq, int M, int N, int K) {
+static int screen_launch(const void* xq, int M, int N, int K,
+                         const unsigned* masks_host, int mask_words) {
   if (!g_head_planar || g_screen_kept_host == nullptr || N < 1 || N > kScreenRows) return -1;
+  qwen4exp_mmq_screen_selection hs[kScreenRows];
+  for (int i = 0; i < kScreenRows; ++i)
+    hs[i] = {1U, -1, (masks_host != nullptr && i < N) ? i : -1, 0.0F, 0.0F};
+  if (masks_host != nullptr) {
+    const int words = (M + 31) / 32;
+    if (mask_words != words || mask_words <= 0) return -1;
+    if (hipMemcpy(g_screen_masks, masks_host,
+                  static_cast<std::size_t>(N) * mask_words * sizeof(unsigned),
+                  hipMemcpyHostToDevice) != hipSuccess)
+      return -1;
+  }
+  if (hipMemcpy(g_screen_selections, hs, sizeof(hs), hipMemcpyHostToDevice) != hipSuccess)
+    return -1;
   // Unused entries keep the sentinel row; the kernel writes row 0's header and
   // its kept entries from index 1 on.
   for (int t = 0; t < N; ++t)
@@ -996,6 +1011,14 @@ int gk_head_screen(const void* xq, int M, int N, int K) {
       g_head_w, g_head_sketch, xq, g_screen_bounds, g_screen_scratch, M, N, K,
       g_screen_selections, g_screen_masks, g_screen_kept_dev, g_stream);
   return rc == 0 ? 0 : -1;
+}
+int gk_head_screen(const void* xq, int M, int N, int K) {
+  return screen_launch(xq, M, N, K, nullptr, 0);
+}
+int gk_head_screen_masks(const void* xq, int M, int N, int K,
+                         const unsigned* masks_host, int mask_words) {
+  if (masks_host == nullptr) return -1;
+  return screen_launch(xq, M, N, K, masks_host, mask_words);
 }
 std::uint64_t gk_screen_kept_host() {
   return reinterpret_cast<std::uint64_t>(g_screen_kept_host);

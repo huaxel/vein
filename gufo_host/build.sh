@@ -119,7 +119,7 @@ if [[ $control_rebuild -eq 1 ]]; then
   "$clr/bin/hipcc" "${flags[@]}" "$here/control/moe_bench.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/moe-bench" -L"$out" -lgufokernels
   "$clr/bin/hipcc" "${flags[@]}" "$here/control/capture_check.cpp" -x none -o "$out/capture-check" -L"$out" -lgufokernels
 fi
-host_sig=$({ sha256sum "$here"/host/*.blood "$here/host/package.blood" "$here/host/package.lock" "$root"/shared/*.blood "$root/shared/package.blood" "$root/shared/package.lock" "$root/workspace.blood"; } | sha256sum | cut -d' ' -f1)
+host_sig=$({ sha256sum "$here"/host/*.blood "$here/host/package.blood" "$here/host/package.lock" "$root"/shared/*.blood "$root/shared/package.blood" "$root/shared/package.lock" "$root"/libs/grammar/*.blood "$root/libs/grammar/package.blood" "$root/workspace.blood"; } | sha256sum | cut -d' ' -f1)
 host_sig_file="$out/.host_sig"
 if [[ $rebuild -eq 1 || ! -f "$out/blood-host" || ! -f "$host_sig_file" || "$(cat "$host_sig_file")" != "$host_sig" ]]; then
   host_gpu=(--gpu-arch gfx1151)

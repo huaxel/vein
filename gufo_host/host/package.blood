@@ -14,6 +14,7 @@ Package {
         Dep { name: "pack_policy", source: .Path { path: "../../libs/pack_policy" } }
         Dep { name: "chat_template", source: .Path { path: "../../libs/chat_template" } }
         Dep { name: "api_core", source: .Path { path: "../../libs/api_core" } }
+        Dep { name: "grammar", source: .Path { path: "../../libs/grammar" } }
         Dep { name: "bf16gemm_wmma", source: .Path { path: "../../blood_gpu/pure/bf16gemm_wmma" }, allow_ffi: true }
         Dep { name: "blocksum", source: .Path { path: "../../blood_gpu/pure/blocksum" }, allow_ffi: true }
         Dep { name: "blocksum_wave", source: .Path { path: "../../blood_gpu/pure/blocksum_wave" }, allow_ffi: true }

@@ -396,6 +396,20 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   `{"tokens":[...]}`); the two booleans default to true, empty content returns
   `{"tokens":[]}`, and missing/non-string content or malformed JSON returns a
   structured 400 error.
+- **Constrained decoding on `qwen serve` and `gemma4 serve`**: chat,
+  completion, and Anthropic `/v1/messages` requests accept `response_format`
+  (`json_object` or `json_schema`), request-level GBNF `grammar`, and
+  Anthropic `output_config.format`. The shared pure-Blood grammar engine
+  (`libs/grammar`) compiles against a tokenizer vocabulary CSR cached for the
+  server lifetime, and the server masks shared-storage logits before each
+  greedy or sampled step. Constrained requests take a plain autoregressive path
+  (no Qwen MTP or Gemma4 DFlash speculation) so grammar state stays exact;
+  unconstrained requests keep the existing fast paths. Qwen defers the
+  constraint until `</think>` when thinking is open; Gemma4 defers until
+  `<channel|>` when `enable_thinking` is set. Invalid/unsupported JSON Schema
+  keywords or malformed GBNF return HTTP 400. The normal and DFlash Gemma4
+  servers both route constrained requests through the same non-speculative
+  path.
 - **Anthropic Messages API on `qwen serve` and `gemma4 serve`**: `POST /v1/messages` translates
   Anthropic `system`, `messages`, text/thinking/tool_use/tool_result blocks,
   `tools` with `input_schema`, `thinking`/`output_config.effort`, sampling

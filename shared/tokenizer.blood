@@ -1422,6 +1422,24 @@ pub fn special_ids(st: u64) -> (u64, u64, bool, bool) needs { std.Unsafe } {
     (get_u64(st, S_BOS), get_u64(st, S_EOS), get_u64(st, S_ADD_BOS) != 0u64, get_u64(st, S_ADD_EOS) != 0u64)
 }
 
+/// Number of vocabulary tokens stored in the tokenizer.
+pub fn token_count(st: u64) -> u64 needs { std.Unsafe } {
+    get_u64(st, S_NTOK)
+}
+
+/// All special-token IDs stored with the tokenizer, in registration order.
+pub fn special_id_list(st: u64) -> Vec<u32> needs { std.Unsafe } {
+    let out: Vec<u32> = Vec.new()
+    let ids = get_u64(st, S_SPEC_IDS)
+    let ns = get_u64(st, S_SPEC_N)
+    let k: u64 = 0
+    while k < ns {
+        out.push(u32_at(ids, k))
+        k += 1u64
+    }
+    out
+}
+
 // ---- detokenization ----
 
 priv fn is_special_id(st: u64, id: u32) -> bool needs { std.Unsafe } {

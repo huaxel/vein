@@ -29,6 +29,7 @@ pub extern service Model {
     fn head_planarize(w: u64, m: i32, k: i32) -> i32 = "gk_head_planarize";
     fn head_screen_prep(m: i32, k: i32) -> i32 = "gk_head_screen_prep";
     fn head_screen(xq: u64, m: i32, n: i32, k: i32) -> i32 = "gk_head_screen";
+    fn head_screen_masks(xq: u64, m: i32, n: i32, k: i32, masks: u64, words: i32) -> i32 = "gk_head_screen_masks";
     fn screen_kept_host() -> u64 = "gk_screen_kept_host";
     fn d2_capture_feat16(mixed16: u64, feats: u64, n: u32, slot: u32) -> i32 = "gk_d2_capture_feat16";
 }

@@ -197,3 +197,14 @@ priv fn q_survives_mutated_body() -> bool needs { std.Gen } {
 prop "chat_template survives 256 deterministic random request bodies without trapping" {
     assert q_survives_mutated_body()
 }
+
+test "anthropic output_config.format translates to response_format" {
+    let body = "{\"model\":\"qwen4\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+    let rf = jget(conv, "response_format") ?? std.json.Value.Null
+    assert j_get_str(rf, "type") == "json_schema"
+    let js = jget(rf, "json_schema") ?? std.json.Value.Null
+    let schema = jget(js, "schema") ?? std.json.Value.Null
+    let ok = jget(schema, "properties") ?? std.json.Value.Null
+    assert j_truthy(ok)
+}
