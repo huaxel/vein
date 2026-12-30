@@ -1393,7 +1393,7 @@ class ServerProtocolTest(unittest.TestCase):
         check_text(text)
 
         think_req = dict(schema_req, enable_thinking=True,
-                         reasoning_effort='low', max_tokens=256)
+                         reasoning_effort='low', max_tokens=512)
         st, _, body = self.post_json('/v1/chat/completions', think_req)
         self.assertEqual(st, 200, body[:300])
         obj = json.loads(body)
