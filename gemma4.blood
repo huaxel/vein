@@ -137,6 +137,7 @@ pub struct G4Engine {
     pub p_norm_epi3_batch: u64,
     pub p_norm_epi2_batch: u64,
     pub p_norm_epi_moe_batch: u64,
+    pub p_norm_epi_moe_fused: u64,
     pub p_router_select_batch: u64,
     pub p_moe_gelu_batch: u64,
     pub p_gelu_batch: u64,
@@ -493,6 +494,7 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let p_norm_epi3_batch = metal_pipe_new(ctx, lib, "rms_norm_epilogue3_batch")?
     let p_norm_epi2_batch = metal_pipe_new(ctx, lib, "rms_norm_epilogue2_batch")?
     let p_norm_epi_moe_batch = metal_pipe_new(ctx, lib, "rms_norm_epilogue_moe_batch")?
+    let p_norm_epi_moe_fused = metal_pipe_new(ctx, lib, "rms_norm_epilogue_moe_fused_batch")?
     let p_router_select_batch = metal_pipe_new(ctx, lib, "router_select_batch")?
     let p_moe_gelu_batch = metal_pipe_new(ctx, lib, "moe_gelu_mul_batch")?
     let p_gelu_batch = metal_pipe_new(ctx, lib, "gelu_mul_batch")?
@@ -627,7 +629,7 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
         p_norm, p_attn, p_moe_gelu_mul,
         p_gemv_q4, p_gemv_q8, p_moe_gu, p_moe_down, p_embed, p_qkv, p_gate_up, p_moe_gu_gelu, p_argmax_partial, p_argmax_final, p_router_select, p_norm_epi3, p_norm_epi2, p_norm_epi_moe, p_qkv_post, p_router_gemv, p_gemm,
         p_embed_batch, p_qkv_post_batch, p_rope_table_batch, p_norm_epi3_batch, p_norm_epi2_batch,
-        p_norm_epi_moe_batch, p_router_select_batch, p_moe_gelu_batch, p_gelu_batch,
+        p_norm_epi_moe_batch, p_norm_epi_moe_fused, p_router_select_batch, p_moe_gelu_batch, p_gelu_batch,
         p_moe_group, p_f32_to_half, p_gemm_tensor, p_gemm_tensor_n64,
         p_router_prep_batch, p_gemm_tensor_half, p_gemm_tensor_half_n64,
         p_moe_gather_x_half, p_moe_gu_grouped_tensor, p_moe_down_grouped_tensor, p_moe_gu_grouped_tensor16, p_moe_down_grouped_tensor16,
@@ -942,6 +944,7 @@ pub fn g4_free(mut e: G4Engine) needs { MetalSys } {
     metal_pipe_free(e.p_norm_epi3_batch)
     metal_pipe_free(e.p_norm_epi2_batch)
     metal_pipe_free(e.p_norm_epi_moe_batch)
+    metal_pipe_free(e.p_norm_epi_moe_fused)
     metal_pipe_free(e.p_router_select_batch)
     metal_pipe_free(e.p_moe_gelu_batch)
     metal_pipe_free(e.p_gelu_batch)
@@ -1242,6 +1245,7 @@ priv fn g4_pipe_name(e: G4Engine, pipe: u64) -> str {
     if pipe == e.p_norm_epi3_batch { return "rms_norm_epilogue3_batch" }
     if pipe == e.p_norm_epi2_batch { return "rms_norm_epilogue2_batch" }
     if pipe == e.p_norm_epi_moe_batch { return "rms_norm_epilogue_moe_batch" }
+    if pipe == e.p_norm_epi_moe_fused { return "rms_norm_epilogue_moe_fused_batch" }
     if pipe == e.p_router_select_batch { return "router_select_batch" }
     if pipe == e.p_moe_gelu_batch { return "moe_gelu_mul_batch" }
     if pipe == e.p_gelu_batch { return "gelu_mul_batch" }
@@ -1872,7 +1876,8 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
         g4_dispatch(mut e, gemm_pipe, [e.wbuf.h, xn_h.h, gate_buf.h], [L.ffn_gate, 0u64, 0u64], ((n_ff + 63u64) / 64u64).to_u32(), gemm_gy, 1u32, 128u32, 1u32, 1u32, ggp[..])?
         g4_dispatch(mut e, gemm_pipe, [e.wbuf.h, xn_h.h, up_buf.h], [L.ffn_up, 0u64, 0u64], ((n_ff + 63u64) / 64u64).to_u32(), gemm_gy, 1u32, 128u32, 1u32, 1u32, ggp[..])?
         let gbp = g4_params([n_ff.to_u32(), N.to_u32()])
-        g4_dispatch(mut e, e.p_gelu_batch, [gate_buf.h, up_buf.h, act.h, act_h.h], [0u64, 0u64, 0u64, 0u64], ((N * n_ff + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, gbp[..])?
+        let gelu_gx = if (n_ff % 4u64) == 0u64 { (N * (n_ff / 4u64) + 255u64) / 256u64 } else { (N * n_ff + 255u64) / 256u64 }
+        g4_dispatch(mut e, e.p_gelu_batch, [gate_buf.h, up_buf.h, act.h, act_h.h], [0u64, 0u64, 0u64, 0u64], gelu_gx.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, gbp[..])?
         let rs_f = (n_ff / 32u64) * 18u64
         let gdp = g4_params([n_embd.to_u32(), N.to_u32(), n_ff.to_u32(), rs_f.to_u32()])
         g4_dispatch(mut e, gemm_pipe, [e.wbuf.h, act_h.h, ffn.h], [L.ffn_down, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), gemm_gy, 1u32, 128u32, 1u32, 1u32, gdp[..])?
@@ -1899,13 +1904,14 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
         let mop = g4_params([gu_m.to_u32(), n_embd.to_u32(), rs_e.to_u32(), gu_eb.to_u32(), n_slots.to_u32(), 0u32])
         let mgath = g4_params([n_embd.to_u32(), n_slots.to_u32(), 0u32, 0u32])
         g4_dispatch(mut e, e.p_moe_gather_x_half, [xn2.h, moe_sorted_tokens.h, x_sorted.h],
-            [0u64, 0u64, 0u64], ((n_embd + 1023u64) / 1024u64).to_u32(), (N * n_slots).to_u32(), 1u32, 256u32, 1u32, 1u32, mgath[..])?
+            [0u64, 0u64, 0u64], ((n_embd + 2047u64) / 2048u64).to_u32(), (N * n_slots).to_u32(), 1u32, 256u32, 1u32, 1u32, mgath[..])?
         g4_dispatch(mut e, e.p_moe_gu_grouped_tensor16, [e.wbuf.h, x_sorted.h, moe_gu.h, moe_tiles_buf.h, moe_num_tiles.h],
             [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
         g4_dispatch(mut e, e.p_moe_gu_grouped_tensor, [e.wbuf.h, x_sorted.h, moe_gu.h, moe_tiles_buf.h, moe_num_tiles.h],
             [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
         let mgb = g4_params([n_ff_exp.to_u32(), n_slots.to_u32(), N.to_u32(), 0u32])
-        g4_dispatch(mut e, e.p_moe_gelu_batch, [moe_gu.h, moe_act.h, moe_act_h.h], [0u64, 0u64, 0u64], ((N * n_slots * n_ff_exp + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mgb[..])?
+        let mgelu_gx = if (n_ff_exp % 4u64) == 0u64 { (N * n_slots * (n_ff_exp / 4u64) + 255u64) / 256u64 } else { (N * n_slots * n_ff_exp + 255u64) / 256u64 }
+        g4_dispatch(mut e, e.p_moe_gelu_batch, [moe_gu.h, moe_act.h, moe_act_h.h], [0u64, 0u64, 0u64], mgelu_gx.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mgb[..])?
         let dn_rs = (n_ff_exp / 32u64) * 18u64
         let dn_eb = n_embd * dn_rs
         let mdp = g4_params([n_embd.to_u32(), n_ff_exp.to_u32(), dn_rs.to_u32(), dn_eb.to_u32(), n_slots.to_u32(), 0u32])
@@ -1913,15 +1919,14 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
             [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
         g4_dispatch(mut e, e.p_moe_down_grouped_tensor, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
             [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
-        // ffn = ffn + rms_norm(sum(partials)) * ffn_post_norm_2
-        let mnp = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), n_slots.to_u32()])
-        g4_dispatch(mut e, e.p_norm_epi_moe_batch, [moe_part.h, ffn.h, e.wbuf.h, ffn.h, pos_of.h, moe_sorted_weights.h], [0u64, 0u64, L.ffn_post_norm_2, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mnp[..])?
-        // x = (rms_norm(ffn)*ffn_post_norm + attn_out)*layer_scale; xn = rms_norm(x)*next_norm
+        // Fused: ffn = ffn + rms_norm(sum(partials)) * ffn_post_norm_2;
+        // x = (rms_norm(ffn)*ffn_post_norm + attn_out)*layer_scale;
+        // xn = rms_norm(x)*next_norm.
         let next_w = if il + 1u64 < cfg.n_layer { e.layers[il + 1u64].attn_norm } else { e.output_norm }
         let skip_xn = if il + 1u64 < cfg.n_layer { 1u32 } else { 0u32 }
-        let e2p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), skip_xn])
-        g4_dispatch(mut e, e.p_norm_epi2_batch, [ffn.h, attn_out.h, e.wbuf.h, e.wbuf.h, x.h, xn.h, xn_h.h],
-            [0u64, 0u64, L.ffn_post_norm, next_w, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, e2p[..])?
+        let mfp = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), n_slots.to_u32(), skip_xn, std.f32.to_bits(1.0f32)])
+        g4_dispatch(mut e, e.p_norm_epi_moe_fused, [moe_part.h, ffn.h, e.wbuf.h, attn_out.h, e.wbuf.h, e.wbuf.h, pos_of.h, moe_sorted_weights.h, x.h, xn.h, xn_h.h],
+            [0u64, 0u64, L.ffn_post_norm_2, 0u64, L.ffn_post_norm, next_w, 0u64, 0u64, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mfp[..])?
         if dump_dir.len() > 0u64 {
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
@@ -2127,7 +2132,8 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
         g4_dense_mm(mut e, L.ffn_gate, xn_h, gate_buf, n_ff, N, n_embd, rs_e)?
         g4_dense_mm(mut e, L.ffn_up, xn_h, up_buf, n_ff, N, n_embd, rs_e)?
         let gbp = g4_params([n_ff.to_u32(), N.to_u32()])
-        g4_dispatch(mut e, e.p_gelu_batch, [gate_buf.h, up_buf.h, act.h, act_h.h], [0u64, 0u64, 0u64, 0u64], ((N * n_ff + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, gbp[..])?
+        let gelu_gx = if (n_ff % 4u64) == 0u64 { (N * (n_ff / 4u64) + 255u64) / 256u64 } else { (N * n_ff + 255u64) / 256u64 }
+        g4_dispatch(mut e, e.p_gelu_batch, [gate_buf.h, up_buf.h, act.h, act_h.h], [0u64, 0u64, 0u64, 0u64], gelu_gx.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, gbp[..])?
         let rs_f = (n_ff / 32u64) * 18u64
         g4_dense_mm(mut e, L.ffn_down, act_h, ffn, n_embd, N, n_ff, rs_f)?
         let np1 = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), 1u32, 0u32])
@@ -2155,7 +2161,7 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
         let mop = g4_params([gu_m.to_u32(), n_embd.to_u32(), rs_e.to_u32(), gu_eb.to_u32(), n_slots.to_u32(), 0u32])
         let mgath = g4_params([n_embd.to_u32(), n_slots.to_u32(), 0u32, 0u32])
         g4_dispatch(mut e, e.p_moe_gather_x_half, [xn2.h, moe_sorted_tokens.h, x_sorted.h],
-            [0u64, 0u64, 0u64], ((n_embd + 1023u64) / 1024u64).to_u32(), (N * n_slots).to_u32(), 1u32, 256u32, 1u32, 1u32, mgath[..])?
+            [0u64, 0u64, 0u64], ((n_embd + 2047u64) / 2048u64).to_u32(), (N * n_slots).to_u32(), 1u32, 256u32, 1u32, 1u32, mgath[..])?
         if N <= 16u64 {
             g4_dispatch(mut e, e.p_moe_gu_gemv, [e.wbuf.h, x_sorted.h, moe_gu.h, moe_tiles_buf.h, moe_num_tiles.h],
                 [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 15u64) / 16u64).to_u32(), max_tiles_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
@@ -2166,7 +2172,8 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
                 [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
         }
         let mgb = g4_params([n_ff_exp.to_u32(), n_slots.to_u32(), N.to_u32(), 0u32])
-        g4_dispatch(mut e, e.p_moe_gelu_batch, [moe_gu.h, moe_act.h, moe_act_h.h], [0u64, 0u64, 0u64], ((N * n_slots * n_ff_exp + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mgb[..])?
+        let mgelu_gx = if (n_ff_exp % 4u64) == 0u64 { (N * n_slots * (n_ff_exp / 4u64) + 255u64) / 256u64 } else { (N * n_slots * n_ff_exp + 255u64) / 256u64 }
+        g4_dispatch(mut e, e.p_moe_gelu_batch, [moe_gu.h, moe_act.h, moe_act_h.h], [0u64, 0u64, 0u64], mgelu_gx.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mgb[..])?
         let dn_rs = (n_ff_exp / 32u64) * 18u64
         let dn_eb = n_embd * dn_rs
         let mdp = g4_params([n_embd.to_u32(), n_ff_exp.to_u32(), dn_rs.to_u32(), dn_eb.to_u32(), n_slots.to_u32(), 0u32])

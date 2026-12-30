@@ -1761,7 +1761,7 @@ kernel void rms_norm_epilogue3_batch(
     device const float* w3 [[buffer(4)]],
     device float* y [[buffer(5)]],
     device float* y2 [[buffer(6)]],
-    device float* y3 [[buffer(7)]],
+    device half* y3 [[buffer(7)]],
     device half* y2h [[buffer(8)]],
     device const float* rscale [[buffer(9)]],
     device half* rh [[buffer(10)]],
@@ -1776,7 +1776,7 @@ kernel void rms_norm_epilogue3_batch(
     const device float* rr = res + (size_t)tg * n;
     device float* yr = y + (size_t)tg * n;
     device float* y2r = y2 + (size_t)tg * n;
-    device float* y3r = y3 + (size_t)tg * n;
+    device half* y3r = y3 + (size_t)tg * n;
     device half* y2hr = y2h + (size_t)tg * n;
     threadgroup float red[8];
     float ss = 0.0f;
@@ -1832,7 +1832,7 @@ kernel void rms_norm_epilogue3_batch(
         const float y0 = yr[i];
         float val = y0 * inv2;
         y2hr[i] = half(val * w2[i]);
-        y3r[i] = val * w3[i];
+        y3r[i] = half(val * w3[i]);
         rhr[i] = half(y0 * invr * rscale[i]);
     }
 }
@@ -1968,6 +1968,162 @@ kernel void rms_norm_epilogue_moe_batch(
     }
 }
 
+// Fused prefill epilogue: moe combine + post_norm_2 -> ffn, then
+// rms_norm(ffn)*ffn_post_norm + attn_out -> x, rms_norm(x)*next_norm -> xn.
+struct NormMoeFusedParams {
+    uint n;
+    float eps;
+    float scale_x;
+    uint n_slots;
+    uint write_xn;
+    float scale_moe;
+};
+
+kernel void rms_norm_epilogue_moe_fused_batch(
+    device const half* partials [[buffer(0)]],
+    device const float* ffn_res [[buffer(1)]],
+    device const float* w2 [[buffer(2)]],
+    device const float* res2 [[buffer(3)]],
+    device const float* w [[buffer(4)]],
+    device const float* wnext [[buffer(5)]],
+    device const uint* pos_of [[buffer(6)]],
+    device const float* sorted_weights [[buffer(7)]],
+    device float* out_x [[buffer(8)]],
+    device float* out_xn [[buffer(9)]],
+    device half* out_xn_h [[buffer(10)]],
+    constant NormMoeFusedParams& p [[buffer(11)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint n = p.n;
+    const device uint* po = pos_of + (size_t)tg * p.n_slots;
+    const device float* fr = ffn_res + (size_t)tg * n;
+    const device float* rr2 = res2 + (size_t)tg * n;
+    device float* xr = out_x + (size_t)tg * n;
+    device float* xnr = out_xn + (size_t)tg * n;
+    device half* xnhr = out_xn_h + (size_t)tg * n;
+    threadgroup float red[8];
+    uint pos[8];
+    float wt[8];
+    #pragma unroll
+    for (uint s = 0; s < 8u; ++s) {
+        if (s < p.n_slots) {
+            pos[s] = po[s];
+            wt[s] = sorted_weights[pos[s]];
+        } else {
+            pos[s] = 0u;
+            wt[s] = 0.0f;
+        }
+    }
+    float vals[12];
+    // 1) moe combine + post_ffw_norm_2 -> ffn
+    float ss = 0.0f;
+    uint k = 0u;
+    for (uint i = tid; i < n; i += 256u) {
+        float val = 0.0f;
+        #pragma unroll
+        for (uint s = 0; s < 8u; ++s) {
+            if (s < p.n_slots) val += float(partials[(size_t)pos[s] * n + i]) * wt[s];
+        }
+        if (k < 12u) vals[k] = val;
+        k += 1u;
+        ss += val * val;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float val = (lane < 8u) ? red[lane] : 0.0f;
+        val = simd_sum(val);
+        if (lane == 0u) red[0] = val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = rsqrt(red[0] / float(n) + p.eps);
+    float ss2 = 0.0f;
+    k = 0u;
+    for (uint i = tid; i < n; i += 256u) {
+        float val;
+        if (k < 12u) {
+            val = vals[k];
+        } else {
+            val = 0.0f;
+            #pragma unroll
+            for (uint s = 0; s < 8u; ++s) {
+                if (s < p.n_slots) val += float(partials[(size_t)pos[s] * n + i]) * wt[s];
+            }
+        }
+        const float y0 = (val * inv * w2[i] + fr[i]) * p.scale_moe;
+        if (k < 12u) vals[k] = y0;
+        k += 1u;
+        ss2 += y0 * y0;
+    }
+    // 2) norm of ffn + residual attn_out -> x
+    ss2 = simd_sum(ss2);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) red[sg] = ss2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float val = (lane < 8u) ? red[lane] : 0.0f;
+        val = simd_sum(val);
+        if (lane == 0u) red[0] = val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv2 = rsqrt(red[0] / float(n) + p.eps);
+    float ss3 = 0.0f;
+    k = 0u;
+    for (uint i = tid; i < n; i += 256u) {
+        float ffn;
+        if (k < 12u) {
+            ffn = vals[k];
+        } else {
+            float val = 0.0f;
+            #pragma unroll
+            for (uint s = 0; s < 8u; ++s) {
+                if (s < p.n_slots) val += float(partials[(size_t)pos[s] * n + i]) * wt[s];
+            }
+            ffn = (val * inv * w2[i] + fr[i]) * p.scale_moe;
+        }
+        const float xv = (ffn * inv2 * w[i] + rr2[i]) * p.scale_x;
+        if (k < 12u) vals[k] = xv;
+        k += 1u;
+        xr[i] = xv;
+        ss3 += xv * xv;
+    }
+    // 3) norm of x * next_norm -> xn / xn_h
+    ss3 = simd_sum(ss3);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) red[sg] = ss3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float val = (lane < 8u) ? red[lane] : 0.0f;
+        val = simd_sum(val);
+        if (lane == 0u) red[0] = val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv3 = rsqrt(red[0] / float(n) + p.eps);
+    k = 0u;
+    for (uint i = tid; i < n; i += 256u) {
+        float xv;
+        if (k < 12u) {
+            xv = vals[k];
+        } else {
+            float val = 0.0f;
+            #pragma unroll
+            for (uint s = 0; s < 8u; ++s) {
+                if (s < p.n_slots) val += float(partials[(size_t)pos[s] * n + i]) * wt[s];
+            }
+            const float ffn = (val * inv * w2[i] + fr[i]) * p.scale_moe;
+            xv = (ffn * inv2 * w[i] + rr2[i]) * p.scale_x;
+        }
+        k += 1u;
+        const float v = xv * inv3 * wnext[i];
+        if (p.write_xn == 0u) xnr[i] = v;
+        xnhr[i] = half(v);
+    }
+}
+
 // Router for N tokens: grid = (n_expert, N), one threadgroup per (expert, token).
 // Router select for N tokens: grid = N threadgroups.
 kernel void router_select_batch(
@@ -2061,6 +2217,24 @@ kernel void moe_gelu_mul_batch(
     constant MoeGeluBatchParams& p [[buffer(3)]],
     uint gid [[thread_position_in_grid]])
 {
+    if ((p.n_ff & 3u) == 0u) {
+        const uint nf4 = p.n_ff >> 2;
+        const uint total4 = p.N * p.n_slots * nf4;
+        if (gid >= total4) return;
+        const uint pair = gid / nf4;
+        const uint j4 = gid % nf4;
+        const device float4* g4 = (const device float4*)(gu + (size_t)pair * (2u * p.n_ff));
+        const float4 gv = g4[j4];
+        const float4 uv = g4[nf4 + j4];
+        const float x0 = gv.x, x1 = gv.y, x2 = gv.z, x3 = gv.w;
+        const float y0 = 0.5f * x0 * (1.0f + tanh_safe(0.7978845608f * (x0 + 0.044715f * x0 * x0 * x0))) * uv.x;
+        const float y1 = 0.5f * x1 * (1.0f + tanh_safe(0.7978845608f * (x1 + 0.044715f * x1 * x1 * x1))) * uv.y;
+        const float y2 = 0.5f * x2 * (1.0f + tanh_safe(0.7978845608f * (x2 + 0.044715f * x2 * x2 * x2))) * uv.z;
+        const float y3 = 0.5f * x3 * (1.0f + tanh_safe(0.7978845608f * (x3 + 0.044715f * x3 * x3 * x3))) * uv.w;
+        device half4* a4 = (device half4*)(acth + (size_t)pair * p.n_ff);
+        a4[j4] = half4(half(y0), half(y1), half(y2), half(y3));
+        return;
+    }
     const uint total = p.N * p.n_slots * p.n_ff;
     if (gid >= total) return;
     const uint pair = gid / p.n_ff;
@@ -2086,6 +2260,22 @@ kernel void gelu_mul_batch(
     constant GeluBatchParams& p [[buffer(4)]],
     uint gid [[thread_position_in_grid]])
 {
+    if ((p.n_ff & 3u) == 0u) {
+        const uint nf4 = p.n_ff >> 2;
+        const uint total4 = p.N * nf4;
+        if (gid >= total4) return;
+        const device float4* g4 = (const device float4*)gate;
+        const device float4* u4 = (const device float4*)up;
+        const float4 gv = g4[gid];
+        const float4 uv = u4[gid];
+        const float x0 = gv.x, x1 = gv.y, x2 = gv.z, x3 = gv.w;
+        const float y0 = 0.5f * x0 * (1.0f + tanh_safe(0.7978845608f * (x0 + 0.044715f * x0 * x0 * x0))) * uv.x;
+        const float y1 = 0.5f * x1 * (1.0f + tanh_safe(0.7978845608f * (x1 + 0.044715f * x1 * x1 * x1))) * uv.y;
+        const float y2 = 0.5f * x2 * (1.0f + tanh_safe(0.7978845608f * (x2 + 0.044715f * x2 * x2 * x2))) * uv.z;
+        const float y3 = 0.5f * x3 * (1.0f + tanh_safe(0.7978845608f * (x3 + 0.044715f * x3 * x3 * x3))) * uv.w;
+        ((device half4*)acth)[gid] = half4(half(y0), half(y1), half(y2), half(y3));
+        return;
+    }
     const uint total = p.N * p.n_ff;
     if (gid >= total) return;
     const float x = gate[gid];
@@ -2476,7 +2666,7 @@ struct MoeGatherParams {
 };
 
 kernel void moe_gather_x_half(
-    device const float* X [[buffer(0)]],
+    device const half* X [[buffer(0)]],
     device const uint* sorted_tokens [[buffer(1)]],
     device half* out [[buffer(2)]],
     constant MoeGatherParams& p [[buffer(3)]],
@@ -2486,13 +2676,15 @@ kernel void moe_gather_x_half(
     const uint pos = tg.y;
     const uint idx = sorted_tokens[pos];
     const uint tok = idx / p.n_slots;
-    const device float* src = X + (size_t)tok * p.K;
+    const device half* src = X + (size_t)tok * p.K;
     device half* dst = out + (size_t)pos * p.K;
-    const uint base = tg.x * 1024u + tid;
-    #pragma unroll
-    for (uint j = 0; j < 4u; ++j) {
-        const uint k = base + j * 256u;
-        if (k < p.K) dst[k] = half(src[k]);
+    const uint k = (tg.x * 256u + tid) * 8u;
+    if (k + 8u <= p.K) {
+        *((device uint4*)(dst + k)) = *((const device uint4*)(src + k));
+    } else if (k < p.K) {
+        for (uint j = 0; j < 8u; ++j) {
+            if (k + j < p.K) dst[k + j] = src[k + j];
+        }
     }
 }
 
