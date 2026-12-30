@@ -30,14 +30,16 @@ fi
 
 mapfile -t nix_outs < <(nix build --no-link --print-out-paths \
   "nixpkgs#llvmPackages_22.llvm^out" \
+  "nixpkgs#llvmPackages_22.clang^out" \
   "nixpkgs#spirv-tools^out" \
   "nixpkgs#rocmPackages.rocm-toolchain^out")
-if [ "${#nix_outs[@]}" -ne 3 ]; then
-  echo "expected 3 Nix outputs, got ${#nix_outs[@]}" >&2; exit 1
+if [ "${#nix_outs[@]}" -ne 4 ]; then
+  echo "expected 4 Nix outputs, got ${#nix_outs[@]}" >&2; exit 1
 fi
 LLVM22=${nix_outs[0]}/bin
-SPIRV_TOOLS=${nix_outs[1]}/bin
-ROCM=${nix_outs[2]}/bin
+LLVM22_CLANG=${nix_outs[1]}/bin
+SPIRV_TOOLS=${nix_outs[2]}/bin
+ROCM=${nix_outs[3]}/bin
 if [ ! -x "$ROCM/clang" ]; then
   echo "error: ROCm clang not found under $ROCM" >&2; exit 1
 fi
@@ -62,7 +64,7 @@ while read -r kind name; do
     coop)
       COOP_NAMES+=("$outname")
       ( cd "$src"
-        env -u BLOOD_CC PATH="$LLVM22:$SPIRV_TOOLS:$PATH" "$BLOOD" build --target spirv-vulkan \
+        env -u BLOOD_CC PATH="$LLVM22_CLANG:$LLVM22:$SPIRV_TOOLS:$PATH" "$BLOOD" build --target spirv-vulkan \
           --release app.main -o "$out/${outname}.spv" >/dev/null )
       "$SPIRV_TOOLS/spirv-val" --target-env vulkan1.3 "$out/${outname}.spv"
       BUILT+=("$out/${outname}.spv")
