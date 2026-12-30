@@ -139,7 +139,6 @@ namespace q4kgemm_wmma;
     let q4row = nq.to_u64() * 144u64
     let q8row = nb32.to_u64() * 34u64
     let cbase = lane * 32
-    let zero4 = std.simd.i32x4.splat(0)
     let acc0 = std.simd.f32x8.splat(0.0f32)
     let acc1 = std.simd.f32x8.splat(0.0f32)
     let acc2 = std.simd.f32x8.splat(0.0f32)

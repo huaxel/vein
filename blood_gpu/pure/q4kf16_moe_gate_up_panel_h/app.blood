@@ -229,7 +229,6 @@ pub fn k_q4kf16_moe_gate_up_panel_h(a_gate_in: u64, a_up_in: u64, b: u64, y: u64
     let wbase = if is_up { a_up } else { a_gate }
     let wrow = wbase + row_off
     let brow = k.to_u64() << 1
-    let nstage = nq << 2
     let (aptr0, act_w0, alive0) = q4kf16_pair_act_setup(tid, 0, col0, n, live_rows, brow, b, rows_in)
     let (aptr1, act_w1, alive1) = q4kf16_pair_act_setup(tid, 1, col0, n, live_rows, brow, b, rows_in)
     let (aptr2, act_w2, alive2) = q4kf16_pair_act_setup(tid, 2, col0, n, live_rows, brow, b, rows_in)

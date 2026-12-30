@@ -25,7 +25,7 @@ and the `coop` kernels additionally to `OUT_DIR/<name>.spv` (validated with
 `spirv-val --target-env vulkan1.3`), then runs the same spill gate as
 `build.sh`. The `.hsaco` filenames and kernel symbols match the legacy build,
 so the host can load the output directory unchanged: `gufo_host/build.sh OUT`
-builds it into `OUT/kernels` and embeds the HSACO bytes in `libgufokernels.so`
+embeds the HSACO bytes in `blood-host` via Blood's `--gpu-arch gfx1151` table
 for automatic loading, while `VEIN_BLOOD_FFN_DIR` / `VEIN_BLOOD_DENSE_DIR` or
 a `kernels/` directory beside the binary override it (`moe_gu`/`synth_panel`,
 etc.).

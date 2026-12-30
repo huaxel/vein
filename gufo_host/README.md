@@ -9,10 +9,10 @@ in [`docs/cli.md`](../docs/cli.md). `blood-host --help` prints a summary.
 - `build.sh OUT` compiles Gufo's qwen kernel sources (pinned at `b2825c1c`,
   using a temporary detached worktree at that commit when the local checkout
   has moved on), plus `shim.cpp`, `blood_ffn.hip.cpp` and `dflash2_shim.cpp`,
-  with Gufo's flags, builds the pure-Blood kernels into `OUT/kernels`
-  (`VEIN_SKIP_PURE_KERNELS=1` skips them), and embeds their bytes in
-  `libgufokernels.so` via generated `kernels_embedded.cpp`, so the loaders work
-  without the directory (env vars or a `kernels/` directory still override).
+  with Gufo's flags, and embeds the pure-Blood HSACO kernels in `blood-host`
+  via Blood's `--gpu-arch gfx1151` table (`VEIN_SKIP_PURE_KERNELS=1` skips
+  embedding), so the loaders work without a `kernels/` directory (env vars or
+  a `kernels/` directory still override).
   Gufo's checkout is only read. The kernels need nothing from the rest of its
   engine.
 - `shim.cpp` gives C names to the C++ functions. HIP's own API is already C

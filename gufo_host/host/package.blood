@@ -14,6 +14,42 @@ Package {
         Dep { name: "pack_policy", source: .Path { path: "../../libs/pack_policy" } }
         Dep { name: "chat_template", source: .Path { path: "../../libs/chat_template" } }
         Dep { name: "api_core", source: .Path { path: "../../libs/api_core" } }
+        Dep { name: "bf16gemm_wmma", source: .Path { path: "../../blood_gpu/pure/bf16gemm_wmma" }, allow_ffi: true }
+        Dep { name: "blocksum", source: .Path { path: "../../blood_gpu/pure/blocksum" }, allow_ffi: true }
+        Dep { name: "blocksum_wave", source: .Path { path: "../../blood_gpu/pure/blocksum_wave" }, allow_ffi: true }
+        Dep { name: "f32gemm", source: .Path { path: "../../blood_gpu/pure/f32gemm" }, allow_ffi: true }
+        Dep { name: "f32sum", source: .Path { path: "../../blood_gpu/pure/f32sum" }, allow_ffi: true }
+        Dep { name: "i8gemm", source: .Path { path: "../../blood_gpu/pure/i8gemm" }, allow_ffi: true }
+        Dep { name: "i8gemm_wmma", source: .Path { path: "../../blood_gpu/pure/i8gemm_wmma" }, allow_ffi: true }
+        Dep { name: "moe_combine_slots_f32", source: .Path { path: "../../blood_gpu/pure/moe_combine_slots_f32" }, allow_ffi: true }
+        Dep { name: "q4kf16_gate_up_swiglu_h", source: .Path { path: "../../blood_gpu/pure/q4kf16_gate_up_swiglu_h" }, allow_ffi: true }
+        Dep { name: "q4kf16_moe_gate_up_panel_h", source: .Path { path: "../../blood_gpu/pure/q4kf16_moe_gate_up_panel_h" }, allow_ffi: true }
+        Dep { name: "q4kf16_moe_gate_up_swiglu_h", source: .Path { path: "../../blood_gpu/pure/q4kf16_moe_gate_up_swiglu_h" }, allow_ffi: true }
+        Dep { name: "q4kf16_moe_wmma", source: .Path { path: "../../blood_gpu/pure/q4kf16_moe_wmma" }, allow_ffi: true }
+        Dep { name: "q4kf16_moe_wmma_h", source: .Path { path: "../../blood_gpu/pure/q4kf16_moe_wmma_h" }, allow_ffi: true }
+        Dep { name: "q4kf16gemm_wmma", source: .Path { path: "../../blood_gpu/pure/q4kf16gemm_wmma" }, allow_ffi: true }
+        Dep { name: "q4kf16gemm_wmma_h", source: .Path { path: "../../blood_gpu/pure/q4kf16gemm_wmma_h" }, allow_ffi: true }
+        Dep { name: "q4kgemm_wmma", source: .Path { path: "../../blood_gpu/pure/q4kgemm_wmma" }, allow_ffi: true }
+        Dep { name: "q5kf16_gate_up_swiglu_h", source: .Path { path: "../../blood_gpu/pure/q5kf16_gate_up_swiglu_h" }, allow_ffi: true }
+        Dep { name: "q5kf16_moe_gate_up_panel_h", source: .Path { path: "../../blood_gpu/pure/q5kf16_moe_gate_up_panel_h" }, allow_ffi: true }
+        Dep { name: "q5kf16_moe_gate_up_swiglu_h", source: .Path { path: "../../blood_gpu/pure/q5kf16_moe_gate_up_swiglu_h" }, allow_ffi: true }
+        Dep { name: "q5kf16_moe_panel_h", source: .Path { path: "../../blood_gpu/pure/q5kf16_moe_panel_h" }, allow_ffi: true }
+        Dep { name: "q5kf16_moe_wmma", source: .Path { path: "../../blood_gpu/pure/q5kf16_moe_wmma" }, allow_ffi: true }
+        Dep { name: "q5kf16_moe_wmma_h", source: .Path { path: "../../blood_gpu/pure/q5kf16_moe_wmma_h" }, allow_ffi: true }
+        Dep { name: "q5kf16gemm_wmma", source: .Path { path: "../../blood_gpu/pure/q5kf16gemm_wmma" }, allow_ffi: true }
+        Dep { name: "q5kf16gemm_wmma_h", source: .Path { path: "../../blood_gpu/pure/q5kf16gemm_wmma_h" }, allow_ffi: true }
+        Dep { name: "q6kf16_moe_panel_h", source: .Path { path: "../../blood_gpu/pure/q6kf16_moe_panel_h" }, allow_ffi: true }
+        Dep { name: "q6kf16_moe_wmma", source: .Path { path: "../../blood_gpu/pure/q6kf16_moe_wmma" }, allow_ffi: true }
+        Dep { name: "q6kf16_moe_wmma_h", source: .Path { path: "../../blood_gpu/pure/q6kf16_moe_wmma_h" }, allow_ffi: true }
+        Dep { name: "q6kf16gemm_wmma", source: .Path { path: "../../blood_gpu/pure/q6kf16gemm_wmma" }, allow_ffi: true }
+        Dep { name: "q6kf16gemm_wmma_h", source: .Path { path: "../../blood_gpu/pure/q6kf16gemm_wmma_h" }, allow_ffi: true }
+        Dep { name: "q6kgemm_wmma", source: .Path { path: "../../blood_gpu/pure/q6kgemm_wmma" }, allow_ffi: true }
+        Dep { name: "q8f16gemm_wmma", source: .Path { path: "../../blood_gpu/pure/q8f16gemm_wmma" }, allow_ffi: true }
+        Dep { name: "q8f16reg_wmma", source: .Path { path: "../../blood_gpu/pure/q8f16reg_wmma" }, allow_ffi: true }
+        Dep { name: "q8gemm_wmma", source: .Path { path: "../../blood_gpu/pure/q8gemm_wmma" }, allow_ffi: true }
+        Dep { name: "q8q8gemm_wmma", source: .Path { path: "../../blood_gpu/pure/q8q8gemm_wmma" }, allow_ffi: true }
+        Dep { name: "rmsnorm", source: .Path { path: "../../blood_gpu/pure/rmsnorm" }, allow_ffi: true }
+        Dep { name: "w8a8gemm_wmma", source: .Path { path: "../../blood_gpu/pure/w8a8gemm_wmma" }, allow_ffi: true }
         Dep { name: "shared", source: .Path { path: "../../shared" }, allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
