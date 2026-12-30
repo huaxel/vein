@@ -11,6 +11,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <unordered_map>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
@@ -31,6 +32,26 @@ thread_local hipStream_t g_stream = nullptr;
 
 namespace {
 std::int32_t FinishLaunch() { return hipGetLastError() == hipSuccess ? 0 : -1; }
+
+struct Q4DenseEntry {
+  void* q4 = nullptr;
+  std::uint64_t rows = 0;
+  std::uint64_t cols = 0;
+};
+std::unordered_map<const void*, Q4DenseEntry> g_q4_dense;
+
+bool Q4DenseEnabled() {
+  const char* v = std::getenv("VEIN_Q4_DENSE");
+  return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+bool Q4GroupEnabled(unsigned group) {
+  const char* v = std::getenv("VEIN_Q4_GROUPS");
+  if (v == nullptr || v[0] == '\0') return true;
+  char* end = nullptr;
+  const unsigned long mask = std::strtoul(v, &end, 0);
+  return end != v && (mask & (1u << group)) != 0;
+}
 }  // namespace
 
 extern "C" std::int32_t gk_set_send_timeout(std::int32_t fd, std::uint32_t ms) {
@@ -65,9 +86,41 @@ std::int32_t gk_quantize_q8_1(const void* x, void* out, std::uint64_t n, std::ui
 }
 std::int32_t gk_dense_q8_vec(const void* w, const void* w_gate, const void* xq, void* y,
                              std::uint64_t m, std::uint64_t n, std::uint64_t k) {
+  if (w_gate == nullptr && n <= 8 && (k % 256u) == 0) {
+    const auto it = g_q4_dense.find(w);
+    if (it != g_q4_dense.end()) {
+      const int rc = qwen4exp_mmq_q4_K_dense_vec_preq(
+          it->second.q4, xq, static_cast<float*>(y), static_cast<int>(m),
+          static_cast<int>(n), static_cast<int>(k), g_stream);
+      return rc == 0 ? 0 : -1;
+    }
+  }
   return qwen4exp_mmq_q8_0_dense_vec_preq(w, w_gate, xq, static_cast<float*>(y),
                                           static_cast<int>(m), static_cast<int>(n),
                                           static_cast<int>(k), g_stream);
+}
+
+// Opt-in load-time Q8_0 -> Q4_K copy of one dense projection for decode.
+// Returns 0 when disabled or converted; negative on error.
+extern "C" std::int32_t gk_q4_dense_convert(const void* w, std::uint64_t rows,
+                                            std::uint64_t cols, std::uint64_t group) {
+  if (!Q4DenseEnabled() || group >= 32u || !Q4GroupEnabled(static_cast<unsigned>(group))) return 0;
+  if (w == nullptr || rows == 0 || cols == 0 || (cols % 256u) != 0) return -1;
+  if (g_q4_dense.find(w) != g_q4_dense.end()) return 0;
+  const std::size_t bytes = static_cast<std::size_t>(rows) * (cols / 256u) * 144u;
+  void* q4 = nullptr;
+  if (hipMalloc(&q4, bytes) != hipSuccess) return -1;
+  q::QuantizeQ8_0ToQ4K(w, q4, rows, static_cast<std::uint32_t>(cols), g_stream);
+  if (hipGetLastError() != hipSuccess) {
+    (void)hipFree(q4);
+    return -1;
+  }
+  if (hipStreamSynchronize(g_stream) != hipSuccess) {
+    (void)hipFree(q4);
+    return -1;
+  }
+  g_q4_dense.emplace(w, Q4DenseEntry{q4, rows, cols});
+  return 0;
 }
 
 std::uint64_t gk_compact_rows(std::uint64_t slots, std::uint64_t experts) {

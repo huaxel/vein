@@ -86,6 +86,7 @@ cc() {
   pids+=($!)
 }
 for f in kernels kernels_gemm kernels_moe kernels_routed_gemm kernels_gdn kernels_small_gemm kernels_attention kernels_select kernels_regw_gemm; do cc "$f" "$r/$f.hip.cpp"; done
+cc draft_head -fno-fast-math "$r/draft_head.hip.cpp"
 cc w8a8_wave64 -mwavefrontsize64 "$r/w8a8_wave64.hip"
 cc dflash2 -Xclang -target-feature -Xclang -real-true16 "$r/dflash2.hip"
 # the Q6_K output head lives in Gufo's vendored llama.cpp tier (C interface)
