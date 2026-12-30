@@ -74,5 +74,6 @@ while read -r kind name; do
   esac
 done < "$here/kernels.manifest"
 
-"$BLOOD" run "$here/check_spills/main.blood" -- "$ROCM/llvm-readobj" "${HSACO[@]}"
+env -u BLOOD_CC PATH="$LLVM22_CLANG:$LLVM22:$SPIRV_TOOLS:$PATH" \
+  "$BLOOD" run "$here/check_spills/main.blood" -- "$ROCM/llvm-readobj" "${HSACO[@]}"
 echo "built ${BUILT[*]}"
