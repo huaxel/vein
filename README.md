@@ -17,7 +17,7 @@ and kill criteria stay in `ai-inference-bench`. Open work is tracked in
 |---|---|
 | `workspace.blood` | Blood workspace members: root CLI, `libs/*`, `shared/`, and `gufo_host/host/` |
 | `libs/` | Pure `caps: []` libraries with colocated tests: `gguf_quant`, `bpe_gguf`, `unicode_flags`, `ledger`, `pack_policy`, `chat_template` |
-| `libs/gguf_quant/` + `shared/gguf.blood` | Bounded pure-Blood GGUF header/tensor-table parser, active-weight roofline geometry, f16/Q4_K/Q8_0 math, and expert-tile routing; `shared/gguf.blood` is the filesystem adapter |
+| `libs/gguf_quant/` + `shared/gguf.blood` | Bounded pure-Blood GGUF header/tensor-table parser, active-weight roofline geometry, f16/Q4_K/Q5_K/Q6_K/Q8_0 decode and row dots, an independent ggml oracle, and expert-tile routing; `shared/gguf.blood` is the filesystem adapter |
 | `libs/unicode_flags/` + `shared/tokenizer.blood` | Blood port of llama.cpp's Qwen4/Qwen35 byte-level BPE tokenizer (pre-tokenizer split, merges, special-token partition, byte map) |
 | `libs/bpe_gguf/` + `shared/tokenizer_gguf.blood` | Pure GGUF tokenizer metadata reader (`tokenizer.ggml.*`) plus C-ABI tokenizer state adapters |
 | `libs/chat_template/` | Pure renderer for Qwen4/Gemma4 Jinja chat templates and shared OpenAI/Anthropic request translation |
@@ -44,7 +44,7 @@ and kill criteria stay in `ai-inference-bench`. Open work is tracked in
 | `improvement_tests.blood` | Additional root VM regression tests for argument helpers, prefill passes, and related edges |
 | `plans/` | Implementation plans and status (`plans/README.md`, `plans/006-100-improvements.md`) |
 | `hub/` | Draft Hugging Face Kernel Hub source repos (`vein-gdn-rocm/`, `vein-q4-gemv/`) with README/CARD files |
-| `tools/` | Python helpers and unit tests, llama.cpp reference/dump C++ tools |
+| `tools/` | Python helpers and unit tests (including the standalone `quant_oracle.py` ggml reference), llama.cpp reference/dump C++ tools |
 | `controls/` | Gufo Rust sampler control bench (`gufo-sampler-bench`) |
 | `docs/roofline.md`, `docs/mac.md`, `docs/server-api.md`, `docs/cli.md`, `docs/nanoattention-muse-glimmer.md`, `docs/backend-benchmark.md`, `BACKLOG.md`, `VISION.md`, `upstream/` | First-principles roofline analysis and task inventory across all workloads/models, macOS engine notes/measurements, server endpoint matrix and loopback/CORS policy, CLI reference, M5 comparison with nanoattention/Splash, compiler backend benchmark, open engineering items, vision, upstream Blood issue/PR drafts |
 
@@ -403,7 +403,7 @@ conflicting thinking settings).
 ## Tests
 
 ```sh
-just check                 # GPU-free gate: checks, VM tests, Python/shell syntax, whitespace
+just check                 # GPU-free gate: checks, quant oracle + host VM tests, Python/shell syntax, whitespace
 just ci                    # full gate: checks, VM + native tests, syntax, whitespace, Metal shader check on macOS (needs Clang)
 just ci-fast               # fast GPU-free subset: check + VM tests (no native/kernels/shaders)
 just check-metal           # macOS: compile every Metal shader and check grouped MoE kernels vs CPU reference
