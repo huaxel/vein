@@ -4,6 +4,9 @@
 namespace phase0
 
 const MSLOTS: u64 = 8
+/// Rows processed in one synchronous prefill step. Long passes otherwise
+/// block HTTP handling for the whole pass; keep slices aligned to four rows.
+const PREFILL_SLICE: u64 = 512
 
 struct MSlot {
     active: bool,
@@ -2547,6 +2550,9 @@ priv fn m_prefill_step(
     if end < end0 {
         plen = end - cur
     }
+    if plen > PREFILL_SLICE {
+        plen = PREFILL_SLICE
+    }
     if slots[si].pf_use_d2 {
         pbuf.d2_feats = slots[si].pf_feats
     } else {
@@ -2588,6 +2594,9 @@ priv fn m_prefill_step(
         }
         hip_ok(Hip.hipMemcpy(logits_host, plogits_dev, VOCAB * 4, 2i32), 85)?
         return (next_rr, m_prefill_finalize(tok, si, eos, think_end_id, model_id, logits_host, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?)
+    }
+    if n_prompt - slots[si].pf_at < 96u64 {
+        slots[si].pf_short = true
     }
     (next_rr, true)
 }

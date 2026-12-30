@@ -462,7 +462,7 @@ tokens the same read is 28%, and compute matters.
 on `127.0.0.1:PORT` with up to 8 concurrent completion slots sharing one
 batched decode tick (projections, MoE and head run once per tick across the
 active slots; each slot keeps its own KV/GDN/PLE state, sampler, streaming
-buffer and prompt cache). Prompt prefill is synchronous at accept. With `DFLASH_GGUF`, solo decode uses
+buffer and prompt cache). Prompt prefill runs in 512-row slices between event-loop ticks, so long prompts keep `/health` and `/slots` responsive. With `DFLASH_GGUF`, solo decode uses
 DFlash2 speculative passes (up to 7 drafts, calibrated per-request width
 policy ported from `dflash-gen`, prompt-lookup copy verification with adaptive
 width up to 64 rows for greedy and 8 for sampled requests, and per-width HIP
