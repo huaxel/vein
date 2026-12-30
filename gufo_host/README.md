@@ -847,8 +847,14 @@ instead of the automatic first-user boundary; `N` must be positive and no
 larger than the message count, and requires `cache_prompt`. Verified live on
 a 1-slot Qwen4-35B-A3B server: a 365-token four-message conversation with
 `cache_prefix_messages: 3` captured a boundary used by an extension request
-(`cache_n=348`, `prompt_n=26`); invalid values returned `400`. Prefixes that
-end inside a message still need per-block snapshots.
+(`cache_n=348`, `prompt_n=26`); invalid values returned `400`. For prefixes that end inside a message or for
+completion prompts, `"cache_prefix_tokens": N` captures the rendered prompt
+prefix at token `N` (rounded down to four tokens, leaving at least one uncached
+token); `/tokenize` can count a completion prefix. It requires `cache_prompt`,
+cannot be combined with `cache_prefix_messages`, and invalid values return
+`400`. Each request captures one selected boundary. Verified live on a
+1-slot Qwen4-35B-A3B server: a 246-token completion with a 243-token shared
+prefix captured a boundary used by an extension (`cache_n=240`, `prompt_n=6`).
 
 Shared-prefix benchmark (2026-12-29): `tools/shared_prefix_bench.py` has a
 `cold` baseline mode using the same prompts with `cache_prompt: false` and no

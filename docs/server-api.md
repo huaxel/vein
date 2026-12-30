@@ -98,7 +98,16 @@ rendered messages instead of the automatic first-user boundary; `N` must be a
 positive integer no larger than the message count, and `cache_prompt` must stay
 enabled. Invalid values return `400`. If the requested boundary is shorter than
 the automatic system boundary, it replaces the system snapshot for that
-request. Prefixes that end inside a message still need per-block snapshots.
+request.
+
+For a prefix that ends inside a message or for completion requests, set
+`"cache_prefix_tokens": N` to the token count of the rendered prompt prefix
+(`/tokenize` can count a completion prompt). The boundary is rounded down to a
+four-token group and must leave at least one uncached prompt token. This option
+requires `cache_prompt` and cannot be combined with `cache_prefix_messages`;
+invalid values return `400`. Each request captures one selected boundary;
+multiple distinct boundaries need separate requests or slots. Prefixes that
+were never captured still need a normal prefill.
 
 ## Error shapes
 

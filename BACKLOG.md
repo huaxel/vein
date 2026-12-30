@@ -140,8 +140,12 @@ wrapper count keeps growing.
   `"cache_prefix_messages": N` to capture after another leading message
   boundary (for example a shared multi-turn history); verified live on a
   365-token four-message conversation with `N=3` (extension `cache_n=348`,
-  `prompt_n=26`). Prefixes that end inside a message still need per-block
-  snapshots.
+  `prompt_n=26`). `"cache_prefix_tokens": N` captures a rendered-prompt prefix
+  at an explicit token boundary (rounded down to four tokens) for chat or
+  completion requests; each request captures one selected boundary, and
+  uncaptured boundaries still need a normal prefill. Verified live on a
+  246-token completion with a 243-token shared prefix (extension `cache_n=240`,
+  `prompt_n=6`).
 ### 13. macOS Metal engine follow-ups
 
 Open items from the Mac engine work; measurements and architecture are in

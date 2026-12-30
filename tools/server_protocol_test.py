@@ -1295,6 +1295,43 @@ class ServerProtocolTest(unittest.TestCase):
             st, _, body = self.post_json('/v1/chat/completions', payload)
             self.assertEqual(st, 400, (bad, body[:200]))
 
+    def test_cache_prefix_tokens_boundary(self):
+        shared = ('shared-token-prefix-' + str(time.time_ns()) + ' ' +
+                  'The quick brown fox jumps over the lazy dog.\n' * 20)
+        st, _, body = self.post_json('/tokenize', {'content': shared})
+        self.assertEqual(st, 200)
+        n = len(json.loads(body)['tokens'])
+        self.assertGreater(n, 100)
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': shared + 'Question one.',
+            'cache_prefix_tokens': n,
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        first = json.loads(body)
+        self.assertGreater(first['usage']['prompt_tokens'], n)
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': shared + 'Question two.',
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        branch = json.loads(body)
+        self.assertGreater(branch['timings']['cache_n'], 100)
+        self.assertEqual(branch['timings']['cache_n'] % 4, 0)
+        self.assertLessEqual(branch['timings']['cache_n'], n)
+        self.assertLess(branch['timings']['prompt_n'],
+                        branch['usage']['prompt_tokens'])
+        self.assertEqual(branch['timings']['cache_n'],
+                         branch['usage']['prompt_tokens'] -
+                         branch['timings']['prompt_n'])
+        for bad in ({'cache_prefix_tokens': 0},
+                    {'cache_prefix_tokens': 999999},
+                    {'cache_prefix_tokens': n, 'cache_prompt': False},
+                    {'cache_prefix_tokens': n,
+                     'cache_prefix_messages': 1}):
+            payload = {'prompt': 'Hi.', 'max_tokens': 1}
+            payload.update(bad)
+            st, _, body = self.post_json('/v1/completions', payload)
+            self.assertEqual(st, 400, (bad, body[:200]))
+
     def test_aborted_nonstream_cleans_up(self):
         req = json.dumps({'prompt': 'Write a long paragraph.',
                           'max_tokens': 256, 'temperature': 0}).encode()

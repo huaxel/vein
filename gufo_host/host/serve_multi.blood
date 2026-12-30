@@ -1659,6 +1659,22 @@ priv fn m_handle_request(
         m_close_raw(raw)
         return false
     }
+    let cache_prefix_tokens = sr_get_i64(req_root.clone(), "cache_prefix_tokens", -1i64)
+    if cache_prefix_tokens == 0i64 || cache_prefix_tokens < -1i64 {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_tokens must be a positive integer"), req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
+    if cache_prefix_tokens > 0i64 && !cache_prompt {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_tokens requires cache_prompt"), req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
+    if cache_prefix_tokens > 0i64 && cache_prefix_messages > 0i64 {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages and cache_prefix_tokens are mutually exclusive"), req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
     if cache_prefix_messages > 0i64 {
         let msg_count = match jget(req_root.clone(), "messages") {
             .Some(v) => match v {
@@ -1679,21 +1695,35 @@ priv fn m_handle_request(
         0u64
     }
     let usr_prefix_n: u64 = 0u64
-    if is_chat && cache_prompt {
-        if cache_prefix_messages > 0i64 {
-            let custom = m_chat_messages_prefix_n(req_root.clone(), tok, pids[..], n_prompt, cache_prefix_messages.to_u64())?
-            if custom == 0u64 {
-                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages cannot be captured"), req.origin, rid.clone())
+    if cache_prompt {
+        if cache_prefix_tokens > 0i64 {
+            let aligned = (cache_prefix_tokens.to_u64() / 4u64) * 4u64
+            if aligned == 0u64 || aligned >= n_prompt {
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_tokens must leave at least one uncached prompt token"), req.origin, rid.clone())
                 m_close_raw(raw)
                 return false
             }
-            if custom > sys_prefix_n {
-                usr_prefix_n = custom
+            if aligned > sys_prefix_n {
+                usr_prefix_n = aligned
             } else {
-                sys_prefix_n = custom
+                sys_prefix_n = aligned
             }
-        } else {
-            usr_prefix_n = m_chat_prefix_n(req_root.clone(), tok, pids[..], n_prompt, true)?
+        } else if is_chat {
+            if cache_prefix_messages > 0i64 {
+                let custom = m_chat_messages_prefix_n(req_root.clone(), tok, pids[..], n_prompt, cache_prefix_messages.to_u64())?
+                if custom == 0u64 {
+                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages cannot be captured"), req.origin, rid.clone())
+                    m_close_raw(raw)
+                    return false
+                }
+                if custom > sys_prefix_n {
+                    usr_prefix_n = custom
+                } else {
+                    sys_prefix_n = custom
+                }
+            } else {
+                usr_prefix_n = m_chat_prefix_n(req_root.clone(), tok, pids[..], n_prompt, true)?
+            }
         }
     }
     if mt == 0u64 {
