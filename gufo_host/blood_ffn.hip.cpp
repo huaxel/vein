@@ -1,5 +1,6 @@
 // Optional Blood GPU MoE FFN prefill path.
-// Loads compiled .hsaco modules from VEIN_BLOOD_FFN_DIR, or kernels/ beside the executable:
+// Loads compiled .hsaco modules from VEIN_BLOOD_FFN_DIR, kernels/ beside the executable,
+// or the Blood BLDGPU01 table embedded in the host executable:
 //   - q4kf16_moe_gate_up_swiglu_h.hsaco (paired Q4_K gate+up+SwiGLU -> F16 [pad, 512])
 //       inline `rows_in` gather: reads full token matrix `b[rows_in[col]]`
 //   - q5kf16_moe_wmma_h.hsaco           (Q5_K down -> F16 [slot, 2048] via rows_out scatter)

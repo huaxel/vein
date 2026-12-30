@@ -1,5 +1,5 @@
-// Link with the generated kernels_embedded.cpp for real host binaries; this stub
-// lets standalone loader tests compile without an embedded image table.
+// Standalone loader tests link this stub; real host binaries use Blood's
+// BLDGPU01 table in /proc/self/exe when the stub returns false.
 #include <cstddef>
 
 extern "C" bool vein_blood_embedded_kernel(const char*, const unsigned char**,

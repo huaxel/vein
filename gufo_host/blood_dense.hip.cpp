@@ -1,7 +1,8 @@
 // Optional Blood GPU dense prefill paths.
 // Loads q8f16reg_wmma.hsaco (Q8_0 x F16 dense, k multiple of 64, contiguous or
 // padded F16 rows) and w8a8gemm_wmma.hsaco (Q8_0 x Gufo tiled-Q8, k multiple
-// of 32) from VEIN_BLOOD_DENSE_DIR, or kernels/ beside the executable. Falls
+// of 32) from VEIN_BLOOD_DENSE_DIR, kernels/ beside the executable, or the
+// Blood BLDGPU01 table embedded in the host executable. Falls
 // back to Gufo's DenseF16Gemm / W8A8Gemm otherwise.
 #include <hip/hip_runtime.h>
 
