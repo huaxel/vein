@@ -149,7 +149,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: %s KERNEL_DIR\n", argv[0]);
     return 2;
   }
-  setenv("VEIN_BLOOD_DENSE_DIR", argv[1], 1);
+  if (std::strcmp(argv[1], "-") != 0) {
+    setenv("VEIN_BLOOD_DENSE_DIR", argv[1], 1);
+  } else {
+    unsetenv("VEIN_BLOOD_DENSE_DIR");
+  }
   bool ok = true;
   ok = run_case("contiguous", 256, 128, 256, 0, 7, 5) && ok;
   ok = run_case("padded", 256, 128, 256, 288, 7, 5) && ok;

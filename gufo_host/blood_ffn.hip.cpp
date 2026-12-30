@@ -1,5 +1,5 @@
-// Optional Blood GPU MoE FFN prefill path (env-gated by VEIN_BLOOD_FFN_DIR).
-// Loads compiled .hsaco modules from VEIN_BLOOD_FFN_DIR:
+// Optional Blood GPU MoE FFN prefill path.
+// Loads compiled .hsaco modules from VEIN_BLOOD_FFN_DIR, or kernels/ beside the executable:
 //   - q4kf16_moe_gate_up_swiglu_h.hsaco (paired Q4_K gate+up+SwiGLU -> F16 [pad, 512])
 //       inline `rows_in` gather: reads full token matrix `b[rows_in[col]]`
 //   - q5kf16_moe_wmma_h.hsaco           (Q5_K down -> F16 [slot, 2048] via rows_out scatter)
@@ -241,12 +241,11 @@ bool EnsureInit(BloodFfnState& s) {
   if (s.init_state != 0) {
     return s.init_state == 1;
   }
-  const char* dir = std::getenv("VEIN_BLOOD_FFN_DIR");
-  if (!dir || dir[0] == '\0') {
+  const std::string base = vein_blood::KernelDir("VEIN_BLOOD_FFN_DIR");
+  if (base.empty()) {
     s.init_state = -1;
     return false;
   }
-  const std::string base(dir);
   // Validate the slot-mapped kernel ABI (gate: 8 ptrs + 3 i32 = 76 B;
   // down: 7 ptrs + 3 i32 = 68 B) before loading, so stale .hsaco dirs fall
   // back to Gufo instead of launching with a mismatched kernarg buffer.

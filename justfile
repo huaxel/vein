@@ -79,7 +79,6 @@ test-server:
     BLOOD_CC="$cc" gufo_host/build.sh "$out" >/dev/null; \
     blood_gpu/build_pure.sh "$out/kernels" >/dev/null; \
     VEIN_TEST_HOST="$out/blood-host" VEIN_TEST_LD_LIBRARY_PATH="$out:$clr/lib" \
-    VEIN_BLOOD_FFN_DIR="$out/kernels" VEIN_BLOOD_DENSE_DIR="$out/kernels" \
     python3 tools/server_protocol_test.py
 
 # Rebuild every production kernel (pure Blood): gfx1151 HSACO, coop SPIR-V, strict spill gate.

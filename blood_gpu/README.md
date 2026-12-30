@@ -24,8 +24,9 @@ blood_gpu/build_pure.sh OUT_DIR
 and the `coop` kernels additionally to `OUT_DIR/<name>.spv` (validated with
 `spirv-val --target-env vulkan1.3`), then runs the same spill gate as
 `build.sh`. The `.hsaco` filenames and kernel symbols match the legacy build,
-so the host can load the output directory unchanged (`VEIN_BLOOD_FFN_DIR`,
-`VEIN_BLOOD_DENSE_DIR`, `moe_gu`/`synth_panel`, etc.).
+so the host can load the output directory unchanged: place it as `kernels/`
+beside `blood-host`/`vein` for automatic loading, or point `VEIN_BLOOD_FFN_DIR`
+and `VEIN_BLOOD_DENSE_DIR` at it explicitly (`moe_gu`/`synth_panel`, etc.).
 
 `vkctx.blood` reads the entry-point name from each SPIR-V module (legacy shims
 use `main`, pure-Blood kernels use `k_*_kernel`), so the same launchers run

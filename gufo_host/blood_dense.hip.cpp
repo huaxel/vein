@@ -1,8 +1,8 @@
-// Optional Blood GPU dense prefill paths (env-gated by VEIN_BLOOD_DENSE_DIR).
+// Optional Blood GPU dense prefill paths.
 // Loads q8f16reg_wmma.hsaco (Q8_0 x F16 dense, k multiple of 64, contiguous or
 // padded F16 rows) and w8a8gemm_wmma.hsaco (Q8_0 x Gufo tiled-Q8, k multiple
-// of 32) from that directory. Falls back to Gufo's DenseF16Gemm / W8A8Gemm
-// otherwise.
+// of 32) from VEIN_BLOOD_DENSE_DIR, or kernels/ beside the executable. Falls
+// back to Gufo's DenseF16Gemm / W8A8Gemm otherwise.
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
@@ -43,12 +43,12 @@ bool EnsureInit() {
   if (g_dense.init_state != 0) {
     return g_dense.init_state == 1;
   }
-  const char* dir = std::getenv("VEIN_BLOOD_DENSE_DIR");
-  if (!dir || dir[0] == '\0') {
+  const std::string dir = vein_blood::KernelDir("VEIN_BLOOD_DENSE_DIR");
+  if (dir.empty()) {
     g_dense.init_state = -1;
     return false;
   }
-  const std::string path = std::string(dir) + "/q8f16reg_wmma.hsaco";
+  const std::string path = dir + "/q8f16reg_wmma.hsaco";
   const int ksize = vein_blood::ReadKernargSize(path);
   if (ksize != 36 && ksize != 40) {
     std::fprintf(stderr,
@@ -87,12 +87,12 @@ bool EnsureW8A8Init() {
   if (g_w8a8.init_state != 0) {
     return g_w8a8.init_state == 1;
   }
-  const char* dir = std::getenv("VEIN_BLOOD_DENSE_DIR");
-  if (!dir || dir[0] == '\0') {
+  const std::string dir = vein_blood::KernelDir("VEIN_BLOOD_DENSE_DIR");
+  if (dir.empty()) {
     g_w8a8.init_state = -1;
     return false;
   }
-  const std::string path = std::string(dir) + "/w8a8gemm_wmma.hsaco";
+  const std::string path = dir + "/w8a8gemm_wmma.hsaco";
   const int ksize = vein_blood::ReadKernargSize(path);
   if (ksize != 36) {
     if (ksize >= 0) {

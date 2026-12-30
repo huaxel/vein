@@ -30,9 +30,9 @@ LD_LIBRARY_PATH=... /tmp/gh/blood-host MOE_SHARD DENSE_SHARD 2048 300
 
 Checks (4,096 samples per kernel, on real Qwen4 weights): MoE gate+up+SwiGLU
 against the Q4_K reference (this standalone check uses a Gufo-only FFN context;
-when `VEIN_BLOOD_FFN_DIR` and `VEIN_BLOOD_DENSE_DIR` are set, the Blood FFN
-panel and dense paths are verified by `blood_gpu/native/moe_group_bench.cpp`
-and the model/server suites); dense Q8_0
+when `VEIN_BLOOD_FFN_DIR` and `VEIN_BLOOD_DENSE_DIR` are set (or `kernels/`
+sits beside the binary), the Blood FFN panel and dense paths are verified by
+`blood_gpu/native/moe_group_bench.cpp` and the model/server suites); dense Q8_0
 against the exact int8 codes Gufo wrote,
 within 1e-5 of sum|wx|, with each code at most half a step from its input. A
 wrong-row reference must be rejected. Output hashes must match the control.
@@ -883,7 +883,7 @@ concurrent. Run-to-run variance is still significant, so use the JSON fields
 as measurements, not a fixed claim.
 
 Blood GPU MoE FFN prefill (2026-12-27): setting `VEIN_BLOOD_FFN_DIR=<dir>`
-routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written
+(or placing the kernels in `kernels/` beside the binary) routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written
 gfx1151 WMMA `.hsaco` kernels instead of Gufo's `RoutedGatedF16Gemm` /
 `RoutedF16Gemm` (built by `blood_gpu/build_pure.sh`):
 - `q4kf16_moe_gate_up_swiglu_h.hsaco` — Q4_K gate+up+SwiGLU, inline
@@ -995,8 +995,8 @@ between engines are the existing near-tie splits; see DECODE_PLAN.md for
 details and the dense/loop-unroll kernel experiments that were measured and
 not kept.
 
-Blood dense prefill path (`VEIN_BLOOD_DENSE_DIR`): optional
-`gufo_host/blood_dense.hip.cpp` launcher loads `q8f16reg_wmma.hsaco`
+Blood dense prefill path (`VEIN_BLOOD_DENSE_DIR`, or `kernels/` beside the
+binary): optional `gufo_host/blood_dense.hip.cpp` launcher loads `q8f16reg_wmma.hsaco`
 (`k_q8f16reg_wmma_kernel`, kernarg ABI 36 B contiguous or 40 B with row
 stride) from the directory and routes `gk_dense_f16` calls with `k % 64 == 0`
 and either contiguous or padded F16 rows through it, falling back to Gufo's

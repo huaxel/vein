@@ -162,7 +162,11 @@ int main(int argc, char** argv) {
     return 1;
 
   auto run = [&](const char* dir, std::vector<std::uint16_t>& y) -> bool {
-    setenv("VEIN_BLOOD_FFN_DIR", dir, 1);
+    if (std::strcmp(dir, "-") != 0) {
+      setenv("VEIN_BLOOD_FFN_DIR", dir, 1);
+    } else {
+      unsetenv("VEIN_BLOOD_FFN_DIR");
+    }
     void* ctx = blood_ffn_ctx_new();
     if (ctx == nullptr) {
       std::fprintf(stderr, "ctx_new failed for %s\n", dir);

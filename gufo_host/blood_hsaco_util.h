@@ -2,13 +2,38 @@
 #ifndef VEIN_BLOOD_HSACO_UTIL_H_
 #define VEIN_BLOOD_HSACO_UTIL_H_
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace vein_blood {
+
+/// Directory holding compiled Blood kernels: the environment override when set,
+/// otherwise `kernels/` beside the running executable (Linux /proc/self/exe).
+inline std::string KernelDir(const char* env_name) {
+  const char* env = std::getenv(env_name);
+  if (env != nullptr && env[0] != '\0') {
+    return std::string(env);
+  }
+  char buf[PATH_MAX + 1];
+  const ssize_t n = readlink("/proc/self/exe", buf, PATH_MAX);
+  if (n <= 0) {
+    return std::string();
+  }
+  buf[n] = '\0';
+  std::string exe(buf);
+  const std::size_t slash = exe.find_last_of('/');
+  if (slash == std::string::npos) {
+    return std::string();
+  }
+  return exe.substr(0, slash) + "/kernels";
+}
+
 
 /// Reads the kernel's kernarg_segment_size from the AMDGPU .note msgpack
 /// metadata anywhere in the .hsaco file. Returns -1 if not found/unreadable.

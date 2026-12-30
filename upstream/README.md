@@ -75,6 +75,6 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
 ## Remaining Blood work for vein
 
 - **Upstream adoption:** the fork is required because upstream `v0.0.28` rejects `--cpu` and has no AMDGCN/SPIR-V `@kernel` target; upstream's PR template still says it is not taking outside pull requests.
-- **Embedded GPU images are NVPTX-only:** `compiler/drive/build/gpu_embed.blood` resolves `sm_*` arches with `nvptx_resolve_gpu_arches` and emits cubins via `emit_nvptx_cached_cubin`; host builds cannot yet embed AMDGCN HSACO or Vulkan SPIR-V, so vein's pure kernels still load from `VEIN_BLOOD_*_DIR` directories.
+- **Embedded GPU images are NVPTX-only:** `compiler/drive/build/gpu_embed.blood` resolves `sm_*` arches with `nvptx_resolve_gpu_arches` and emits cubins via `emit_nvptx_cached_cubin`; host builds cannot yet embed AMDGCN HSACO or Vulkan SPIR-V, so vein's pure kernels still load from `VEIN_BLOOD_*_DIR` or `kernels/` beside the binary.
 - **SPIR-V cooperative matrices:** LLVM 22's SPIR-V backend has no cooperative-matrix lowering, so WMMA kernels fail closed on Vulkan (AMDGCN works).
 - **AMDGCN SIMD-lane lowering:** `gpu_simd_lower` is wired into the SPIR-V pipeline only; wiring it into AMDGCN needs a design that preserves per-thread `simd` WMMA fragments.

@@ -63,9 +63,15 @@ run q5kf16gemm_wmma_h.hsaco q5kf16hwmma 256 64 256
 run q6kf16gemm_wmma_h.hsaco q6kf16hwmma 128 128 256
 "$out/dense_host_test" "$out"
 mapped=$(mktemp -d -t vein-ffn-mapped.XXXXXX)
-trap 'rm -rf "$mapped"' EXIT
+fallback=$(mktemp -d -t vein-kernel-fallback.XXXXXX)
+trap 'rm -rf "$mapped" "$fallback"' EXIT
 for k in q4kf16_moe_gate_up_swiglu_h q5kf16_moe_wmma_h q6kf16_moe_wmma_h; do
   ln -s "$out/$k.hsaco" "$mapped/$k.hsaco"
 done
 "$out/ffn_host_test" "$mapped" "$out"
+# Default lookup: no VEIN_BLOOD_*_DIR, kernels/ beside the executable.
+ln -s "$out" "$fallback/kernels"
+cp "$out/dense_host_test" "$out/ffn_host_test" "$fallback/"
+"$fallback/dense_host_test" -
+"$fallback/ffn_host_test" - -
 "$out/moe_group_bench" "$out" verify
