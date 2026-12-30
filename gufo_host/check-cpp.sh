@@ -27,6 +27,7 @@ files=(
   gufo_host/blood_ffn.hip.cpp
   gufo_host/control/capture_check.cpp
   blood_gpu/native/run_native.cpp
+  blood_gpu/native/hcmix_parity.cpp
   blood_gpu/native/moe_group_bench.cpp
 )
 inc=()

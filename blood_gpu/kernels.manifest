@@ -11,6 +11,7 @@ wmma k_i8gemm_wmma
 wmma k_q8gemm_wmma
 wmma k_q8f16gemm_wmma
 wmma k_q8f16reg_wmma
+wmma k_hcmix_to
 wmma k_q8q8gemm_wmma
 wmma k_w8a8gemm_wmma
 wmma k_w8a8_hcdown_wmma

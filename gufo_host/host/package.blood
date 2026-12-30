@@ -47,6 +47,7 @@ Package {
         Dep { name: "q6kgemm_wmma", source: .Path { path: "../../blood_gpu/pure/q6kgemm_wmma" }, allow_ffi: true }
         Dep { name: "q8f16gemm_wmma", source: .Path { path: "../../blood_gpu/pure/q8f16gemm_wmma" }, allow_ffi: true }
         Dep { name: "q8f16reg_wmma", source: .Path { path: "../../blood_gpu/pure/q8f16reg_wmma" }, allow_ffi: true }
+        Dep { name: "hcmix_to", source: .Path { path: "../../blood_gpu/pure/hcmix_to" }, allow_ffi: true }
         Dep { name: "q8gemm_wmma", source: .Path { path: "../../blood_gpu/pure/q8gemm_wmma" }, allow_ffi: true }
         Dep { name: "q8q8gemm_wmma", source: .Path { path: "../../blood_gpu/pure/q8q8gemm_wmma" }, allow_ffi: true }
         Dep { name: "rmsnorm", source: .Path { path: "../../blood_gpu/pure/rmsnorm" }, allow_ffi: true }

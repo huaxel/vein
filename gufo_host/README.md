@@ -1045,7 +1045,18 @@ faster); served 8x385-token burst prompt phase 1010-1024 -> 977-987 ms
 most Qwen4 shapes; see `blood_gpu/README.md` and `native/dense_regw_bench.cpp`.
 
 
-### W8A8 prefill kernel (`w8a8gemm_wmma`)
+### HcMix prefill kernel (`hcmix_to`)
+
+`VEIN_BLOOD_DENSE_DIR` can also contain `hcmix_to.hsaco` (built by
+`blood_gpu/build_pure.sh`). The launcher validates the 68-byte kernarg ABI and
+routes `gk_hc_mix_to` / `gk_hc_mix` to the pure-Blood fused four-stream
+gate/SiLU + F32/F16/tiled-Q8 epilogue kernel when the Gufo shape contract holds
+(`n >= 96`, `hidden % 64 == 0`, `rank % 32 == 0`, non-null `up`/`low_rank`/`xn`
+and at least one output). It otherwise falls back to Gufo's `HcMixF16Gemm`.
+Parity against pinned Gufo on Qwen4 shapes (`hidden=2048`, `rank=256`) is
+`bad=0` for F32 and F16 outputs and scale/code parity for the tiled-Q8 output.
+
+### W8A8 prefill kernel (`w8a8gemm_wmma`)### W8A8 prefill kernel (`w8a8gemm_wmma`)
 
 `VEIN_BLOOD_DENSE_DIR` can also contain `w8a8gemm_wmma.hsaco` (built by
 `blood_gpu/build_pure.sh`). The launcher validates the 36-byte kernarg ABI and

@@ -392,6 +392,10 @@ std::int32_t gk_hc_down(const void* w, const void* xn_q8, H* out, std::uint32_t 
 }
 std::int32_t gk_hc_mix(const void* up, const H* lo, const H* xn, H* mixed, void* mixed_q8,
                        std::uint32_t n) {
+  const int bh = blood_hcmix_f16(up, lo, xn, nullptr, mixed, mixed_q8, n, kHidden, kRank, 0u, 0u,
+                                 g_stream);
+  if (bh == 1) return 0;
+  if (bh < 0) return -1;
   return q::HcMixF16Gemm(up, lo, xn, nullptr, nullptr, mixed, mixed_q8, nullptr, n, kHidden, kRank,
                          g_stream)
              ? 0
@@ -453,6 +457,10 @@ std::int32_t gk_dense_bf16(const void* w, const void* x, F* out, std::uint64_t n
 // mixed and mixed_q8 may be null; the inject partials come from the combine.
 std::int32_t gk_hc_mix_to(const void* up, const H* lo, const H* xn, F* mixed, H* mixed_half,
                           void* mixed_q8, std::uint32_t n) {
+  const int bh = blood_hcmix_f16(up, lo, xn, mixed, mixed_half, mixed_q8, n, kHidden, kRank, 0u,
+                                 0u, g_stream);
+  if (bh == 1) return 0;
+  if (bh < 0) return -1;
   return q::HcMixF16Gemm(up, lo, xn, nullptr, mixed, mixed_half, mixed_q8, nullptr, n, kHidden,
                          kRank, g_stream)
              ? 0
