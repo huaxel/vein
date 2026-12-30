@@ -2,8 +2,8 @@
 
 Target machine: AMD Strix Halo (`gfx1151`), Vulkan/RADV and ROCm/HIP.
 A GPU-complete compiler implementation is on the public fork
-`huaxel/blood:feat/cli-cpu-flag` (tip `ca3d4db49`, rebased onto upstream
-`origin/dev` `285ef7a16`, 34 commits, cherry-picking `#11844` and adding
+`huaxel/blood:feat/cli-cpu-flag` (tip `7018c5fa3`, rebased onto upstream
+`origin/dev` `e5765061b`, 34 commits, cherry-picking `#11844` and adding
 `--cpu`, AMDGCN/HSACO, Vulkan SPIR-V, and `@kernel` support). No PR was opened because
 `.github/PULL_REQUEST_TEMPLATE.md` says the repo is **not taking outside pull
 requests** ("please open an issue instead").
@@ -47,8 +47,8 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
 
 ## Implementation status (2026-12-30)
 
-- Fork `huaxel/blood:feat/cli-cpu-flag` (`ca3d4db49`, 34 commits over `origin/dev`
-  `285ef7a16`): NVPTX64 (`#11844`) + AMDGCN (`amdgcn-amd-amdhsa`, `gfx1151` HSACO) +
+- Fork `huaxel/blood:feat/cli-cpu-flag` (`7018c5fa3`, 34 commits over `origin/dev`
+  `e5765061b`): NVPTX64 (`#11844`) + AMDGCN (`amdgcn-amd-amdhsa`, `gfx1151` HSACO) +
   Vulkan SPIR-V + `--cpu`, plus the GPU test-declaration scan fix for upstream's
   deferred test declarations. The earlier `v0.0.28`-based branch
   `feat/cli-cpu-flag-0.0.28` (`2154713b4`) was retired on 2026-12-30; its tip is
@@ -70,3 +70,4 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
 - Verified on fram (Linux x86_64, gfx1151) with the rebased fork toolchain: `just check`, `just test` (191/191), `just test-native` (16/16), `just shaders`, `just check-cpp` pass; `blood_gpu/build_pure.sh` builds all 36 HSACO (strict 0-spill gate: `priv=0B spill=(v:0,s:0)`) and 6 cooperative SPIR-V (spirv-val ok); `blood_gpu/verify_pure.sh` reports 45 PASS / `fails=0`; `just test-lavapipe` 12/12 `bad=0`.
 - Synced `feat/cli-cpu-flag` onto upstream `origin/dev` (`d4d73b35a`) on 2026-12-30: tip `44c4d8ae3` (34 commits; previous `v0.0.28` rebase tip `e816bc271` is in reflog). Rebuilt with the rebased compiler (392-file std-store): `blood check compiler/`, `blood check compiler/own/`, and `blood check std/gpu.blood` ok; targeted native compiler tests 34/34; native GPU tests 42/42; all 36 vein pure kernels build for gfx1151 with strict 0-spill/0-private spill gate and all 6 cooperative SPIR-V kernels pass `spirv-val --target-env vulkan1.3`.
 - Synced `feat/cli-cpu-flag` again onto upstream `origin/dev` (`285ef7a16`) on 2026-12-30: tip `ca3d4db49` (34 commits). Rebuilt `blood 0.0.28` fork compiler and 392-file std-store (`store vintage #b6a0044a`); `blood check compiler/`, `blood check compiler/own/`, and `blood check std/gpu.blood` ok; targeted native compiler tests 38/38; native GPU tests 42/42; all 36 vein pure kernels build for gfx1151 with strict 0-spill/0-private spill gate and all 6 cooperative SPIR-V kernels pass `spirv-val --target-env vulkan1.3`. With this toolchain on `~/.blood/bin`, vein's GPU-free `just check` passes (incl. host VM 34/34, spill VM 4/4, 72 Python tests) and `just test` passes 214/214 VM tests.
+- Synced `feat/cli-cpu-flag` onto upstream `origin/dev` (`e5765061b`) on 2026-12-30: tip `7018c5fa3` (34 commits, force-pushed with lease; previous tip `ca3d4db49` is local tag `archive/gpu-fork-285ef7a16`). Rebuilt the fork compiler and 392-file std-store at `~/.blood/toolchains/v0.0.28-gpu-7018c5fa3` and pointed `~/.blood/bin` at it; `blood check compiler/`, `compiler/own/`, and `std/gpu.blood` ok. Targeted compiler/GPU tests: 78/88 pass; the 10 failures are the known clang-23 judge tests whose `ir_judge_cc()` is empty without LLVM 23 here. All 36 vein pure kernels build for gfx1151 with the strict 0-spill/0-private gate, all 6 cooperative SPIR-V kernels validate, and `verify_pure.sh` reports `fails=0`. Vein's GPU-free `just check` passes (lint 0, host VM 34/34, spill VM 4/4, 72 Python tests) and `just test` passes 214/214 VM tests.
