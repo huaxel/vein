@@ -2,8 +2,8 @@
 
 Target machine: AMD Strix Halo (`gfx1151`), Vulkan/RADV and ROCm/HIP.
 A GPU-complete compiler implementation is on the public fork
-`huaxel/blood:feat/cli-cpu-flag` (tip `27cb69e22`, rebased onto upstream
-`origin/dev` `e5765061b`, 36 commits, cherry-picking `#11844` and adding
+`huaxel/blood:feat/cli-cpu-flag` (tip `27cb69e22`, tagged `v0.0.28-gpu.1`,
+rebased onto upstream `origin/dev` `e5765061b`, 36 commits, cherry-picking `#11844` and adding
 `--cpu`, AMDGCN/HSACO, Vulkan SPIR-V, and `@kernel` support). No PR was opened because
 `.github/PULL_REQUEST_TEMPLATE.md` says the repo is **not taking outside pull
 requests** ("please open an issue instead").

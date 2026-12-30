@@ -17,7 +17,7 @@ check:
       hub/vein-gdn-rocm/tests/*.py hub/vein-gdn-rocm/benchmarks/*.py \
       hub/vein-gdn-rocm/torch-ext/vein_gdn_rocm/*.py
     python3 -m unittest discover -s tools -p 'test_*.py'
-    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh shaders/build.sh
+    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh blood_gpu/toolchain.sh shaders/build.sh
     git diff --check
 
 # GPU-free C++/HIP syntax check for standalone shims/kernels, plus the Gufo-

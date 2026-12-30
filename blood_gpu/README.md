@@ -8,7 +8,15 @@ involved; the compiler emits gfx1151 HSACO and Vulkan SPIR-V directly.
 
 Requires a Blood compiler with the GPU targets (`--target amdgcn-amd-amdhsa`,
 `--target spirv-vulkan`), e.g. `~/.blood/bin/blood` (`blood-pr`), or set
-`BLOOD_PURE` to another GPU-capable compiler:
+`BLOOD_PURE` to another GPU-capable compiler. To build the pinned GPU toolchain
+from the fork tag (`v0.0.28-gpu.1`; needs an existing Blood bootstrap compiler):
+
+```sh
+blood_gpu/toolchain.sh setup   # fetch tag, build compiler + std-store, link ~/.blood/bin
+blood_gpu/toolchain.sh check   # verify --gpu-arch and std.gpu support
+```
+
+Then:
 
 ```sh
 source ~/.blood/pr-gpu/env.sh

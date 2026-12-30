@@ -1,7 +1,7 @@
 # Proposed PR sequence and test plan
 
 Nothing here is opened upstream. PR 1–9 are implemented on the fork branch
-`huaxel/blood:feat/cli-cpu-flag` (rebased onto upstream `origin/dev` `e5765061b` at `27cb69e22`);
+`huaxel/blood:feat/cli-cpu-flag` (rebased onto upstream `origin/dev` `e5765061b` at `27cb69e22`, tagged `v0.0.28-gpu.1`);
 each PR should remain small, land in
 order, and keep host builds unchanged. Upstream does not accept outside PRs; use the fork
 branch for review or split it into maintainer-owned PRs.
