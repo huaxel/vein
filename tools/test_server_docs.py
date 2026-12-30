@@ -16,9 +16,14 @@ class ServerDocsTests(unittest.TestCase):
         self.assertEqual(check_server_docs.check(), [])
         docs = check_server_docs.documented_endpoints()
         for path in ('/health', '/v1/models', '/props', '/slots', '/tokenize',
+                     '/models/status', '/models/unload',
                      '/v1/completions', '/completion', '/v1/chat/completions',
                      '/v1/messages', '/v1/messages/count_tokens'):
             self.assertIn(path, docs)
+        server_docs = read('docs/server-api.md')
+        self.assertIn('Graceful shutdown and model unload', server_docs)
+        self.assertIn('SIGINT', server_docs)
+        self.assertIn('Client setup (verified)', server_docs)
 
     def test_hub_docs_cross_link_license_and_publish_status(self):
         gdn_readme = read('hub/vein-gdn-rocm/README.md')

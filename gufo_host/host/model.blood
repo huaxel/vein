@@ -32,6 +32,7 @@ pub extern service Model {
     fn head_screen_masks(xq: u64, m: i32, n: i32, k: i32, masks: u64, words: i32) -> i32 = "gk_head_screen_masks";
     fn screen_kept_host() -> u64 = "gk_screen_kept_host";
     fn d2_capture_feat16(mixed16: u64, feats: u64, n: u32, slot: u32) -> i32 = "gk_d2_capture_feat16";
+    fn shim_release() = "gk_shim_release";
 }
 
 pub extern service LibLog {
@@ -297,6 +298,20 @@ priv fn free_block(b: Blk) needs { Hip } fails { std.Malformed } {
         if p != 0 {
             hip_ok(Hip.hipFree(p), 10)?
         }
+    }
+}
+
+/// Best-effort teardown of every device tensor owned by the loaded blocks.
+pub fn free_blocks(ws: [Blk]) needs { Hip } {
+    let i: u64 = 0
+    while i < ws.len {
+        let b = ws[i]
+        for p in [b.attn_norm, b.attn_down, b.attn_up, b.attn_inject, b.ffn_norm, b.ffn_down, b.ffn_up, b.ffn_inject, b.ssm_in, b.ssm_conv, b.ssm_ab, b.ssm_a, b.ssm_dt, b.ssm_norm, b.qkv, b.q_norm, b.k_norm, b.ix_q, b.ix_k, b.ix_q_norm, b.ix_k_norm, b.mix_out, b.router, b.sh_gate, b.sh_up, b.sh_down, b.ex_gate, b.ex_up, b.ex_down, b.ple_key, b.ple_value, b.ple_nk, b.ple_nq, b.ple_nc, b.ple_conv] {
+            if p != 0 {
+                let _r = Hip.hipFree(p)
+            }
+        }
+        i += 1
     }
 }
 
@@ -614,6 +629,15 @@ priv fn load_head(cat: Catalog) -> Head needs { std.Unsafe, CMem, Hip, Model, Gu
         screened = true
     }
     Head { norm, down, up, out, screened }
+}
+
+/// Best-effort teardown of the output head's device buffers.
+pub fn free_head(h: Head) needs { Hip } {
+    for p in [h.norm, h.down, h.up, h.out] {
+        if p != 0 {
+            let _r = Hip.hipFree(p)
+        }
+    }
 }
 
 /// Logits of `rows` residual rows at `res`, 32 at a time.

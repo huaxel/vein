@@ -215,13 +215,15 @@ is a proposal, not a measured claim; pick them by expected value and keep
   (MIT) lists tools where they were added instead of rewriting the system
   block (verified cached prefixes with real weights) and exposes
   `POST /models/unload`, idle unload, and loaded/busy state. vein has prefix
-  boundaries and `VEIN_PROMPT_CACHE_DIR`, but mid-chat tool changes still
-  invalidate the system prefix and there is no unload path. Acceptance: a
-  request gaining a tool mid-conversation still reports the prior `cache_n` and
-  only prefills the new tool span; unload frees GPU state and resumes with
-  normal prefill. Verified: vein's leading prefix renders `tools` inside the
-  system block (`chat_qwen4_leading_prefix`), and `serve_multi.blood` has no
-  model teardown path, so both halves need host changes.
+  boundaries and `VEIN_PROMPT_CACHE_DIR`; mid-chat tool changes still invalidate
+  the system prefix, while model unload/teardown has landed on Linux
+  (`POST /models/unload`, `GET /models/status`, lazy reload with normal
+  prefill, and explicit GPU/host cleanup shared with graceful shutdown; live
+  verification of unload/reload pending). Remaining acceptance: a request
+  gaining a tool mid-conversation still reports the prior `cache_n` and only
+  prefills the new tool span. Verified: vein's leading prefix renders `tools`
+  inside the system block (`chat_qwen4_leading_prefix`), so that half still
+  needs host changes.
 - **Host hot-reload while weights stay pinned:** `gakonst/dsengine-blood`
   (no license, read-only) rebuilds host logic as a dylib and hot-reloads it
   with weights resident. vein already hot-swaps kernel directories, but every
@@ -229,13 +231,17 @@ is a proposal, not a measured claim; pick them by expected value and keep
   dominates iteration): keep model state resident across a host-logic rebuild,
   with a frozen `@repr(C)` host↔shim plan ABI and a clean fallback to normal
   startup.
-- **Graceful shutdown and client docs:** `serve_multi.blood` has `/health` but
-  no `SIGINT`/`SIGTERM` handling I could find. `hemoptx` (MIT) documents
-  graceful signals and OpenCode/Hermes client setup; `blama` (MIT) ships a
-  llama-server drop-in check script and flag-mapping doc. Acceptance: signal
-  during an active stream drains or aborts cleanly, releases GPU resources, and
-  removes stale prompt-cache `.tmp` files; add client setup snippets only for
-  verified clients.
+- **Graceful shutdown and client docs (landed 2026-12-30, live verification
+  pending):** Linux `serve_multi.blood` now watches `SIGINT`/`SIGTERM` with
+  `std.sys.Signals`, stops accepting, rejects queued requests with 503/SSE
+  error, drains active streams for up to 5 s then aborts them with clean final
+  frames, frees model/slot/graph/scratch GPU and host resources, removes stale
+  prompt-cache `.tmp` files, and exits 0; `/models/status` reports loaded/busy
+  state and `POST /models/unload` frees GPU state when idle and reloads on the
+  next inference request. `docs/server-api.md` documents the lifecycle and
+  includes only verified curl client snippets (OpenCode/Hermes snippets remain
+  omitted until verified). GPU-free checks cover the helpers; live signal/unload
+  runs on the shared GPU remain.
 - **`vein doctor` and distribution script:** peers ship `run.sh
   start/check/status/logs/restart/stop`, model-free GPU self-tests, and
   SHA256-pinned archives (`qwen4-blood-spark`, `blama`, `blood-inference-engine`).
@@ -282,11 +288,11 @@ is a proposal, not a measured claim; pick them by expected value and keep
   ring's `Quest-RoPE`/cascade QSA and mixed KV; `malm` NVMe Engram paging and
   S3-FIFO prefix eviction) go under item 13 when picked up, not the Linux path.
 
-Gap audit (2026-12-30): rechecked the bullets above against the tree — no
-signal handling, model unload/teardown, quantized KV mode, request-side
-`response_format`/grammar enforcement, replenish benchmark, `doctor` command,
-or tokenizer adversarial suite was found. Property/fuzz tests exist only in the
-vendored `gguf` package, not in `libs/gguf_quant` or the tokenizer.
+Gap audit (2026-12-30): rechecked the bullets above against the tree — signal
+handling and model unload/teardown now exist on Linux (live verification
+pending), while quantized KV mode, replenish benchmark, `doctor` command, and a
+tokenizer adversarial suite remain absent. Property/fuzz tests exist only in
+the vendored `gguf` package, not in `libs/gguf_quant` or the tokenizer.
 
 Primary-source check (2026-12-30): the two peer mechanisms behind the top items
 are real in their trees — `elberacasa/llama.blood` has a ~2.3k-line pure-Blood

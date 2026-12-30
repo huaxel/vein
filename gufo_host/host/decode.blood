@@ -188,6 +188,22 @@ pub fn alloc_states_1seg(ws: [Blk], b: u64) -> Vec<LState> needs { std.Unsafe, C
     alloc_state_stack(ws, b, false, true)?
 }
 
+/// Best-effort teardown of every device buffer owned by a state stack.
+pub fn free_states(sts: [LState]) needs { Hip } {
+    let i: u64 = 0
+    while i < sts.len {
+        let st = sts[i]
+        for p in [st.conv, st.state, st.keys, st.values, st.ring, st.blocks,
+            st.ple, st.item, st.snap_state, st.snap_conv, st.snap_ple,
+            st.w_state, st.w_conv, st.w_ple] {
+            if p != 0u64 {
+                let _r = Hip.hipFree(p)
+            }
+        }
+        i += 1u64
+    }
+}
+
 /// Stage GatedDeltaNetBatch items for `b` sessions of `w` rows each. When
 /// `snaps` is set, wire each session's rollback snapshot buffers.
 pub fn stage_gdn_batch(ws: [Blk], sts: [LState], d: Dec, gdn_items: u64, b: u64, w: u64, snaps: bool) -> () needs { std.Unsafe, Hip, Dk, Gufo } fails { std.Malformed } {
@@ -378,6 +394,21 @@ priv fn alloc_dec() -> Dec needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk
         ifs, ik: dev(ROWS * 128 * 4)?, iq: dev(ROWS * 512 * 4)?, mask: dev(ROWS * MASK_WORDS.to_u64() * 4)?,
         scores: dev((ROWS * CACHE / 4 + Model.score_extra()) * 4)?, lists: dev(ROWS * 512 * 4)?, lcounts: dev(ROWS * 4)?,
         feats: 0u64, feat_slot: -1i32,
+    }
+}
+
+/// Best-effort teardown of every device buffer owned by the decoder scratch.
+pub fn free_dec(d: Dec) needs { Hip } {
+    for p in [d.res, d.xn, d.xq, d.lo, d.gate, d.mixed, d.inject, d.block_out,
+        d.qkvz, d.ab, d.scratch, d.qn, d.kn, d.raw, d.gout, d.packed, d.query,
+        d.qgate, d.ctx, d.partials, d.pos, d.router, d.ids, d.weights, d.counts,
+        d.groups, d.rbs, d.rgroups, d.rorder, d.sg, d.su, d.so, d.gated, d.mo,
+        d.ple_emb, d.ple_scratch, d.conv, d.hq, d.logits, d.xqn, d.lq, d.hfs,
+        d.rfs, d.mds, d.gfs, d.ifs, d.ik, d.iq, d.mask, d.scores, d.lists,
+        d.lcounts, d.feats] {
+        if p != 0u64 {
+            let _r = Hip.hipFree(p)
+        }
     }
 }
 

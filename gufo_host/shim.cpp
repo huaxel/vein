@@ -39,6 +39,7 @@ struct Q4DenseEntry {
   std::uint64_t cols = 0;
 };
 std::unordered_map<const void*, Q4DenseEntry> g_q4_dense;
+thread_local void* g_grouped_scratch = nullptr;
 
 bool Q4DenseEnabled() {
   const char* v = std::getenv("VEIN_Q4_DENSE");
@@ -749,12 +750,11 @@ std::int32_t gk_moe_rows_grouped(int gt, const void* gate, const void* up, const
   if (rc != 0) return rc;
   // RouterFused wrote the slot masks at the start of `groups`; the down
   // kernel's Q8_1 scratch is separate (576 bytes per slot, 64 slots max).
-  static thread_local void* grouped_scratch = nullptr;
-  if (grouped_scratch == nullptr) {
-    if (hipMalloc(&grouped_scratch, std::size_t{64} * 576 + 256) != hipSuccess)
+  if (g_grouped_scratch == nullptr) {
+    if (hipMalloc(&g_grouped_scratch, std::size_t{64} * 576 + 256) != hipSuccess)
       return -3;
   }
-  void* scratch = grouped_scratch;
+  void* scratch = g_grouped_scratch;
   const auto* masks = reinterpret_cast<const std::int32_t*>(
       static_cast<const std::int32_t*>(groups) + static_cast<std::size_t>(slots) * q::kRouterDownOffset);
   return qwen4exp_mmq_moe_down_vec_masks(dt, down, gated, scratch, masks, out, slots,
@@ -977,14 +977,38 @@ thread_local qwen4exp_mmq_screen_selection* g_screen_selections = nullptr;
 thread_local unsigned* g_screen_masks = nullptr;
 thread_local qwen4exp_mmq_screen_entry* g_screen_kept_host = nullptr;
 thread_local qwen4exp_mmq_screen_entry* g_screen_kept_dev = nullptr;
-int gk_head_planarize(const void* w, int M, int K) {
-  if (w == nullptr || qwen4exp_mmq_q6_Kp_convertible(w, M, K) != 1) return 0;
+static void ReleaseHeadAlloc() {
   if (g_head_sketch != nullptr) {
     (void)hipFree(g_head_sketch);
     g_head_sketch = nullptr;
-    g_head_planar = false;
-    g_head_w = nullptr;
   }
+  g_head_planar = false;
+  g_head_w = nullptr;
+  if (g_screen_scratch != nullptr) {
+    (void)hipFree(g_screen_scratch);
+    g_screen_scratch = nullptr;
+  }
+  if (g_screen_bounds != nullptr) {
+    (void)hipFree(g_screen_bounds);
+    g_screen_bounds = nullptr;
+  }
+  if (g_screen_selections != nullptr) {
+    (void)hipFree(g_screen_selections);
+    g_screen_selections = nullptr;
+  }
+  if (g_screen_masks != nullptr) {
+    (void)hipFree(g_screen_masks);
+    g_screen_masks = nullptr;
+  }
+  if (g_screen_kept_host != nullptr) {
+    (void)hipHostFree(g_screen_kept_host);
+    g_screen_kept_host = nullptr;
+  }
+  g_screen_kept_dev = nullptr;
+}
+int gk_head_planarize(const void* w, int M, int K) {
+  if (w == nullptr || qwen4exp_mmq_q6_Kp_convertible(w, M, K) != 1) return 0;
+  ReleaseHeadAlloc();
   if (qwen4exp_mmq_q6_Kp_convert(const_cast<void*>(w), M, K, g_stream) != 0) return -1;
   const std::size_t bytes = qwen4exp_mmq_head_sketch_bytes(M, K);
   if (bytes == 0) return -1;
@@ -1075,6 +1099,31 @@ int gk_head_screen_masks(const void* xq, int M, int N, int K,
 }
 std::uint64_t gk_screen_kept_host() {
   return reinterpret_cast<std::uint64_t>(g_screen_kept_host);
+}
+// Release every GPU/host allocation cached across kernel calls so a server can
+// unload its model without restarting the process. Safe to call repeatedly.
+extern "C" void gk_shim_release() {
+  for (auto& [k, e] : g_q4_dense) {
+    if (e.q4 != nullptr) (void)hipFree(e.q4);
+  }
+  g_q4_dense.clear();
+  if (g_pf != nullptr) {
+    (void)hipStreamDestroy(g_pf);
+    g_pf = nullptr;
+  }
+  if (g_pf_fork != nullptr) {
+    (void)hipEventDestroy(g_pf_fork);
+    g_pf_fork = nullptr;
+  }
+  if (g_copy_event != nullptr) {
+    (void)hipEventDestroy(g_copy_event);
+    g_copy_event = nullptr;
+  }
+  if (g_grouped_scratch != nullptr) {
+    (void)hipFree(g_grouped_scratch);
+    g_grouped_scratch = nullptr;
+  }
+  ReleaseHeadAlloc();
 }
 // Forward the head kernel's return code so launch/argument errors surface
 // immediately instead of turning into silently corrupted logits.
