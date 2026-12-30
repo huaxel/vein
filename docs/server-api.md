@@ -44,7 +44,7 @@ Wrong methods on known routes return `405` with `Allow`; unknown paths return
 | Anthropic tools (`tool_use`) | JSON and real-time SSE | JSON and real-time SSE | JSON and real-time SSE |
 | Anthropic thinking blocks | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` |
 | Stop sequences | `stop` and `stop_sequences` | `stop` and `stop_sequences` | `stop` and `stop_sequences` |
-| Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt; host-memory snapshot of the leading system prefix lets prompts branch from a shared system prompt; `pin_prefix` warmup keeps a shared prefix slot; `cache_prompt: false` forces a cold request | per-request reset | per-request reset |
+| Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt; host-memory snapshots of the leading system prefix and first user message let prompts branch from a shared system prompt or shared first user turn; `pin_prefix` warmup keeps a shared prefix slot; `cache_prompt: false` forces a cold request | per-request reset | per-request reset |
 | `HEAD` for health/models/props/slots | health/models/props/slots | health/models/props/slots | health/models/props/slots |
 | `Cache-Control: no-store` | JSON and SSE responses; static files remain `no-cache` | JSON and SSE responses | JSON and SSE responses |
 | `X-Request-Id` echo | JSON, SSE, preflight headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes |
@@ -79,15 +79,16 @@ older than an hour are removed. A trailing
 FNV-1a checksum is verified before a snapshot is loaded; invalid files are
 removed so they cannot shadow valid snapshots.
 
-### Shorter shared system prefixes (Linux ROCm)
+### Shorter shared prefixes (Linux ROCm)
 
 For cache-enabled chat requests, the server also captures the recurrent state
-and logits at the leading system-prompt boundary (reasoning-effort line, tools,
-and initial system messages) into host memory. The boundary is rounded down to
-a whole four-token group so sparse prefill passes stay valid. A later request
-that shares that system prefix but has different user text copies the prefix KV
-rows and host state, then prefills only its own suffix. Requests that extend a
-full cached prompt still prefer the longer full snapshot, and `pin_prefix`
+and logits at two leading message boundaries into host memory: the system
+prefix (reasoning-effort line, tools, and initial system/developer messages)
+and the prefix through the first user message. Each boundary is rounded down
+to a whole four-token group so sparse prefill passes stay valid. A later
+request that shares the system prefix or the first user message copies the
+prefix KV rows and host state, then prefills only its own suffix. Requests that
+extend a full cached prompt still prefer the longer full snapshot, and `pin_prefix`
 warmups can be branched from the same way.
 
 ## Error shapes

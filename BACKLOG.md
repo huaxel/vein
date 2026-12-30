@@ -127,15 +127,17 @@ wrapper count keeps growing.
   snapshots on load failure, touch loaded snapshots, remove stale `.tmp` files,
   and prune oldest snapshots above `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0`
   disables disk saves).
-  Shorter shared-prefix system branching landed (2026-12-30): cache-enabled
-  chat requests capture the leading system-prompt boundary (aligned down to a
-  four-token group) into host memory, and later prompts sharing that prefix
-  copy its KV rows and host state and prefill only their suffix. Verified live
-  on a 1-slot Qwen4-35B-A3B server without DFlash: a 234-token request
-  reported `cache_n=0`, a different-user request sharing the 220-token system
-  prefix reported `cache_n=220`, `prompt_n=14`, and the exact system-only
-  prompt reported `cache_n=220`, `prompt_n=1`. Arbitrary non-system prefixes
-  still need per-block snapshots.
+  Shorter shared-prefix branching landed (2026-12-30): cache-enabled chat
+  requests capture the leading system-prompt boundary and the prefix through
+  the first user message (aligned down to four-token groups) into host memory,
+  and later prompts sharing either prefix copy its KV rows and host state and
+  prefill only their suffix. Verified live on a 1-slot Qwen4-35B-A3B server
+  without DFlash: a 465-token system+first-user request reported `cache_n=0`,
+  a second-user-turn extension reported `cache_n=460`, `prompt_n=14`, the exact
+  system+first-user prompt reported `cache_n=460`, `prompt_n=1`, and a
+  different first user sharing the 220-token system prefix reported
+  `cache_n=220`, `prompt_n=15`. Arbitrary prefixes that do not end on these
+  message boundaries still need per-block snapshots.
 ### 13. macOS Metal engine follow-ups
 
 Open items from the Mac engine work; measurements and architecture are in

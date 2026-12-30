@@ -1203,6 +1203,57 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertTrue(exact['choices'][0]['message']['content'] or
                         exact['choices'][0]['message'].get('reasoning_content'))
 
+    def test_shared_first_user_prefix_branch(self):
+        system = ('shared-user-system-' + str(time.time_ns()) + ' ' +
+                  'Keep answers short and factual. ' * 30)
+        shared_user = ('shared-first-user-' + str(time.time_ns()) + ' ' +
+                       'Read the following shared context carefully. ' * 30)
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': shared_user}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        first = json.loads(body)
+        self.assertGreater(first['usage']['prompt_tokens'], 200)
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': shared_user},
+                         {'role': 'user', 'content': 'Name a color.'}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        branch = json.loads(body)
+        self.assertGreater(branch['timings']['cache_n'], 100)
+        self.assertLess(branch['timings']['prompt_n'],
+                        branch['usage']['prompt_tokens'])
+        self.assertEqual(branch['timings']['cache_n'],
+                         branch['usage']['prompt_tokens'] -
+                         branch['timings']['prompt_n'])
+        # The exact system + first-user prefix should use captured logits.
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': shared_user}],
+            'add_generation_prompt': False,
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        exact = json.loads(body)
+        self.assertLessEqual(exact['timings']['prompt_n'], 3)
+        self.assertEqual(exact['timings']['cache_n'],
+                         exact['usage']['prompt_tokens'] -
+                         exact['timings']['prompt_n'])
+        # A different first user message still reuses the system snapshot.
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': 'Say one word.'}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        sysbranch = json.loads(body)
+        self.assertGreater(sysbranch['timings']['cache_n'], 100)
+        self.assertLess(sysbranch['timings']['prompt_n'],
+                        sysbranch['usage']['prompt_tokens'])
+        self.assertEqual(sysbranch['timings']['cache_n'],
+                         sysbranch['usage']['prompt_tokens'] -
+                         sysbranch['timings']['prompt_n'])
+
     def test_aborted_nonstream_cleans_up(self):
         req = json.dumps({'prompt': 'Write a long paragraph.',
                           'max_tokens': 256, 'temperature': 0}).encode()
