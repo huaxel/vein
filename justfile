@@ -98,4 +98,13 @@ kernels-verify:
 shaders:
     out=$(mktemp -d -t vein-shaders.XXXXXX) && trap 'rm -rf "$out"' EXIT && shaders/build.sh "$out" >/dev/null && for f in shaders/*.spv; do cmp -s "$f" "$out/${f##*/}" || { echo "shader out of sync: $f (rebuild with shaders/build.sh)" >&2; exit 1; }; done
 
-ci: check test test-native kernels shaders check-cpp
+# macOS: compile every Metal shader and check the grouped MoE kernels against a
+# CPU Q4_0 reference on synthetic weights (no model file needed).
+check-metal:
+	@if [ "$(uname -s)" != "Darwin" ]; then echo "check-metal: macOS only, skipped"; exit 0; fi; \
+	out=$(mktemp -d -t vein-metal.XXXXXX) && trap 'rm -rf "$out"' EXIT && \
+	xcrun clang -fobjc-arc -O1 -Wno-gnu-folding-constant -framework Foundation -framework Metal tools/metal_check.m -o "$out/metal-check" && \
+	"$out/metal-check" shaders/mac
+
+
+ci: check test test-native kernels shaders check-metal check-cpp

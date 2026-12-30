@@ -561,25 +561,25 @@ test "arg helpers report position and malformed_message formats it" {
 
 
 test "HTTP request parsing and error helpers" {
-    let raw = std.bytes.of_str("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello")
+    let raw = std.bytes.of_str("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")
     let req = http_parse_request(raw[..])?
     assert req.method == "POST"
     assert req.path == "/v1/chat/completions"
     assert req.body.len() == 5u64
     assert std.bytes.to_str(req.body[..])? == "hello"
 
-    let lower = std.bytes.of_str("POST /x HTTP/1.1\r\ncontent-length:   7\r\n\r\n1234567")
+    let lower = std.bytes.of_str("POST /x HTTP/1.1\r\nHost: localhost\r\ncontent-length:   7\r\n\r\n1234567")
     let req2 = http_parse_request(lower[..])?
     assert req2.path == "/x"
     assert req2.body.len() == 7u64
     assert std.bytes.to_str(req2.body[..])? == "1234567"
 
-    let get = std.bytes.of_str("GET /health HTTP/1.1\r\n\r\n")
+    let get = std.bytes.of_str("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
     let req3 = http_parse_request(get[..])?
     assert req3.method == "GET" && req3.path == "/health"
     assert req3.body.len() == 0u64
 
-    let short = std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhe")
+    let short = std.bytes.of_str("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhe")
     let bad_body = try {
         let _ = http_parse_request(short[..])?
         "ok"
@@ -588,7 +588,7 @@ test "HTTP request parsing and error helpers" {
     }
     assert bad_body == "malformed"
 
-    let no_sep = std.bytes.of_str("POST / HTTP/1.1\r\nContent-Length: 0\r\n")
+    let no_sep = std.bytes.of_str("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n")
     let bad_head = try {
         let _ = http_parse_request(no_sep[..])?
         "ok"
@@ -597,6 +597,43 @@ test "HTTP request parsing and error helpers" {
     }
     assert bad_head == "malformed"
 
+    // Content-Length is matched by exact header name, and an oversized or
+    // overflowed length is a clean malformed-request failure, not a trap.
+    let prefixed = std.bytes.of_str("POST /x HTTP/1.1\r\nHost: localhost\r\nX-Original-Content-Length: 900\r\nContent-Length: 2\r\n\r\n{}")
+    let req4 = http_parse_request(prefixed[..])?
+    assert req4.body.len() == 2u64
+    let get_only = std.bytes.of_str("GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\n\r\n")
+    let missing_body = try {
+        let _ = http_parse_request(get_only[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert missing_body == "malformed"
+    let overflow_cl = std.bytes.of_str("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999999999999999999\r\n\r\n{}")
+    let overflow_res = try {
+        let _ = http_parse_request(overflow_cl[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert overflow_res == "malformed"
+    let max_cl = std.bytes.of_str("POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n{}")
+    let max_res = try {
+        let _ = http_parse_request(max_cl[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert max_res == "malformed"
+    let too_big = std.bytes.of_str("POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16777217\r\n\r\n")
+    let big_res = try {
+        let _ = http_parse_request(too_big[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert big_res == "malformed"
     assert q_http_content_length(std.bytes.of_str("Content-Length: 12")[..])? == 12u64
     assert q_http_content_length(std.bytes.of_str("content-length:\t3")[..])? == 3u64
     assert q_http_content_length(std.bytes.of_str("Host: localhost")[..])? == 0u64
@@ -728,6 +765,25 @@ test "sampler probabilities and speculative residual sampling" {
     }
 }
 
+test "stop sequences parse and trim" {
+    let r_arr = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":[\"END\",\"<!->\"]}")[..])?
+    let stops = q_gen_stops(r_arr)
+    assert stops.len() == 2u64
+    let (shown, hit) = q_trim_stops("hello END world", stops[..])
+    assert hit && shown == "hello "
+    let (shown2, hit2) = q_trim_stops("keep this", stops[..])
+    assert !hit2 && shown2 == "keep this"
+    let r_one = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":\"\\n\"}")[..])?
+    let one = q_gen_stops(r_one)
+    let (shown3, hit3) = q_trim_stops("line1\nline2", one[..])
+    assert hit3 && shown3 == "line1"
+    let r_none = std.json.Value.parse_bytes(std.bytes.of_str("{}")[..])?
+    assert q_gen_stops(r_none).len() == 0u64
+    let empty_stop = q_gen_stops(std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":\"\"}")[..])?)
+    let (shown4, hit4) = q_trim_stops("abc", empty_stop[..])
+    assert !hit4 && shown4 == "abc"
+}
+
 test "gen sample parses defaults and overrides" {
     let root = std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[]}")[..])?
     let d = q_gen_sample(root)
@@ -744,6 +800,40 @@ test "gen sample parses defaults and overrides" {
     assert o.top_p > 0.89f32 && o.top_p < 0.91f32
     assert o.min_p > 0.09f32 && o.min_p < 0.11f32
     assert o.seed == 7u32
+
+    // Output limit precedence: n_predict > max_tokens > max_completion_tokens,
+    // capped at 512, with 0 meaning the 128 default.
+    let lim_default = std.json.Value.parse_bytes(std.bytes.of_str("{}")[..])?
+    assert q_gen_limit(lim_default) == 128u64
+    let lim_mct = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_completion_tokens\":300}")[..])?
+    assert q_gen_limit(lim_mct) == 300u64
+    let lim_mt = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_tokens\":40,\"max_completion_tokens\":300}")[..])?
+    assert q_gen_limit(lim_mt) == 40u64
+    let lim_np = std.json.Value.parse_bytes(std.bytes.of_str("{\"n_predict\":12,\"max_tokens\":40}")[..])?
+    assert q_gen_limit(lim_np) == 12u64
+    let lim_cap = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_completion_tokens\":4096}")[..])?
+    assert q_gen_limit(lim_cap) == 512u64
+    let lim_zero = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_tokens\":0}")[..])?
+    assert q_gen_limit(lim_zero) == 128u64
+
+    // Shared fit-aware limit: negative means context fit, positive clamps to
+    // both the request cap and the caller's available context.
+    let lim_neg = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_tokens\":-1}")[..])?
+    assert q_gen_limit_fit(lim_neg, 1000u64, 512u64, 128u64) == 512u64
+    let lim_fit = std.json.Value.parse_bytes(std.bytes.of_str("{\"max_tokens\":900}")[..])?
+    assert q_gen_limit_fit(lim_fit, 100u64, 512u64, 128u64) == 100u64
+    let lim_prec = std.json.Value.parse_bytes(std.bytes.of_str("{\"n_predict\":12,\"max_tokens\":40,\"max_completion_tokens\":300}")[..])?
+    assert q_gen_limit_fit(lim_prec, 1000u64, 512u64, 128u64) == 12u64
+}
+
+test "shared OpenAI SSE chunk builders preserve wire layouts" {
+    let chat_created = oa_chat_chunk("chatcmpl-1", "m", "{}", "null", .Some(0u64), "")
+    assert chat_created == "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}"
+    let chat_plain = oa_chat_chunk("chatcmpl-vein", "m", oa_delta_text("content", "hi"), "null", .None, "")
+    assert chat_plain == "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}"
+    let text_tail = oa_text_chunk("cmpl-1", "m", "", jstr("stop"), .Some(0u64), ",\"usage\":{}}")
+    assert text_tail == "{\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":\"m\",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":\"stop\",\"logprobs\":null}],\"usage\":{}}}"
+    assert oa_sse_frame("x") == "data: x\n\n"
 }
 
 priv fn t3_anth_tool_choice_outcome(tc: str) -> str {
@@ -1272,7 +1362,10 @@ test "native tokenizer cleanup on zero handle and repeated create cycles" {
             let outcome = try {
                 let _ = tokenizer_open(bad[..])?
                 "ok"
-            } catch { std.Malformed { .. } => "malformed" }
+            } catch {
+                std.Malformed { .. } => "malformed",
+                lbt.OutOfMemory { .. } => "oom",
+            }
             assert outcome == "malformed"
             j += 1u64
         }

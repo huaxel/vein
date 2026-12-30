@@ -9,5 +9,6 @@ Package {
         Dep { name: "bpe_gguf", source: .Path { path: "../libs/bpe_gguf" } }
         Dep { name: "unicode_flags", source: .Path { path: "../libs/unicode_flags" } }
         Dep { name: "chat_template", source: .Path { path: "../libs/chat_template" } }
+        Dep { name: "ledger", source: .Path { path: "../libs/ledger" } }
     ]
 }

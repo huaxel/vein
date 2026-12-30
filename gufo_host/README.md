@@ -738,6 +738,15 @@ exactly and ran 60.5 vs 52.8 tok/s in one comparison; a concurrent two-slot
 penalized greedy batch also matched plain output byte-for-byte on both slots
 (timings were load-sensitive; no speed claim).
 
+Nonblocking request reads (2026-12-29): accepted sockets stay nonblocking and
+register in the server poller until a whole request arrives, with
+`SR_MAX_HEAD`/`SR_MAX_BODY` limits, the 5 s read deadline, and at most 64
+pending connections; complete requests switch to blocking mode and are queued
+on slots as before. A silent or trickling client therefore cannot stall
+decoding slots while its request is incomplete. The incremental parser and
+oversized/missing-Host rejection helpers are covered by host VM tests; the
+live Strix socket run still needs verification on the Linux box.
+
 Client disconnect cleanup (2026-12-27): the main loop checks active client
 sockets non-blockingly (`m_peer_closed`) before each decode tick and marks a
 slot dead on EOF, so abandoned non-streaming or buffered-streaming requests

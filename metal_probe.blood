@@ -15,7 +15,7 @@ priv fn mprobe_read_u16(base: u64, off: u64) -> u16 needs { std.Unsafe } {
 }
 
 /// Reference dot of one Q4_0 row (18-byte blocks) with f16 activations.
-priv fn ref_q4_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed } {
+priv fn ref_q4_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed, EngineFail } {
     if k == 0u64 || k % 32u64 != 0u64 || x.len < k {
         fail std.Malformed { at: 31_010u64 }
     }
@@ -41,7 +41,7 @@ priv fn ref_q4_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fa
 }
 
 /// Reference dot of one Q8_0 row (34-byte blocks) with f16 activations.
-priv fn ref_q8_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed } {
+priv fn ref_q8_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed, EngineFail } {
     if k == 0u64 || k % 32u64 != 0u64 || x.len < k {
         fail std.Malformed { at: 31_011u64 }
     }
@@ -65,7 +65,7 @@ priv fn ref_q8_0_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fa
 }
 
 /// Reference dot of one F16 row with f16 activations.
-priv fn ref_f16_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed } {
+priv fn ref_f16_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fails { std.Malformed, EngineFail } {
     if k == 0u64 || x.len < k {
         fail std.Malformed { at: 31_012u64 }
     }
@@ -79,7 +79,7 @@ priv fn ref_f16_row(base: u64, k: u64, x: [f16]) -> f64 needs { std.Unsafe } fai
     acc
 }
 
-pub fn metal_probe_info() -> str needs { MetalSys } fails { std.Malformed } {
+pub fn metal_probe_info() -> str needs { MetalSys } fails { std.Malformed, EngineFail } {
     let ctx = metal_ctx_new()?
     let info = metal_ctx_info(ctx)
     metal_ctx_free(ctx)
@@ -93,7 +93,7 @@ pub fn metal_probe_gemv(
     reps: u64,
     shader_path: str,
     variant: str,
-) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let tensors = read_tensors(model_path)?
     let found: Vec<vein.gguf_quant.TensorInfo> = Vec.new()
     for t in tensors {
@@ -315,7 +315,7 @@ pub fn metal_probe_gemv_repacked(
     tensor_name: str,
     reps: u64,
     shader_path: str,
-) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let tensors = read_tensors(model_path)?
     let found: Vec<vein.gguf_quant.TensorInfo> = Vec.new()
     for t in tensors {

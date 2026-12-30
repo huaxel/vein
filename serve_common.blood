@@ -6,6 +6,9 @@ pub struct QGenText {
     pub prompt_tokens: u64,
     pub generated_tokens: u64,
     pub stats: str,
+    /// OpenAI finish reason: "stop" for a stop token, "length" for a token or
+    /// context limit.
+    pub finish: str,
 }
 
 // ---- local OpenAI-compatible HTTP server -----------------------------------
@@ -163,54 +166,6 @@ pub fn http_malformed_status_message(at: u64) -> str {
     "invalid request"
 }
 
-pub fn q_json_u64(v: std.json.Value, key: str, default: u64) -> u64 {
-    match vein.chat_template.jget(v, key) {
-        .Some(x) => match x {
-            .Number { value } => std.num.parse_u64(value.text) ?? default,
-            _ => default,
-        },
-        .None => default,
-    }
-}
-
-pub fn q_json_str(v: std.json.Value, key: str) -> str {
-    match vein.chat_template.jget(v, key) {
-        .Some(x) => match x {
-            .Str { value } => value,
-            _ => "",
-        },
-        .None => "",
-    }
-}
-
-pub fn q_json_f64(v: std.json.Value, key: str, default: f64) -> f64 {
-    match vein.chat_template.jget(v, key) {
-        .Some(x) => match x {
-            .Number { value } => std.num.parse_f64(value.text) ?? default,
-            _ => default,
-        },
-        .None => default,
-    }
-}
-
-@derive(Copy)
-pub struct GenSample {
-    pub temperature: f32,
-    pub top_k: i32,
-    pub top_p: f32,
-    pub min_p: f32,
-    pub seed: u32,
-}
-
-pub fn q_gen_sample(root: std.json.Value) -> GenSample {
-    let temp = q_json_f64(root, "temperature", 0.0)
-    let top_p = q_json_f64(root, "top_p", 0.95)
-    let top_k = q_json_f64(root, "top_k", 40.0).to_i32()
-    let min_p = q_json_f64(root, "min_p", 0.0)
-    let seed = q_json_u64(root, "seed", 0xBEEFu64).to_u32()
-    GenSample { temperature: temp.to_f32(), top_k: top_k, top_p: top_p.to_f32(), min_p: min_p.to_f32(), seed: seed }
-}
-
 pub fn q_sample_dense(ptr: u64, n: u64, rng: u64) -> u32 needs { std.Unsafe } {
     let p = std.ffi.Ptr<f32>.from_raw(ptr)
     let u = lbs.rng_uniform(rng)
@@ -265,18 +220,8 @@ pub fn q_residual_sample(p_ptr: u64, q_ptr: u64, out_ptr: u64, n: u64, rng: u64)
     last.to_u32()
 }
 
-pub fn q_sample_next(mut w: lbs.Work, ptr: u64, n: u64, sp: GenSample, rng: u64) -> u32 needs { lbs.CAlloc, lbs.LibM, std.Unsafe } fails { std.Malformed } {
+pub fn q_sample_next(mut w: lbs.Work, ptr: u64, n: u64, sp: GenSample, rng: u64) -> u32 needs { lbs.CAlloc, lbs.LibM, std.Unsafe } fails { std.Malformed, lbt.OutOfMemory } {
     lbs.sample_raw_ws(mut w, ptr, n, sp.temperature, sp.top_k, sp.top_p, sp.min_p, rng)?
-}
-
-pub fn q_json_bool(v: std.json.Value, key: str) -> bool {
-    match vein.chat_template.jget(v, key) {
-        .Some(x) => match x {
-            .Bool { value } => value,
-            _ => false,
-        },
-        .None => false,
-    }
 }
 
 pub fn q_json_bool_or(v: std.json.Value, key: str, default: bool) -> bool {
@@ -359,31 +304,58 @@ pub fn sse_headers(fd: std.os.Fd, origin: str, request_id: str) -> () needs { st
 }
 
 pub fn sse_role(fd: std.os.Fd, model: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-    ev.push(vein.ledger.jstr(model))
-    ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}")
+    let ev = oa_chat_chunk("chatcmpl-vein", model, "{\"role\":\"assistant\"}", "null", .None, "")
     sse_send(fd, ev)?
 }
 
-pub fn sse_finish(fd: std.os.Fd, model: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-    ev.push(vein.ledger.jstr(model))
-    ev.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}")
+pub fn sse_content(fd: std.os.Fd, model: str, txt: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    if txt.len() == 0u64 { return () }
+    let ev = oa_chat_chunk("chatcmpl-vein", model, oa_delta_text("content", txt), "null", .None, "")
+    sse_send(fd, ev)?
+}
+
+pub fn sse_finish(fd: std.os.Fd, model: str, reason: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let ev = oa_chat_chunk("chatcmpl-vein", model, "{}", jstr(reason), .None, "")
     sse_send(fd, ev)?
     sse_send(fd, "[DONE]")?
 }
 
+priv fn utf8_incomplete_tail_bytes(b: [u8]) -> u64 {
+    let n = b.len
+    if n == 0u64 { return 0u64 }
+    let i = n
+    let cont: u64 = 0
+    while i > 0u64 && cont < 3u64 && (b[i - 1u64] & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+        cont += 1u64
+    }
+    if i == 0u64 { return 0u64 }
+    let lead = b[i - 1u64]
+    let need: u64 = if (lead & 0x80u8) == 0u8 { 1u64 } else if (lead & 0xE0u8) == 0xC0u8 { 2u64 } else if (lead & 0xF0u8) == 0xE0u8 { 3u64 } else if (lead & 0xF8u8) == 0xF0u8 { 4u64 } else { 0u64 }
+    if need == 0u64 { return 0u64 }
+    let have = n - (i - 1u64)
+    if have < need { have } else { 0u64 }
+}
+
 pub fn sse_emit_token(st: u64, tok: u32, fd: std.os.Fd, model: str, mut pending: Vec<u8>) needs { std.Unsafe, std.sys.Net, lbt.CAlloc } fails { std.sys.IoError } {
     lbt.token_piece(st, tok, mut pending, false)
-    let txt = std.text.from_utf8_slice(pending[..]) ?? ""
-    if txt.len() > 0u64 {
-        let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-        ev.push(vein.ledger.jstr(model))
-        ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-        ev.push(vein.ledger.jstr(txt))
-        ev.push("},\"finish_reason\":null}]}")
-        sse_send(fd, ev)?
-        pending.clear()
+    let n = pending.len()
+    if n == 0u64 { return () }
+    let tail = utf8_incomplete_tail_bytes(pending[..])
+    let keep = if tail > 0u64 && std.bytes.is_valid_utf8_range(pending[..], 0u64, n - tail) { tail } else { 0u64 }
+    let body = n - keep
+    if body > 0u64 {
+        let slice = std.Vec.view_range(pending, 0u64, body)
+        let txt = try {
+            std.text.from_utf8_slice(slice)?
+        } catch {
+            std.Malformed { .. } => std.text.from_utf8_lossy(slice),
+        }
+        if txt.len() > 0u64 {
+            let ev = oa_chat_chunk("chatcmpl-vein", model, oa_delta_text("content", txt), "null", .None, "")
+            sse_send(fd, ev)?
+        }
+        pending.consume(body)
     }
 }
 
@@ -391,11 +363,7 @@ pub fn sse_emit_pending(fd: std.os.Fd, model: str, pending: Vec<u8>) needs { std
     if pending.len() > 0u64 {
         let txt = std.text.from_utf8_lossy(pending[..])
         if txt.len() > 0u64 {
-            let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-            ev.push(vein.ledger.jstr(model))
-            ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-            ev.push(vein.ledger.jstr(txt))
-            ev.push("},\"finish_reason\":null}]}")
+            let ev = oa_chat_chunk("chatcmpl-vein", model, oa_delta_text("content", txt), "null", .None, "")
             sse_send(fd, ev)?
         }
     }
@@ -741,7 +709,8 @@ pub fn g4_stream_finish(
     if sink.completion {
         sse_finish_completion(fd, model)?
     } else {
-        sse_finish(fd, model)?
+        let finish = if sink.stopped { "stop" } else if sink.generated >= sink.n_gen { "length" } else { "stop" }
+        sse_finish(fd, model, finish)?
     }
 }
 

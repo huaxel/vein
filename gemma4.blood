@@ -53,6 +53,48 @@ pub struct G4Layer {
     pub has_factors: bool,
 }
 
+const GBATCH_CAP: u64 = 64u64
+
+pub struct GBatchScratch {
+    pub x: MetalBuf,
+    pub xn: MetalBuf,
+    pub xn2: MetalBuf,
+    pub q: MetalBuf,
+    pub k: MetalBuf,
+    pub v: MetalBuf,
+    pub attn_out: MetalBuf,
+    pub gate_buf: MetalBuf,
+    pub up_buf: MetalBuf,
+    pub act: MetalBuf,
+    pub ffn: MetalBuf,
+    pub moe_gu: MetalBuf,
+    pub moe_act: MetalBuf,
+    pub moe_part: MetalBuf,
+    pub router_ids: MetalBuf,
+    pub router_wts: MetalBuf,
+    pub router_logits: MetalBuf,
+    pub tok_buf: MetalBuf,
+    pub moe_counts: MetalBuf,
+    pub moe_offsets: MetalBuf,
+    pub moe_cursor: MetalBuf,
+    pub moe_sorted_tokens: MetalBuf,
+    pub moe_sorted_weights: MetalBuf,
+    pub xn_h: MetalBuf,
+    pub attn_out_h: MetalBuf,
+    pub act_h: MetalBuf,
+    pub moe_act_h: MetalBuf,
+    pub router_x_h: MetalBuf,
+    pub x_sorted: MetalBuf,
+    pub pos_of: MetalBuf,
+    pub moe_tiles_buf: MetalBuf,
+    pub moe_num_tiles: MetalBuf,
+    pub q_h: MetalBuf,
+    pub rope_cos: MetalBuf,
+    pub rope_sin: MetalBuf,
+    pub attn_s: MetalBuf,
+    pub attn_p: MetalBuf,
+}
+
 pub struct G4Engine {
     pub cfg: G4Config,
     pub ctx: MetalCtx,
@@ -67,38 +109,20 @@ pub struct G4Engine {
     pub rope_freqs: u64,
     pub has_rope_freqs: bool,
     // pipelines
-    pub p_add: u64,
-    pub p_mul: u64,
-    pub p_scale: u64,
-    pub p_copy: u64,
-    pub p_softcap: u64,
     pub p_norm: u64,
-    pub p_rope: u64,
     pub p_attn: u64,
-    pub p_gelu_mul: u64,
     pub p_moe_gelu_mul: u64,
     pub p_gemv_q4: u64,
     pub p_gemv_q8: u64,
     pub p_moe_gu: u64,
     pub p_moe_down: u64,
-    pub p_moe_combine: u64,
-    pub p_router: u64,
     pub p_embed: u64,
-    pub p_kv_store: u64,
     pub p_qkv: u64,
     pub p_gate_up: u64,
     pub p_moe_gu_gelu: u64,
-    pub p_qkv_norm: u64,
-    pub p_rope_qk: u64,
-    pub p_kv_store_kv: u64,
-    pub p_norm_epi: u64,
-    pub p_add_scale: u64,
     pub p_argmax_partial: u64,
     pub p_argmax_final: u64,
-    pub p_router_prep: u64,
-    pub p_gemv_f32: u64,
     pub p_router_select: u64,
-    pub p_head_softcap: u64,
     pub p_norm_epi3: u64,
     pub p_norm_epi2: u64,
     pub p_norm_epi_moe: u64,
@@ -108,21 +132,13 @@ pub struct G4Engine {
     pub p_embed_batch: u64,
     pub p_qkv_post_batch: u64,
     pub p_rope_table_batch: u64,
-    pub p_attn_batch: u64,
     pub p_norm_epi3_batch: u64,
     pub p_norm_epi2_batch: u64,
     pub p_norm_epi_moe_batch: u64,
-    pub p_router_gemv_batch: u64,
     pub p_router_select_batch: u64,
-    pub p_moe_gu_batch: u64,
-    pub p_moe_down_batch: u64,
     pub p_moe_gelu_batch: u64,
     pub p_gelu_batch: u64,
     pub p_moe_group: u64,
-    pub p_moe_gu_grouped: u64,
-    pub p_moe_down_grouped: u64,
-    pub p_moe_gu_grouped_small: u64,
-    pub p_moe_down_grouped_small: u64,
     pub p_f32_to_half: u64,
     pub p_gemm_tensor: u64,
     pub p_gemm_tensor_n64: u64,
@@ -134,7 +150,6 @@ pub struct G4Engine {
     pub p_moe_down_grouped_tensor: u64,
     pub p_moe_gu_grouped_tensor16: u64,
     pub p_moe_down_grouped_tensor16: u64,
-    pub p_attn_batch_fast: u64,
     pub p_attn_batch_tiled: u64,
     pub p_moe_tiles: u64,
     pub p_attn_qk: u64,
@@ -143,6 +158,7 @@ pub struct G4Engine {
     pub p_head_q4_softcap: u64,
     pub p_q8_to_q4: u64,
     pub p_tap_copy: u64,
+    pub p_softcap_rows: u64,
     pub p_argmax_rows: u64,
     pub p_gemv_b4: u64,
     pub p_gemv_b8: u64,
@@ -152,6 +168,9 @@ pub struct G4Engine {
     pub p_router_b16: u64,
     pub p_moe_gu_gemv: u64,
     pub p_moe_down_gemv: u64,
+
+    // persistent scratch for small batched prefill/verify passes
+    pub batch: GBatchScratch,
 
     // activation buffers
     pub x: MetalBuf,
@@ -184,7 +203,7 @@ pub struct G4Engine {
     pub prof: Map<u64, f64>,
 }
 
-priv fn g4_i64(v: Vec<i64>, i: u64) -> i64 fails { std.Malformed } {
+priv fn g4_i64(v: Vec<i64>, i: u64) -> i64 fails { std.Malformed, EngineFail } {
     if i >= v.len() {
         fail std.Malformed { at: 34_001u64 }
     }
@@ -211,16 +230,16 @@ priv fn g4_dispatch(
     ty: u32,
     tz: u32,
     params: [u8],
-) -> () needs { MetalSys } fails { std.Malformed } {
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let rc = MetalSys.vm_cmd_dispatch(e.ctx.h, pipe, bufs, offs, gx, gy, gz, tx, ty, tz, params)
     if rc != 0i32 {
-        fail std.Malformed { at: 34_002u64 }
+        fail EngineFail { at: 34_002u64 }
     }
     if e.profile {
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
         if rcw != 0i32 {
-            fail std.Malformed { at: 34_004u64 }
+            fail EngineFail { at: 34_004u64 }
         }
         let ms = MetalSys.vm_cmd_gpu_ms(e.ctx.h)
         let prev = e.prof.lookup(pipe) ?? 0.0
@@ -229,12 +248,12 @@ priv fn g4_dispatch(
     }
 }
 
-priv fn g4_tensor(tensors: Map<str, vein.gguf_quant.TensorInfo>, name: str) -> vein.gguf_quant.TensorInfo fails { std.Malformed } {
+priv fn g4_tensor(tensors: Map<str, vein.gguf_quant.TensorInfo>, name: str) -> vein.gguf_quant.TensorInfo fails { std.Malformed, EngineFail } {
     let t = tensors.get(name) ?? fail std.Malformed { at: 34_003u64 }
     t
 }
 
-priv fn g4_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
+priv fn g4_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed, EngineFail } {
     if vein.gguf_quant.meta_find(prefix, key) is .Some((ty, at)) {
         if ty == 6u32 {
             return std.f32.from_bits(std.bytes.load_u32_le(prefix, at))
@@ -249,21 +268,148 @@ priv fn g4_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
     fail std.Malformed { at: 34_030u64 }
 }
 
-priv fn g4_ints(prefix: [u8], key: str) -> Vec<i64> fails { std.Malformed } {
+priv fn g4_ints(prefix: [u8], key: str) -> Vec<i64> fails { std.Malformed, EngineFail } {
     if vein.gguf_quant.meta_get_ints(prefix, key)? is .Some(v) {
         return v
     }
     fail std.Malformed { at: 34_010u64 }
 }
 
-priv fn g4_strs(prefix: [u8], key: str) -> Vec<str> fails { std.Malformed } {
+priv fn g4_strs(prefix: [u8], key: str) -> Vec<str> fails { std.Malformed, EngineFail } {
     if vein.gguf_quant.meta_get_strs(prefix, key)? is .Some(v) {
         return v
     }
     fail std.Malformed { at: 34_026u64 }
 }
 
-pub fn g4_load_config(model_path: str) -> G4Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn gb_new(ctx: MetalCtx, cfg: G4Config) -> GBatchScratch needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let ok = false
+    let n_embd = cfg.n_embd
+    let n_ff = cfg.n_ff
+    let n_ff_exp = cfg.n_ff_exp
+    let n_slots = cfg.n_expert_used
+    let n_head = cfg.n_head
+    let max_tiles_bound = 2u64 * cfg.n_expert + (GBATCH_CAP * n_slots + 31u64) / 32u64
+    let x = metal_buf_new(ctx, GBATCH_CAP * n_embd * 4u64)?
+    defer if !ok { metal_buf_free(x) }
+    let xn = metal_buf_new(ctx, GBATCH_CAP * n_embd * 4u64)?
+    defer if !ok { metal_buf_free(xn) }
+    let xn2 = metal_buf_new(ctx, GBATCH_CAP * n_embd * 4u64)?
+    defer if !ok { metal_buf_free(xn2) }
+    let q = metal_buf_new(ctx, GBATCH_CAP * n_head * 512u64 * 4u64)?
+    defer if !ok { metal_buf_free(q) }
+    let k = metal_buf_new(ctx, GBATCH_CAP * 8u64 * 512u64 * 4u64)?
+    defer if !ok { metal_buf_free(k) }
+    let v = metal_buf_new(ctx, GBATCH_CAP * 8u64 * 512u64 * 4u64)?
+    defer if !ok { metal_buf_free(v) }
+    let attn_out = metal_buf_new(ctx, GBATCH_CAP * n_head * 512u64 * 4u64)?
+    defer if !ok { metal_buf_free(attn_out) }
+    let gate_buf = metal_buf_new(ctx, GBATCH_CAP * n_ff * 4u64)?
+    defer if !ok { metal_buf_free(gate_buf) }
+    let up_buf = metal_buf_new(ctx, GBATCH_CAP * n_ff * 4u64)?
+    defer if !ok { metal_buf_free(up_buf) }
+    let act = metal_buf_new(ctx, GBATCH_CAP * n_ff * 4u64)?
+    defer if !ok { metal_buf_free(act) }
+    let ffn = metal_buf_new(ctx, GBATCH_CAP * n_embd * 4u64)?
+    defer if !ok { metal_buf_free(ffn) }
+    let moe_gu = metal_buf_new(ctx, GBATCH_CAP * n_slots * 2u64 * n_ff_exp * 4u64)?
+    defer if !ok { metal_buf_free(moe_gu) }
+    let moe_act = metal_buf_new(ctx, GBATCH_CAP * n_slots * n_ff_exp * 4u64)?
+    defer if !ok { metal_buf_free(moe_act) }
+    let moe_part = metal_buf_new(ctx, GBATCH_CAP * n_slots * n_embd * 2u64)?
+    defer if !ok { metal_buf_free(moe_part) }
+    let router_ids = metal_buf_new(ctx, GBATCH_CAP * n_slots * 4u64)?
+    defer if !ok { metal_buf_free(router_ids) }
+    let router_wts = metal_buf_new(ctx, GBATCH_CAP * n_slots * 4u64)?
+    defer if !ok { metal_buf_free(router_wts) }
+    let router_logits = metal_buf_new(ctx, GBATCH_CAP * cfg.n_expert * 4u64)?
+    defer if !ok { metal_buf_free(router_logits) }
+    let tok_buf = metal_buf_new(ctx, GBATCH_CAP * 4u64)?
+    defer if !ok { metal_buf_free(tok_buf) }
+    let moe_counts = metal_buf_new(ctx, cfg.n_expert * 4u64)?
+    defer if !ok { metal_buf_free(moe_counts) }
+    let moe_offsets = metal_buf_new(ctx, (cfg.n_expert + 1u64) * 4u64)?
+    defer if !ok { metal_buf_free(moe_offsets) }
+    let moe_cursor = metal_buf_new(ctx, cfg.n_expert * 4u64)?
+    defer if !ok { metal_buf_free(moe_cursor) }
+    let moe_sorted_tokens = metal_buf_new(ctx, GBATCH_CAP * n_slots * 4u64)?
+    defer if !ok { metal_buf_free(moe_sorted_tokens) }
+    let moe_sorted_weights = metal_buf_new(ctx, GBATCH_CAP * n_slots * 4u64)?
+    defer if !ok { metal_buf_free(moe_sorted_weights) }
+    let xn_h = metal_buf_new(ctx, GBATCH_CAP * n_embd * 2u64)?
+    defer if !ok { metal_buf_free(xn_h) }
+    let attn_out_h = metal_buf_new(ctx, GBATCH_CAP * n_head * 512u64 * 2u64)?
+    defer if !ok { metal_buf_free(attn_out_h) }
+    let act_h = metal_buf_new(ctx, GBATCH_CAP * n_ff * 2u64)?
+    defer if !ok { metal_buf_free(act_h) }
+    let moe_act_h = metal_buf_new(ctx, GBATCH_CAP * n_slots * n_ff_exp * 2u64)?
+    defer if !ok { metal_buf_free(moe_act_h) }
+    let router_x_h = metal_buf_new(ctx, GBATCH_CAP * n_embd * 2u64)?
+    defer if !ok { metal_buf_free(router_x_h) }
+    let x_sorted = metal_buf_new(ctx, GBATCH_CAP * n_slots * n_embd * 2u64)?
+    defer if !ok { metal_buf_free(x_sorted) }
+    let pos_of = metal_buf_new(ctx, GBATCH_CAP * n_slots * 4u64)?
+    defer if !ok { metal_buf_free(pos_of) }
+    let moe_tiles_buf = metal_buf_new(ctx, max_tiles_bound * 3u64 * 4u64)?
+    defer if !ok { metal_buf_free(moe_tiles_buf) }
+    let moe_num_tiles = metal_buf_new(ctx, 16u64)?
+    defer if !ok { metal_buf_free(moe_num_tiles) }
+    let q_h = metal_buf_new(ctx, GBATCH_CAP * n_head * 512u64 * 2u64)?
+    defer if !ok { metal_buf_free(q_h) }
+    let rope_cos = metal_buf_new(ctx, GBATCH_CAP * 256u64 * 4u64)?
+    defer if !ok { metal_buf_free(rope_cos) }
+    let rope_sin = metal_buf_new(ctx, GBATCH_CAP * 256u64 * 4u64)?
+    defer if !ok { metal_buf_free(rope_sin) }
+    let attn_s = metal_buf_new(ctx, n_head * GBATCH_CAP * GBATCH_CAP * 4u64)?
+    defer if !ok { metal_buf_free(attn_s) }
+    let attn_p = metal_buf_new(ctx, n_head * GBATCH_CAP * GBATCH_CAP * 2u64)?
+    defer if !ok { metal_buf_free(attn_p) }
+    ok = true
+    GBatchScratch {
+x, xn, xn2, q, k, v, attn_out, gate_buf, up_buf, act, ffn, moe_gu, moe_act, moe_part, router_ids, router_wts, router_logits, tok_buf, moe_counts, moe_offsets, moe_cursor, moe_sorted_tokens, moe_sorted_weights, xn_h, attn_out_h, act_h, moe_act_h, router_x_h, x_sorted, pos_of, moe_tiles_buf, moe_num_tiles, q_h, rope_cos, rope_sin, attn_s, attn_p
+    }
+}
+priv fn gb_free(b: GBatchScratch) needs { MetalSys } {
+    metal_buf_free(b.x)
+    metal_buf_free(b.xn)
+    metal_buf_free(b.xn2)
+    metal_buf_free(b.q)
+    metal_buf_free(b.k)
+    metal_buf_free(b.v)
+    metal_buf_free(b.attn_out)
+    metal_buf_free(b.gate_buf)
+    metal_buf_free(b.up_buf)
+    metal_buf_free(b.act)
+    metal_buf_free(b.ffn)
+    metal_buf_free(b.moe_gu)
+    metal_buf_free(b.moe_act)
+    metal_buf_free(b.moe_part)
+    metal_buf_free(b.router_ids)
+    metal_buf_free(b.router_wts)
+    metal_buf_free(b.router_logits)
+    metal_buf_free(b.tok_buf)
+    metal_buf_free(b.moe_counts)
+    metal_buf_free(b.moe_offsets)
+    metal_buf_free(b.moe_cursor)
+    metal_buf_free(b.moe_sorted_tokens)
+    metal_buf_free(b.moe_sorted_weights)
+    metal_buf_free(b.xn_h)
+    metal_buf_free(b.attn_out_h)
+    metal_buf_free(b.act_h)
+    metal_buf_free(b.moe_act_h)
+    metal_buf_free(b.router_x_h)
+    metal_buf_free(b.x_sorted)
+    metal_buf_free(b.pos_of)
+    metal_buf_free(b.moe_tiles_buf)
+    metal_buf_free(b.moe_num_tiles)
+    metal_buf_free(b.q_h)
+    metal_buf_free(b.rope_cos)
+    metal_buf_free(b.rope_sin)
+    metal_buf_free(b.attn_s)
+    metal_buf_free(b.attn_p)
+}
+
+pub fn g4_load_config(model_path: str) -> G4Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, EngineFail } {
     let prefix = read_prefix(model_path)?
     let n_layer = g4_i64(g4_ints(prefix[..], "gemma4.block_count")?, 0u64)?.to_u64()
     let n_embd = g4_i64(g4_ints(prefix[..], "gemma4.embedding_length")?, 0u64)?.to_u64()
@@ -303,7 +449,7 @@ pub fn g4_load_config(model_path: str) -> G4Config needs { std.sys.Fs } fails { 
     G4Config { n_layer, n_embd, n_ff, n_head, n_head_kv, head_dim, rope_base, swa, n_swa, n_expert, n_expert_used, n_ff_exp, eps, softcap, n_vocab }
 }
 
-pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let cfg = g4_load_config(model_path)?
     let tensors: Map<str, vein.gguf_quant.TensorInfo> = Map.new()
     for t in read_tensors(model_path)? {
@@ -313,38 +459,20 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let (wbuf, mapped) = metal_map_file(ctx, model_path)?
     let src = std.sys.Fs.read_text(shader_path)?
     let lib = metal_lib_new(ctx, src)?
-    let p_add = metal_pipe_new(ctx, lib, "add_inplace")?
-    let p_mul = metal_pipe_new(ctx, lib, "mul_inplace")?
-    let p_scale = metal_pipe_new(ctx, lib, "scale_inplace")?
-    let p_copy = metal_pipe_new(ctx, lib, "copy_f32")?
-    let p_softcap = metal_pipe_new(ctx, lib, "softcap")?
     let p_norm = metal_pipe_new(ctx, lib, "rms_norm")?
-    let p_rope = metal_pipe_new(ctx, lib, "rope_neox")?
     let p_attn = metal_pipe_new(ctx, lib, "attention_decode")?
-    let p_gelu_mul = metal_pipe_new(ctx, lib, "gelu_mul")?
     let p_moe_gelu_mul = metal_pipe_new(ctx, lib, "moe_gelu_mul")?
     let p_gemv_q4 = metal_pipe_new(ctx, lib, "gemv_q4_0_f32x")?
     let p_gemv_q8 = metal_pipe_new(ctx, lib, "gemv_q8_0_f32x")?
     let p_moe_gu = metal_pipe_new(ctx, lib, "gemv_q4_0_moe_f32x")?
     let p_moe_down = metal_pipe_new(ctx, lib, "gemv_q4_0_moe_down_f32x")?
-    let p_moe_combine = metal_pipe_new(ctx, lib, "moe_combine")?
-    let p_router = metal_pipe_new(ctx, lib, "router_topk")?
     let p_embed = metal_pipe_new(ctx, lib, "embed_q8_0")?
-    let p_kv_store = metal_pipe_new(ctx, lib, "kv_store")?
     let p_qkv = metal_pipe_new(ctx, lib, "gemv_q4_0_qkv")?
     let p_gate_up = metal_pipe_new(ctx, lib, "gemv_q4_0_gate_up_gelu")?
     let p_moe_gu_gelu = metal_pipe_new(ctx, lib, "gemv_q4_0_moe_gate_up_gelu")?
-    let p_qkv_norm = metal_pipe_new(ctx, lib, "qkv_norm")?
-    let p_rope_qk = metal_pipe_new(ctx, lib, "rope_qk")?
-    let p_kv_store_kv = metal_pipe_new(ctx, lib, "kv_store_kv")?
-    let p_norm_epi = metal_pipe_new(ctx, lib, "rms_norm_epilogue")?
-    let p_add_scale = metal_pipe_new(ctx, lib, "add_scale")?
     let p_argmax_partial = metal_pipe_new(ctx, lib, "argmax_partial")?
     let p_argmax_final = metal_pipe_new(ctx, lib, "argmax_final")?
-    let p_router_prep = metal_pipe_new(ctx, lib, "router_prep")?
-    let p_gemv_f32 = metal_pipe_new(ctx, lib, "gemv_f32")?
     let p_router_select = metal_pipe_new(ctx, lib, "router_select")?
-    let p_head_softcap = metal_pipe_new(ctx, lib, "gemv_q8_0_f32x_softcap")?
     let p_norm_epi3 = metal_pipe_new(ctx, lib, "rms_norm_epilogue3")?
     let p_norm_epi2 = metal_pipe_new(ctx, lib, "rms_norm_epilogue2")?
     let p_norm_epi_moe = metal_pipe_new(ctx, lib, "rms_norm_epilogue_moe")?
@@ -354,21 +482,13 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let p_embed_batch = metal_pipe_new(ctx, lib, "embed_q8_0_batch")?
     let p_qkv_post_batch = metal_pipe_new(ctx, lib, "qkv_post_batch")?
     let p_rope_table_batch = metal_pipe_new(ctx, lib, "rope_table_batch")?
-    let p_attn_batch = metal_pipe_new(ctx, lib, "attention_batch")?
     let p_norm_epi3_batch = metal_pipe_new(ctx, lib, "rms_norm_epilogue3_batch")?
     let p_norm_epi2_batch = metal_pipe_new(ctx, lib, "rms_norm_epilogue2_batch")?
     let p_norm_epi_moe_batch = metal_pipe_new(ctx, lib, "rms_norm_epilogue_moe_batch")?
-    let p_router_gemv_batch = metal_pipe_new(ctx, lib, "router_gemv_batch")?
     let p_router_select_batch = metal_pipe_new(ctx, lib, "router_select_batch")?
-    let p_moe_gu_batch = metal_pipe_new(ctx, lib, "gemv_q4_0_moe_batch")?
-    let p_moe_down_batch = metal_pipe_new(ctx, lib, "gemv_q4_0_moe_down_batch")?
     let p_moe_gelu_batch = metal_pipe_new(ctx, lib, "moe_gelu_mul_batch")?
     let p_gelu_batch = metal_pipe_new(ctx, lib, "gelu_mul_batch")?
     let p_moe_group = metal_pipe_new(ctx, lib, "moe_group")?
-    let p_moe_gu_grouped = metal_pipe_new(ctx, lib, "moe_gu_grouped")?
-    let p_moe_down_grouped = metal_pipe_new(ctx, lib, "moe_down_grouped")?
-    let p_moe_gu_grouped_small = metal_pipe_new(ctx, lib, "moe_gu_grouped_small")?
-    let p_moe_down_grouped_small = metal_pipe_new(ctx, lib, "moe_down_grouped_small")?
     let p_f32_to_half = metal_pipe_new(ctx, lib, "f32_to_half")?
     let p_gemm_tensor = metal_pipe_new(ctx, lib, "gemm_tensor_q4_0")?
     let p_gemm_tensor_n64 = metal_pipe_new(ctx, lib, "gemm_tensor_q4_0_n64")?
@@ -380,7 +500,6 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let p_moe_down_grouped_tensor = metal_pipe_new(ctx, lib, "moe_down_grouped_tensor")?
     let p_moe_gu_grouped_tensor16 = metal_pipe_new(ctx, lib, "moe_gu_grouped_tensor16")?
     let p_moe_down_grouped_tensor16 = metal_pipe_new(ctx, lib, "moe_down_grouped_tensor16")?
-    let p_attn_batch_fast = metal_pipe_new(ctx, lib, "attention_batch_fast")?
     let p_attn_batch_tiled = metal_pipe_new(ctx, lib, "attention_batch_tiled")?
     let p_moe_tiles = metal_pipe_new(ctx, lib, "moe_tiles")?
     let p_attn_qk = metal_pipe_new(ctx, lib, "attn_qk_tensor")?
@@ -389,6 +508,7 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let p_head_q4_softcap = metal_pipe_new(ctx, lib, "gemv_q4_0_f32x_softcap")?
     let p_q8_to_q4 = metal_pipe_new(ctx, lib, "q8_to_q4")?
     let p_tap_copy = metal_pipe_new(ctx, lib, "tap_copy")?
+    let p_softcap_rows = metal_pipe_new(ctx, lib, "softcap_rows")?
     let p_argmax_rows = metal_pipe_new(ctx, lib, "argmax_rows")?
     let p_gemv_b4 = metal_pipe_new(ctx, lib, "gemv_q4_0_batch4")?
     let p_gemv_b8 = metal_pipe_new(ctx, lib, "gemv_q4_0_batch8")?
@@ -398,6 +518,8 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let p_router_b16 = metal_pipe_new(ctx, lib, "router_gemv_batch16")?
     let p_moe_gu_gemv = metal_pipe_new(ctx, lib, "moe_gu_grouped_gemv")?
     let p_moe_down_gemv = metal_pipe_new(ctx, lib, "moe_down_grouped_gemv")?
+    let p_moe_pack = metal_pipe_new(ctx, lib, "q4_moe_pack")?
+    let p_repack_copy = metal_pipe_new(ctx, lib, "q4_repack_copy")?
 
 
     let tok_embd = g4_tensor(tensors, "token_embd.weight")?.offset
@@ -491,26 +613,22 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
         il2 += 1u64
     }
 
+    let batch = gb_new(ctx, cfg)?
     let e = G4Engine {
         cfg, ctx, wbuf, mapped, lib, layers, tok_embd, tok_embd_row, head_q4, output_norm, rope_freqs, has_rope_freqs,
-        p_add, p_mul, p_scale, p_copy, p_softcap, p_norm, p_rope, p_attn, p_gelu_mul, p_moe_gelu_mul,
-        p_gemv_q4, p_gemv_q8, p_moe_gu, p_moe_down, p_moe_combine, p_router, p_embed, p_kv_store,
-        p_qkv, p_gate_up, p_moe_gu_gelu, p_qkv_norm, p_rope_qk, p_kv_store_kv, p_norm_epi, p_add_scale,
-        p_argmax_partial, p_argmax_final, p_router_prep, p_gemv_f32, p_router_select, p_head_softcap,
-        p_norm_epi3, p_norm_epi2, p_norm_epi_moe, p_qkv_post, p_router_gemv, p_gemm,
-        p_embed_batch, p_qkv_post_batch, p_rope_table_batch, p_attn_batch, p_norm_epi3_batch, p_norm_epi2_batch,
-        p_norm_epi_moe_batch, p_router_gemv_batch, p_router_select_batch, p_moe_gu_batch,
-        p_moe_down_batch, p_moe_gelu_batch, p_gelu_batch,
-        p_moe_group, p_moe_gu_grouped, p_moe_down_grouped,
-        p_moe_gu_grouped_small, p_moe_down_grouped_small,
-        p_f32_to_half, p_gemm_tensor, p_gemm_tensor_n64,
+        p_norm, p_attn, p_moe_gelu_mul,
+        p_gemv_q4, p_gemv_q8, p_moe_gu, p_moe_down, p_embed, p_qkv, p_gate_up, p_moe_gu_gelu, p_argmax_partial, p_argmax_final, p_router_select, p_norm_epi3, p_norm_epi2, p_norm_epi_moe, p_qkv_post, p_router_gemv, p_gemm,
+        p_embed_batch, p_qkv_post_batch, p_rope_table_batch, p_norm_epi3_batch, p_norm_epi2_batch,
+        p_norm_epi_moe_batch, p_router_select_batch, p_moe_gelu_batch, p_gelu_batch,
+        p_moe_group, p_f32_to_half, p_gemm_tensor, p_gemm_tensor_n64,
         p_router_prep_batch, p_gemm_tensor_half, p_gemm_tensor_half_n64,
         p_moe_gather_x_half, p_moe_gu_grouped_tensor, p_moe_down_grouped_tensor, p_moe_gu_grouped_tensor16, p_moe_down_grouped_tensor16,
-        p_attn_batch_fast, p_attn_batch_tiled, p_moe_tiles,
+        p_attn_batch_tiled, p_moe_tiles,
         p_attn_qk, p_attn_softmax, p_attn_pv,
-        p_head_q4_softcap, p_q8_to_q4, p_tap_copy, p_argmax_rows,
+        p_head_q4_softcap, p_q8_to_q4, p_tap_copy, p_softcap_rows, p_argmax_rows,
         p_gemv_b4, p_gemv_b8, p_gemv_b16, p_router_b4, p_router_b8, p_router_b16,
         p_moe_gu_gemv, p_moe_down_gemv,
+        batch,
         x, xn, xn2, q, k, v, attn_out, proj, act, ffn, moe_gu, moe_act, moe_part, moe_out, router_ids, router_wts, logits,
         am_vals, am_idxs, am_out, router_tmp, router_logits, router_w_h,
         kv_k, kv_v, max_ctx, profile: false, prof: Map.new(),
@@ -521,7 +639,7 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     g4_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.head_q4.h], [e.tok_embd, 0u64], ((head_q4_nblocks + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, qp[..])?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail std.Malformed { at: 34_005u64 } }
+    if rc != 0i32 { fail EngineFail { at: 34_005u64 } }
     // convert every layer's F32 router weights to half once at load
     let rw_count = e.cfg.n_expert * e.cfg.n_embd
     let rwp = g4_params([rw_count.to_u32()])
@@ -532,18 +650,56 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
         g4_dispatch(mut e, e.p_f32_to_half, [e.wbuf.h, e.router_w_h.h], [Lr.router_w, ilr * rw_count * 2u64], ((rw_count + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rwp[..])?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcr = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcr != 0i32 { fail std.Malformed { at: 34_006u64 } }
+        if rcr != 0i32 { fail EngineFail { at: 34_006u64 } }
         ilr += 1u64
     }
+    // Repack Q4_0 MoE expert weights in place: qs rows are contiguous (16-byte
+    // aligned uint4 loads) and scales follow after qs inside each expert.
+    let gu_m = 2u64 * e.cfg.n_ff_exp
+    let gu_k = e.cfg.n_embd
+    let gu_nb = gu_k / 32u64
+    let gu_rs = gu_nb * 18u64
+    let gu_eb = gu_m * gu_rs
+    let dn_m = e.cfg.n_embd
+    let dn_k = e.cfg.n_ff_exp
+    let dn_nb = dn_k / 32u64
+    let dn_rs = dn_nb * 18u64
+    let dn_eb = dn_m * dn_rs
+    let tmp_bytes = std.num.max(gu_eb, dn_eb) * e.cfg.n_expert
+    let repack_tmp = metal_buf_new(e.ctx, tmp_bytes)?
+    defer metal_buf_free(repack_tmp)
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    let ilp: u64 = 0
+    while ilp < e.cfg.n_layer {
+        let Lp = e.layers[ilp]
+        let pg = g4_params([gu_m.to_u32(), gu_k.to_u32(), gu_rs.to_u32(), gu_eb.to_u32(), e.cfg.n_expert.to_u32(), 0u32])
+        let g_blocks = e.cfg.n_expert * gu_m * gu_nb
+        g4_dispatch(mut e, p_moe_pack, [e.wbuf.h, repack_tmp.h], [Lp.gate_up_exps, 0u64], ((g_blocks + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pg[..])?
+        let gw = (e.cfg.n_expert * gu_eb) / 16u64
+        let cg = g4_params([gw.to_u32()])
+        g4_dispatch(mut e, p_repack_copy, [repack_tmp.h, e.wbuf.h], [0u64, Lp.gate_up_exps], ((gw + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cg[..])?
+        let pd = g4_params([dn_m.to_u32(), dn_k.to_u32(), dn_rs.to_u32(), dn_eb.to_u32(), e.cfg.n_expert.to_u32(), 0u32])
+        let d_blocks = e.cfg.n_expert * dn_m * dn_nb
+        g4_dispatch(mut e, p_moe_pack, [e.wbuf.h, repack_tmp.h], [Lp.down_exps, 0u64], ((d_blocks + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pd[..])?
+        let dw = (e.cfg.n_expert * dn_eb) / 16u64
+        let cd = g4_params([dw.to_u32()])
+        g4_dispatch(mut e, p_repack_copy, [repack_tmp.h, e.wbuf.h], [0u64, Lp.down_exps], ((dw + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cd[..])?
+        ilp += 1u64
+    }
+    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+    let rcrp = MetalSys.vm_cmd_wait(e.ctx.h)
+    if rcrp != 0i32 { fail EngineFail { at: 34_007u64 } }
+    metal_pipe_free(p_moe_pack)
+    metal_pipe_free(p_repack_copy)
     e
 }
 
-priv fn g4_norm(mut e: G4Engine, src: MetalBuf, src_off: u64, w: u64, dst: MetalBuf, dst_off: u64, rows: u64, n: u64, has_weight: u32) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn g4_norm(mut e: G4Engine, src: MetalBuf, src_off: u64, w: u64, dst: MetalBuf, dst_off: u64, rows: u64, n: u64, has_weight: u32) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = g4_params([n.to_u32(), e.cfg.eps.to_bits(), has_weight, 0u32])
     g4_dispatch(mut e, e.p_norm, [src.h, e.wbuf.h, dst.h], [src_off, w, dst_off], rows.to_u32(), 1u32, 1u32, 1024u32, 1u32, 1u32, p[..])?
 }
 
-priv fn g4_gemv_q4(mut e: G4Engine, w: u64, x: MetalBuf, x_off: u64, y: MetalBuf, y_off: u64, m: u64, k: u64) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn g4_gemv_q4(mut e: G4Engine, w: u64, x: MetalBuf, x_off: u64, y: MetalBuf, y_off: u64, m: u64, k: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let rs = (k / 32u64) * 18u64
     let p = g4_params([m.to_u32(), k.to_u32(), rs.to_u32(), 0u32])
     let gx = ((m + 3u64) / 4u64).to_u32()
@@ -552,7 +708,7 @@ priv fn g4_gemv_q4(mut e: G4Engine, w: u64, x: MetalBuf, x_off: u64, y: MetalBuf
 
 /// Encode the GPU argmax over the logits buffer; read `e.am_out` after the
 /// command buffer completes.
-pub fn g4_argmax(mut e: G4Engine) -> () needs { MetalSys } fails { std.Malformed } {
+pub fn g4_argmax(mut e: G4Engine) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let n = e.cfg.n_vocab
     let chunk = (n + 255u64) / 256u64
     let p = g4_params([n.to_u32(), chunk.to_u32()])
@@ -562,7 +718,7 @@ pub fn g4_argmax(mut e: G4Engine) -> () needs { MetalSys } fails { std.Malformed
 }
 
 /// Run one decode step for `token` at position `pos`; logits land in `e.logits`.
-pub fn g4_forward(mut e: G4Engine, token: u32, pos: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+pub fn g4_forward(mut e: G4Engine, token: u32, pos: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
     if pos >= e.max_ctx { fail std.Malformed { at: 40_022u64 } }
     let cfg = e.cfg
     let n_embd = cfg.n_embd
@@ -651,38 +807,21 @@ pub fn g4_forward(mut e: G4Engine, token: u32, pos: u64) -> () needs { MetalSys,
 }
 
 pub fn g4_free(mut e: G4Engine) needs { MetalSys } {
-    metal_pipe_free(e.p_add)
-    metal_pipe_free(e.p_mul)
-    metal_pipe_free(e.p_scale)
-    metal_pipe_free(e.p_copy)
-    metal_pipe_free(e.p_softcap)
+    gb_free(e.batch)
     metal_pipe_free(e.p_norm)
-    metal_pipe_free(e.p_rope)
     metal_pipe_free(e.p_attn)
-    metal_pipe_free(e.p_gelu_mul)
     metal_pipe_free(e.p_moe_gelu_mul)
     metal_pipe_free(e.p_gemv_q4)
     metal_pipe_free(e.p_gemv_q8)
     metal_pipe_free(e.p_moe_gu)
     metal_pipe_free(e.p_moe_down)
-    metal_pipe_free(e.p_moe_combine)
-    metal_pipe_free(e.p_router)
     metal_pipe_free(e.p_embed)
-    metal_pipe_free(e.p_kv_store)
     metal_pipe_free(e.p_qkv)
     metal_pipe_free(e.p_gate_up)
     metal_pipe_free(e.p_moe_gu_gelu)
-    metal_pipe_free(e.p_qkv_norm)
-    metal_pipe_free(e.p_rope_qk)
-    metal_pipe_free(e.p_kv_store_kv)
-    metal_pipe_free(e.p_norm_epi)
-    metal_pipe_free(e.p_add_scale)
     metal_pipe_free(e.p_argmax_partial)
     metal_pipe_free(e.p_argmax_final)
-    metal_pipe_free(e.p_router_prep)
-    metal_pipe_free(e.p_gemv_f32)
     metal_pipe_free(e.p_router_select)
-    metal_pipe_free(e.p_head_softcap)
     metal_pipe_free(e.p_norm_epi3)
     metal_pipe_free(e.p_norm_epi2)
     metal_pipe_free(e.p_norm_epi_moe)
@@ -692,21 +831,13 @@ pub fn g4_free(mut e: G4Engine) needs { MetalSys } {
     metal_pipe_free(e.p_embed_batch)
     metal_pipe_free(e.p_qkv_post_batch)
     metal_pipe_free(e.p_rope_table_batch)
-    metal_pipe_free(e.p_attn_batch)
     metal_pipe_free(e.p_norm_epi3_batch)
     metal_pipe_free(e.p_norm_epi2_batch)
     metal_pipe_free(e.p_norm_epi_moe_batch)
-    metal_pipe_free(e.p_router_gemv_batch)
     metal_pipe_free(e.p_router_select_batch)
-    metal_pipe_free(e.p_moe_gu_batch)
-    metal_pipe_free(e.p_moe_down_batch)
     metal_pipe_free(e.p_moe_gelu_batch)
     metal_pipe_free(e.p_gelu_batch)
     metal_pipe_free(e.p_moe_group)
-    metal_pipe_free(e.p_moe_gu_grouped)
-    metal_pipe_free(e.p_moe_down_grouped)
-    metal_pipe_free(e.p_moe_gu_grouped_small)
-    metal_pipe_free(e.p_moe_down_grouped_small)
     metal_pipe_free(e.p_f32_to_half)
     metal_pipe_free(e.p_gemm_tensor)
     metal_pipe_free(e.p_gemm_tensor_n64)
@@ -718,7 +849,6 @@ pub fn g4_free(mut e: G4Engine) needs { MetalSys } {
     metal_pipe_free(e.p_moe_down_grouped_tensor)
     metal_pipe_free(e.p_moe_gu_grouped_tensor16)
     metal_pipe_free(e.p_moe_down_grouped_tensor16)
-    metal_pipe_free(e.p_attn_batch_fast)
     metal_pipe_free(e.p_attn_batch_tiled)
     metal_pipe_free(e.p_moe_tiles)
     metal_pipe_free(e.p_attn_qk)
@@ -727,6 +857,7 @@ pub fn g4_free(mut e: G4Engine) needs { MetalSys } {
     metal_pipe_free(e.p_head_q4_softcap)
     metal_pipe_free(e.p_q8_to_q4)
     metal_pipe_free(e.p_tap_copy)
+    metal_pipe_free(e.p_softcap_rows)
     metal_pipe_free(e.p_argmax_rows)
     metal_pipe_free(e.p_gemv_b4)
     metal_pipe_free(e.p_gemv_b8)
@@ -832,7 +963,7 @@ priv fn g4_top5(e: G4Engine) -> str needs { std.Unsafe } {
 
 /// Run the prompt tokens through the model and write the last position's
 /// logits (f32 LE) to `out_path`.
-pub fn gemma4_logits(model_path: str, ids_path: str, out_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_logits(model_path: str, ids_path: str, out_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = g4_read_ids(ids_path)?
     let e = g4_load(model_path, shader_path, max_ctx)?
     let t0 = std.sys.Clock.now()
@@ -845,7 +976,7 @@ pub fn gemma4_logits(model_path: str, ids_path: str, out_path: str, shader_path:
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
     if rc != 0i32 {
-        fail std.Malformed { at: 36_001u64 }
+        fail EngineFail { at: 36_001u64 }
     }
     let t1 = std.sys.Clock.now()
     let ms = (t1 - t0).to_f64() / 1.0e6
@@ -864,7 +995,7 @@ pub fn gemma4_logits(model_path: str, ids_path: str, out_path: str, shader_path:
 }
 
 /// Greedy generation: prefill the prompt, then decode `n_gen` tokens.
-pub fn gemma4_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = g4_read_ids(ids_path)?
     let e = g4_load(model_path, shader_path, 512u64)?
     MetalSys.vm_cmd_begin(e.ctx.h)
@@ -876,7 +1007,7 @@ pub fn gemma4_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str) 
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc0 = MetalSys.vm_cmd_wait(e.ctx.h)
     if rc0 != 0i32 {
-        fail std.Malformed { at: 36_002u64 }
+        fail EngineFail { at: 36_002u64 }
     }
     let out = "prompt="
     out.push_u64(ids.len())
@@ -894,7 +1025,7 @@ pub fn gemma4_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str) 
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rca = MetalSys.vm_cmd_wait(e.ctx.h)
         if rca != 0i32 {
-            fail std.Malformed { at: 36_004u64 }
+            fail EngineFail { at: 36_004u64 }
         }
         let best_id = metal_read_u32(e.am_out, 0u64)
         let ta1 = std.sys.Clock.now()
@@ -906,7 +1037,7 @@ pub fn gemma4_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str) 
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rc = MetalSys.vm_cmd_wait(e.ctx.h)
         if rc != 0i32 {
-            fail std.Malformed { at: 36_003u64 }
+            fail EngineFail { at: 36_003u64 }
         }
         gpu_ns += (MetalSys.vm_cmd_gpu_ms(e.ctx.h) * 1.0e6).to_u64()
         g += 1u64
@@ -928,7 +1059,7 @@ pub fn gemma4_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str) 
 
 /// Steady-state decode benchmark: warm the GPU clock, then time `reps`
 /// single-token forwards (one command buffer + wait each).
-pub fn gemma4_bench(model_path: str, reps: u64, shader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_bench(model_path: str, reps: u64, shader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let e = g4_load(model_path, shader_path, 512u64)?
     // warmup: 8 tokens
     let w: u64 = 0
@@ -937,7 +1068,7 @@ pub fn gemma4_bench(model_path: str, reps: u64, shader_path: str) -> str needs {
         g4_forward(mut e, 2u32, w)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcw != 0i32 { fail std.Malformed { at: 39_001u64 } }
+        if rcw != 0i32 { fail EngineFail { at: 39_001u64 } }
         w += 1u64
     }
     let t0 = std.sys.Clock.now()
@@ -948,7 +1079,7 @@ pub fn gemma4_bench(model_path: str, reps: u64, shader_path: str) -> str needs {
         g4_forward(mut e, 2u32, 8u64 + r)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rc != 0i32 { fail std.Malformed { at: 39_002u64 } }
+        if rc != 0i32 { fail EngineFail { at: 39_002u64 } }
         gpu_ns += (MetalSys.vm_cmd_gpu_ms(e.ctx.h) * 1.0e6).to_u64()
         r += 1u64
     }
@@ -970,38 +1101,20 @@ pub fn gemma4_bench(model_path: str, reps: u64, shader_path: str) -> str needs {
 }
 
 priv fn g4_pipe_name(e: G4Engine, pipe: u64) -> str {
-    if pipe == e.p_add { return "add_inplace" }
-    if pipe == e.p_mul { return "mul_inplace" }
-    if pipe == e.p_scale { return "scale_inplace" }
-    if pipe == e.p_copy { return "copy_f32" }
-    if pipe == e.p_softcap { return "softcap" }
     if pipe == e.p_norm { return "rms_norm" }
-    if pipe == e.p_rope { return "rope_neox" }
     if pipe == e.p_attn { return "attention_decode" }
-    if pipe == e.p_gelu_mul { return "gelu_mul" }
     if pipe == e.p_moe_gelu_mul { return "moe_gelu_mul" }
     if pipe == e.p_gemv_q4 { return "gemv_q4_0_f32x" }
     if pipe == e.p_gemv_q8 { return "gemv_q8_0_f32x" }
     if pipe == e.p_moe_gu { return "gemv_q4_0_moe_f32x" }
     if pipe == e.p_moe_down { return "gemv_q4_0_moe_down_f32x" }
-    if pipe == e.p_moe_combine { return "moe_combine" }
-    if pipe == e.p_router { return "router_topk" }
     if pipe == e.p_embed { return "embed_q8_0" }
-    if pipe == e.p_kv_store { return "kv_store" }
     if pipe == e.p_qkv { return "gemv_q4_0_qkv" }
     if pipe == e.p_gate_up { return "gemv_q4_0_gate_up_gelu" }
     if pipe == e.p_moe_gu_gelu { return "gemv_q4_0_moe_gate_up_gelu" }
-    if pipe == e.p_qkv_norm { return "qkv_norm" }
-    if pipe == e.p_rope_qk { return "rope_qk" }
-    if pipe == e.p_kv_store_kv { return "kv_store_kv" }
-    if pipe == e.p_norm_epi { return "rms_norm_epilogue" }
-    if pipe == e.p_add_scale { return "add_scale" }
     if pipe == e.p_argmax_partial { return "argmax_partial" }
     if pipe == e.p_argmax_final { return "argmax_final" }
-    if pipe == e.p_router_prep { return "router_prep" }
-    if pipe == e.p_gemv_f32 { return "gemv_f32" }
     if pipe == e.p_router_select { return "router_select" }
-    if pipe == e.p_head_softcap { return "gemv_q8_0_f32x_softcap" }
     if pipe == e.p_norm_epi3 { return "rms_norm_epilogue3" }
     if pipe == e.p_norm_epi2 { return "rms_norm_epilogue2" }
     if pipe == e.p_norm_epi_moe { return "rms_norm_epilogue_moe" }
@@ -1011,21 +1124,13 @@ priv fn g4_pipe_name(e: G4Engine, pipe: u64) -> str {
     if pipe == e.p_embed_batch { return "embed_q8_0_batch" }
     if pipe == e.p_qkv_post_batch { return "qkv_post_batch" }
     if pipe == e.p_rope_table_batch { return "rope_table_batch" }
-    if pipe == e.p_attn_batch { return "attention_batch" }
     if pipe == e.p_norm_epi3_batch { return "rms_norm_epilogue3_batch" }
     if pipe == e.p_norm_epi2_batch { return "rms_norm_epilogue2_batch" }
     if pipe == e.p_norm_epi_moe_batch { return "rms_norm_epilogue_moe_batch" }
-    if pipe == e.p_router_gemv_batch { return "router_gemv_batch" }
     if pipe == e.p_router_select_batch { return "router_select_batch" }
-    if pipe == e.p_moe_gu_batch { return "gemv_q4_0_moe_batch" }
-    if pipe == e.p_moe_down_batch { return "gemv_q4_0_moe_down_batch" }
     if pipe == e.p_moe_gelu_batch { return "moe_gelu_mul_batch" }
     if pipe == e.p_gelu_batch { return "gelu_mul_batch" }
     if pipe == e.p_moe_group { return "moe_group" }
-    if pipe == e.p_moe_gu_grouped { return "moe_gu_grouped" }
-    if pipe == e.p_moe_down_grouped { return "moe_down_grouped" }
-    if pipe == e.p_moe_gu_grouped_small { return "moe_gu_grouped_small" }
-    if pipe == e.p_moe_down_grouped_small { return "moe_down_grouped_small" }
     if pipe == e.p_f32_to_half { return "f32_to_half" }
     if pipe == e.p_gemm_tensor { return "gemm_tensor_q4_0" }
     if pipe == e.p_gemm_tensor_n64 { return "gemm_tensor_q4_0_n64" }
@@ -1037,7 +1142,6 @@ priv fn g4_pipe_name(e: G4Engine, pipe: u64) -> str {
     if pipe == e.p_moe_down_grouped_tensor { return "moe_down_grouped_tensor" }
     if pipe == e.p_moe_gu_grouped_tensor16 { return "moe_gu_grouped_tensor16" }
     if pipe == e.p_moe_down_grouped_tensor16 { return "moe_down_grouped_tensor16" }
-    if pipe == e.p_attn_batch_fast { return "attention_batch_fast" }
     if pipe == e.p_attn_batch_tiled { return "attention_batch_tiled" }
     if pipe == e.p_moe_tiles { return "moe_tiles" }
     if pipe == e.p_attn_qk { return "attn_qk_tensor" }
@@ -1046,6 +1150,7 @@ priv fn g4_pipe_name(e: G4Engine, pipe: u64) -> str {
     if pipe == e.p_head_q4_softcap { return "gemv_q4_0_f32x_softcap" }
     if pipe == e.p_q8_to_q4 { return "q8_to_q4" }
     if pipe == e.p_tap_copy { return "tap_copy" }
+    if pipe == e.p_softcap_rows { return "softcap_rows" }
     if pipe == e.p_argmax_rows { return "argmax_rows" }
     if pipe == 999999u64 { return "total" }
     if pipe == e.p_gemv_b4 { return "gemv_q4_0_batch4" }
@@ -1062,7 +1167,7 @@ priv fn g4_pipe_name(e: G4Engine, pipe: u64) -> str {
 
 /// Profile one token: per-pipeline GPU time (each dispatch committed and
 /// waited separately, so this measures kernel time plus per-dispatch overhead).
-pub fn gemma4_profile(model_path: str, shader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_profile(model_path: str, shader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let e = g4_load(model_path, shader_path, 512u64)?
     // warm up the fanless M5 GPU clock before profiling
     let w: u64 = 0
@@ -1071,7 +1176,7 @@ pub fn gemma4_profile(model_path: str, shader_path: str) -> str needs { MetalSys
         g4_forward(mut e, 2u32, w)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcw != 0i32 { fail std.Malformed { at: 39_099u64 } }
+        if rcw != 0i32 { fail EngineFail { at: 39_099u64 } }
         w += 1u64
     }
     e.profile = true
@@ -1079,7 +1184,7 @@ pub fn gemma4_profile(model_path: str, shader_path: str) -> str needs { MetalSys
     g4_forward(mut e, 2u32, 0u64)?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail std.Malformed { at: 39_100u64 } }
+    if rc != 0i32 { fail EngineFail { at: 39_100u64 } }
     let out = ""
     let total: f64 = 0.0
     for k in e.prof.keys_view() {
@@ -1117,7 +1222,7 @@ pub fn gemma4_profile(model_path: str, shader_path: str) -> str needs { MetalSys
 }
 
 /// Microbenchmark the hot kernels in isolation (one command buffer, many reps).
-pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let e = g4_load(model_path, shader_path, 512u64)?
     let cfg = e.cfg
     let n_embd = cfg.n_embd
@@ -1154,7 +1259,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc1 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc1 != 0i32 { fail std.Malformed { at: 39_200u64 } }
+    if rc1 != 0i32 { fail EngineFail { at: 39_200u64 } }
     let t1 = std.sys.Clock.now()
     let ms1 = (t1 - t0).to_f64() / 1.0e6
     out.push("moe_gate_up_gelu: ")
@@ -1176,7 +1281,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc1b = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc1b != 0i32 { fail std.Malformed { at: 39_204u64 } }
+    if rc1b != 0i32 { fail EngineFail { at: 39_204u64 } }
     let t1b = std.sys.Clock.now()
     let ms1b = (t1b - t0b).to_f64() / 1.0e6
     out.push("moe_gate_up_nofuse: ")
@@ -1200,7 +1305,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc2 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc2 != 0i32 { fail std.Malformed { at: 39_201u64 } }
+    if rc2 != 0i32 { fail EngineFail { at: 39_201u64 } }
     let t3 = std.sys.Clock.now()
     let ms2 = (t3 - t2).to_f64() / 1.0e6
     out.push("moe_down: ")
@@ -1224,7 +1329,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc3 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc3 != 0i32 { fail std.Malformed { at: 39_202u64 } }
+    if rc3 != 0i32 { fail EngineFail { at: 39_202u64 } }
     let t5 = std.sys.Clock.now()
     let ms3 = (t5 - t4).to_f64() / 1.0e6
     out.push("qkv: ")
@@ -1247,7 +1352,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc4 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc4 != 0i32 { fail std.Malformed { at: 39_203u64 } }
+    if rc4 != 0i32 { fail EngineFail { at: 39_203u64 } }
     let t7 = std.sys.Clock.now()
     let ms4 = (t7 - t6).to_f64() / 1.0e6
     out.push("head: ")
@@ -1270,7 +1375,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc5 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc5 != 0i32 { fail std.Malformed { at: 39_205u64 } }
+    if rc5 != 0i32 { fail EngineFail { at: 39_205u64 } }
     let t9 = std.sys.Clock.now()
     out.push("attention: ")
     std.text.push_f64(mut out, (t9 - t8).to_f64() / 1.0e6 / reps.to_f64(), 4u8)
@@ -1287,7 +1392,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc6 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc6 != 0i32 { fail std.Malformed { at: 39_206u64 } }
+    if rc6 != 0i32 { fail EngineFail { at: 39_206u64 } }
     let t11 = std.sys.Clock.now()
     out.push("router_select: ")
     std.text.push_f64(mut out, (t11 - t10).to_f64() / 1.0e6 / reps.to_f64(), 4u8)
@@ -1304,7 +1409,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc7 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc7 != 0i32 { fail std.Malformed { at: 39_207u64 } }
+    if rc7 != 0i32 { fail EngineFail { at: 39_207u64 } }
     let t13 = std.sys.Clock.now()
     out.push("moe_gelu_mul: ")
     std.text.push_f64(mut out, (t13 - t12).to_f64() / 1.0e6 / reps.to_f64(), 4u8)
@@ -1322,7 +1427,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc8 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc8 != 0i32 { fail std.Malformed { at: 39_208u64 } }
+    if rc8 != 0i32 { fail EngineFail { at: 39_208u64 } }
     let t15 = std.sys.Clock.now()
     out.push("norm_epi3: ")
     std.text.push_f64(mut out, (t15 - t14).to_f64() / 1.0e6 / reps.to_f64(), 4u8)
@@ -1343,7 +1448,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc9 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc9 != 0i32 { fail std.Malformed { at: 39_209u64 } }
+    if rc9 != 0i32 { fail EngineFail { at: 39_209u64 } }
     let t17 = std.sys.Clock.now()
     out.push("o_gemv: ")
     std.text.push_f64(mut out, (t17 - t16).to_f64() / 1.0e6 / reps.to_f64(), 4u8)
@@ -1364,7 +1469,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc10 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc10 != 0i32 { fail std.Malformed { at: 39_210u64 } }
+    if rc10 != 0i32 { fail EngineFail { at: 39_210u64 } }
     let t19 = std.sys.Clock.now()
     out.push("gate_up_gelu: ")
     std.text.push_f64(mut out, (t19 - t18).to_f64() / 1.0e6 / reps.to_f64(), 4u8)
@@ -1377,7 +1482,7 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
 }
 
 /// Test and benchmark the prefill GEMM on blk.0.attn_q.weight (M=4096, K=2816).
-pub fn gemma4_gemm_test(model_path: str, shader_path: str, n_tokens: u64, reps: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_gemm_test(model_path: str, shader_path: str, n_tokens: u64, reps: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let e = g4_load(model_path, shader_path, 512u64)?
     let L = e.layers[0]
     let m = e.cfg.n_head * L.head_dim
@@ -1402,7 +1507,7 @@ pub fn gemma4_gemm_test(model_path: str, shader_path: str, n_tokens: u64, reps: 
     g4_dispatch(mut e, e.p_gemm, [e.wbuf.h, xbuf.h, ybuf.h], [L.wq, 0u64, 0u64], gx, gy, 1u32, 128u32, 1u32, 1u32, gp[..])?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc0 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc0 != 0i32 { fail std.Malformed { at: 39_300u64 } }
+    if rc0 != 0i32 { fail EngineFail { at: 39_300u64 } }
     // check 8 (token, feature) pairs against a CPU dot
     let ok: u64 = 0
     let worst: f64 = 0.0
@@ -1442,7 +1547,7 @@ pub fn gemma4_gemm_test(model_path: str, shader_path: str, n_tokens: u64, reps: 
     g4_dispatch(mut e, e.p_gemm, [e.wbuf.h, xbuf.h, ybuf2.h], [L.wq, 0u64, 0u64], gx, gy, 1u32, 128u32, 1u32, 1u32, gp[..])?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rcd = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rcd != 0i32 { fail std.Malformed { at: 39_302u64 } }
+    if rcd != 0i32 { fail EngineFail { at: 39_302u64 } }
     let ndiff: u64 = 0
     let di: u64 = 0
     while di < n_tokens * m {
@@ -1462,7 +1567,7 @@ pub fn gemma4_gemm_test(model_path: str, shader_path: str, n_tokens: u64, reps: 
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc1 = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc1 != 0i32 { fail std.Malformed { at: 39_301u64 } }
+    if rc1 != 0i32 { fail EngineFail { at: 39_301u64 } }
     let t1 = std.sys.Clock.now()
     let ms = (t1 - t0).to_f64() / 1.0e6
     let flops = 2.0 * m.to_f64() * n_tokens.to_f64() * k.to_f64() * reps.to_f64()
@@ -1492,7 +1597,7 @@ pub fn gemma4_gemm_test(model_path: str, shader_path: str, n_tokens: u64, reps: 
 
 /// Batched prefill: run `n_tokens` tokens starting at position `pos0` through
 /// the model in one command buffer; the last token's logits land in `e.logits`.
-pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_layers: u64, dump_dir: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_layers: u64, dump_dir: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     if pos0 + n_tokens > e.max_ctx { fail std.Malformed { at: 40_021u64 } }
     let cfg = e.cfg
     let N = n_tokens
@@ -1502,45 +1607,84 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
     let n_ff_exp = cfg.n_ff_exp
     let n_slots = cfg.n_expert_used
     let n_head = cfg.n_head
-    let x = metal_buf_new(e.ctx, N_pad * n_embd * 4u64)?
-    let xn = metal_buf_new(e.ctx, N_pad * n_embd * 4u64)?
-    let xn2 = metal_buf_new(e.ctx, N_pad * n_embd * 4u64)?
-    let q = metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 4u64)?
-    let k = metal_buf_new(e.ctx, N_pad * 8u64 * 512u64 * 4u64)?
-    let v = metal_buf_new(e.ctx, N_pad * 8u64 * 512u64 * 4u64)?
-    let attn_out = metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 4u64)?
-    let gate_buf = metal_buf_new(e.ctx, N_pad * n_ff * 4u64)?
-    let up_buf = metal_buf_new(e.ctx, N_pad * n_ff * 4u64)?
-    let act = metal_buf_new(e.ctx, N_pad * n_ff * 4u64)?
-    let ffn = metal_buf_new(e.ctx, N_pad * n_embd * 4u64)?
-    let moe_gu = metal_buf_new(e.ctx, N_pad * n_slots * 2u64 * n_ff_exp * 4u64)?
-    let moe_act = metal_buf_new(e.ctx, N_pad * n_slots * n_ff_exp * 4u64)?
-    let moe_part = metal_buf_new(e.ctx, N_pad * n_slots * n_embd * 2u64)?
-    let moe_out = metal_buf_new(e.ctx, N_pad * n_embd * 4u64)?
-    let router_ids = metal_buf_new(e.ctx, N_pad * n_slots * 4u64)?
-    let router_wts = metal_buf_new(e.ctx, N_pad * n_slots * 4u64)?
-    let router_logits = metal_buf_new(e.ctx, N_pad * cfg.n_expert * 4u64)?
-    let tok_buf = metal_buf_new(e.ctx, N_pad * 4u64)?
-    let moe_counts = metal_buf_new(e.ctx, cfg.n_expert * 4u64)?
-    let moe_offsets = metal_buf_new(e.ctx, (cfg.n_expert + 1u64) * 4u64)?
-    let moe_cursor = metal_buf_new(e.ctx, cfg.n_expert * 4u64)?
-    let moe_sorted_tokens = metal_buf_new(e.ctx, N * n_slots * 4u64)?
-    let moe_sorted_weights = metal_buf_new(e.ctx, N * n_slots * 4u64)?
-    let xn_h = metal_buf_new(e.ctx, N_pad * n_embd * 2u64)?
-    let attn_out_h = metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 2u64)?
-    let act_h = metal_buf_new(e.ctx, N_pad * n_ff * 2u64)?
-    let moe_act_h = metal_buf_new(e.ctx, N_pad * n_slots * n_ff_exp * 2u64)?
-    let router_x_h = metal_buf_new(e.ctx, N_pad * n_embd * 2u64)?
-    let x_sorted = metal_buf_new(e.ctx, N * n_slots * n_embd * 2u64)?
-    let pos_of = metal_buf_new(e.ctx, N * n_slots * 4u64)?
+    let x = if N_pad <= GBATCH_CAP { e.batch.x } else { metal_buf_new(e.ctx, N_pad * n_embd * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(x) }
+    let xn = if N_pad <= GBATCH_CAP { e.batch.xn } else { metal_buf_new(e.ctx, N_pad * n_embd * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(xn) }
+    let xn2 = if N_pad <= GBATCH_CAP { e.batch.xn2 } else { metal_buf_new(e.ctx, N_pad * n_embd * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(xn2) }
+    let q = if N_pad <= GBATCH_CAP { e.batch.q } else { metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(q) }
+    let k = if N_pad <= GBATCH_CAP { e.batch.k } else { metal_buf_new(e.ctx, N_pad * 8u64 * 512u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(k) }
+    let v = if N_pad <= GBATCH_CAP { e.batch.v } else { metal_buf_new(e.ctx, N_pad * 8u64 * 512u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(v) }
+    let attn_out = if N_pad <= GBATCH_CAP { e.batch.attn_out } else { metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(attn_out) }
+    let gate_buf = if N_pad <= GBATCH_CAP { e.batch.gate_buf } else { metal_buf_new(e.ctx, N_pad * n_ff * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(gate_buf) }
+    let up_buf = if N_pad <= GBATCH_CAP { e.batch.up_buf } else { metal_buf_new(e.ctx, N_pad * n_ff * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(up_buf) }
+    let act = if N_pad <= GBATCH_CAP { e.batch.act } else { metal_buf_new(e.ctx, N_pad * n_ff * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(act) }
+    let ffn = if N_pad <= GBATCH_CAP { e.batch.ffn } else { metal_buf_new(e.ctx, N_pad * n_embd * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(ffn) }
+    let moe_gu = if N_pad <= GBATCH_CAP { e.batch.moe_gu } else { metal_buf_new(e.ctx, N_pad * n_slots * 2u64 * n_ff_exp * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_gu) }
+    let moe_act = if N_pad <= GBATCH_CAP { e.batch.moe_act } else { metal_buf_new(e.ctx, N_pad * n_slots * n_ff_exp * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_act) }
+    let moe_part = if N_pad <= GBATCH_CAP { e.batch.moe_part } else { metal_buf_new(e.ctx, N_pad * n_slots * n_embd * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_part) }
+    let router_ids = if N_pad <= GBATCH_CAP { e.batch.router_ids } else { metal_buf_new(e.ctx, N_pad * n_slots * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(router_ids) }
+    let router_wts = if N_pad <= GBATCH_CAP { e.batch.router_wts } else { metal_buf_new(e.ctx, N_pad * n_slots * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(router_wts) }
+    let router_logits = if N_pad <= GBATCH_CAP { e.batch.router_logits } else { metal_buf_new(e.ctx, N_pad * cfg.n_expert * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(router_logits) }
+    let tok_buf = if N_pad <= GBATCH_CAP { e.batch.tok_buf } else { metal_buf_new(e.ctx, N_pad * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(tok_buf) }
+    let moe_counts = if N_pad <= GBATCH_CAP { e.batch.moe_counts } else { metal_buf_new(e.ctx, cfg.n_expert * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_counts) }
+    let moe_offsets = if N_pad <= GBATCH_CAP { e.batch.moe_offsets } else { metal_buf_new(e.ctx, (cfg.n_expert + 1u64) * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_offsets) }
+    let moe_cursor = if N_pad <= GBATCH_CAP { e.batch.moe_cursor } else { metal_buf_new(e.ctx, cfg.n_expert * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_cursor) }
+    let moe_sorted_tokens = if N_pad <= GBATCH_CAP { e.batch.moe_sorted_tokens } else { metal_buf_new(e.ctx, N * n_slots * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_sorted_tokens) }
+    let moe_sorted_weights = if N_pad <= GBATCH_CAP { e.batch.moe_sorted_weights } else { metal_buf_new(e.ctx, N * n_slots * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_sorted_weights) }
+    let xn_h = if N_pad <= GBATCH_CAP { e.batch.xn_h } else { metal_buf_new(e.ctx, N_pad * n_embd * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(xn_h) }
+    let attn_out_h = if N_pad <= GBATCH_CAP { e.batch.attn_out_h } else { metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(attn_out_h) }
+    let act_h = if N_pad <= GBATCH_CAP { e.batch.act_h } else { metal_buf_new(e.ctx, N_pad * n_ff * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(act_h) }
+    let moe_act_h = if N_pad <= GBATCH_CAP { e.batch.moe_act_h } else { metal_buf_new(e.ctx, N_pad * n_slots * n_ff_exp * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_act_h) }
+    let router_x_h = if N_pad <= GBATCH_CAP { e.batch.router_x_h } else { metal_buf_new(e.ctx, N_pad * n_embd * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(router_x_h) }
+    let x_sorted = if N_pad <= GBATCH_CAP { e.batch.x_sorted } else { metal_buf_new(e.ctx, N * n_slots * n_embd * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(x_sorted) }
+    let pos_of = if N_pad <= GBATCH_CAP { e.batch.pos_of } else { metal_buf_new(e.ctx, N * n_slots * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(pos_of) }
     let max_tiles_bound = 2u64 * cfg.n_expert + (N * n_slots + 31u64) / 32u64
-    let moe_tiles_buf = metal_buf_new(e.ctx, max_tiles_bound * 3u64 * 4u64)?
-    let moe_num_tiles = metal_buf_new(e.ctx, 16u64)?
-    let q_h = metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 2u64)?
-    let rope_cos = metal_buf_new(e.ctx, N_pad * 256u64 * 4u64)?
-    let rope_sin = metal_buf_new(e.ctx, N_pad * 256u64 * 4u64)?
-    let attn_s = metal_buf_new(e.ctx, n_head * N_pad * N_pad * 4u64)?
-    let attn_p = metal_buf_new(e.ctx, n_head * N_pad * N_pad * 2u64)?
+    // 32-token grouped tiles: sum ceil(count/32) <= n_expert + ceil(slots/32);
+    // grid y can use this tighter bound while the shared tile buffer keeps max_tiles_bound.
+    let tiles32_bound = cfg.n_expert + (N * n_slots + 31u64) / 32u64
+    let moe_tiles_buf = if N_pad <= GBATCH_CAP { e.batch.moe_tiles_buf } else { metal_buf_new(e.ctx, max_tiles_bound * 3u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_tiles_buf) }
+    let moe_num_tiles = if N_pad <= GBATCH_CAP { e.batch.moe_num_tiles } else { metal_buf_new(e.ctx, 16u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_num_tiles) }
+    let q_h = if N_pad <= GBATCH_CAP { e.batch.q_h } else { metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(q_h) }
+    let rope_cos = if N_pad <= GBATCH_CAP { e.batch.rope_cos } else { metal_buf_new(e.ctx, N_pad * 256u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(rope_cos) }
+    let rope_sin = if N_pad <= GBATCH_CAP { e.batch.rope_sin } else { metal_buf_new(e.ctx, N_pad * 256u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(rope_sin) }
+    let attn_s = if N_pad <= GBATCH_CAP { e.batch.attn_s } else { metal_buf_new(e.ctx, n_head * N_pad * N_pad * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(attn_s) }
+    let attn_p = if N_pad <= GBATCH_CAP { e.batch.attn_p } else { metal_buf_new(e.ctx, n_head * N_pad * N_pad * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(attn_p) }
     let ti: u64 = 0
     while ti < N {
         metal_write_u32(tok_buf, ti * 4u64, tokens[ti])
@@ -1569,7 +1713,7 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
 
         // QKV GEMMs: [N, n_embd] x W -> [N, q_dim/kv_dim]
         let use_n64 = N > 32u64
-        let gy_t = if use_n64 { ((N + 63u64) / 64u64).to_u32() } else { ((N + 31u64) / 32u64).to_u32() }
+        let gy_t = if use_n64 { ((N + 127u64) / 128u64).to_u32() } else { ((N + 31u64) / 32u64).to_u32() }
         let gemm_pipe = if use_n64 { e.p_gemm_tensor_n64 } else { e.p_gemm_tensor }
         let gemm_gy = gy_t
         let gqp = g4_params([q_dim.to_u32(), N.to_u32(), n_embd.to_u32(), rs_e.to_u32()])
@@ -1581,11 +1725,13 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
         let rtp = g4_params([N.to_u32(), (hd / 2u64).to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, pos0.to_u32(), 0u32, 0u32, 0u32])
         g4_dispatch(mut e, e.p_rope_table_batch, [e.wbuf.h, rope_cos.h, rope_sin.h],
             [e.rope_freqs, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rtp[..])?
-        let qpp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos0.to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, e.max_ctx.to_u32(), cfg.eps.to_bits()])
+        let use_tensor_attn = N <= 1024u64 && pos0 == 0u64 && ((N + 31u64) / 32u64) * 32u64 <= e.max_ctx && (!L.is_swa || N <= cfg.n_swa)
+        let skip_q = if use_tensor_attn { 1u32 } else { 0u32 }
+        let qpp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos0.to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, e.max_ctx.to_u32(), cfg.eps.to_bits(), skip_q])
         g4_dispatch(mut e, e.p_qkv_post_batch, [q.h, k.h, v.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.kv_k[il].h, e.kv_v[il].h, q_h.h, rope_cos.h, rope_sin.h],
             [0u64, 0u64, 0u64, L.q_norm, L.k_norm, e.rope_freqs, 0u64, 0u64, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 1024u32, 1u32, 1u32, qpp[..])?
         // attention: TensorOps QK -> softmax -> PV (fallback to tiled for N > 1024)
-        if N <= 1024u64 {
+        if use_tensor_attn {
             let qkp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), N.to_u32(), e.max_ctx.to_u32(), N_pad.to_u32()])
             g4_dispatch(mut e, e.p_attn_qk, [q_h.h, e.kv_k[il].h, attn_s.h], [0u64, 0u64, 0u64], n_head.to_u32(), ((N + 31u64) / 32u64).to_u32(), ((N + 31u64) / 32u64).to_u32(), 128u32, 1u32, 1u32, qkp[..])?
             let smp = g4_params([N.to_u32(), std.f32.to_bits(1.0f32), N_pad.to_u32(), 0u32])
@@ -1644,7 +1790,7 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
         g4_dispatch(mut e, e.p_moe_gu_grouped_tensor16, [e.wbuf.h, x_sorted.h, moe_gu.h, moe_tiles_buf.h, moe_num_tiles.h],
             [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
         g4_dispatch(mut e, e.p_moe_gu_grouped_tensor, [e.wbuf.h, x_sorted.h, moe_gu.h, moe_tiles_buf.h, moe_num_tiles.h],
-            [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), max_tiles_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
+            [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
         let mgb = g4_params([n_ff_exp.to_u32(), n_slots.to_u32(), N.to_u32(), 0u32])
         g4_dispatch(mut e, e.p_moe_gelu_batch, [moe_gu.h, moe_act.h, moe_act_h.h], [0u64, 0u64, 0u64], ((N * n_slots * n_ff_exp + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mgb[..])?
         let dn_rs = (n_ff_exp / 32u64) * 18u64
@@ -1653,19 +1799,20 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
         g4_dispatch(mut e, e.p_moe_down_grouped_tensor16, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
             [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
         g4_dispatch(mut e, e.p_moe_down_grouped_tensor, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
-            [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), max_tiles_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
+            [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
         // ffn = ffn + rms_norm(sum(partials)) * ffn_post_norm_2
         let mnp = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), n_slots.to_u32()])
         g4_dispatch(mut e, e.p_norm_epi_moe_batch, [moe_part.h, ffn.h, e.wbuf.h, ffn.h, pos_of.h, moe_sorted_weights.h], [0u64, 0u64, L.ffn_post_norm_2, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mnp[..])?
         // x = (rms_norm(ffn)*ffn_post_norm + attn_out)*layer_scale; xn = rms_norm(x)*next_norm
         let next_w = if il + 1u64 < cfg.n_layer { e.layers[il + 1u64].attn_norm } else { e.output_norm }
-        let e2p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), 0u32])
+        let skip_xn = if il + 1u64 < cfg.n_layer { 1u32 } else { 0u32 }
+        let e2p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), skip_xn])
         g4_dispatch(mut e, e.p_norm_epi2_batch, [ffn.h, attn_out.h, e.wbuf.h, e.wbuf.h, x.h, xn.h, xn_h.h],
             [0u64, 0u64, L.ffn_post_norm, next_w, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, e2p[..])?
         if dump_dir.len() > 0u64 {
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rcw != 0i32 { fail std.Malformed { at: 36_102u64 } }
+            if rcw != 0i32 { fail EngineFail { at: 36_102u64 } }
             let path = dump_dir.concat("/layer-")
             path.push_u64(il)
             path.push(".bin")
@@ -1689,55 +1836,17 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
     let h_gx = ((cfg.n_vocab + 3u64) / 4u64).to_u32()
     g4_dispatch(mut e, e.p_head_q4_softcap, [e.head_q4.h, xn.h, e.logits.h], [0u64, last_off, 0u64], h_gx, 1u32, 1u32, 128u32, 1u32, 1u32, hcap[..])?
 
-    metal_buf_free(x)
-    metal_buf_free(xn)
-    metal_buf_free(xn2)
-    metal_buf_free(q)
-    metal_buf_free(k)
-    metal_buf_free(v)
-    metal_buf_free(attn_out)
-    metal_buf_free(gate_buf)
-    metal_buf_free(up_buf)
-    metal_buf_free(act)
-    metal_buf_free(ffn)
-    metal_buf_free(moe_gu)
-    metal_buf_free(moe_act)
-    metal_buf_free(moe_part)
-    metal_buf_free(moe_out)
-    metal_buf_free(router_ids)
-    metal_buf_free(router_wts)
-    metal_buf_free(router_logits)
-    metal_buf_free(tok_buf)
-    metal_buf_free(moe_counts)
-    metal_buf_free(moe_offsets)
-    metal_buf_free(moe_cursor)
-    metal_buf_free(moe_sorted_tokens)
-    metal_buf_free(moe_sorted_weights)
-    metal_buf_free(xn_h)
-    metal_buf_free(attn_out_h)
-    metal_buf_free(act_h)
-    metal_buf_free(moe_act_h)
-    metal_buf_free(router_x_h)
-    metal_buf_free(x_sorted)
-    metal_buf_free(pos_of)
-    metal_buf_free(moe_tiles_buf)
-    metal_buf_free(moe_num_tiles)
-    metal_buf_free(q_h)
-    metal_buf_free(rope_cos)
-    metal_buf_free(rope_sin)
-    metal_buf_free(attn_s)
-    metal_buf_free(attn_p)
 }
 
 
-priv fn g4_dense_mm(mut e: G4Engine, w: u64, x: MetalBuf, y: MetalBuf, m: u64, n: u64, k: u64, rs: u64) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn g4_dense_mm(mut e: G4Engine, w: u64, x: MetalBuf, y: MetalBuf, m: u64, n: u64, k: u64, rs: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     if n <= 16u64 {
         let p = g4_params([m.to_u32(), n.to_u32(), k.to_u32(), rs.to_u32()])
         let pipe = if n <= 4u64 { e.p_gemv_b4 } else if n <= 8u64 { e.p_gemv_b8 } else { e.p_gemv_b16 }
         g4_dispatch(mut e, pipe, [e.wbuf.h, x.h, y.h], [w, 0u64, 0u64], ((m + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, p[..])?
     } else if n > 32u64 {
         let p = g4_params([m.to_u32(), n.to_u32(), k.to_u32(), rs.to_u32()])
-        g4_dispatch(mut e, e.p_gemm_tensor_n64, [e.wbuf.h, x.h, y.h], [w, 0u64, 0u64], ((m + 63u64) / 64u64).to_u32(), ((n + 63u64) / 64u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
+        g4_dispatch(mut e, e.p_gemm_tensor_n64, [e.wbuf.h, x.h, y.h], [w, 0u64, 0u64], ((m + 63u64) / 64u64).to_u32(), ((n + 127u64) / 128u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
     } else {
         let p = g4_params([m.to_u32(), n.to_u32(), k.to_u32(), rs.to_u32()])
         g4_dispatch(mut e, e.p_gemm_tensor, [e.wbuf.h, x.h, y.h], [w, 0u64, 0u64], ((m + 63u64) / 64u64).to_u32(), ((n + 31u64) / 32u64).to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
@@ -1749,7 +1858,7 @@ priv fn g4_dense_mm(mut e: G4Engine, w: u64, x: MetalBuf, y: MetalBuf, m: u64, n
 /// each layer in `tap_layers` into `feats` ([N, n_taps, n_embd] f32), and
 /// optionally computes all-row logits + argmax (`logits_all` [N, n_vocab] f32,
 /// `argmax_out` [N] u32). Used for speculative verification.
-pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_layers: [u64], feats: MetalBuf, logits_all: MetalBuf, argmax_out: MetalBuf, want_logits: bool) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_layers: [u64], feats: MetalBuf, logits_all: MetalBuf, argmax_out: MetalBuf, want_logits: bool) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
     let cfg = e.cfg
     let N = n_tokens
     if pos0 + N > e.max_ctx { fail std.Malformed { at: 40_020u64 } }
@@ -1760,45 +1869,84 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
     let n_slots = cfg.n_expert_used
     let n_head = cfg.n_head
     let n_taps = tap_layers.len
-    let x = metal_buf_new(e.ctx, N_pad * n_embd * 4u64)?
-    let xn = metal_buf_new(e.ctx, N_pad * n_embd * 4u64)?
-    let xn2 = metal_buf_new(e.ctx, N_pad * n_embd * 4u64)?
-    let q = metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 4u64)?
-    let k = metal_buf_new(e.ctx, N_pad * 8u64 * 512u64 * 4u64)?
-    let v = metal_buf_new(e.ctx, N_pad * 8u64 * 512u64 * 4u64)?
-    let attn_out = metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 4u64)?
-    let gate_buf = metal_buf_new(e.ctx, N_pad * n_ff * 4u64)?
-    let up_buf = metal_buf_new(e.ctx, N_pad * n_ff * 4u64)?
-    let act = metal_buf_new(e.ctx, N_pad * n_ff * 4u64)?
-    let ffn = metal_buf_new(e.ctx, N_pad * n_embd * 4u64)?
-    let moe_gu = metal_buf_new(e.ctx, N_pad * n_slots * 2u64 * n_ff_exp * 4u64)?
-    let moe_act = metal_buf_new(e.ctx, N_pad * n_slots * n_ff_exp * 4u64)?
-    let moe_part = metal_buf_new(e.ctx, N_pad * n_slots * n_embd * 2u64)?
-    let moe_out = metal_buf_new(e.ctx, N_pad * n_embd * 4u64)?
-    let router_ids = metal_buf_new(e.ctx, N_pad * n_slots * 4u64)?
-    let router_wts = metal_buf_new(e.ctx, N_pad * n_slots * 4u64)?
-    let router_logits = metal_buf_new(e.ctx, N_pad * cfg.n_expert * 4u64)?
-    let tok_buf = metal_buf_new(e.ctx, N_pad * 4u64)?
-    let moe_counts = metal_buf_new(e.ctx, cfg.n_expert * 4u64)?
-    let moe_offsets = metal_buf_new(e.ctx, (cfg.n_expert + 1u64) * 4u64)?
-    let moe_cursor = metal_buf_new(e.ctx, cfg.n_expert * 4u64)?
-    let moe_sorted_tokens = metal_buf_new(e.ctx, N * n_slots * 4u64)?
-    let moe_sorted_weights = metal_buf_new(e.ctx, N * n_slots * 4u64)?
-    let xn_h = metal_buf_new(e.ctx, N_pad * n_embd * 2u64)?
-    let attn_out_h = metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 2u64)?
-    let act_h = metal_buf_new(e.ctx, N_pad * n_ff * 2u64)?
-    let moe_act_h = metal_buf_new(e.ctx, N_pad * n_slots * n_ff_exp * 2u64)?
-    let router_x_h = metal_buf_new(e.ctx, N_pad * n_embd * 2u64)?
-    let x_sorted = metal_buf_new(e.ctx, N * n_slots * n_embd * 2u64)?
-    let pos_of = metal_buf_new(e.ctx, N * n_slots * 4u64)?
+    let x = if N_pad <= GBATCH_CAP { e.batch.x } else { metal_buf_new(e.ctx, N_pad * n_embd * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(x) }
+    let xn = if N_pad <= GBATCH_CAP { e.batch.xn } else { metal_buf_new(e.ctx, N_pad * n_embd * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(xn) }
+    let xn2 = if N_pad <= GBATCH_CAP { e.batch.xn2 } else { metal_buf_new(e.ctx, N_pad * n_embd * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(xn2) }
+    let q = if N_pad <= GBATCH_CAP { e.batch.q } else { metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(q) }
+    let k = if N_pad <= GBATCH_CAP { e.batch.k } else { metal_buf_new(e.ctx, N_pad * 8u64 * 512u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(k) }
+    let v = if N_pad <= GBATCH_CAP { e.batch.v } else { metal_buf_new(e.ctx, N_pad * 8u64 * 512u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(v) }
+    let attn_out = if N_pad <= GBATCH_CAP { e.batch.attn_out } else { metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(attn_out) }
+    let gate_buf = if N_pad <= GBATCH_CAP { e.batch.gate_buf } else { metal_buf_new(e.ctx, N_pad * n_ff * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(gate_buf) }
+    let up_buf = if N_pad <= GBATCH_CAP { e.batch.up_buf } else { metal_buf_new(e.ctx, N_pad * n_ff * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(up_buf) }
+    let act = if N_pad <= GBATCH_CAP { e.batch.act } else { metal_buf_new(e.ctx, N_pad * n_ff * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(act) }
+    let ffn = if N_pad <= GBATCH_CAP { e.batch.ffn } else { metal_buf_new(e.ctx, N_pad * n_embd * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(ffn) }
+    let moe_gu = if N_pad <= GBATCH_CAP { e.batch.moe_gu } else { metal_buf_new(e.ctx, N_pad * n_slots * 2u64 * n_ff_exp * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_gu) }
+    let moe_act = if N_pad <= GBATCH_CAP { e.batch.moe_act } else { metal_buf_new(e.ctx, N_pad * n_slots * n_ff_exp * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_act) }
+    let moe_part = if N_pad <= GBATCH_CAP { e.batch.moe_part } else { metal_buf_new(e.ctx, N_pad * n_slots * n_embd * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_part) }
+    let router_ids = if N_pad <= GBATCH_CAP { e.batch.router_ids } else { metal_buf_new(e.ctx, N_pad * n_slots * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(router_ids) }
+    let router_wts = if N_pad <= GBATCH_CAP { e.batch.router_wts } else { metal_buf_new(e.ctx, N_pad * n_slots * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(router_wts) }
+    let router_logits = if N_pad <= GBATCH_CAP { e.batch.router_logits } else { metal_buf_new(e.ctx, N_pad * cfg.n_expert * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(router_logits) }
+    let tok_buf = if N_pad <= GBATCH_CAP { e.batch.tok_buf } else { metal_buf_new(e.ctx, N_pad * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(tok_buf) }
+    let moe_counts = if N_pad <= GBATCH_CAP { e.batch.moe_counts } else { metal_buf_new(e.ctx, cfg.n_expert * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_counts) }
+    let moe_offsets = if N_pad <= GBATCH_CAP { e.batch.moe_offsets } else { metal_buf_new(e.ctx, (cfg.n_expert + 1u64) * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_offsets) }
+    let moe_cursor = if N_pad <= GBATCH_CAP { e.batch.moe_cursor } else { metal_buf_new(e.ctx, cfg.n_expert * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_cursor) }
+    let moe_sorted_tokens = if N_pad <= GBATCH_CAP { e.batch.moe_sorted_tokens } else { metal_buf_new(e.ctx, N * n_slots * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_sorted_tokens) }
+    let moe_sorted_weights = if N_pad <= GBATCH_CAP { e.batch.moe_sorted_weights } else { metal_buf_new(e.ctx, N * n_slots * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_sorted_weights) }
+    let xn_h = if N_pad <= GBATCH_CAP { e.batch.xn_h } else { metal_buf_new(e.ctx, N_pad * n_embd * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(xn_h) }
+    let attn_out_h = if N_pad <= GBATCH_CAP { e.batch.attn_out_h } else { metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(attn_out_h) }
+    let act_h = if N_pad <= GBATCH_CAP { e.batch.act_h } else { metal_buf_new(e.ctx, N_pad * n_ff * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(act_h) }
+    let moe_act_h = if N_pad <= GBATCH_CAP { e.batch.moe_act_h } else { metal_buf_new(e.ctx, N_pad * n_slots * n_ff_exp * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_act_h) }
+    let router_x_h = if N_pad <= GBATCH_CAP { e.batch.router_x_h } else { metal_buf_new(e.ctx, N_pad * n_embd * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(router_x_h) }
+    let x_sorted = if N_pad <= GBATCH_CAP { e.batch.x_sorted } else { metal_buf_new(e.ctx, N * n_slots * n_embd * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(x_sorted) }
+    let pos_of = if N_pad <= GBATCH_CAP { e.batch.pos_of } else { metal_buf_new(e.ctx, N * n_slots * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(pos_of) }
     let max_tiles_bound = 2u64 * cfg.n_expert + (N * n_slots + 31u64) / 32u64
-    let moe_tiles_buf = metal_buf_new(e.ctx, max_tiles_bound * 3u64 * 4u64)?
-    let moe_num_tiles = metal_buf_new(e.ctx, 16u64)?
-    let q_h = metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 2u64)?
-    let rope_cos = metal_buf_new(e.ctx, N_pad * 256u64 * 4u64)?
-    let rope_sin = metal_buf_new(e.ctx, N_pad * 256u64 * 4u64)?
-    let attn_s = metal_buf_new(e.ctx, n_head * N_pad * N_pad * 4u64)?
-    let attn_p = metal_buf_new(e.ctx, n_head * N_pad * N_pad * 2u64)?
+    // 32-token grouped tiles: sum ceil(count/32) <= n_expert + ceil(slots/32);
+    // grid y can use this tighter bound while the shared tile buffer keeps max_tiles_bound.
+    let tiles32_bound = cfg.n_expert + (N * n_slots + 31u64) / 32u64
+    let moe_tiles_buf = if N_pad <= GBATCH_CAP { e.batch.moe_tiles_buf } else { metal_buf_new(e.ctx, max_tiles_bound * 3u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_tiles_buf) }
+    let moe_num_tiles = if N_pad <= GBATCH_CAP { e.batch.moe_num_tiles } else { metal_buf_new(e.ctx, 16u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(moe_num_tiles) }
+    let q_h = if N_pad <= GBATCH_CAP { e.batch.q_h } else { metal_buf_new(e.ctx, N_pad * n_head * 512u64 * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(q_h) }
+    let rope_cos = if N_pad <= GBATCH_CAP { e.batch.rope_cos } else { metal_buf_new(e.ctx, N_pad * 256u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(rope_cos) }
+    let rope_sin = if N_pad <= GBATCH_CAP { e.batch.rope_sin } else { metal_buf_new(e.ctx, N_pad * 256u64 * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(rope_sin) }
+    let attn_s = if N_pad <= GBATCH_CAP { e.batch.attn_s } else { metal_buf_new(e.ctx, n_head * N_pad * N_pad * 4u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(attn_s) }
+    let attn_p = if N_pad <= GBATCH_CAP { e.batch.attn_p } else { metal_buf_new(e.ctx, n_head * N_pad * N_pad * 2u64)? }
+    defer if N_pad > GBATCH_CAP { metal_buf_free(attn_p) }
     let ti: u64 = 0
     while ti < N {
         metal_write_u32(tok_buf, ti * 4u64, tokens[ti])
@@ -1841,10 +1989,12 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
         let rtp = g4_params([N.to_u32(), (hd / 2u64).to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, pos0.to_u32(), 0u32, 0u32, 0u32])
         g4_dispatch(mut e, e.p_rope_table_batch, [e.wbuf.h, rope_cos.h, rope_sin.h],
             [e.rope_freqs, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rtp[..])?
-        let qpp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos0.to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, e.max_ctx.to_u32(), cfg.eps.to_bits()])
+        let use_tensor_attn = pos0 == 0u64 && N <= 1024u64 && ((N + 31u64) / 32u64) * 32u64 <= e.max_ctx && (!L.is_swa || N <= cfg.n_swa)
+        let skip_q = if use_tensor_attn { 1u32 } else { 0u32 }
+        let qpp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), pos0.to_u32(), std.f32.to_bits(L.rope_base.to_f32()), if L.has_factors { 1u32 } else { 0u32 }, e.max_ctx.to_u32(), cfg.eps.to_bits(), skip_q])
         g4_dispatch(mut e, e.p_qkv_post_batch, [q.h, k.h, v.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.kv_k[il].h, e.kv_v[il].h, q_h.h, rope_cos.h, rope_sin.h],
             [0u64, 0u64, 0u64, L.q_norm, L.k_norm, e.rope_freqs, 0u64, 0u64, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 1024u32, 1u32, 1u32, qpp[..])?
-        if pos0 == 0u64 && N <= 1024u64 {
+        if use_tensor_attn {
             let qkp = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), N.to_u32(), e.max_ctx.to_u32(), N_pad.to_u32()])
             g4_dispatch(mut e, e.p_attn_qk, [q_h.h, e.kv_k[il].h, attn_s.h], [0u64, 0u64, 0u64], n_head.to_u32(), ((N + 31u64) / 32u64).to_u32(), ((N + 31u64) / 32u64).to_u32(), 128u32, 1u32, 1u32, qkp[..])?
             let smp = g4_params([N.to_u32(), std.f32.to_bits(1.0f32), N_pad.to_u32(), 0u32])
@@ -1903,7 +2053,7 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
             g4_dispatch(mut e, e.p_moe_gu_grouped_tensor16, [e.wbuf.h, x_sorted.h, moe_gu.h, moe_tiles_buf.h, moe_num_tiles.h],
                 [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
             g4_dispatch(mut e, e.p_moe_gu_grouped_tensor, [e.wbuf.h, x_sorted.h, moe_gu.h, moe_tiles_buf.h, moe_num_tiles.h],
-                [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), max_tiles_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
+                [L.gate_up_exps, 0u64, 0u64, 0u64, 0u64], ((gu_m + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mop[..])?
         }
         let mgb = g4_params([n_ff_exp.to_u32(), n_slots.to_u32(), N.to_u32(), 0u32])
         g4_dispatch(mut e, e.p_moe_gelu_batch, [moe_gu.h, moe_act.h, moe_act_h.h], [0u64, 0u64, 0u64], ((N * n_slots * n_ff_exp + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mgb[..])?
@@ -1917,12 +2067,12 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
             g4_dispatch(mut e, e.p_moe_down_grouped_tensor16, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
                 [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
             g4_dispatch(mut e, e.p_moe_down_grouped_tensor, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
-                [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), max_tiles_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
+                [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
         }
         let mnp = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), n_slots.to_u32()])
         g4_dispatch(mut e, e.p_norm_epi_moe_batch, [moe_part.h, ffn.h, e.wbuf.h, ffn.h, pos_of.h, moe_sorted_weights.h], [0u64, 0u64, L.ffn_post_norm_2, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mnp[..])?
         let next_w = if il + 1u64 < cfg.n_layer { e.layers[il + 1u64].attn_norm } else { e.output_norm }
-        let e2p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), 0u32])
+        let e2p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), 1u32])
         g4_dispatch(mut e, e.p_norm_epi2_batch, [ffn.h, attn_out.h, e.wbuf.h, e.wbuf.h, x.h, xn.h, xn_h.h],
             [0u64, 0u64, L.ffn_post_norm, next_w, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, e2p[..])?
         il += 1u64
@@ -1937,53 +2087,20 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
         } else {
             g4_dispatch(mut e, e.p_gemm_tensor, [e.head_q4.h, xn_h.h, logits_all.h], [0u64, 0u64, 0u64], ((cfg.n_vocab + 63u64) / 64u64).to_u32(), ((N + 31u64) / 32u64).to_u32(), 1u32, 128u32, 1u32, 1u32, hbp[..])?
         }
+        if cfg.softcap > 0.0f32 {
+            let total = N * cfg.n_vocab
+            let scp = g4_params([std.f32.to_bits(cfg.softcap), total.to_u32(), 0u32, 0u32])
+            g4_dispatch(mut e, e.p_softcap_rows, [logits_all.h], [0u64], ((total + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, scp[..])?
+        }
         let amp = g4_params([cfg.n_vocab.to_u32(), 0u32, 0u32, 0u32])
         g4_dispatch(mut e, e.p_argmax_rows, [logits_all.h, argmax_out.h], [0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, amp[..])?
     }
 
-    metal_buf_free(x)
-    metal_buf_free(xn)
-    metal_buf_free(xn2)
-    metal_buf_free(q)
-    metal_buf_free(k)
-    metal_buf_free(v)
-    metal_buf_free(attn_out)
-    metal_buf_free(gate_buf)
-    metal_buf_free(up_buf)
-    metal_buf_free(act)
-    metal_buf_free(ffn)
-    metal_buf_free(moe_gu)
-    metal_buf_free(moe_act)
-    metal_buf_free(moe_part)
-    metal_buf_free(moe_out)
-    metal_buf_free(router_ids)
-    metal_buf_free(router_wts)
-    metal_buf_free(router_logits)
-    metal_buf_free(tok_buf)
-    metal_buf_free(moe_counts)
-    metal_buf_free(moe_offsets)
-    metal_buf_free(moe_cursor)
-    metal_buf_free(moe_sorted_tokens)
-    metal_buf_free(moe_sorted_weights)
-    metal_buf_free(xn_h)
-    metal_buf_free(attn_out_h)
-    metal_buf_free(act_h)
-    metal_buf_free(moe_act_h)
-    metal_buf_free(router_x_h)
-    metal_buf_free(x_sorted)
-    metal_buf_free(pos_of)
-    metal_buf_free(moe_tiles_buf)
-    metal_buf_free(moe_num_tiles)
-    metal_buf_free(q_h)
-    metal_buf_free(rope_cos)
-    metal_buf_free(rope_sin)
-    metal_buf_free(attn_s)
-    metal_buf_free(attn_p)
 }
 
 /// Run the prompt through the batched prefill path and write the last token's
 /// logits to `out_path`.
-pub fn gemma4_prefill(model_path: str, ids_path: str, out_path: str, shader_path: str, max_ctx: u64, max_layers: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_prefill(model_path: str, ids_path: str, out_path: str, shader_path: str, max_ctx: u64, max_layers: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = g4_read_ids(ids_path)?
     let e = g4_load(model_path, shader_path, max_ctx)?
     let t0 = std.sys.Clock.now()
@@ -1992,7 +2109,7 @@ pub fn gemma4_prefill(model_path: str, ids_path: str, out_path: str, shader_path
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
     if rc != 0i32 {
-        fail std.Malformed { at: 36_101u64 }
+        fail EngineFail { at: 36_101u64 }
     }
     let t1 = std.sys.Clock.now()
     let ms = (t1 - t0).to_f64() / 1.0e6
@@ -2011,7 +2128,7 @@ pub fn gemma4_prefill(model_path: str, ids_path: str, out_path: str, shader_path
 }
 
 /// Test the GEMM on an arbitrary 2D Q4_0 tensor: gemm-tensor MODEL TENSOR N reps.
-pub fn gemma4_gemm_tensor(model_path: str, tensor_name: str, shader_path: str, n_tokens: u64, reps: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_gemm_tensor(model_path: str, tensor_name: str, shader_path: str, n_tokens: u64, reps: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let e = g4_load(model_path, shader_path, 512u64)?
     let tensors = read_tensors(model_path)?
     let found: Vec<vein.gguf_quant.TensorInfo> = Vec.new()
@@ -2043,7 +2160,7 @@ pub fn gemma4_gemm_tensor(model_path: str, tensor_name: str, shader_path: str, n
     g4_dispatch(mut e, e.p_gemm, [e.wbuf.h, xbuf.h, ybuf2.h], [t.offset, 0u64, 0u64], gx, gy, 1u32, 128u32, 1u32, 1u32, gp[..])?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail std.Malformed { at: 39_401u64 } }
+    if rc != 0i32 { fail EngineFail { at: 39_401u64 } }
     let ndiff: u64 = 0
     let di: u64 = 0
     while di < n_tokens * m {
@@ -2069,9 +2186,10 @@ pub fn gemma4_gemm_tensor(model_path: str, tensor_name: str, shader_path: str, n
 }
 
 /// Debug: run prefill for N tokens and dump x after layer 0 (and after all layers).
-pub fn gemma4_prefill_bench(model_path: str, ids_path: str, shader_path: str, max_layers: u64, reps: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_prefill_bench(model_path: str, ids_path: str, shader_path: str, max_layers: u64, reps: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = g4_read_ids(ids_path)?
-    let ctx = if ids.len() + 1u64 > 512u64 { ids.len() + 1u64 } else { 512u64 }
+    let need = ids.len() + 1u64
+    let ctx = if need > 512u64 { ((need + 31u64) / 32u64) * 32u64 } else { 512u64 }
     let e = g4_load(model_path, shader_path, ctx)?
     // warm up the GPU clock
     let w: u64 = 0
@@ -2080,7 +2198,7 @@ pub fn gemma4_prefill_bench(model_path: str, ids_path: str, shader_path: str, ma
         g4_prefill(mut e, ids[..], ids.len(), 0u64, max_layers, "")?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcw != 0i32 { fail std.Malformed { at: 39_110u64 } }
+        if rcw != 0i32 { fail EngineFail { at: 39_110u64 } }
         w += 1u64
     }
     let t0 = std.sys.Clock.now()
@@ -2090,7 +2208,7 @@ pub fn gemma4_prefill_bench(model_path: str, ids_path: str, shader_path: str, ma
         g4_prefill(mut e, ids[..], ids.len(), 0u64, max_layers, "")?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rc != 0i32 { fail std.Malformed { at: 39_111u64 } }
+        if rc != 0i32 { fail EngineFail { at: 39_111u64 } }
         r += 1u64
     }
     let t1 = std.sys.Clock.now()
@@ -2106,9 +2224,10 @@ pub fn gemma4_prefill_bench(model_path: str, ids_path: str, shader_path: str, ma
     out
 }
 
-pub fn gemma4_prefill_profile(model_path: str, ids_path: str, shader_path: str, max_layers: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_prefill_profile(model_path: str, ids_path: str, shader_path: str, max_layers: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = g4_read_ids(ids_path)?
-    let ctx = if ids.len() + 1u64 > 512u64 { ids.len() + 1u64 } else { 512u64 }
+    let need = ids.len() + 1u64
+    let ctx = if need > 512u64 { ((need + 31u64) / 32u64) * 32u64 } else { 512u64 }
     let e = g4_load(model_path, shader_path, ctx)?
     // warm up the GPU clock before profiling
     let w: u64 = 0
@@ -2117,7 +2236,7 @@ pub fn gemma4_prefill_profile(model_path: str, ids_path: str, shader_path: str, 
         g4_prefill(mut e, ids[..], ids.len(), 0u64, max_layers, "")?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcw != 0i32 { fail std.Malformed { at: 39_120u64 } }
+        if rcw != 0i32 { fail EngineFail { at: 39_120u64 } }
         w += 1u64
     }
     e.profile = true
@@ -2125,7 +2244,7 @@ pub fn gemma4_prefill_profile(model_path: str, ids_path: str, shader_path: str, 
     g4_prefill(mut e, ids[..], ids.len(), 0u64, max_layers, "")?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail std.Malformed { at: 39_101u64 } }
+    if rc != 0i32 { fail EngineFail { at: 39_101u64 } }
     let out = ""
     let total: f64 = 0.0
     for k in e.prof.keys_view() {
@@ -2161,9 +2280,10 @@ pub fn gemma4_prefill_profile(model_path: str, ids_path: str, shader_path: str, 
     out
 }
 
-pub fn gemma4_prefill_debug(model_path: str, ids_path: str, outdir: str, shader_path: str, max_layers: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_prefill_debug(model_path: str, ids_path: str, outdir: str, shader_path: str, max_layers: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = g4_read_ids(ids_path)?
-    let ctx = if ids.len() + 1u64 > 512u64 { ids.len() + 1u64 } else { 512u64 }
+    let need = ids.len() + 1u64
+    let ctx = if need > 512u64 { ((need + 31u64) / 32u64) * 32u64 } else { 512u64 }
     let e = g4_load(model_path, shader_path, ctx)?
     let N = ids.len()
     let cfg = e.cfg
@@ -2171,7 +2291,7 @@ pub fn gemma4_prefill_debug(model_path: str, ids_path: str, outdir: str, shader_
     g4_prefill(mut e, ids[..], N, 0u64, max_layers, outdir)?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail std.Malformed { at: 39_500u64 } }
+    if rc != 0i32 { fail EngineFail { at: 39_500u64 } }
     let bytes = metal_read_bytes(e.logits, 0u64, cfg.n_vocab * 4u64)
     std.sys.Fs.write(outdir.concat("/logits.bin"), bytes)?
     g4_free(mut e)
@@ -2186,7 +2306,7 @@ priv fn g4_stop_token(tok: u32) -> bool {
 
 /// Tokenize `text`, run Gemma4 prompt prefill (batched) and greedy decode until
 /// EOS / `<turn|>` / `<|tool_response>` or `n_gen`, and detokenize the result.
-pub fn gemma4_generate_text(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_generate_text(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let ids = lbt.tokenize_text(st, text[..], add_special, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 40_001u64 } }
     let N = ids.len()
@@ -2196,7 +2316,7 @@ pub fn gemma4_generate_text(mut e: G4Engine, st: u64, text: str, n_gen: u64, add
     g4_argmax(mut e)?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail std.Malformed { at: 40_003u64 } }
+    if rc != 0i32 { fail EngineFail { at: 40_003u64 } }
     let tok0 = metal_read_u32(e.am_out, 0u64)
     let out_ids: Vec<u32> = Vec.new()
     out_ids.push(tok0)
@@ -2209,12 +2329,12 @@ pub fn gemma4_generate_text(mut e: G4Engine, st: u64, text: str, n_gen: u64, add
         g4_forward(mut e, cur, pos)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcf = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcf != 0i32 { fail std.Malformed { at: 40_004u64 } }
+        if rcf != 0i32 { fail EngineFail { at: 40_004u64 } }
         MetalSys.vm_cmd_begin(e.ctx.h)
         g4_argmax(mut e)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rca = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rca != 0i32 { fail std.Malformed { at: 40_005u64 } }
+        if rca != 0i32 { fail EngineFail { at: 40_005u64 } }
         cur = metal_read_u32(e.am_out, 0u64)
         out_ids.push(cur)
         generated += 1u64
@@ -2232,10 +2352,11 @@ pub fn gemma4_generate_text(mut e: G4Engine, st: u64, text: str, n_gen: u64, add
         prompt_tokens: N,
         generated_tokens: generated,
         stats: "",
+        finish: if stop { "stop" } else { "length" },
     }
 }
 
-pub fn gemma4_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 40_010u64 } }
@@ -2245,13 +2366,13 @@ pub fn gemma4_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str,
     r.text
 }
 
-pub fn gemma4_text(model_path: str, prompt_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_text(model_path: str, prompt_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let raw = std.sys.Fs.read(prompt_path)?
     let text = std.text.from_utf8_lossy(raw[..])
     gemma4_text_gen(model_path, text, n_gen, shader_path, max_ctx)?
 }
 
-pub fn gemma4_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let body = std.sys.Fs.read(request_path)?
     let text = vein.chat_template.chat_gemma4_json(body[..])?
     let st = tokenizer_open_file(model_path)?
@@ -2264,7 +2385,7 @@ pub fn gemma4_chat(model_path: str, request_path: str, n_gen: u64, shader_path: 
 }
 
 /// Gemma4 greedy decode with temperature/top-k/top-p/min-p sampling.
-pub fn gemma4_generate_text_sampled(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_generate_text_sampled(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let ids = lbt.tokenize_text(st, text[..], add_special, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 40_400u64 } }
     let N = ids.len()
@@ -2273,7 +2394,7 @@ pub fn gemma4_generate_text_sampled(mut e: G4Engine, st: u64, text: str, n_gen: 
     g4_prefill(mut e, ids[..], N, 0u64, 0u64, "")?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail std.Malformed { at: 40_402u64 } }
+    if rc != 0i32 { fail EngineFail { at: 40_402u64 } }
     let mut_work = lbs.work_new()
     defer lbs.work_free(move mut_work)
     let rng = lbs.rng_new(sp.seed)?
@@ -2291,7 +2412,7 @@ pub fn gemma4_generate_text_sampled(mut e: G4Engine, st: u64, text: str, n_gen: 
         g4_forward(mut e, mut_c, pos)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcf = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcf != 0i32 { fail std.Malformed { at: 40_403u64 } }
+        if rcf != 0i32 { fail EngineFail { at: 40_403u64 } }
         mut_c = q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
         out_ids.push(mut_c)
         generated += 1u64
@@ -2304,11 +2425,11 @@ pub fn gemma4_generate_text_sampled(mut e: G4Engine, st: u64, text: str, n_gen: 
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
-    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: N, generated_tokens: generated, stats: "" }
+    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: N, generated_tokens: generated, stats: "", finish: if stop { "stop" } else { "length" } }
 }
 
 /// Streaming Gemma4 greedy decode: emits SSE content deltas per token.
-pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample, stops: [str], opts: G4StreamOpts, fd: std.os.Fd, model: str) -> (u64, u64) needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample, stops: [str], opts: G4StreamOpts, fd: std.os.Fd, model: str) -> (u64, u64) needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let ids = lbt.tokenize_text(st, text[..], add_special, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 40_300u64 } }
     let N = ids.len()
@@ -2320,7 +2441,7 @@ pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, a
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail std.Malformed { at: 40_302u64 } }
+    if rc != 0i32 { fail EngineFail { at: 40_302u64 } }
     let sink = g4_stream_new(stops, opts)
     sink.n_gen = n_gen
     if sp.temperature > 0.0f32 {
@@ -2339,7 +2460,7 @@ pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, a
             g4_forward(mut e, mut_c, pos)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcf = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rcf != 0i32 { fail std.Malformed { at: 40_405u64 } }
+            if rcf != 0i32 { fail EngineFail { at: 40_405u64 } }
             mut_c = q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
             if !g4_stop_token(mut_c) { g4_stream_emit(st, mut_c, fd, model, mut sink)? }
             generated += 1u64
@@ -2360,12 +2481,12 @@ pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, a
         g4_forward(mut e, cur, pos)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcf = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcf != 0i32 { fail std.Malformed { at: 40_303u64 } }
+        if rcf != 0i32 { fail EngineFail { at: 40_303u64 } }
         MetalSys.vm_cmd_begin(e.ctx.h)
         g4_argmax(mut e)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rca = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rca != 0i32 { fail std.Malformed { at: 40_304u64 } }
+        if rca != 0i32 { fail EngineFail { at: 40_304u64 } }
         cur = metal_read_u32(e.am_out, 0u64)
         if !g4_stop_token(cur) { g4_stream_emit(st, cur, fd, model, mut sink)? }
         generated += 1u64
@@ -2378,7 +2499,7 @@ pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, a
 
 // ---- local OpenAI-compatible HTTP server -----------------------------------
 
-pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, draft_path: str, dshader_path: str, n_draft: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, draft_path: str, dshader_path: str, n_draft: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 40_100u64 } }
@@ -2404,6 +2525,8 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
             } catch {
                 std.sys.IoError { .. } => true,
                 std.Malformed { .. } => true,
+                EngineFail { .. } => true,
+                lbt.OutOfMemory { .. } => true,
             }
             let _ = ok
             std.sys.Net.close_quiet(move fd)
@@ -2427,6 +2550,8 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
         } catch {
             std.sys.IoError { .. } => true,
             std.Malformed { .. } => true,
+            EngineFail { .. } => true,
+            lbt.OutOfMemory { .. } => true,
         }
         let _ = ok
         std.sys.Net.close_quiet(move fd)
@@ -2463,7 +2588,7 @@ priv fn g4_anthropic_result(r: QGenText, conv: std.json.Value, model_id: str, n_
     }
 }
 
-priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let req_opt: Option<HttpRequest> = try {
         .Some(http_read_request(fd)?)
     } catch {
@@ -2509,11 +2634,40 @@ priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str) -
             }
             true
         },
+        lbt.OutOfMemory { .. } => {
+            let _ = try {
+                if !hs.headers_sent {
+                    http_send_error(fd, "500", "out of memory", "")?
+                } else {
+                    sse_error(fd, "out of memory")?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            true
+        },
+        EngineFail { at } => {
+            let msg = "gemma4 engine failed at "
+            msg.push_u64(at)
+            std.sys.Stdio.eprintln(msg)
+            let _ = try {
+                if !hs.headers_sent {
+                    http_send_error(fd, "500", "engine failed", "")?
+                } else {
+                    sse_error(fd, "engine failed")?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            true
+        },
         std.sys.IoError { .. } => true,
     }
 }
 
-priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let allow = q_route_allow(req.path)
     let ct_for_access = if req.method == "POST" && allow.len() > 0u64 && !q_route_method_allowed(req.path, req.method) {
         "application/json"
@@ -2597,11 +2751,9 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
     if m_str == "POST" && (p_str == "/v1/chat/completions" || p_str == "/chat/completions") {
         let text = vein.chat_template.chat_gemma4_json(body)?
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_102u64 } }
-        let mt = q_json_u64(root, "max_tokens", 128u64)
-        let mt2 = q_json_u64(root, "n_predict", mt)
-        let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
-        let stops = q_stops(root)
+        let n_gen = q_gen_limit(root)
         let sp = q_gen_sample(root)
+        let stops = q_stops(root)
         if q_json_bool(root, "stream") {
             let ids = lbt.tokenize_text(st, text[..], false, true)?
             if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 40_104u64 } }
@@ -2614,10 +2766,11 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
             return ()
         }
         let r = if sp.temperature > 0.0f32 { gemma4_generate_text_sampled(mut e, st, text, n_gen, false, sp)? } else { gemma4_generate_text(mut e, st, text, n_gen, false)? }
-        let (trimmed, _) = q_apply_stops(r.text, stops[..])
+        let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
+        let finish = if stop_seq.len() > 0u64 { "stop" } else { r.finish }
         let resp = "{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
         resp.push(vein.ledger.jstr(trimmed))
-        resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+        resp.push("},\"finish_reason\":"); resp.push(vein.ledger.jstr(finish)); resp.push("}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
         resp.push_u64(r.generated_tokens)
@@ -2630,9 +2783,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
     if m_str == "POST" && (p_str == "/completion" || p_str == "/v1/completion" || p_str == "/v1/completions") {
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_103u64 } }
         let prompt = q_json_str(root, "prompt")
-        let mt = q_json_u64(root, "n_predict", 128u64)
-        let mt2 = q_json_u64(root, "max_tokens", mt)
-        let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
+        let n_gen = q_gen_limit(root)
         let stops = q_stops(root)
         let streaming = q_json_bool(root, "stream")
         let sp = q_gen_sample(root)
@@ -2648,10 +2799,11 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
             return ()
         }
         let r = if sp.temperature > 0.0f32 { gemma4_generate_text_sampled(mut e, st, prompt, n_gen, true, sp)? } else { gemma4_generate_text(mut e, st, prompt, n_gen, true)? }
-        let (trimmed, _) = q_apply_stops(r.text, stops[..])
+        let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
+        let finish = if stop_seq.len() > 0u64 { "stop" } else { r.finish }
         let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
         resp.push(vein.ledger.jstr(trimmed))
-        resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+        resp.push(",\"finish_reason\":"); resp.push(vein.ledger.jstr(finish)); resp.push("}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
         resp.push_u64(r.generated_tokens)
@@ -2664,7 +2816,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
     q_send_error_req(fd, "404", "not found", origin, hs.request_id)?
 }
 
-priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let req_opt: Option<HttpRequest> = try {
         .Some(http_read_request(fd)?)
     } catch {
@@ -2710,11 +2862,40 @@ priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: 
             }
             true
         },
+        lbt.OutOfMemory { .. } => {
+            let _ = try {
+                if !hs.headers_sent {
+                    http_send_error(fd, "500", "out of memory", "")?
+                } else {
+                    sse_error(fd, "out of memory")?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            true
+        },
+        EngineFail { at } => {
+            let msg = "gemma4 engine failed at "
+            msg.push_u64(at)
+            std.sys.Stdio.eprintln(msg)
+            let _ = try {
+                if !hs.headers_sent {
+                    http_send_error(fd, "500", "engine failed", "")?
+                } else {
+                    sse_error(fd, "engine failed")?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            true
+        },
         std.sys.IoError { .. } => true,
     }
 }
 
-priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let allow = q_route_allow(req.path)
     let ct_for_access = if req.method == "POST" && allow.len() > 0u64 && !q_route_method_allowed(req.path, req.method) {
         "application/json"
@@ -2807,12 +2988,10 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
     if m_str == "POST" && (p_str == "/v1/chat/completions" || p_str == "/chat/completions") {
         let text = vein.chat_template.chat_gemma4_json(body)?
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_502u64 } }
-        let mt = q_json_u64(root, "max_tokens", 128u64)
-        let mt2 = q_json_u64(root, "n_predict", mt)
-        let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
-        let stops = q_stops(root)
+        let n_gen = q_gen_limit(root)
         let sp = q_gen_sample(root)
         let streaming = q_json_bool(root, "stream")
+        let stops = q_stops(root)
         if sp.temperature > 0.0f32 {
             let ids = lbt.tokenize_text(st, text[..], false, true)?
             if ids.len() == 0u64 { fail std.Malformed { at: 40_510u64 } }
@@ -2823,14 +3002,16 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
                 sse_role(fd, "gemma-4-26b-a4b")?
                 let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], g4_opts_chat(), true, fd, "gemma-4-26b-a4b")?
                 if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
+
                 return ()
             }
             let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], g4_opts_chat(), false, fd, "")?
             if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
-            let (trimmed, _) = q_apply_stops(r.text, stops[..])
+            let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
+            let finish = if stop_seq.len() > 0u64 { "stop" } else { r.finish }
             let resp = "{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
             resp.push(vein.ledger.jstr(trimmed))
-            resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+            resp.push("},\"finish_reason\":"); resp.push(vein.ledger.jstr(finish)); resp.push("}],\"usage\":{\"prompt_tokens\":")
             resp.push_u64(r.prompt_tokens)
             resp.push(",\"completion_tokens\":")
             resp.push_u64(r.generated_tokens)
@@ -2852,10 +3033,11 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             return ()
         }
         let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], g4_opts_chat(), false, fd, "")?
-        let (trimmed, _) = q_apply_stops(r.text, stops[..])
+        let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
+        let finish = if stop_seq.len() > 0u64 { "stop" } else { r.finish }
         let resp = "{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
         resp.push(vein.ledger.jstr(trimmed))
-        resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+        resp.push("},\"finish_reason\":"); resp.push(vein.ledger.jstr(finish)); resp.push("}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
         resp.push_u64(r.generated_tokens)
@@ -2868,9 +3050,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
     if m_str == "POST" && (p_str == "/completion" || p_str == "/v1/completion" || p_str == "/v1/completions") {
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_503u64 } }
         let prompt = q_json_str(root, "prompt")
-        let mt = q_json_u64(root, "n_predict", 128u64)
-        let mt2 = q_json_u64(root, "max_tokens", mt)
-        let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
+        let n_gen = q_gen_limit(root)
         let stops = q_stops(root)
         let streaming = q_json_bool(root, "stream")
         let sp = q_gen_sample(root)
@@ -2895,10 +3075,13 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_515u64 } }
             let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], g4_opts_chat(), false, fd, "")?
             if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
-            let (trimmed, _) = q_apply_stops(r.text, stops[..])
+            let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], g4_opts_chat(), false, fd, "")?
+            if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
+            let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
+            let finish = if stop_seq.len() > 0u64 { "stop" } else { r.finish }
             let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
             resp.push(vein.ledger.jstr(trimmed))
-            resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+            resp.push(",\"finish_reason\":"); resp.push(vein.ledger.jstr(finish)); resp.push("}],\"usage\":{\"prompt_tokens\":")
             resp.push_u64(r.prompt_tokens)
             resp.push(",\"completion_tokens\":")
             resp.push_u64(r.generated_tokens)
@@ -2912,10 +3095,11 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         if ids.len() == 0u64 { fail std.Malformed { at: 40_516u64 } }
         if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_517u64 } }
         let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], g4_opts_chat(), false, fd, "")?
-        let (trimmed, _) = q_apply_stops(r.text, stops[..])
+        let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
+        let finish = if stop_seq.len() > 0u64 { "stop" } else { r.finish }
         let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
         resp.push(vein.ledger.jstr(trimmed))
-        resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+        resp.push(",\"finish_reason\":"); resp.push(vein.ledger.jstr(finish)); resp.push("}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
         resp.push_u64(r.generated_tokens)

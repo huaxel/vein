@@ -157,29 +157,53 @@ priv fn m_method_ok(method: str, path: str, webui: bool) -> bool {
     false
 }
 
-priv fn m_webui_rel_path(path: str) -> Option<str> {
-    let b = std.bytes.of_str(path)
-    if b.len() == 0u64 || b[0] != 47u8 { return Option.None }
-    let end = b.len()
-    let i = 0u64
-    while i < b.len() {
-        let c = b[i]
-        if c == 63u8 || c == 35u8 { end = i; break }
-        if c == 0u8 || c == 92u8 || c < 32u8 || c == 127u8 { return Option.None }
-        i += 1u64
-    }
-    if end == 0u64 { return Option.None }
-    if vein.api_core.sr_find(b[0..end], "..") >= 0 { return Option.None }
-    if end == 1u64 { return Option.Some("/index.html") }
-    Option.Some(std.text.from_utf8_lossy(b[0..end]))
-}
-
 priv fn sr_err_for(anthropic: bool, status: u64, msg: str) -> str {
     if anthropic {
         vein.api_core.sr_anthropic_err_body(status, msg)
     } else {
         vein.api_core.sr_json_error_body(msg)
     }
+}
+
+priv fn sr_err_body(msg: str) -> str {
+    vein.api_core.sr_json_error_body(msg)
+}
+
+priv fn m_serve_webui(raw: i32, webui_path: str, rp: str, origin: str, rid: str, is_anthropic: bool) needs { std.sys.Fs, std.sys.Net } {
+    let root = try {
+        std.sys.Fs.resolve(webui_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), origin, rid)
+            return ()
+        },
+    }
+    let fp = webui_path.clone()
+    fp.push(rp)
+    let real = try {
+        std.sys.Fs.resolve(fp)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), origin, rid)
+            return ()
+        },
+    }
+    let prefix = root.clone()
+    if prefix.len() > 0u64 && !prefix.ends_with("/") {
+        prefix.push("/")
+    }
+    if real.len() == 0u64 || !real.starts_with(prefix[..]) {
+        let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), origin, rid)
+        return ()
+    }
+    let fd = std.os.from_raw(raw)
+    let _ = try {
+        sr_serve_file(fd, real, origin)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
 }
 
 priv fn m_close_raw(raw: i32) needs { std.sys.Net } {
@@ -281,62 +305,48 @@ priv fn m_send_final(
             }
         }
     } else if stream {
-        let st = "data: {"
+        let st = ""
         if is_chat {
-            st.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
-            st.push(vein.api_core.sr_json_str(model_id))
-            st.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-            st.push(vein.api_core.sr_json_str(shown))
-            st.push("},\"finish_reason\":null}]}")
+            st.push(oa_sse_frame(oa_chat_chunk("chatcmpl-1", model_id, oa_delta_text("content", shown), "null", .Some(0u64), "")))
             if calls.len() > 0u64 {
-                st.push("\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
-                st.push(vein.api_core.sr_json_str(model_id))
-                st.push(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":")
-                st.push(vein.api_core.sr_tool_calls_delta_json(calls[..]))
-                st.push("},\"finish_reason\":null}]}")
+                let tc = "{\"tool_calls\":"
+                tc.push(vein.api_core.sr_tool_calls_delta_json(calls[..]))
+                tc.push("}")
+                st.push(oa_sse_frame(oa_chat_chunk("chatcmpl-1", model_id, tc, "null", .Some(0u64), "")))
             }
-            st.push("\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
-            st.push(vein.api_core.sr_json_str(model_id))
-            st.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
-            st.push(vein.api_core.sr_json_str(finish_eff))
-            st.push("}]}\n\ndata: [DONE]\n\n")
+            st.push(oa_sse_frame(oa_chat_chunk("chatcmpl-1", model_id, "{}", jstr(finish_eff), .Some(0u64), "")))
+            st.push("data: [DONE]\n\n")
         } else {
-            st.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
-            st.push(vein.api_core.sr_json_str(model_id))
-            st.push(",\"choices\":[{\"text\":")
-            st.push(vein.api_core.sr_json_str(shown))
-            st.push(",\"index\":0,\"finish_reason\":null,\"logprobs\":null}]}\n\ndata: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
-            st.push(vein.api_core.sr_json_str(model_id))
-            st.push(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":")
-            st.push(vein.api_core.sr_json_str(finish))
-            st.push(",\"logprobs\":null}]}\n\ndata: [DONE]\n\n")
+            st.push(oa_sse_frame(oa_text_chunk("cmpl-1", model_id, shown, "null", .Some(0u64), "")))
+            st.push(oa_sse_frame(oa_text_chunk("cmpl-1", model_id, "", jstr(finish), .Some(0u64), "")))
+            st.push("data: [DONE]\n\n")
         }
         let _ = sr_http_raw_rid(raw, 200u64, "text/event-stream", st, origin, request_id)
     } else {
         let body = "{"
         if is_chat {
             body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":")
-            body.push(vein.api_core.sr_json_str(model_id))
+            body.push(jstr(model_id))
             body.push(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
-            body.push(vein.api_core.sr_json_str(shown))
+            body.push(jstr(shown))
             if reasoning.len() > 0u64 {
                 body.push(",\"reasoning_content\":")
-                body.push(vein.api_core.sr_json_str(reasoning))
+                body.push(jstr(reasoning))
             }
             if calls.len() > 0u64 {
                 body.push(",\"tool_calls\":")
                 body.push(vein.api_core.sr_tool_calls_json(calls[..]))
             }
             body.push("},\"finish_reason\":")
-            body.push(vein.api_core.sr_json_str(finish_eff))
+            body.push(jstr(finish_eff))
             body.push("}],")
         } else {
             body.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
-            body.push(vein.api_core.sr_json_str(model_id))
+            body.push(jstr(model_id))
             body.push(",\"choices\":[{\"text\":")
-            body.push(vein.api_core.sr_json_str(shown))
+            body.push(jstr(shown))
             body.push(",\"index\":0,\"finish_reason\":")
-            body.push(vein.api_core.sr_json_str(finish))
+            body.push(jstr(finish))
             body.push(",\"logprobs\":null}],")
         }
         body.push("\"usage\":{\"prompt_tokens\":")
@@ -427,7 +437,7 @@ priv fn m_capture_boundary(cap: u64, base: u64, n_prompt: u64) -> u64 {
 /// query group. Returns 0 unless it is a real prefix of the full prompt.
 priv fn m_prefix_tokens_n(
     sp: str, tok: u64, pids: [u32], n_prompt: u64
-) -> u64 needs { lbt.CAlloc, std.Unsafe } fails { std.Malformed } {
+) -> u64 needs { lbt.CAlloc, std.Unsafe } fails { std.Malformed, lbt.OutOfMemory } {
     if sp.len() == 0u64 { return 0u64 }
     let spids = lbt.tokenize_text(tok, std.bytes.of_str(sp)[..], true, true)?
     let k = spids.len()
@@ -444,7 +454,7 @@ priv fn m_prefix_tokens_n(
 
 priv fn m_chat_prefix_n(
     root: std.json.Value, tok: u64, pids: [u32], n_prompt: u64, include_user: bool
-) -> u64 needs { lbt.CAlloc, std.Unsafe } fails { std.Malformed } {
+) -> u64 needs { lbt.CAlloc, std.Unsafe } fails { std.Malformed, lbt.OutOfMemory } {
     let sp = if include_user {
         vein.chat_template.chat_qwen4_user_prefix(root)?
     } else {
@@ -455,7 +465,7 @@ priv fn m_chat_prefix_n(
 
 priv fn m_chat_messages_prefix_n(
     root: std.json.Value, tok: u64, pids: [u32], n_prompt: u64, nmsgs: u64
-) -> u64 needs { lbt.CAlloc, std.Unsafe } fails { std.Malformed } {
+) -> u64 needs { lbt.CAlloc, std.Unsafe } fails { std.Malformed, lbt.OutOfMemory } {
     let sp = vein.chat_template.chat_qwen4_messages_prefix(root, nmsgs)?
     m_prefix_tokens_n(sp, tok, pids, n_prompt)?
 }
@@ -1278,7 +1288,7 @@ priv fn m_apply_penalties(logits_host: u64, seq: [u8], rep: f32, pres: f32, freq
 }
 
 /// Apply penalties to one host logits row and sample a token from it.
-priv fn m_sample_row(mut sw: lbs.Work, logits_host: u64, seq: [u8], rep: f32, pres: f32, freq: f32, last_n: i64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>) -> u32 needs { lbs.CAlloc, std.Unsafe, lbs.LibM } fails { std.Malformed } {
+priv fn m_sample_row(mut sw: lbs.Work, logits_host: u64, seq: [u8], rep: f32, pres: f32, freq: f32, last_n: i64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>) -> u32 needs { lbs.CAlloc, std.Unsafe, lbs.LibM } fails { std.Malformed, lbt.OutOfMemory } {
     m_apply_penalties(logits_host, seq, rep, pres, freq, last_n, mut pen_counts, mut pen_touched)
     sr_sample(mut sw, logits_host, temp, top_k, top_p, min_p, rng)?
 }
@@ -1362,7 +1372,7 @@ priv fn m_handle_request(
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let is_count = req.path == "/v1/messages/count_tokens"
     let is_anthropic = is_count || req.path == "/v1/messages"
     let rid = req.request_id.clone()
@@ -1471,6 +1481,11 @@ priv fn m_handle_request(
                 m_close_raw(raw)
                 return false
             },
+            lbt.OutOfMemory { .. } => {
+                let _ = sr_http_raw_rid(raw, 500u64, "application/json", sr_err_body("out of memory"), req.origin, rid)
+                m_close_raw(raw)
+                return false
+            },
         }
         let tb = "{\"tokens\":["
         let ti: u64 = 0
@@ -1515,21 +1530,8 @@ priv fn m_handle_request(
     let is_chat_route = req.path == "/v1/chat/completions" || req.path == "/chat/completions" || is_anthropic
     if req.method != "POST" || (!is_completion && !is_chat_route) {
         if req.method == "GET" && webui_path.len() > 0u64 {
-            let rp = if req.path == "/" { "/index.html" } else { m_webui_rel_path(req.path) ?? "" }
-            if rp.len == 0u64 {
-                let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin, rid)
-            } else {
-                let fp = webui_path.clone()
-                fp.push(rp)
-                let fd = std.os.from_raw(raw)
-                let _ = try {
-                    sr_serve_file(fd, fp, req.origin)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                let _ = std.os.into_raw(move fd)
-            }
+            let rp = if req.path == "/" { "/index.html" } else { req.path.clone() }
+            m_serve_webui(raw, webui_path, rp, req.origin, rid, is_anthropic)
         } else {
             let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin, rid)
         }
@@ -1583,6 +1585,11 @@ priv fn m_handle_request(
     } catch {
         std.Malformed { .. } => {
             let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid)
+            m_close_raw(raw)
+            return false
+        },
+        lbt.OutOfMemory { .. } => {
+            let _ = sr_http_raw_rid(raw, 500u64, "application/json", sr_err_body("out of memory"), req.origin, rid)
             m_close_raw(raw)
             return false
         },
@@ -1839,14 +1846,24 @@ priv fn m_handle_request(
     let d2_here = if si < d2_slots.len() { d2_slots[si] } else { 0u64 }
     let use_d2_prompt = d2_here != 0u64
     let realtime = stream && mt > 0u64 && n_prompt > 0u64
-    let cached_n = best_cached
-    let pbase = if best_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64 || best_mode == 5u64 || best_mode == 6u64 { cached_n } else if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
+    let sel_mode = best_mode
+    let sel_cached = best_cached
+    if sel_mode == 2u64 && d2_here != 0u64 {
+        if D2.truncate(d2_here, sel_cached) != 0i32 {
+            // The DFlash2 KV ring can no longer rewind to the cached prompt
+            // boundary; discard the prompt snapshot and prefill from zero.
+            sel_mode = 0u64
+            sel_cached = 0u64
+        }
+    }
+    let cached_n = sel_cached
+    let pbase = if sel_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64 || best_mode == 5u64 || best_mode == 6u64 { cached_n } else if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
     // Resume even when the uncached suffix is under 96 tokens: that tail runs
     // through the 8-row decode path from the cached state instead of
     // re-prefilling the whole conversation (the cached and fresh paths differ
     // only by decode vs prefill kernel rounding).
     let base = pbase
-    let pf_exact = (best_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64 || best_mode == 5u64 || best_mode == 6u64) && cached_n == n_prompt
+    let pf_exact = (sel_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64 || best_mode == 5u64 || best_mode == 6u64) && cached_n == n_prompt
     let st_lo = si * LAYERS
     let st_slice = sts_all[st_lo..st_lo + LAYERS]
     if best_mode == 3u64 {
@@ -1873,11 +1890,8 @@ priv fn m_handle_request(
         if d2_here != 0u64 {
             D2.truncate(d2_here, cached_n)
         }
-    } else if best_mode == 2u64 {
+    } else if sel_mode == 2u64 {
         m_restore_prompt_state(si, sts_all[..], slots)?
-        if d2_here != 0u64 {
-            D2.truncate(d2_here, cached_n)
-        }
     } else if best_mode == 4u64 {
         let ok = m_disk_load(disk_path, si, cached_n, pids[..], sts_all[..], slots)
         if ok {
@@ -2028,8 +2042,30 @@ priv fn m_prefill_finalize(
         slots[si].pcache.clear()
         slots[si].pcache_valid = false
     }
-    let rng = lbs.rng_new(slots[si].pf_seed.to_u32())?
-    let id0 = m_sample_row(mut sw, logits_host, ub[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, rng, mut pen_counts, mut pen_touched)?
+    let rng = try {
+        lbs.rng_new(slots[si].pf_seed.to_u32())?
+    } catch {
+        lbt.OutOfMemory { .. } => {
+            m_prefill_error(mut slots, si, 500u64, "out of memory")
+            return false
+        },
+        std.Malformed { .. } => {
+            m_prefill_error(mut slots, si, 500u64, "sampler failure")
+            return false
+        },
+    }
+    let id0 = try {
+        m_sample_row(mut sw, logits_host, ub[..], slots[si].repeat_penalty, slots[si].presence_penalty, slots[si].frequency_penalty, slots[si].penalty_last_n, slots[si].temp, slots[si].top_k, slots[si].top_p, slots[si].min_p, rng, mut pen_counts, mut pen_touched)?
+    } catch {
+        lbt.OutOfMemory { .. } => {
+            m_prefill_error(mut slots, si, 500u64, "out of memory")
+            return false
+        },
+        std.Malformed { .. } => {
+            m_prefill_error(mut slots, si, 500u64, "sampler failure")
+            return false
+        },
+    }
     slots[si].produced = 0u64
     slots[si].rng = rng
     slots[si].active = true
@@ -2313,7 +2349,7 @@ priv fn m_step_conns(
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, Sock } fails { std.Malformed, std.sys.IoError } {
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, Sock } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let did = false
     let accepting = true
     while accepting {
@@ -2392,6 +2428,7 @@ priv fn m_step_conns(
                         true
                     },
                     std.sys.IoError { .. } => true,
+                    lbt.OutOfMemory { .. } => true,
                 }
                 if close_needed {
                     m_close_raw(c.raw)
@@ -2421,18 +2458,29 @@ priv fn m_step_conns(
 
 /// Report a failed prefill to the client, close its socket, and return the
 /// slot to the free state.
-priv fn m_prefill_error(mut slots: Vec<MSlot>, si: u64, status: u64, msg: str, free_feats: bool) needs { std.Unsafe, Hip, std.sys.Net } {
-    if free_feats && slots[si].pf_feats != 0u64 {
+priv fn m_prefill_error(mut slots: Vec<MSlot>, si: u64, status: u64, msg: str) needs { std.Unsafe, Hip, std.sys.Net } {
+    if slots[si].pf_feats != 0u64 {
         let _ = Hip.hipFree(slots[si].pf_feats)
         slots[si].pf_feats = 0u64
     }
     let raw = slots[si].raw
     if raw >= 0i32 {
-        let _ = sr_http_raw_rid(raw, status, "application/json", sr_err_for(slots[si].anthropic, status, msg), slots[si].origin, slots[si].request_id.clone())
+        if slots[si].realtime {
+            let body = "data: "
+            body.push(oa_error_json(msg))
+            body.push("\n\ndata: [DONE]\n\n")
+            let _ = sr_send_raw(raw, body)
+        } else {
+            let _ = sr_http_raw_rid(raw, status, "application/json", sr_err_for(slots[si].anthropic, status, msg), slots[si].origin, slots[si].request_id.clone())
+        }
         m_close_raw(raw)
     }
     slots[si].raw = -1i32
+    slots[si].pending = false
     slots[si].prefilling = false
+    slots[si].active = false
+    slots[si].cache_valid = false
+    slots[si].pcache_valid = false
     slots[si].pin_requested = false
 }
 
@@ -2444,7 +2492,7 @@ priv fn m_prefill_step(
     sts_all: Vec<LState>, h: Head, src: SpecSrc, mut d: Dec, hq: u64,
     plogits_dev: u64, logits_host: u64, mut pbuf: Bufs, mut pbuf_rows: u64,
     mut slots: Vec<MSlot>, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>, mut sw: lbs.Work, start: u64
-) -> (u64, bool) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+) -> (u64, bool) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let si = MSLOTS
     let i: u64 = 0
     while i < MSLOTS {
@@ -2468,6 +2516,7 @@ priv fn m_prefill_step(
         slots[si].prefilling = false
         slots[si].active = false
         slots[si].cache_valid = false
+        slots[si].pcache_valid = false
         return (next_rr, true)
     }
     let n_prompt = slots[si].n_prompt
@@ -2519,7 +2568,7 @@ priv fn m_prefill_step(
             alloc_bufs(need_rows)?
         } catch {
             std.Malformed { .. } => {
-                m_prefill_error(mut slots, si, 503u64, "out of memory growing prefill buffers", false)
+                m_prefill_error(mut slots, si, 503u64, "out of memory growing prefill buffers")
                 return (next_rr, true)
             },
         }
@@ -2532,7 +2581,7 @@ priv fn m_prefill_step(
             dev(need_rows * 5 * HID * 2)?
         } catch {
             std.Malformed { .. } => {
-                m_prefill_error(mut slots, si, 503u64, "out of memory allocating DFlash features", false)
+                m_prefill_error(mut slots, si, 503u64, "out of memory allocating DFlash features")
                 return (next_rr, true)
             },
         }
@@ -2558,7 +2607,7 @@ priv fn m_prefill_step(
         }
     }
     if !found {
-        m_prefill_error(mut slots, si, 500u64, "prefill pass mismatch", true)
+        m_prefill_error(mut slots, si, 500u64, "prefill pass mismatch")
         return (next_rr, true)
     }
     let ksn = slots[si].sys_capture_n
@@ -2575,12 +2624,9 @@ priv fn m_prefill_step(
     if end < end0 {
         plen = end - cur
     }
-    if slots[si].pf_use_d2 {
-        pbuf.d2_feats = slots[si].pf_feats
-    } else {
-        pbuf.d2_feats = 0u64
-    }
-    prefill_pass(pbuf, ws[..], st_slice, src, ub[..], base + rel, plen, 0, 0)?
+    let pb = pbuf
+    pb.d2_feats = if slots[si].pf_use_d2 { slots[si].pf_feats } else { 0u64 }
+    prefill_pass(pb, ws[..], st_slice, src, ub[..], base + rel, plen, 0, 0)?
     if slots[si].pf_use_d2 {
         hip_ok(D2.inject(slots[si].pf_d2, slots[si].pf_feats, base + rel, plen.to_u32()), 152)?
     }
@@ -2612,7 +2658,6 @@ priv fn m_prefill_step(
         if slots[si].pf_use_d2 {
             hip_ok(Hip.hipFree(slots[si].pf_feats), 88)?
             slots[si].pf_feats = 0u64
-            pbuf.d2_feats = 0u64
         }
         hip_ok(Hip.hipMemcpy(logits_host, plogits_dev, VOCAB * 4, 2i32), 85)?
         return (next_rr, m_prefill_finalize(tok, si, eos, think_end_id, model_id, logits_host, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?)
@@ -2620,7 +2665,7 @@ priv fn m_prefill_step(
     (next_rr, true)
 }
 
-pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let prompt_cache_root = std.sys.Env.var("VEIN_PROMPT_CACHE_DIR") ?? ""
     let prompt_cache_dir = if prompt_cache_root.len() > 0u64 {
         let d = prompt_cache_root.clone()
@@ -2772,6 +2817,9 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             wlist.push(wi0)
             wi0 -= 1
         }
+        hip_ok(Layer.hipMemset(d.res, 0i32, ROWS * HC * 4), 14)?
+        hip_ok(Layer.hipMemset(d.ple_emb, 0i32, ROWS * HID * 4), 14)?
+        hip_ok(Hip.upload(d.pos, pos_bytes(0u64), 1i32), 83)?
         let psi: u64 = 0
         while psi < MSLOTS {
             let sts_lo = psi * LAYERS
@@ -2801,8 +2849,6 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             sr_reset_states(sts_all[rlo..rlo + LAYERS])?
             rsi += 1
         }
-        hip_ok(Layer.hipMemset(d.res, 0i32, ROWS * HC * 4), 14)?
-        hip_ok(Layer.hipMemset(d.ple_emb, 0i32, ROWS * HID * 4), 14)?
     }
     let item_bytes = Dk.gdn_item_bytes()
     let ghost = host_mem(LAYERS * MSLOTS * item_bytes)?
@@ -2925,7 +2971,6 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                 let (allow_pack, min_group) = m_pack_policy(ready.active, ready.prefilling)
                 m_admit_pending(sts_all, src, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], pack_pos_dev, mut pack, allow_pack, min_group)?
             }
-            continue
         }
         // Advance one prefilling slot by one chunk, then decode active slots.
         // A packed prefill advances one layer above; skip the chunked path so
@@ -3022,6 +3067,8 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                 }
             }
             let old_pos = pos
+            let room = if old_pos + 1u64 >= CACHE { 0u64 } else { CACHE - old_pos - 1u64 }
+            if nd > room { nd = room }
             d.n = nd + 1u64
             d.start = old_pos
             spec_input(d, src, look[..], old_pos)?
@@ -3229,7 +3276,11 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             let r_df: u64 = 0u64
             let jp1d: u64 = 0
             while jp1d < b {
-                let w_s = 1u64 + ks_df[jp1d]
+                let t0 = positions[jp1d]
+                let room = if t0 + 1u64 >= CACHE { 0u64 } else { CACHE - t0 - 1u64 }
+                let want = ks_df[jp1d]
+                let k_s = if want > room { room } else { want }
+                let w_s = 1u64 + k_s
                 ws_sess.push(w_s)
                 offs_df.push(r_df)
                 r_df = r_df + w_s
@@ -3674,16 +3725,6 @@ test "m_model_key_from_parts separates models and shard sizes" {
     assert a == m_model_key_from_parts("/a.gguf", "/b.gguf", "qwen4", 10u64, 20u64)
 }
 
-
-test "m_webui_rel_path validates paths and strips queries" {
-    assert m_webui_rel_path("/") is .Some("/index.html")
-    assert m_webui_rel_path("/app.js?v=1") is .Some("/app.js")
-    assert m_webui_rel_path("/assets/logo.svg") is .Some("/assets/logo.svg")
-    assert m_webui_rel_path("/../secret") is .None
-    assert m_webui_rel_path("/a/../b") is .None
-    assert m_webui_rel_path("relative") is .None
-    assert m_webui_rel_path("/a\\b") is .None
-}
 
 
 test "m_disk_stale_tmp expires old temp files only" {

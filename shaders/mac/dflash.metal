@@ -319,58 +319,71 @@ kernel void d4_attn(
     const device float* qh = q + ((size_t)n * p.n_head + h) * hd;
     const device half* kh = kcache + (size_t)kvh * p.max_ctx * hd;
     const device half* vh = vcache + (size_t)kvh * p.max_ctx * hd;
-    threadgroup float scores[4096];
+    threadgroup float scores[1024];
     threadgroup float red[8];
-
-    for (uint j = tid; j < count; j += 256u) {
-        const device half* kj = kh + (size_t)(start + j) * hd;
-        float dot = 0.0f;
-        for (uint d = 0; d < hd; ++d) dot += qh[d] * float(kj[d]);
-        scores[j] = dot * p.scale;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float mx = -INFINITY;
-    for (uint j = tid; j < count; j += 256u) mx = max(mx, scores[j]);
-    mx = simd_max(mx);
-    if (lane == 0u) red[sg] = mx;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float v = (lane < 8u) ? red[lane] : -INFINITY;
-        v = simd_max(v);
-        if (lane == 0u) red[0] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    mx = red[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float sum = 0.0f;
-    for (uint j = tid; j < count; j += 256u) {
-        const float e = exp(scores[j] - mx);
-        scores[j] = e;
-        sum += e;
-    }
-    sum = simd_sum(sum);
-    if (lane == 0u) red[sg] = sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float v = (lane < 8u) ? red[lane] : 0.0f;
-        v = simd_sum(v);
-        if (lane == 0u) red[0] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = 1.0f / red[0];
-    for (uint j = tid; j < count; j += 256u) scores[j] *= inv;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    device half* oh = out + ((size_t)n * p.n_head + h) * hd;
-    for (uint d = tid; d < hd; d += 256u) {
-        float acc = 0.0f;
-        for (uint j = 0; j < count; ++j) {
-            acc += scores[j] * float(vh[(size_t)(start + j) * hd + d]);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+    for (uint t0 = 0u; t0 < count; t0 += 1024u) {
+        const uint tile_n = min(1024u, count - t0);
+        for (uint j = tid; j < tile_n; j += 256u) {
+            const device half* kj = kh + (size_t)(start + t0 + j) * hd;
+            float dot = 0.0f;
+            for (uint d = 0; d < hd; ++d) dot += qh[d] * float(kj[d]);
+            scores[j] = dot * p.scale;
         }
-        oh[d] = half(acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mx = -INFINITY;
+        for (uint j = tid; j < tile_n; j += 256u) mx = max(mx, scores[j]);
+        mx = simd_max(mx);
+        if (lane == 0u) red[sg] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 8u) ? red[lane] : -INFINITY;
+            v = simd_max(v);
+            if (lane == 0u) red[0] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float new_m = max(m_run, red[0]);
+        float sum = 0.0f;
+        for (uint j = tid; j < tile_n; j += 256u) {
+            const float e = exp(scores[j] - new_m);
+            scores[j] = e;
+            sum += e;
+        }
+        sum = simd_sum(sum);
+        if (lane == 0u) red[sg] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 8u) ? red[lane] : 0.0f;
+            v = simd_sum(v);
+            if (lane == 0u) red[0] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float rescale = exp(m_run - new_m);
+        l_run = l_run * rescale + red[0];
+        m_run = new_m;
+        if (tid < hd) {
+            float a = acc0 * rescale;
+            for (uint j = 0; j < tile_n; ++j) {
+                a += scores[j] * float(vh[(size_t)(start + t0 + j) * hd + tid]);
+            }
+            acc0 = a;
+        }
+        if (tid + 256u < hd) {
+            float a = acc1 * rescale;
+            for (uint j = 0; j < tile_n; ++j) {
+                a += scores[j] * float(vh[(size_t)(start + t0 + j) * hd + tid + 256u]);
+            }
+            acc1 = a;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    const float inv = 1.0f / l_run;
+    device half* oh = out + ((size_t)n * p.n_head + h) * hd;
+    if (tid < hd) oh[tid] = half(acc0 * inv);
+    if (tid + 256u < hd) oh[tid + 256u] = half(acc1 * inv);
 }
 
 // ---- context injection: K norm + RoPE, V raw, store to draft KV cache -----
@@ -478,20 +491,28 @@ kernel void d4_head_q4(
             const uint row = work / 2u;
             const uint kc = work % 2u;
             const uint m = m0 + row;
-            const device uchar* blk = W + (size_t)m * p.row_stride + (size_t)b * 18u;
-            const half d = (m < p.M) ? *(const device half*)blk : half(0.0f);
-            const float df = float(d);
-            const float md = -8.0f * df;
-            const device ushort* qs = (const device ushort*)(blk + 2u);
             const ushort mask0 = (kc == 0u) ? 0x000Fu : 0x00F0u;
             const ushort mask1 = (ushort)(mask0 << 8);
-            const float d1 = (kc == 0u) ? df : df / 16.0f;
-            const float d2 = d1 / 256.0f;
-            #pragma unroll
-            for (uint i = 0; i < 8u; ++i) {
-                const ushort q = qs[i];
-                sa[row * 32u + kc * 16u + 2u * i] = half(d1 * float(q & mask0) + md);
-                sa[row * 32u + kc * 16u + 2u * i + 1u] = half(d2 * float(q & mask1) + md);
+            if (m < p.M) {
+                const device uchar* blk = W + (size_t)m * p.row_stride + (size_t)b * 18u;
+                const half d = *(const device half*)blk;
+                const float df = float(d);
+                const float md = -8.0f * df;
+                const device ushort* qs = (const device ushort*)(blk + 2u);
+                const float d1 = (kc == 0u) ? df : df / 16.0f;
+                const float d2 = d1 / 256.0f;
+                #pragma unroll
+                for (uint i = 0; i < 8u; ++i) {
+                    const ushort q = qs[i];
+                    sa[row * 32u + kc * 16u + 2u * i] = half(d1 * float(q & mask0) + md);
+                    sa[row * 32u + kc * 16u + 2u * i + 1u] = half(d2 * float(q & mask1) + md);
+                }
+            } else {
+                #pragma unroll
+                for (uint i = 0; i < 8u; ++i) {
+                    sa[row * 32u + kc * 16u + 2u * i] = half(0.0f);
+                    sa[row * 32u + kc * 16u + 2u * i + 1u] = half(0.0f);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

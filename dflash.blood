@@ -116,14 +116,14 @@ priv fn d4_dispatch(
     ty: u32,
     tz: u32,
     params: [u8],
-) -> () needs { MetalSys } fails { std.Malformed } {
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let rc = MetalSys.vm_cmd_dispatch(e.ctx.h, pipe, bufs, offs, gx, gy, gz, tx, ty, tz, params)
     if rc != 0i32 {
-        fail std.Malformed { at: 50_002u64 }
+        fail EngineFail { at: 50_002u64 }
     }
 }
 
-priv fn d4_mm(e: D4Engine, w: u64, x: MetalBuf, y: MetalBuf, m: u64, n: u64, k: u64, rs: u64) -> () needs { MetalSys } fails { std.Malformed } {
+priv fn d4_mm(e: D4Engine, w: u64, x: MetalBuf, y: MetalBuf, m: u64, n: u64, k: u64, rs: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     if n <= 16u64 {
         let p = d4_params([m.to_u32(), n.to_u32(), k.to_u32(), rs.to_u32()])
         let pipe = if n <= 4u64 { e.p_q8_b4 } else if n <= 8u64 { e.p_q8_b8 } else { e.p_q8_b16 }
@@ -135,12 +135,12 @@ priv fn d4_mm(e: D4Engine, w: u64, x: MetalBuf, y: MetalBuf, m: u64, n: u64, k: 
     }
 }
 
-priv fn d4_tensor(tensors: Map<str, vein.gguf_quant.TensorInfo>, name: str) -> vein.gguf_quant.TensorInfo fails { std.Malformed } {
+priv fn d4_tensor(tensors: Map<str, vein.gguf_quant.TensorInfo>, name: str) -> vein.gguf_quant.TensorInfo fails { std.Malformed, EngineFail } {
     let t = tensors.get(name) ?? fail std.Malformed { at: 50_003u64 }
     t
 }
 
-priv fn d4_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
+priv fn d4_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed, EngineFail } {
     if vein.gguf_quant.meta_find(prefix, key) is .Some((ty, at)) {
         if ty == 6u32 {
             return std.f32.from_bits(std.bytes.load_u32_le(prefix, at))
@@ -155,14 +155,14 @@ priv fn d4_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
     fail std.Malformed { at: 50_030u64 }
 }
 
-priv fn d4_ints(prefix: [u8], key: str) -> Vec<i64> fails { std.Malformed } {
+priv fn d4_ints(prefix: [u8], key: str) -> Vec<i64> fails { std.Malformed, EngineFail } {
     if vein.gguf_quant.meta_get_ints(prefix, key)? is .Some(v) {
         return v
     }
     fail std.Malformed { at: 50_010u64 }
 }
 
-priv fn d4_first_i64(v: Vec<i64>) -> i64 fails { std.Malformed } {
+priv fn d4_first_i64(v: Vec<i64>) -> i64 fails { std.Malformed, EngineFail } {
     if v.len() == 0u64 {
         fail std.Malformed { at: 50_011u64 }
     }
@@ -180,7 +180,7 @@ pub fn d4_load(
     n_vocab: u64,
     max_ctx: u64,
     mask_id: u32,
-) -> D4Engine needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+) -> D4Engine needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let prefix = read_prefix(draft_path)?
     let n_layer = d4_first_i64(d4_ints(prefix[..], "dflash.block_count")?)?.to_u64()
     let n_embd = d4_first_i64(d4_ints(prefix[..], "dflash.embedding_length")?)?.to_u64()
@@ -351,7 +351,7 @@ pub fn d4_free(mut e: D4Engine) needs { MetalSys } {
 
 /// Inject target features [n_inj, n_taps*n_embd] f32 (at byte offset
 /// `feats_off` in `feats`) into the draft KV cache at positions pos0..pos0+n_inj-1.
-pub fn d4_inject(mut e: D4Engine, feats: MetalBuf, feats_off: u64, n_inj: u64, pos0: u64) -> () needs { MetalSys } fails { std.Malformed } {
+pub fn d4_inject(mut e: D4Engine, feats: MetalBuf, feats_off: u64, n_inj: u64, pos0: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let cfg = e.cfg
     let K_in = cfg.n_taps * cfg.n_embd
     let kv_dim = cfg.n_kv * cfg.hd
@@ -379,7 +379,7 @@ pub fn d4_inject(mut e: D4Engine, feats: MetalBuf, feats_off: u64, n_inj: u64, p
 /// Run the draft block [id_last, MASK*(block-1)] at positions pos0.. and write
 /// the per-position argmax token ids into `e.argmax` (rows 1..block-1 are the
 /// drafted tokens).
-pub fn d4_draft(mut e: D4Engine, id_last: u32, pos0: u64, n_blk: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed } {
+pub fn d4_draft(mut e: D4Engine, id_last: u32, pos0: u64, n_blk: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
     let cfg = e.cfg
     let N = n_blk
     let q_dim = cfg.n_head * cfg.hd
@@ -448,7 +448,7 @@ priv fn d4_read_ids(path: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.
     out
 }
 
-priv fn d4_read_mask_id(model_path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn d4_read_mask_id(model_path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, EngineFail } {
     let prefix = read_prefix(model_path)?
     if vein.gguf_quant.meta_get_ints(prefix[..], "tokenizer.ggml.mask_token_id")? is .Some(v) {
         if v.len() > 0u64 {
@@ -467,7 +467,7 @@ pub fn gemma4_spec(
     n_draft: u64,
     shader_path: str,
     dshader_path: str,
-) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = d4_read_ids(ids_path)?
     if ids.len() == 0u64 {
         fail std.Malformed { at: 50_101u64 }
@@ -489,14 +489,17 @@ pub fn gemma4_spec(
     // prompt prefill (all but last token) -> target feature taps -> draft KV
     let fp_bytes = if n_prompt > 0u64 { n_prompt * feat_row_bytes } else { 16u64 }
     let feats_prompt = metal_buf_new(e.ctx, fp_bytes)?
+    defer metal_buf_free(feats_prompt)
     let dummy_argmax = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_argmax)
     let dummy_logits = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_logits)
     if n_prompt > 0u64 {
         MetalSys.vm_cmd_begin(e.ctx.h)
         g4_batch(mut e, ids[..], n_prompt, 0u64, d.cfg.taps[..], feats_prompt, dummy_logits, dummy_argmax, false)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcp = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcp != 0i32 { fail std.Malformed { at: 50_102u64 } }
+        if rcp != 0i32 { fail EngineFail { at: 50_102u64 } }
         // inject prompt features in chunks
         let off: u64 = 0
         while off < n_prompt {
@@ -506,19 +509,20 @@ pub fn gemma4_spec(
             d4_inject(mut d, feats_prompt, off * feat_row_bytes, chunk, off)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rci = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rci != 0i32 { fail std.Malformed { at: 50_103u64 } }
+            if rci != 0i32 { fail EngineFail { at: 50_103u64 } }
             off += chunk
         }
     }
-    metal_buf_free(feats_prompt)
-    metal_buf_free(dummy_logits)
-    metal_buf_free(dummy_argmax)
 
     // verify buffers
     let feats_v = metal_buf_new(e.ctx, n_block * feat_row_bytes)?
+    defer metal_buf_free(feats_v)
     let logits_v = metal_buf_new(e.ctx, 16u64 * e.cfg.n_vocab * 4u64)?
+    defer metal_buf_free(logits_v)
     let argmax_v = metal_buf_new(e.ctx, 16u64 * 4u64)?
+    defer metal_buf_free(argmax_v)
     let drafts_buf = metal_buf_new(e.ctx, block_drafts * 4u64)?
+    defer metal_buf_free(drafts_buf)
     let vt: Vec<u32> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
 
@@ -543,7 +547,7 @@ pub fn gemma4_spec(
         d4_draft(mut d, id_last, pos, n_block)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcd = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcd != 0i32 { fail std.Malformed { at: 50_104u64 } }
+        if rcd != 0i32 { fail EngineFail { at: 50_104u64 } }
         let td1 = std.sys.Clock.now()
         draft_ns += td1 - td0
 
@@ -562,7 +566,7 @@ pub fn gemma4_spec(
         g4_batch(mut e, vt[..], n_block, pos, d.cfg.taps[..], feats_v, logits_v, argmax_v, true)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcv = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcv != 0i32 { fail std.Malformed { at: 50_105u64 } }
+        if rcv != 0i32 { fail EngineFail { at: 50_105u64 } }
         let tv1 = std.sys.Clock.now()
         verify_ns += tv1 - tv0
         // compare target argmax rows to drafts
@@ -584,20 +588,22 @@ pub fn gemma4_spec(
         d4_inject(mut d, feats_v, 0u64, n_block, pos)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rci2 = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rci2 != 0i32 { fail std.Malformed { at: 50_106u64 } }
+        if rci2 != 0i32 { fail EngineFail { at: 50_106u64 } }
         let ti1 = std.sys.Clock.now()
         inject_ns += ti1 - ti0
         // commit accepted drafts + bonus
         let ci: u64 = 0
-        while ci < acc {
+        while ci < acc && generated < n_gen {
             let id = metal_read_u32(drafts_buf, ci * 4u64)
             out_ids.push(id)
             generated += 1u64
             ci += 1u64
         }
         let bonus = metal_read_u32(argmax_v, acc * 4u64)
-        out_ids.push(bonus)
-        generated += 1u64
+        if generated < n_gen {
+            out_ids.push(bonus)
+            generated += 1u64
+        }
         total_proposed += block_drafts
         total_accepted += acc
         rounds += 1u64
@@ -614,7 +620,7 @@ pub fn gemma4_spec(
             g4_argmax(mut e)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcd2 = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rcd2 != 0i32 { fail std.Malformed { at: 50_107u64 } }
+            if rcd2 != 0i32 { fail EngineFail { at: 50_107u64 } }
             let id = metal_read_u32(e.am_out, 0u64)
             let tdec1 = std.sys.Clock.now()
             decode_ns += tdec1 - tdec0
@@ -688,10 +694,6 @@ pub fn gemma4_spec(
             }
         }
     }
-    metal_buf_free(feats_v)
-    metal_buf_free(logits_v)
-    metal_buf_free(argmax_v)
-    metal_buf_free(drafts_buf)
     d4_free(mut d)
     g4_free(mut e)
     out
@@ -715,7 +717,7 @@ pub fn gemma4_spec_run(
     stream: bool,
     fd: std.os.Fd,
     model: str,
-) -> QGenText needs { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+) -> QGenText needs { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail } {
     if ids.len() == 0u64 { fail std.Malformed { at: 50_300u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 50_361u64 } }
     let max_ctx = e.max_ctx
@@ -728,14 +730,17 @@ pub fn gemma4_spec_run(
     let n_block = block_drafts + 1u64
     let fp_bytes = if n_prompt > 0u64 { n_prompt * feat_row_bytes } else { 16u64 }
     let feats_prompt = metal_buf_new(e.ctx, fp_bytes)?
+    defer metal_buf_free(feats_prompt)
     let dummy_argmax = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_argmax)
     let dummy_logits = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_logits)
     if n_prompt > 0u64 {
         MetalSys.vm_cmd_begin(e.ctx.h)
         g4_batch(mut e, ids[..], n_prompt, 0u64, d.cfg.taps[..], feats_prompt, dummy_logits, dummy_argmax, false)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcp = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcp != 0i32 { fail std.Malformed { at: 50_301u64 } }
+        if rcp != 0i32 { fail EngineFail { at: 50_301u64 } }
         let off: u64 = 0
         while off < n_prompt {
             let left = n_prompt - off
@@ -744,17 +749,18 @@ pub fn gemma4_spec_run(
             d4_inject(mut d, feats_prompt, off * feat_row_bytes, chunk, off)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rci = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rci != 0i32 { fail std.Malformed { at: 50_302u64 } }
+            if rci != 0i32 { fail EngineFail { at: 50_302u64 } }
             off += chunk
         }
     }
-    metal_buf_free(feats_prompt)
-    metal_buf_free(dummy_logits)
-    metal_buf_free(dummy_argmax)
     let feats_v = metal_buf_new(e.ctx, n_block * feat_row_bytes)?
+    defer metal_buf_free(feats_v)
     let logits_v = metal_buf_new(e.ctx, 16u64 * e.cfg.n_vocab * 4u64)?
+    defer metal_buf_free(logits_v)
     let argmax_v = metal_buf_new(e.ctx, 16u64 * 4u64)?
+    defer metal_buf_free(argmax_v)
     let drafts_buf = metal_buf_new(e.ctx, block_drafts * 4u64)?
+    defer metal_buf_free(drafts_buf)
     let vt: Vec<u32> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
     let sink = g4_stream_new(stops, opts)
@@ -774,7 +780,7 @@ pub fn gemma4_spec_run(
             d4_draft(mut d, id_last, pos, n_block)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcd = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rcd != 0i32 { fail std.Malformed { at: 50_303u64 } }
+            if rcd != 0i32 { fail EngineFail { at: 50_303u64 } }
             vt.clear()
             vt.push(id_last)
             let di: u64 = 1
@@ -788,7 +794,7 @@ pub fn gemma4_spec_run(
             g4_batch(mut e, vt[..], n_block, pos, d.cfg.taps[..], feats_v, logits_v, argmax_v, true)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcv = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rcv != 0i32 { fail std.Malformed { at: 50_304u64 } }
+            if rcv != 0i32 { fail EngineFail { at: 50_304u64 } }
             let acc: u64 = 0
             let j: u64 = 0
             while j < block_drafts {
@@ -805,9 +811,9 @@ pub fn gemma4_spec_run(
             d4_inject(mut d, feats_v, 0u64, n_block, pos)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rci2 = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rci2 != 0i32 { fail std.Malformed { at: 50_305u64 } }
+            if rci2 != 0i32 { fail EngineFail { at: 50_305u64 } }
             let ci: u64 = 0
-            while ci < acc && !stop_hit {
+            while ci < acc && !stop_hit && generated < n_gen {
                 let tok = metal_read_u32(drafts_buf, ci * 4u64)
                 out_ids.push(tok)
                 if stream && !d4_stop_token(tok) { g4_stream_emit(st, tok, fd, model, mut sink)? }
@@ -816,7 +822,7 @@ pub fn gemma4_spec_run(
                 ci += 1u64
             }
             let bonus = metal_read_u32(argmax_v, acc * 4u64)
-            if !stop_hit {
+            if !stop_hit && generated < n_gen {
                 out_ids.push(bonus)
                 if stream && !d4_stop_token(bonus) { g4_stream_emit(st, bonus, fd, model, mut sink)? }
                 generated += 1u64
@@ -836,7 +842,7 @@ pub fn gemma4_spec_run(
             g4_argmax(mut e)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcd2 = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rcd2 != 0i32 { fail std.Malformed { at: 50_306u64 } }
+            if rcd2 != 0i32 { fail EngineFail { at: 50_306u64 } }
             let id = metal_read_u32(e.am_out, 0u64)
             out_ids.push(id)
             if stream && !d4_stop_token(id) { g4_stream_emit(st, id, fd, model, mut sink)? }
@@ -852,7 +858,7 @@ pub fn gemma4_spec_run(
         metal_buf_free(logits_v)
         metal_buf_free(argmax_v)
         metal_buf_free(drafts_buf)
-        return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: "" }
+        return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" } }
     }
     let mut_bytes: Vec<u8> = Vec.new()
     for tok in out_ids {
@@ -860,11 +866,7 @@ pub fn gemma4_spec_run(
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
-    metal_buf_free(feats_v)
-    metal_buf_free(logits_v)
-    metal_buf_free(argmax_v)
-    metal_buf_free(drafts_buf)
-    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: "" }
+    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" } }
 }
 
 pub fn gemma4_spec_run_sampled(
@@ -880,7 +882,7 @@ pub fn gemma4_spec_run_sampled(
     stream: bool,
     fd: std.os.Fd,
     model: str,
-) -> QGenText needs { MetalSys, std.Unsafe, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+) -> QGenText needs { MetalSys, std.Unsafe, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     if ids.len() == 0u64 { fail std.Malformed { at: 50_350u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 50_362u64 } }
     let max_ctx = e.max_ctx
@@ -893,14 +895,17 @@ pub fn gemma4_spec_run_sampled(
     let n_block = block_drafts + 1u64
     let fp_bytes = if n_prompt > 0u64 { n_prompt * feat_row_bytes } else { 16u64 }
     let feats_prompt = metal_buf_new(e.ctx, fp_bytes)?
+    defer metal_buf_free(feats_prompt)
     let dummy_argmax = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_argmax)
     let dummy_logits = metal_buf_new(e.ctx, 64u64)?
+    defer metal_buf_free(dummy_logits)
     if n_prompt > 0u64 {
         MetalSys.vm_cmd_begin(e.ctx.h)
         g4_batch(mut e, ids[..], n_prompt, 0u64, d.cfg.taps[..], feats_prompt, dummy_logits, dummy_argmax, false)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcp = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rcp != 0i32 { fail std.Malformed { at: 50_351u64 } }
+        if rcp != 0i32 { fail EngineFail { at: 50_351u64 } }
         let off: u64 = 0
         while off < n_prompt {
             let left = n_prompt - off
@@ -909,17 +914,18 @@ pub fn gemma4_spec_run_sampled(
             d4_inject(mut d, feats_prompt, off * feat_row_bytes, chunk, off)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rci = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rci != 0i32 { fail std.Malformed { at: 50_352u64 } }
+            if rci != 0i32 { fail EngineFail { at: 50_352u64 } }
             off += chunk
         }
     }
-    metal_buf_free(feats_prompt)
-    metal_buf_free(dummy_logits)
-    metal_buf_free(dummy_argmax)
     let feats_v = metal_buf_new(e.ctx, n_block * feat_row_bytes)?
+    defer metal_buf_free(feats_v)
     let logits_v = metal_buf_new(e.ctx, 16u64 * e.cfg.n_vocab * 4u64)?
+    defer metal_buf_free(logits_v)
     let argmax_v = metal_buf_new(e.ctx, 16u64 * 4u64)?
+    defer metal_buf_free(argmax_v)
     let drafts_buf = metal_buf_new(e.ctx, block_drafts * 4u64)?
+    defer metal_buf_free(drafts_buf)
     let vt: Vec<u32> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
     let sink = g4_stream_new(stops, opts)
@@ -931,7 +937,11 @@ pub fn gemma4_spec_run_sampled(
     let n_vocab = e.cfg.n_vocab
     let qall = lbs.CAlloc.malloc(block_drafts * n_vocab * 4u64)
     let pcur = lbs.CAlloc.malloc(n_vocab * 4u64)
-    if qall == 0u64 || pcur == 0u64 { fail std.Malformed { at: 50_353u64 } }
+    if qall == 0u64 || pcur == 0u64 {
+        if qall != 0u64 { lbs.CAlloc.free(qall) }
+        if pcur != 0u64 { lbs.CAlloc.free(pcur) }
+        fail lbt.OutOfMemory { at: 50_353u64 }
+    }
     defer lbs.CAlloc.free(qall)
     defer lbs.CAlloc.free(pcur)
     let id_last0: u32 = ids[n_prompt]
@@ -949,7 +959,7 @@ pub fn gemma4_spec_run_sampled(
             d4_draft(mut d, id_last, pos, n_block)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcd = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rcd != 0i32 { fail std.Malformed { at: 50_354u64 } }
+            if rcd != 0i32 { fail EngineFail { at: 50_354u64 } }
             vt.clear()
             vt.push(id_last)
             let di: u64 = 1u64
@@ -965,7 +975,7 @@ pub fn gemma4_spec_run_sampled(
             g4_batch(mut e, vt[..], n_block, pos, d.cfg.taps[..], feats_v, logits_v, argmax_v, true)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcv = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rcv != 0i32 { fail std.Malformed { at: 50_355u64 } }
+            if rcv != 0i32 { fail EngineFail { at: 50_355u64 } }
             let acc: u64 = 0
             let rejected = false
             let next_id: u32 = 0u32
@@ -995,9 +1005,9 @@ pub fn gemma4_spec_run_sampled(
             d4_inject(mut d, feats_v, 0u64, n_block, pos)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rci2 = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rci2 != 0i32 { fail std.Malformed { at: 50_356u64 } }
+            if rci2 != 0i32 { fail EngineFail { at: 50_356u64 } }
             let ci: u64 = 0u64
-            while ci < acc && !stop_hit {
+            while ci < acc && !stop_hit && generated < n_gen {
                 let tok = metal_read_u32(drafts_buf, ci * 4u64)
                 out_ids.push(tok)
                 if stream && !d4_stop_token(tok) { g4_stream_emit(st, tok, fd, model, mut sink)? }
@@ -1005,7 +1015,7 @@ pub fn gemma4_spec_run_sampled(
                 if d4_stop_token(tok) || sink.stopped { stop_hit = true }
                 ci += 1u64
             }
-            if !stop_hit {
+            if !stop_hit && generated < n_gen {
                 out_ids.push(next_id)
                 if stream && !d4_stop_token(next_id) { g4_stream_emit(st, next_id, fd, model, mut sink)? }
                 generated += 1u64
@@ -1024,7 +1034,7 @@ pub fn gemma4_spec_run_sampled(
             g4_forward(mut e, id_last, pos)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcf = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rcf != 0i32 { fail std.Malformed { at: 50_357u64 } }
+            if rcf != 0i32 { fail EngineFail { at: 50_357u64 } }
             let id = q_sample_next(mut mut_work, e.logits.ptr, n_vocab, sp, rng)?
             out_ids.push(id)
             if stream && !d4_stop_token(id) { g4_stream_emit(st, id, fd, model, mut sink)? }
@@ -1050,7 +1060,7 @@ pub fn gemma4_spec_run_sampled(
         metal_buf_free(logits_v)
         metal_buf_free(argmax_v)
         metal_buf_free(drafts_buf)
-        return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: stats }
+        return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: stats, finish: if stop_hit { "stop" } else { "length" } }
     }
     let mut_bytes: Vec<u8> = Vec.new()
     for tok in out_ids {
@@ -1058,14 +1068,10 @@ pub fn gemma4_spec_run_sampled(
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
-    metal_buf_free(feats_v)
-    metal_buf_free(logits_v)
-    metal_buf_free(argmax_v)
-    metal_buf_free(drafts_buf)
-    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: stats }
+    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: stats, finish: if stop_hit { "stop" } else { "length" } }
 }
 
-pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64, n_draft: u64, add_special: bool, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64, n_draft: u64, add_special: bool, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 50_310u64 } }
@@ -1073,7 +1079,7 @@ pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64,
     let e = g4_load(model_path, shader_path, max_ctx)?
     let mask_id = d4_read_mask_id(model_path)?
     let d = d4_load(draft_path, dshader_path, e.ctx, e.wbuf, e.tok_embd, e.tok_embd_row, e.head_q4, e.cfg.n_vocab, max_ctx, mask_id)?
-    let dummy_fd: std.os.Fd = std.os.from_raw(0)
+    let dummy_fd = std.sys.Fs.open("/dev/null", std.sys.OpenHow.Read)?
     defer std.sys.Net.close_quiet(move dummy_fd)
     let no_stops: Vec<str> = Vec.new()
     let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, no_stops[..], g4_opts_chat(), false, dummy_fd, "")?
@@ -1083,7 +1089,7 @@ pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64,
     out
 }
 
-pub fn gemma4_spec_chat(model_path: str, draft_path: str, request_path: str, n_gen: u64, n_draft: u64, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_spec_chat(model_path: str, draft_path: str, request_path: str, n_gen: u64, n_draft: u64, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let body = std.sys.Fs.read(request_path)?
     let text = vein.chat_template.chat_gemma4_json(body[..])?
     gemma4_spec_text(model_path, draft_path, text, n_gen, n_draft, false, max_ctx, shader_path, dshader_path)?

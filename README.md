@@ -63,7 +63,7 @@ license before borrowing code rather than only ideas.
 
 ## Toolchain
 
-Built and checked with Blood `0.0.26` (`#f1333db8`) and Clang 16+ (this box used
+Built and checked with Blood `0.0.28` (`#43475fb3`) and Clang 16+ (this box used
 the ROCm clang 22 toolchain). The FFI probe links `libvulkan`; resolve the
 toolchain and Vulkan loader from Nix when building/running:
 
@@ -402,8 +402,9 @@ conflicting thinking settings).
 
 ```sh
 just check                 # GPU-free gate: checks, VM tests, Python/shell syntax, whitespace
-just ci                    # full gate: checks, VM + native tests, syntax, whitespace (needs Clang)
+just ci                    # full gate: checks, VM + native tests, syntax, whitespace, Metal shader check on macOS (needs Clang)
 just ci-fast               # fast GPU-free subset: check + VM tests (no native/kernels/shaders)
+just check-metal           # macOS: compile every Metal shader and check grouped MoE kernels vs CPU reference
 just test-native           # native tokenizer and sampler tests (CAlloc + host linker)
 just kernels               # build pure-Blood gfx1151 HSACO + coop SPIR-V
 just kernels-verify        # verify pure-Blood kernels on gfx1151

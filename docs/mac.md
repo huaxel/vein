@@ -96,11 +96,11 @@ for the same fp16 Q4_0 GEMM, 3x faster, and is what llama.cpp's
 `mul_mm_tensor.metal` uses. The prefill path is built on it:
 
 - **Dense GEMM**: `gemm_tensor_q4_0` (32-token tile for N <= 32) and
-  `gemm_tensor_q4_0_n64` (64-token x 64-feature x BK=64 tile with padded
+  `gemm_tensor_q4_0_n64` (128-token x 64-feature x BK=64 tile with padded
   shared stride 72 for N > 32) dequantize Q4_0 tiles into threadgroup memory
-  and run Metal 4 TensorOps matmuls. The 64-token tile doubles weight reuse
-  per load and halves the K-loop barrier count; activations are converted to
-  half by producer kernels (norm epilogues, gelu, attention).
+  and run Metal 4 TensorOps matmuls. The 128-token tile doubles weight reuse
+  per load vs the 64-token tile; activations are converted to half by
+  producer kernels (norm epilogues, gelu, attention).
 - **MoE**: router top-8 -> GPU counting sort (`moe_group`) -> split tile list
   (`moe_tiles`, 16-token tiles for experts with <=16 tokens and 32-token
   tiles for the rest) -> grouped TensorOps gate_up/down
@@ -124,8 +124,10 @@ for the same fp16 Q4_0 GEMM, 3x faster, and is what llama.cpp's
   `attn_softmax` causal row softmax, `attn_pv_tensor` 32x64 tiles) with an
   f16 KV cache (like llama.cpp). A query-tiled scalar fallback
   (`attention_batch_tiled`, 16 query tokens per threadgroup) handles N > 1024.
-- **Dequant**: Q4_0 tiles are dequantized with 16-bit loads and the
-  `d/16`/`d/256` mask trick (as in llama.cpp), ~7% faster than byte loads.
+- **Dequant**: one thread per weight row loads each Q4_0 block once (16-bit
+  loads, no duplicate pair of threads) and stages low/high nibbles with
+  `half2` stores. Dense n64 and grouped MoE dequant use this layout; exact
+  against the previous float dequant on 32/100/128/512/1025-token logits.
 - **MoE output**: the down projection writes half precision; the combine
   kernel reads it through the inverse map, halving that traffic.
 - **Q4_0 output head**: the tied Q8_0 embedding/head is converted to Q4_0
@@ -139,9 +141,9 @@ Steady-state prefill on gemma-4-26B-A4B Q4_0 (warm GPU clock,
 
 | batch | vein ms | vein t/s | llama.cpp ms | llama.cpp t/s | ratio |
 |---:|---:|---:|---:|---:|---:|
-| 32 | 78.4 | 408.1 | 110.7 | 289.1 | **1.41x faster** |
-| 128 | 163.5 | 782.7 | 175.2 | 730.6 | **1.07x faster** |
-| 512 | 498.7 | 1026.6 | 488.7 | 1047.7 | 0.98x |
+| 32 | 75.9 | 421.6 | 110.7 | 289.1 | **1.46x faster** |
+| 128 | 154.2 | 830.3 | 175.2 | 730.6 | **1.14x faster** |
+| 512 | 463.4 | 1105.0 | 488.7 | 1047.7 | **1.05x faster** |
 
 Decode with the Q4_0 head (fanless M5 clock varies with heat; run in a cool
 window): **20.5 ms/token (48.7 t/s, GPU 19.7 ms / 50.7 t/s)** vs llama.cpp
@@ -151,7 +153,7 @@ window): **20.5 ms/token (48.7 t/s, GPU 19.7 ms / 50.7 t/s)** vs llama.cpp
 
 | engine | quant / size | decode t/s | pp512 t/s |
 |---|---|---:|---:|
-| **vein** | GGUF Q4_0, 14.6 GB | **48.7** | 1027 |
+| **vein** | GGUF Q4_0, 14.6 GB | **48.7** | 1105 |
 | oMLX | MLX 4-bit g64, 15.3 GB | 48.4 | 1051 avg (1167 warmed) |
 | mlx-lm | MLX 4-bit g64, 15.3 GB | 47.1 | 1040 |
 | llama.cpp | GGUF Q4_0, 14.6 GB | 41.6 | 961 |
@@ -166,9 +168,10 @@ Remaining prefill gap at large batch: dense GEMM runs at ~9.8 TFLOPS
 padded tiles). Tested 48/64-token MoE buckets: the larger tiles' higher
 accumulator register pressure lowers DRAM bandwidth and the extra dispatches
 add overhead, so the 16/32 split stays fastest. At batch 32 the MoE weight
-read is the floor and vein is at it. Closing pp512 further needs a repacked
-MoE layout with 16-byte vector loads (~127 GB/s vs ~92 GB/s on the GGUF
-layout) or a NAX-style register-fragment loader.
+read is the floor and vein is at it. Dequant now reads each Q4_0 block once
+per row with `half2` stores (see above). Closing the remaining gap vs oMLX
+warmed needs a repacked MoE layout with 16-byte vector loads (~127 GB/s vs
+~92 GB/s on the GGUF layout) or a NAX-style register-fragment loader.
 
 ## DFlash speculative decode (M4)
 
@@ -337,8 +340,9 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   `"stream": true`, SSE chunks with `choices[0].text` followed by a final
   `finish_reason: "stop"` chunk and `[DONE]`; stop sequences use the same
   holdback/trimming as chat streaming. Chat requests render the Qwen4 template (OpenAI `messages`
-  with `add_generation_prompt` defaulting to true), use `max_tokens` or
-  `n_predict` capped at 512, run greedy MTP/decode, and return JSON with usage
+  with `add_generation_prompt` defaulting to true), use `n_predict`,
+  `max_tokens`, or `max_completion_tokens` capped at 512, honor `stop`
+  sequences, report `finish_reason` (`stop` or `length`), run greedy MTP/decode, and return JSON with usage
   token counts. `stream: true` switches chat completions to SSE
   (`text/event-stream`, role delta, per-token content deltas, finish chunk,
   `[DONE]`); delta bytes are buffered until valid UTF-8, and concatenated
@@ -357,10 +361,12 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   non-streaming) and completion routes. Per-request GDN/conv state is reset before
   prompt prefill; KV entries are overwritten by the new prompt. Handles one
   connection at a time. Malformed HTTP/JSON, empty prompts, and prompts over
-  `max_ctx` return HTTP 400 with `{"error": ...}`; generation failures return
-  500; unknown paths return 404, and known paths called with the wrong method
-  return 405 with an `Allow` header. Streaming requests are validated before
-  SSE headers are sent, and a failure after headers emits an SSE error event
+  `max_ctx` return HTTP 400 with `{"error": ...}`; engine/GPU failures return
+  500 with the failing step logged; unknown paths return 404, and known paths
+  called with the wrong method return 405 with an `Allow` header. Oversized or
+  malformed requests are rejected by the bounded HTTP parser before reaching
+  the model. Streaming requests are validated before SSE
+  headers are sent, and a failure after headers emits an SSE error event
   followed by `[DONE]`. Gemma4 chat SSE also holds back stop-sequence bytes and
   trims at the earliest match on both the normal and DFlash servers. The Gemma4
   `serve` server (with or without a DFlash draft) follows the same error
@@ -618,4 +624,6 @@ blood build phase0.main -o vein
 ./vein metal-probe gemv-repacked MODEL.gguf blk.0.attn_q.weight 1000
 ```
 
-`blood test --engine vm`, `blood check`, `blood lint` are the project gate.
+`blood test --engine vm`, `blood check`, `blood lint` are the project gate;
+`just check-metal` (also run by `just ci` on macOS) compiles every Metal shader
+and checks the grouped MoE kernels against a CPU reference on synthetic weights.

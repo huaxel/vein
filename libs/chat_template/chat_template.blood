@@ -1482,39 +1482,51 @@ priv fn g4_fmt_decl(tool: std.json.Value) -> str fails { std.Malformed } {
     let params = jget(fnv, "parameters") ?? std.json.Value.Null
     if j_truthy(params) {
         o.push(",parameters:{")
+        let pfirst = true
         let props = jget(params, "properties") ?? std.json.Value.Null
         if j_truthy(props) {
             o.push("properties:{")
             let req = jget(params, "required") ?? std.json.Value.Null
             o.push(g4_fmt_params(props, req, false)?)
-            o.push("},")
+            o.push("}")
+            pfirst = false
         }
         let req = jget(params, "required") ?? std.json.Value.Null
         if j_truthy(req) {
+            if !pfirst { o.push(",") }
             o.push("required:[")
             o.push(g4_required_list(req))
-            o.push("],")
+            o.push("]")
+            pfirst = false
         }
         let pty = g4_type_repr(jget(params, "type") ?? std.json.Value.Null)
         if pty.len() > 0u64 {
+            if !pfirst { o.push(",") }
             o.push("type:<|\"|>")
             o.push(pty)
-            o.push("<|\"|>}")
+            o.push("<|\"|>")
         }
+        o.push("}")
     }
     if jhas(fnv, "response") {
         let rv = jget(fnv, "response") ?? std.json.Value.Null
         o.push(",response:{")
+        let rfirst = true
         let rdesc = j_get_str(rv, "description")
         if rdesc.len() > 0u64 {
             o.push("description:<|\"|>")
             o.push(rdesc)
-            o.push("<|\"|>,")
+            o.push("<|\"|>")
+            rfirst = false
         }
         let rty = g4_upper(j_get_str(rv, "type"))
-        if rty == "OBJECT" {
-            o.push("type:<|\"|>OBJECT<|\"|>}")
+        if rty.len() > 0u64 {
+            if !rfirst { o.push(",") }
+            o.push("type:<|\"|>")
+            o.push(rty)
+            o.push("<|\"|>")
         }
+        o.push("}")
     }
     o.push("}")
     o

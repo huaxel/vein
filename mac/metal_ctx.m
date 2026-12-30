@@ -87,6 +87,10 @@ void *vm_ctx_new(char *err, size_t errlen) {
 void vm_ctx_info(void *h, char *out, size_t outlen) {
     VmCtx *c = (VmCtx *)h;
     if (!c || !out || outlen == 0) return;
+    int metal4 = 0;
+    if (@available(macOS 26.0, *)) {
+        metal4 = (int)[c->dev supportsFamily:MTLGPUFamilyMetal4];
+    }
     snprintf(out, outlen,
              "name=%s max_buffer=%llu working_set=%llu unified=%d metal3=%d metal4=%d",
              [[c->dev name] UTF8String],
@@ -94,16 +98,22 @@ void vm_ctx_info(void *h, char *out, size_t outlen) {
              (unsigned long long)[c->dev recommendedMaxWorkingSetSize],
              (int)[c->dev hasUnifiedMemory],
              (int)[c->dev supportsFamily:MTLGPUFamilyMetal3],
-             (int)[c->dev supportsFamily:MTLGPUFamilyMetal4]);
+             metal4);
 }
 
 void vm_ctx_free(void *h) {
     VmCtx *c = (VmCtx *)h;
     if (!c) return;
-    c->cb = nil;
-    c->last = nil;
-    c->queue = nil;
-    c->dev = nil;
+    @autoreleasepool {
+        if (c->enc) {
+            [c->enc endEncoding];
+            c->enc = nil;
+        }
+        c->cb = nil;
+        c->last = nil;
+        c->queue = nil;
+        c->dev = nil;
+    }
     free(c);
 }
 
@@ -181,7 +191,7 @@ void *vm_map_file(const char *path, size_t pathlen, size_t *out_len, char *err, 
     size_t len = (size_t)st.st_size;
     long page = sysconf(_SC_PAGESIZE);
     size_t mapped = (len + (size_t)page - 1) / (size_t)page * (size_t)page;
-    void *ptr = mmap(NULL, mapped, PROT_READ, MAP_SHARED, fd, 0);
+    void *ptr = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     close(fd);
     if (ptr == MAP_FAILED) {
         vm_set_err(err, errlen, "mmap failed");
@@ -304,8 +314,14 @@ void vm_lib_free(void *lib) {
 void vm_cmd_begin(void *h) {
     VmCtx *c = (VmCtx *)h;
     if (!c) return;
-    c->cb = [c->queue commandBuffer];
-    c->enc = [c->cb computeCommandEncoder];
+    @autoreleasepool {
+        if (c->enc) {
+            [c->enc endEncoding];
+            c->enc = nil;
+        }
+        c->cb = [c->queue commandBuffer];
+        c->enc = [c->cb computeCommandEncoder];
+    }
 }
 
 static int vm_encode(VmCtx *c, void *pipe, const uint64_t *bufs, size_t nbufs,
@@ -362,22 +378,28 @@ int vm_cmd_dispatch_threads(void *h, void *pipe, const uint64_t *bufs, size_t nb
 int vm_cmd_commit(void *h) {
     VmCtx *c = (VmCtx *)h;
     if (!c || !c->cb) return -1;
-    [c->enc endEncoding];
-    c->enc = nil;
-    [c->cb commit];
-    c->last = c->cb;
-    c->cb = nil;
+    @autoreleasepool {
+        if (c->enc) {
+            [c->enc endEncoding];
+            c->enc = nil;
+        }
+        [c->cb commit];
+        c->last = c->cb;
+        c->cb = nil;
+    }
     return 0;
 }
 
 int vm_cmd_wait(void *h) {
     VmCtx *c = (VmCtx *)h;
     if (!c || !c->last) return -1;
-    [c->last waitUntilCompleted];
-    if ([c->last status] == MTLCommandBufferStatusError) {
-        NSError *e = [c->last error];
-        vm_set_err(c->err, sizeof(c->err), e ? [[e localizedDescription] UTF8String] : "command buffer error");
-        return -2;
+    @autoreleasepool {
+        [c->last waitUntilCompleted];
+        if ([c->last status] == MTLCommandBufferStatusError) {
+            NSError *e = [c->last error];
+            vm_set_err(c->err, sizeof(c->err), e ? [[e localizedDescription] UTF8String] : "command buffer error");
+            return -2;
+        }
     }
     return 0;
 }
