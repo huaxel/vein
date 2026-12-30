@@ -299,6 +299,9 @@ std::int32_t gk_dense_f16(const void* w, const H* x, F* out, std::uint64_t n, st
 }
 std::int32_t gk_small_f16(const void* w, const H* x, F* out, std::uint64_t n, std::uint64_t m,
                           std::uint64_t k) {
+  const int bs = blood_small_f16(w, x, out, n, m, k, g_stream);
+  if (bs == 1) return 0;
+  if (bs < 0) return -1;
   return q::UnquantizedF16Gemm(w, x, out, n, m, k, g_stream) ? 0 : -1;
 }
 std::uint32_t gk_inject_parts() { return q::HcInjectPartsVec4(kHidden); }

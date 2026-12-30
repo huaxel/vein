@@ -16,6 +16,8 @@ extern "C" int blood_dense_f16(const void*, const void*, void*, std::uint64_t,
 extern "C" int blood_hcmix_f16(const void*, const void*, const void*, void*, void*, void*,
                                std::uint64_t, std::uint64_t, std::uint64_t,
                                std::uint64_t, std::uint64_t, hipStream_t);
+extern "C" int blood_small_f16(const void*, const void*, void*, std::uint64_t,
+                               std::uint64_t, std::uint64_t, hipStream_t);
 
 namespace {
 
@@ -144,7 +146,6 @@ bool run_case(const char* name, int m, int n, int k, int stride, int t_step,
               name, m, n, k, stride, bad, max_err, bad == 0 ? "PASS" : "FAIL");
   return bad == 0;
 }
-
 
 bool run_hcmix_case(const char* name, int hidden, int n, int k, int xn_pad) {
   const int m = 4 * hidden;
@@ -299,6 +300,70 @@ bool run_hcmix_case(const char* name, int hidden, int n, int k, int xn_pad) {
   return ok;
 }
 
+bool run_small_case(const char* name, int m, int n, int k) {
+  std::vector<std::uint16_t> w(size_t(m) * k), x(size_t(n) * k);
+  for (size_t i = 0; i < w.size(); ++i)
+    w[i] = f2h(0.25f * std::sin(float(i * 13 % 97) * 0.37f));
+  for (size_t i = 0; i < x.size(); ++i)
+    x[i] = f2h(0.25f * std::sin(float(i * 7 % 89) * 0.53f));
+  void *dw = nullptr, *dx = nullptr, *dy = nullptr;
+  auto release = [&]() {
+    if (dw) (void)hipFree(dw);
+    if (dx) (void)hipFree(dx);
+    if (dy) (void)hipFree(dy);
+  };
+  if (hipMalloc(&dw, w.size() * 2) != hipSuccess ||
+      hipMalloc(&dx, x.size() * 2) != hipSuccess ||
+      hipMalloc(&dy, size_t(n) * m * 4) != hipSuccess) {
+    std::fprintf(stderr, "%s: malloc failed\n", name);
+    release();
+    return false;
+  }
+  if (hipMemcpy(dw, w.data(), w.size() * 2, hipMemcpyHostToDevice) != hipSuccess ||
+      hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice) != hipSuccess) {
+    std::fprintf(stderr, "%s: h2d failed\n", name);
+    release();
+    return false;
+  }
+  const int rc = blood_small_f16(dw, dx, dy, n, m, k, nullptr);
+  if (rc != 1) {
+    std::fprintf(stderr, "%s: blood_small_f16 returned %d\n", name, rc);
+    release();
+    return false;
+  }
+  if (hipDeviceSynchronize() != hipSuccess) {
+    std::fprintf(stderr, "%s: sync failed\n", name);
+    release();
+    return false;
+  }
+  std::vector<float> y(size_t(n) * m);
+  if (hipMemcpy(y.data(), dy, y.size() * 4, hipMemcpyDeviceToHost) != hipSuccess) {
+    std::fprintf(stderr, "%s: d2h failed\n", name);
+    release();
+    return false;
+  }
+  double max_err = 0.0, max_mag = 0.0;
+  int bad = 0;
+  for (int t = 0; t < n; ++t)
+    for (int r = 0; r < m; ++r) {
+      double want = 0.0, mag = 0.0;
+      for (int kk = 0; kk < k; ++kk) {
+        const double p = double(h2f(w[size_t(r) * k + kk])) *
+                         double(h2f(x[size_t(t) * k + kk]));
+        want += p;
+        mag += std::fabs(p);
+      }
+      const double err = std::fabs(y[size_t(t) * m + r] - want);
+      if (err > max_err) max_err = err;
+      if (mag > max_mag) max_mag = mag;
+      if (err > 1e-4 * mag + 1e-4) ++bad;
+    }
+  release();
+  std::printf("small host %-10s m=%d n=%d k=%d bad=%d max_err=%.4g %s\n",
+              name, m, n, k, bad, max_err, bad == 0 ? "PASS" : "FAIL");
+  return bad == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -319,5 +384,9 @@ int main(int argc, char** argv) {
   ok = run_hcmix_case("hcmix_128", 128, 129, 96, 0) && ok;
   ok = run_hcmix_case("hcmix_pad", 128, 300, 64, 32) && ok;
   ok = run_hcmix_case("hcmix_320", 128, 100, 320, 0) && ok;
+  ok = run_small_case("tiny", 1, 1, 32) && ok;
+  ok = run_small_case("odd", 17, 23, 64) && ok;
+  ok = run_small_case("ssm_ab", 64, 128, 256) && ok;
+  ok = run_small_case("router", 257, 77, 256) && ok;
   return ok ? 0 : 1;
 }

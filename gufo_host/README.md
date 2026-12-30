@@ -1056,7 +1056,18 @@ and at least one output). It otherwise falls back to Gufo's `HcMixF16Gemm`.
 Parity against pinned Gufo on Qwen4 shapes (`hidden=2048`, `rank=256`) is
 `bad=0` for F32 and F16 outputs and scale/code parity for the tiled-Q8 output.
 
-### W8A8 prefill kernel (`w8a8gemm_wmma`)### W8A8 prefill kernel (`w8a8gemm_wmma`)
+### Small F16 projections (`f16gemm_wmma`)
+
+`VEIN_BLOOD_DENSE_DIR` can also contain `f16gemm_wmma.hsaco` (built by
+`blood_gpu/build_pure.sh`). The launcher validates the 36-byte kernarg ABI and
+routes `gk_small_f16` (router [257x2048] and ssm_ab [64x2048] on prefill, plus
+decode small projections) to the pure-Blood 64x128 tile when `k % 32 == 0`;
+unsupported shapes or a missing kernel fall back to Gufo's
+`UnquantizedF16Gemm`. The kernel is bit-identical to Gufo on all tested shapes
+(including `64x4096x2048` and `257x4096x2048`) and faster in same-window
+paired runs (router 0.236 vs 0.254 ms, ssm_ab 0.067 vs 0.089 ms on gfx1151).
+
+### W8A8 prefill kernel (`w8a8gemm_wmma`)
 
 `VEIN_BLOOD_DENSE_DIR` can also contain `w8a8gemm_wmma.hsaco` (built by
 `blood_gpu/build_pure.sh`). The launcher validates the 36-byte kernarg ABI and
