@@ -685,17 +685,15 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     while ilp < e.cfg.n_layer {
         let Lp = e.layers[ilp]
         let pg = g4_params([gu_m.to_u32(), gu_k.to_u32(), gu_rs.to_u32(), gu_eb.to_u32(), e.cfg.n_expert.to_u32(), 0u32])
-        let g_blocks = e.cfg.n_expert * gu_m * gu_nb
-        g4_dispatch(mut e, p_moe_pack, [e.wbuf.h, repack_tmp.h], [Lp.gate_up_exps, 0u64], ((g_blocks + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pg[..])?
+        g4_dispatch(mut e, p_moe_pack, [e.wbuf.h, repack_tmp.h], [Lp.gate_up_exps, 0u64], 32768u32, 1u32, 1u32, 256u32, 1u32, 1u32, pg[..])?
         let gw = (e.cfg.n_expert * gu_eb) / 16u64
         let cg = g4_params([gw.to_u32()])
-        g4_dispatch(mut e, p_repack_copy, [repack_tmp.h, e.wbuf.h], [0u64, Lp.gate_up_exps], ((gw + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cg[..])?
+        g4_dispatch(mut e, p_repack_copy, [repack_tmp.h, e.wbuf.h], [0u64, Lp.gate_up_exps], 32768u32, 1u32, 1u32, 256u32, 1u32, 1u32, cg[..])?
         let pd = g4_params([dn_m.to_u32(), dn_k.to_u32(), dn_rs.to_u32(), dn_eb.to_u32(), e.cfg.n_expert.to_u32(), 0u32])
-        let d_blocks = e.cfg.n_expert * dn_m * dn_nb
-        g4_dispatch(mut e, p_moe_pack, [e.wbuf.h, repack_tmp.h], [Lp.down_exps, 0u64], ((d_blocks + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pd[..])?
+        g4_dispatch(mut e, p_moe_pack, [e.wbuf.h, repack_tmp.h], [Lp.down_exps, 0u64], 32768u32, 1u32, 1u32, 256u32, 1u32, 1u32, pd[..])?
         let dw = (e.cfg.n_expert * dn_eb) / 16u64
         let cd = g4_params([dw.to_u32()])
-        g4_dispatch(mut e, p_repack_copy, [repack_tmp.h, e.wbuf.h], [0u64, Lp.down_exps], ((dw + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cd[..])?
+        g4_dispatch(mut e, p_repack_copy, [repack_tmp.h, e.wbuf.h], [0u64, Lp.down_exps], 32768u32, 1u32, 1u32, 256u32, 1u32, 1u32, cd[..])?
         ilp += 1u64
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
@@ -867,7 +865,8 @@ pub fn g4_forward(mut e: G4Engine, token: u32, pos: u64) -> () needs { MetalSys,
         // output projection: attn_out -> xn
         g4_gemv_q4(mut e, L.wo, e.attn_out, 0u64, e.xn, 0u64, n_embd, q_dim)?
         // attn_post_norm + residual -> attn_out; then ffn_norm -> xn and pre_norm_2 -> xn2
-        let e3p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), 0u32])
+        let inv_sqrt = 1.0f32 / std.f32.sqrt(n_embd.to_f32())
+        let e3p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), std.f32.to_bits(inv_sqrt)])
         g4_dispatch(mut e, e.p_norm_epi3, [e.xn.h, e.x.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.attn_out.h, e.xn.h, e.xn2.h],
             [0u64, 0u64, L.attn_post_norm, L.ffn_norm, L.ffn_pre_norm_2, 0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 1024u32, 1u32, 1u32, e3p[..])?
         // dense FFN: gate/up/gelu -> down -> post_norm_1
@@ -1532,7 +1531,8 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     out.push(" ms/dispatch\n")
 
     // norm_epi3 (30 layers)
-    let e3p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), 0u32])
+    let inv_sqrt = 1.0f32 / std.f32.sqrt(n_embd.to_f32())
+        let e3p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), std.f32.to_bits(inv_sqrt)])
     let t14 = std.sys.Clock.now()
     MetalSys.vm_cmd_begin(e.ctx.h)
     let r8: u64 = 0
@@ -1863,9 +1863,10 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
         let gop = g4_params([n_embd.to_u32(), N.to_u32(), q_dim.to_u32(), rs_q.to_u32()])
         g4_dispatch(mut e, gemm_pipe, [e.wbuf.h, attn_out_h.h, xn.h], [L.wo, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), gemm_gy, 1u32, 128u32, 1u32, 1u32, gop[..])?
         // norm epilogue3: attn_out = rms_norm(xn)*w + x; xn = rms_norm(attn_out)*ffn_norm; xn2 = ...*pre_norm_2
-        let e3p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), 0u32])
-        g4_dispatch(mut e, e.p_norm_epi3_batch, [xn.h, x.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, attn_out.h, xn.h, xn2.h, xn_h.h],
-            [0u64, 0u64, L.attn_post_norm, L.ffn_norm, L.ffn_pre_norm_2, 0u64, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, e3p[..])?
+        let inv_sqrt = 1.0f32 / std.f32.sqrt(n_embd.to_f32())
+        let e3p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), std.f32.to_bits(inv_sqrt)])
+        g4_dispatch(mut e, e.p_norm_epi3_batch, [xn.h, x.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, attn_out.h, xn.h, xn2.h, xn_h.h, e.wbuf.h, router_x_h.h],
+            [0u64, 0u64, L.attn_post_norm, L.ffn_norm, L.ffn_pre_norm_2, 0u64, 0u64, 0u64, 0u64, L.router_s, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, e3p[..])?
         // dense FFN: gate, up, gelu_mul, down, post_norm_1
         let ggp = g4_params([n_ff.to_u32(), N.to_u32(), n_embd.to_u32(), rs_e.to_u32()])
         g4_dispatch(mut e, gemm_pipe, [e.wbuf.h, xn_h.h, gate_buf.h], [L.ffn_gate, 0u64, 0u64], ((n_ff + 63u64) / 64u64).to_u32(), gemm_gy, 1u32, 128u32, 1u32, 1u32, ggp[..])?
@@ -1878,10 +1879,6 @@ pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_
         let np1 = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), 1u32, 0u32])
         g4_dispatch(mut e, e.p_norm, [ffn.h, e.wbuf.h, ffn.h], [0u64, L.ffn_post_norm_1, 0u64], N.to_u32(), 1u32, 1u32, 1024u32, 1u32, 1u32, np1[..])?
         // MoE router: prep normalized x, TensorOps GEMM with router weights, top-k
-        let inv_sqrt = 1.0f32 / std.f32.sqrt(n_embd.to_f32())
-        let rpp = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), inv_sqrt.to_bits(), 0u32])
-        g4_dispatch(mut e, e.p_router_prep_batch, [attn_out.h, e.wbuf.h, router_x_h.h],
-            [0u64, L.router_s, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rpp[..])?
         let rgp = g4_params([cfg.n_expert.to_u32(), N.to_u32(), n_embd.to_u32(), 0u32])
         let rh_pipe = if use_n64 { e.p_gemm_tensor_half_n64 } else { e.p_gemm_tensor_half }
         let rh_gy = if use_n64 { ((N + 63u64) / 64u64).to_u32() } else { ((N + 31u64) / 32u64).to_u32() }
@@ -2123,9 +2120,10 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
         }
         let rs_q = (q_dim / 32u64) * 18u64
         g4_dense_mm(mut e, L.wo, attn_out_h, xn, n_embd, N, q_dim, rs_q)?
-        let e3p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), 0u32])
-        g4_dispatch(mut e, e.p_norm_epi3_batch, [xn.h, x.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, attn_out.h, xn.h, xn2.h, xn_h.h],
-            [0u64, 0u64, L.attn_post_norm, L.ffn_norm, L.ffn_pre_norm_2, 0u64, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, e3p[..])?
+        let inv_sqrt = 1.0f32 / std.f32.sqrt(n_embd.to_f32())
+        let e3p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), std.f32.to_bits(inv_sqrt)])
+        g4_dispatch(mut e, e.p_norm_epi3_batch, [xn.h, x.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, attn_out.h, xn.h, xn2.h, xn_h.h, e.wbuf.h, router_x_h.h],
+            [0u64, 0u64, L.attn_post_norm, L.ffn_norm, L.ffn_pre_norm_2, 0u64, 0u64, 0u64, 0u64, L.router_s, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, e3p[..])?
         g4_dense_mm(mut e, L.ffn_gate, xn_h, gate_buf, n_ff, N, n_embd, rs_e)?
         g4_dense_mm(mut e, L.ffn_up, xn_h, up_buf, n_ff, N, n_embd, rs_e)?
         let gbp = g4_params([n_ff.to_u32(), N.to_u32()])
@@ -2134,10 +2132,6 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
         g4_dense_mm(mut e, L.ffn_down, act_h, ffn, n_embd, N, n_ff, rs_f)?
         let np1 = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), 1u32, 0u32])
         g4_dispatch(mut e, e.p_norm, [ffn.h, e.wbuf.h, ffn.h], [0u64, L.ffn_post_norm_1, 0u64], N.to_u32(), 1u32, 1u32, 1024u32, 1u32, 1u32, np1[..])?
-        let inv_sqrt = 1.0f32 / std.f32.sqrt(n_embd.to_f32())
-        let rpp = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), inv_sqrt.to_bits(), 0u32])
-        g4_dispatch(mut e, e.p_router_prep_batch, [attn_out.h, e.wbuf.h, router_x_h.h],
-            [0u64, L.router_s, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rpp[..])?
         if N <= 16u64 {
             let rgp = g4_params([cfg.n_expert.to_u32(), N.to_u32(), n_embd.to_u32(), 0u32])
             let rpipe = if N <= 4u64 { e.p_router_b4 } else if N <= 8u64 { e.p_router_b8 } else { e.p_router_b16 }

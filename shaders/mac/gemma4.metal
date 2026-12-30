@@ -296,9 +296,11 @@ kernel void gemv_q8_0_f32x(
 
 
 // ---- repacked MoE Q4_0 layout helpers ------------------------------------
-// Per expert weight matrix M x K (Q4_0, K multiple of 32):
-//   [M rows x (K/2) bytes of qs][M rows x (K/32) half scales]
-// Same total size as the GGUF layout (M * K/32 * 18).
+// Per expert weight matrix M x K (Q4_0, K multiple of 32) is repacked into
+// rows of groups of 8 blocks: each group holds up to 8 blocks of 16 qs bytes
+// followed by their half scales. This keeps qs aligned for uint4 loads while
+// keeping scales in the same cache-line stream as qs and the same total size
+// as the GGUF layout (M * K/32 * 18).
 struct MoePackParams {
     uint M;
     uint K;
@@ -310,13 +312,25 @@ struct MoePackParams {
 
 inline half q4r_scale(const device uchar* We, uint rows, uint K, uint row, uint b) {
     const uint nb = K >> 5u;
-    const uint qbytes = K >> 1u;
-    return *((const device half*)(We + (size_t)rows * qbytes) + (size_t)row * nb + b);
+    const uint rs = nb * 18u;
+    const uint g = b >> 3u;
+    const uint bin = b & 7u;
+    const uint ng = min(8u, nb - (g << 3u));
+    return *((const device half*)(We + (size_t)row * rs + (size_t)g * 144u + ng * 16u) + bin);
 }
 
 inline uint4 q4r_qs(const device uchar* We, uint K, uint row, uint b) {
-    const uint qbytes = K >> 1u;
-    return *((const device uint4*)(We + (size_t)row * qbytes + (size_t)b * 16u));
+    const uint rs = (K >> 5u) * 18u;
+    const uint g = b >> 3u;
+    const uint bin = b & 7u;
+    return *((const device uint4*)(We + (size_t)row * rs + (size_t)g * 144u + bin * 16u));
+}
+
+inline void q4r_store_q(ushort q, uint i, half2 sc, half2 bv, threadgroup half* srow) {
+    const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
+    const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
+    *((threadgroup half2*)(srow + 2u * i)) = p0;
+    *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
 }
 
 inline void q4r_dequant_shared(
@@ -326,20 +340,14 @@ inline void q4r_dequant_shared(
     const uint4 q4 = q4r_qs(We, K, row, b);
     const half2 sc = half2(d, d);
     const half2 bv = half2(half(-8.0f) * d, half(-8.0f) * d);
-    const uint w[4] = {q4.x, q4.y, q4.z, q4.w};
-    #pragma unroll
-    for (uint wi = 0; wi < 4u; ++wi) {
-        const uint ww = w[wi];
-        #pragma unroll
-        for (uint kk = 0; kk < 2u; ++kk) {
-            const ushort q = ushort((ww >> (kk * 16u)) & 0xFFFFu);
-            const uint i = wi * 2u + kk;
-            const half2 p0 = sc * half2(half(q & 0x000Fu), half((q >> 8) & 0x000Fu)) + bv;
-            const half2 p1 = sc * half2(half((q >> 4) & 0x000Fu), half((q >> 12) & 0x000Fu)) + bv;
-            *((threadgroup half2*)(srow + 2u * i)) = p0;
-            *((threadgroup half2*)(srow + 16u + 2u * i)) = p1;
-        }
-    }
+    q4r_store_q(ushort(q4.x), 0u, sc, bv, srow);
+    q4r_store_q(ushort(q4.x >> 16u), 1u, sc, bv, srow);
+    q4r_store_q(ushort(q4.y), 2u, sc, bv, srow);
+    q4r_store_q(ushort(q4.y >> 16u), 3u, sc, bv, srow);
+    q4r_store_q(ushort(q4.z), 4u, sc, bv, srow);
+    q4r_store_q(ushort(q4.z >> 16u), 5u, sc, bv, srow);
+    q4r_store_q(ushort(q4.w), 6u, sc, bv, srow);
+    q4r_store_q(ushort(q4.w >> 16u), 7u, sc, bv, srow);
 }
 
 inline void q4r_zero_shared(threadgroup half* srow) {
@@ -365,12 +373,13 @@ kernel void q4_moe_pack(
     device const uchar* W [[buffer(0)]],
     device uchar* D [[buffer(1)]],
     constant MoePackParams& p [[buffer(2)]],
-    uint gid [[thread_position_in_grid]])
+    uint gid0 [[thread_position_in_grid]])
 {
     const uint nb = p.K >> 5u;
     const uint qbytes = p.K >> 1u;
     const uint total = p.n_expert * p.M * nb;
-    if (gid >= total) return;
+    const uint stride = 32768u * 256u;
+    for (uint gid = gid0; gid < total; gid += stride) {
     const uint b = gid % nb;
     const uint tmp = gid / nb;
     const uint m = tmp % p.M;
@@ -383,9 +392,13 @@ kernel void q4_moe_pack(
     q.y = uint(qs[2]) | (uint(qs[3]) << 16u);
     q.z = uint(qs[4]) | (uint(qs[5]) << 16u);
     q.w = uint(qs[6]) | (uint(qs[7]) << 16u);
-    device uchar* db = D + (size_t)e * p.expert_bytes;
-    *((device uint4*)(db + (size_t)m * qbytes + (size_t)b * 16u)) = q;
-    ((device half*)(db + (size_t)p.M * qbytes))[(size_t)m * nb + b] = d;
+    const uint g = b >> 3u;
+    const uint bin = b & 7u;
+    const uint ng = min(8u, nb - (g << 3u));
+    device uchar* db = D + (size_t)e * p.expert_bytes + (size_t)m * p.row_stride;
+    *((device uint4*)(db + (size_t)g * 144u + bin * 16u)) = q;
+    ((device half*)(db + (size_t)g * 144u + ng * 16u))[bin] = d;
+    }
 }
 
 kernel void q4_repack_copy(
@@ -394,8 +407,9 @@ kernel void q4_repack_copy(
     constant uint& nwords [[buffer(2)]],
     uint gid [[thread_position_in_grid]])
 {
-    if (gid < nwords) {
-        ((device uint4*)dst)[gid] = ((const device uint4*)src)[gid];
+    const uint stride = 32768u * 256u;
+    for (uint i = gid; i < nwords; i += stride) {
+        ((device uint4*)dst)[i] = ((const device uint4*)src)[i];
     }
 }
 
@@ -705,18 +719,13 @@ kernel void gemv_q4_0_moe_gate_up_gelu(
     if (row >= p.M) return;
     const uint nblocks = p.K >> 5;
     const device uchar* base = W + (size_t)e * p.expert_bytes;
-    const device uchar* qg = base + (size_t)row * (p.K >> 1u);
-    const device uchar* qu = base + (size_t)(row + p.M) * (p.K >> 1u);
-    const device half* sbase = (const device half*)(base + (size_t)(2u * p.M) * (p.K >> 1u));
-    const device half* scg = sbase + (size_t)row * nblocks;
-    const device half* scu = sbase + (size_t)(row + p.M) * nblocks;
     float ag = 0.0f;
     float au = 0.0f;
     for (uint b = lane; b < nblocks; b += 32u) {
         const device float* xb = X + ((size_t)b << 5);
         {
-            const half d = scg[b];
-            const uint4 q4 = *((const device uint4*)(qg + (size_t)b * 16u));
+            const half d = q4r_scale(base, 2u * p.M, p.K, row, b);
+            const uint4 q4 = q4r_qs(base, p.K, row, b);
             ushort qs[8];
             q4r_unpack(q4, qs);
             float sum = 0.0f;
@@ -734,8 +743,8 @@ kernel void gemv_q4_0_moe_gate_up_gelu(
             ag += sum * float(d);
         }
         {
-            const half d = scu[b];
-            const uint4 q4 = *((const device uint4*)(qu + (size_t)b * 16u));
+            const half d = q4r_scale(base, 2u * p.M, p.K, row + p.M, b);
+            const uint4 q4 = q4r_qs(base, p.K, row + p.M, b);
             ushort qs[8];
             q4r_unpack(q4, qs);
             float sum = 0.0f;
@@ -1641,10 +1650,27 @@ kernel void qkv_post_batch(
     const uint i0 = lane * step;
     float vals[16];
     float ss = 0.0f;
-    for (uint t = 0; t < step; ++t) {
-        const float val = x[i0 + t];
-        vals[t] = val;
-        ss += val * val;
+    const uint step4 = step >> 2u;
+    if ((step & 3u) == 0u) {
+        const device float4* x4 = (const device float4*)(x + i0);
+        #pragma unroll
+        for (uint q = 0; q < step4; ++q) {
+            const float4 v = x4[q];
+            vals[q * 4u + 0u] = v.x;
+            vals[q * 4u + 1u] = v.y;
+            vals[q * 4u + 2u] = v.z;
+            vals[q * 4u + 3u] = v.w;
+            ss += v.x * v.x;
+            ss += v.y * v.y;
+            ss += v.z * v.z;
+            ss += v.w * v.w;
+        }
+    } else {
+        for (uint t = 0; t < step; ++t) {
+            const float val = x[i0 + t];
+            vals[t] = val;
+            ss += val * val;
+        }
     }
     ss = simd_sum(ss);
     const float inv = rsqrt(ss / float(hd) + p.eps);
@@ -1658,15 +1684,18 @@ kernel void qkv_post_batch(
         const uint base = (lane & 15u) * step;
         const device float* ct = cos_tab + (size_t)n * half_hd;
         const device float* st = sin_tab + (size_t)n * half_hd;
-        for (uint t = 0; t < step; ++t) {
-            const float partner = simd_shuffle_xor(vals[t], 16);
-            const uint idx = base + t;
-            const float c = ct[idx];
-            const float s = st[idx];
-            if (lane < 16u) {
-                vals[t] = vals[t] * c - partner * s;
-            } else {
-                vals[t] = partner * s + vals[t] * c;
+        #pragma unroll
+        for (uint t = 0; t < 16u; ++t) {
+            if (t < step) {
+                const float partner = simd_shuffle_xor(vals[t], 16);
+                const uint idx = base + t;
+                const float c = ct[idx];
+                const float s = st[idx];
+                if (lane < 16u) {
+                    vals[t] = vals[t] * c - partner * s;
+                } else {
+                    vals[t] = partner * s + vals[t] * c;
+                }
             }
         }
     }
@@ -1674,15 +1703,39 @@ kernel void qkv_post_batch(
         const uint kvh = is_k != 0u ? (h - p.n_head) : (h - p.n_head - p.n_kv);
         device half* cache = is_k != 0u ? kc : vc;
         device half* dst = cache + ((size_t)kvh * p.max_ctx * hd) + (size_t)pos * hd + i0;
-        for (uint t = 0; t < step; ++t) {
-            dst[t] = half(vals[t]);
+        if ((step & 3u) == 0u) {
+            device half4* d4 = (device half4*)dst;
+            #pragma unroll
+            for (uint q = 0; q < step4; ++q) {
+                d4[q] = half4(half(vals[q * 4u]), half(vals[q * 4u + 1u]), half(vals[q * 4u + 2u]), half(vals[q * 4u + 3u]));
+            }
+        } else {
+            for (uint t = 0; t < step; ++t) dst[t] = half(vals[t]);
         }
     } else {
         device half* qhr = qh + ((size_t)n * p.n_head + h) * hd + i0;
-        for (uint t = 0; t < step; ++t) {
-            const float val = vals[t];
-            if (p.skip_q == 0u) x[i0 + t] = val;
-            qhr[t] = half(val);
+        if ((step & 3u) == 0u) {
+            device half4* q4 = (device half4*)qhr;
+            if (p.skip_q == 0u) {
+                device float4* x4 = (device float4*)(x + i0);
+                #pragma unroll
+                for (uint q = 0; q < step4; ++q) {
+                    const float4 v = float4(vals[q * 4u], vals[q * 4u + 1u], vals[q * 4u + 2u], vals[q * 4u + 3u]);
+                    x4[q] = v;
+                    q4[q] = half4(half(v.x), half(v.y), half(v.z), half(v.w));
+                }
+            } else {
+                #pragma unroll
+                for (uint q = 0; q < step4; ++q) {
+                    q4[q] = half4(half(vals[q * 4u]), half(vals[q * 4u + 1u]), half(vals[q * 4u + 2u]), half(vals[q * 4u + 3u]));
+                }
+            }
+        } else {
+            for (uint t = 0; t < step; ++t) {
+                const float val = vals[t];
+                if (p.skip_q == 0u) x[i0 + t] = val;
+                qhr[t] = half(val);
+            }
         }
     }
 }
@@ -1710,7 +1763,9 @@ kernel void rms_norm_epilogue3_batch(
     device float* y2 [[buffer(6)]],
     device float* y3 [[buffer(7)]],
     device half* y2h [[buffer(8)]],
-    constant NormEpi3Params& p [[buffer(9)]],
+    device const float* rscale [[buffer(9)]],
+    device half* rh [[buffer(10)]],
+    constant NormEpi3Params& p [[buffer(11)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1756,10 +1811,29 @@ kernel void rms_norm_epilogue3_batch(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv2 = rsqrt(red[0] / float(n) + p.eps);
+    float sr = 0.0f;
     for (uint i = tid; i < n; i += 256u) {
-        float val = yr[i] * inv2;
+        const float v = yr[i];
+        sr += v * v;
+    }
+    sr = simd_sum(sr);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) red[sg] = sr;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? red[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0u) red[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float invr = rsqrt(red[0] / float(n) + p.eps) * as_type<float>(p.pad);
+    device half* rhr = rh + (size_t)tg * n;
+    for (uint i = tid; i < n; i += 256u) {
+        const float y0 = yr[i];
+        float val = y0 * inv2;
         y2hr[i] = half(val * w2[i]);
         y3r[i] = val * w3[i];
+        rhr[i] = half(y0 * invr * rscale[i]);
     }
 }
 
@@ -2480,7 +2554,7 @@ kernel void moe_gu_grouped_tensor16(
     const uint start = tiles[tile * 3u + 1u];
     const uint n_tok = tiles[tile * 3u + 2u];
     const uint m0 = tg.x * 64u;
-    threadgroup half sa[64 * 32];
+    threadgroup half sa[64 * 64];
     const uint nblocks = p.K >> 5;
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
@@ -2489,25 +2563,32 @@ kernel void moe_gu_grouped_tensor16(
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
     auto tA0 = metal::tensor((device half*)X, extents_t(32, 16), strides_t{1, (int)p.K});
-    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 32});
+    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
     auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
-    for (uint b = 0; b < nblocks; ++b) {
-        if (tid < 64u) {
-            const uint row = tid;
-            const uint m = m0 + row;
-            threadgroup half* srow = sa + row * 32u;
+    for (uint b = 0; b < nblocks; b += 2u) {
+        const uint row = tid >> 1u;
+        const uint bk = tid & 1u;
+        const uint m = m0 + row;
+        const uint blk_idx = b + bk;
+        threadgroup half* srow = sa + row * 64u + bk * 32u;
+        if (blk_idx < nblocks) {
             if (m < p.M) {
-                q4r_dequant_shared(We, p.M, p.K, m, b, srow);
+                q4r_dequant_shared(We, p.M, p.K, m, blk_idx, srow);
             } else {
                 q4r_zero_shared(srow);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tAv = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-        auto tBv = metal::tensor(sa, extents_t(32, 64), strides_t{1, 32});
-        op.run(tAv, tBv, ct_c);
+        auto tAv0 = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
+        auto tBv0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
+        op.run(tAv0, tBv0, ct_c);
+        if (b + 1u < nblocks) {
+            auto tAv1 = metal::tensor((device half*)(X + (size_t)start * p.K + (b + 1u) * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
+            auto tBv1 = metal::tensor(sa + 32u, extents_t(32, 64), strides_t{1, 64});
+            op.run(tAv1, tBv1, ct_c);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const uint m_rem = min(64u, p.M - m0);
@@ -2532,7 +2613,7 @@ kernel void moe_down_grouped_tensor16(
     const uint start = tiles[tile * 3u + 1u];
     const uint n_tok = tiles[tile * 3u + 2u];
     const uint m0 = tg.x * 64u;
-    threadgroup half sa[64 * 32];
+    threadgroup half sa[64 * 64];
     const uint nblocks = p.K >> 5;
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
@@ -2541,25 +2622,32 @@ kernel void moe_down_grouped_tensor16(
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
     auto tA0 = metal::tensor((device half*)X, extents_t(32, 16), strides_t{1, (int)p.K});
-    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 32});
+    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
     auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), half>();
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
-    for (uint b = 0; b < nblocks; ++b) {
-        if (tid < 64u) {
-            const uint row = tid;
-            const uint m = m0 + row;
-            threadgroup half* srow = sa + row * 32u;
+    for (uint b = 0; b < nblocks; b += 2u) {
+        const uint row = tid >> 1u;
+        const uint bk = tid & 1u;
+        const uint m = m0 + row;
+        const uint blk_idx = b + bk;
+        threadgroup half* srow = sa + row * 64u + bk * 32u;
+        if (blk_idx < nblocks) {
             if (m < p.M) {
-                q4r_dequant_shared(We, p.M, p.K, m, b, srow);
+                q4r_dequant_shared(We, p.M, p.K, m, blk_idx, srow);
             } else {
                 q4r_zero_shared(srow);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tAv = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-        auto tBv = metal::tensor(sa, extents_t(32, 64), strides_t{1, 32});
-        op.run(tAv, tBv, ct_c);
+        auto tAv0 = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
+        auto tBv0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
+        op.run(tAv0, tBv0, ct_c);
+        if (b + 1u < nblocks) {
+            auto tAv1 = metal::tensor((device half*)(X + (size_t)start * p.K + (b + 1u) * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
+            auto tBv1 = metal::tensor(sa + 32u, extents_t(32, 64), strides_t{1, 64});
+            op.run(tAv1, tBv1, ct_c);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const uint m_rem = min(64u, p.M - m0);
@@ -2587,7 +2675,7 @@ kernel void moe_gu_grouped_tensor(
     const uint start = tiles[idx * 3u + 1u];
     const uint n_tok = tiles[idx * 3u + 2u];
     const uint m0 = tg.x * 64u;
-    threadgroup half sa[64 * 32];
+    threadgroup half sa[64 * 64];
     const uint nblocks = p.K >> 5;
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
@@ -2596,25 +2684,32 @@ kernel void moe_gu_grouped_tensor(
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
     auto tA0 = metal::tensor((device half*)X, extents_t(32, 32), strides_t{1, (int)p.K});
-    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 32});
+    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
     auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
-    for (uint b = 0; b < nblocks; ++b) {
-        if (tid < 64u) {
-            const uint row = tid;
-            const uint m = m0 + row;
-            threadgroup half* srow = sa + row * 32u;
+    for (uint b = 0; b < nblocks; b += 2u) {
+        const uint row = tid >> 1u;
+        const uint bk = tid & 1u;
+        const uint m = m0 + row;
+        const uint blk_idx = b + bk;
+        threadgroup half* srow = sa + row * 64u + bk * 32u;
+        if (blk_idx < nblocks) {
             if (m < p.M) {
-                q4r_dequant_shared(We, p.M, p.K, m, b, srow);
+                q4r_dequant_shared(We, p.M, p.K, m, blk_idx, srow);
             } else {
                 q4r_zero_shared(srow);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tAv = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-        auto tBv = metal::tensor(sa, extents_t(32, 64), strides_t{1, 32});
-        op.run(tAv, tBv, ct_c);
+        auto tAv0 = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
+        auto tBv0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
+        op.run(tAv0, tBv0, ct_c);
+        if (b + 1u < nblocks) {
+            auto tAv1 = metal::tensor((device half*)(X + (size_t)start * p.K + (b + 1u) * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
+            auto tBv1 = metal::tensor(sa + 32u, extents_t(32, 64), strides_t{1, 64});
+            op.run(tAv1, tBv1, ct_c);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const uint m_rem = min(64u, p.M - m0);
@@ -2640,7 +2735,7 @@ kernel void moe_down_grouped_tensor(
     const uint start = tiles[idx * 3u + 1u];
     const uint n_tok = tiles[idx * 3u + 2u];
     const uint m0 = tg.x * 64u;
-    threadgroup half sa[64 * 32];
+    threadgroup half sa[64 * 64];
     const uint nblocks = p.K >> 5;
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
@@ -2649,25 +2744,32 @@ kernel void moe_down_grouped_tensor(
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
     auto tA0 = metal::tensor((device half*)X, extents_t(32, 32), strides_t{1, (int)p.K});
-    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 32});
+    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
     auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), half>();
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
-    for (uint b = 0; b < nblocks; ++b) {
-        if (tid < 64u) {
-            const uint row = tid;
-            const uint m = m0 + row;
-            threadgroup half* srow = sa + row * 32u;
+    for (uint b = 0; b < nblocks; b += 2u) {
+        const uint row = tid >> 1u;
+        const uint bk = tid & 1u;
+        const uint m = m0 + row;
+        const uint blk_idx = b + bk;
+        threadgroup half* srow = sa + row * 64u + bk * 32u;
+        if (blk_idx < nblocks) {
             if (m < p.M) {
-                q4r_dequant_shared(We, p.M, p.K, m, b, srow);
+                q4r_dequant_shared(We, p.M, p.K, m, blk_idx, srow);
             } else {
                 q4r_zero_shared(srow);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tAv = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-        auto tBv = metal::tensor(sa, extents_t(32, 64), strides_t{1, 32});
-        op.run(tAv, tBv, ct_c);
+        auto tAv0 = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
+        auto tBv0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
+        op.run(tAv0, tBv0, ct_c);
+        if (b + 1u < nblocks) {
+            auto tAv1 = metal::tensor((device half*)(X + (size_t)start * p.K + (b + 1u) * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
+            auto tBv1 = metal::tensor(sa + 32u, extents_t(32, 64), strides_t{1, 64});
+            op.run(tAv1, tBv1, ct_c);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const uint m_rem = min(64u, p.M - m0);
@@ -3320,9 +3422,7 @@ inline void moe_gemv_rows4(
     uint M)
 {
     const uint nblocks = p.K >> 5u;
-    const uint qbytes = p.K >> 1u;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
-    const device half* sc_base = (const device half*)(We + (size_t)p.M * qbytes);
     if (n_tok == 1u) {
         const device half* xr = X + (size_t)start * p.K;
         float acc[4];
@@ -3334,8 +3434,8 @@ inline void moe_gemv_rows4(
             const uint b = t - r * nblocks;
             const uint row = row_base + r;
             if (row < M) {
-                const half d = sc_base[(size_t)row * nblocks + b];
-                const uint4 q4 = *((const device uint4*)(We + (size_t)row * qbytes + (size_t)b * 16u));
+                const half d = q4r_scale(We, p.M, p.K, row, b);
+                const uint4 q4 = q4r_qs(We, p.K, row, b);
                 ushort qs[8];
                 q4r_unpack(q4, qs);
                 const device half2* xh = (const device half2*)(xr + ((size_t)b << 5u));
@@ -3373,8 +3473,8 @@ inline void moe_gemv_rows4(
         #pragma unroll
         for (uint n = 0; n < 16u; ++n) acc[n] = 0.0f;
         for (uint b = lane; b < nblocks; b += 32u) {
-            const half d = sc_base[(size_t)row * nblocks + b];
-            const uint4 q4 = *((const device uint4*)(We + (size_t)row * qbytes + (size_t)b * 16u));
+            const half d = q4r_scale(We, p.M, p.K, row, b);
+            const uint4 q4 = q4r_qs(We, p.K, row, b);
             ushort q[8];
             q4r_unpack(q4, q);
             const float df = float(d);
