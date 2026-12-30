@@ -62,7 +62,7 @@ license before borrowing code rather than only ideas.
 
 ## Toolchain
 
-Built and checked with Blood `0.0.25` (`#e480e909`) and Clang 16+ (this box used
+Built and checked with Blood `0.0.28` (`#43475fb3`) and Clang 16+ (this box used
 the ROCm clang 22 toolchain). The FFI probe links `libvulkan`; resolve the
 toolchain and Vulkan loader from Nix when building/running:
 

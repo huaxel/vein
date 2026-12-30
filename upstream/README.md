@@ -51,7 +51,7 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
   (`amdgcn-amd-amdhsa`, `gfx1151` HSACO) + Vulkan SPIR-V + `--cpu`; 33 commits ahead of
   `origin/dev` base `d756d1afc`.
 - Vein `feat/pure-blood-kernels`: all 36 production kernels ported to pure Blood
-  (`@kernel`/`@device`, `std.gpu`), `package.lock` pins Blood `v0.0.26`.
+  (`@kernel`/`@device`, `std.gpu`), `package.lock` pins Blood `v0.0.28`.
 - Verified with the rebuilt toolchain (`blood 0.0.26`, 392-file std-store): all 36
   kernels build for gfx1151 with strict 0-spill/0-private gate; `verify_pure.sh` 45 PASS
   / `fails=0`; 6 cooperative SPIR-V kernels 12/12 `bad=0` on Mesa lavapipe and RADV;
@@ -63,3 +63,5 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
 - Rechecked with `0cffc6192` toolchain (`blood 0.0.26 #77c6f74d`): lavapipe + RADV 12/12 `bad=0`, live server 31/31 tests OK.
 
 - Refreshed to rebased fork `ad1b67cbd` over `origin/dev` `d756d1afc` and rebuilt toolchain (`blood 0.0.26 #f1333db8`): compiler check ok, AMDGCN LTO + GPU/SPIR-V tests pass, pure kernels 36 HSACO + 6 SPIR-V with `verify_pure.sh` 45 PASS / `fails=0`, dev `k_blocksum_kernel` `bad=0`, lavapipe + RADV 12/12 `bad=0`.
+
+- Upstream Blood `v0.0.28` (`#43475fb3`): `workspace.blood` grants declare `source: .Blood` and `package.lock` pins `v0.0.28` (`c3b7430d145e`); GPU-free gate (`just check`, `just test`, `just test-native`, `just shaders`, `just check-metal`) passes. The GPU kernel builds still need the fork toolchain rebased onto `0.0.28` for `@kernel`/`std.gpu`.
