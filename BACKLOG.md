@@ -345,6 +345,16 @@ above:
   GDN 14.2%, HcMixQ8Fused 11.2%). `dflash-gen depth=3`: 25.3 ms/pass =
   59.1 t/s (verify 20.68 ms 82%, draft 2.98 ms 12%, input 1.51 ms 6%,
   rollback 0.13 ms). All RF-03 traces complete.
+- **`RF-06` (dense per-shape audit — DONE 2026-12-30, no promotion
+  clears gate):** pp4096 dense is 493.6 ms/pass: `ssm_in` 172.0 ms (35.9 TF),
+  `hc_mix_to` 64.3 (20.8), pure-Blood `ssm_out` 50.3 (41.0), `HcDown` 47.7
+  (28.1), pure W8A8 46.8 (29.4), `attn_in` 44.8 (34.5), `small_f16` 38.6
+  (5.3), pure `sh_down`/`attn_up` 13.3, PLE 7.4, indexer 7.1. A/B disabling
+  pure-Blood small-K dense: 1,077.5 vs 1,081.4 ms (noise), bit-identical
+  sampled logits hash `2827740460930782018`. No existing shape promotion
+  clears >=1%; keep Gufo specialized kernels and current pure-Blood routes;
+  further gains need structural work on `hc_mix_to`/`small_f16` or native
+  W8A8 where quality holds. Full table in `docs/roofline.md` §1.
 - **`RF-08` (Linux f16/bf16 GDN recurrent state):** opt-in half-precision
   GDN state on `gufo_host` to halve per-slot state traffic (`~120 -> ~60 MiB`
   per token/slot, `-504 MB/tick` at `B=8`), gated on `decode-check` through

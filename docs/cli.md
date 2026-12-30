@@ -23,6 +23,7 @@ are treated as ledger paths.
 |---|---|---|
 | `prefix-probe` | `[PORT=8925] [MODEL=.../Qwen3.5-2B-abliterated.Q6_K.gguf]` | PORT is u16. |
 | `prefill-geom` | `SHARD...` | Requires at least one shard. |
+| `roofline` | `SHARD... [--hw gfx1151|m5] [--mode all|prefill|decode|batch|spec] [--tokens N] [--batch B] [--width W] [--context S] [--max-width N] [--accept P] [--draft-ms X]` | Defaults: `gfx1151`, `all`, `4096` tokens, `B=8`, `W=1`, `S=4096`, `max-width=8`, `accept=0.5`, `draft-ms=0`. Prints ridge points, prefill/decode roofs, per-layer KV/GDN state with sparse-indexer and sliding-window caps, `S*`, batch/spec tick roof, optimal speculative width `W*`, and Amdahl cap. |
 | `gen-logits` | `DIR [ROWS=64] [VOCAB=248320]` | Writes logits under DIR. |
 | `topk-bench` | `DIR [VOCAB=248320] [REPS=15]` | |
 | `sampler-bench` | `DIR [VOCAB=248320] [REPS=15]` | |
