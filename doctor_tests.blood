@@ -1,0 +1,91 @@
+namespace phase0
+
+test "doctor parses meminfo fields and rejects missing or malformed values" {
+    let text = "MemTotal:       65096468 kB\nMemFree:        17026152 kB\nMemAvailable:   54595232 kB\n"
+    let m = parse_meminfo(text)
+    assert m.has_total && m.has_available
+    assert m.total_kib == 65_096_468u64
+    assert m.available_kib == 54_595_232u64
+    let crlf = "MemTotal: 1024 kB\r\nMemAvailable:\t2048 kB\r\n"
+    let c = parse_meminfo(crlf)
+    assert c.has_total && c.total_kib == 1024u64
+    assert c.has_available && c.available_kib == 2048u64
+    let missing = parse_meminfo("MemFree: 1 kB\nMemAvailable: lots kB\n")
+    assert !missing.has_total && !missing.has_available
+    assert parse_u64_prefix("  \t42 kB\n") is .Some(v) && v == 42u64
+    assert parse_u64_prefix("18446744073709551615") is .Some(v) && v == 18_446_744_073_709_551_615u64
+    assert parse_u64_prefix("18446744073709551616") is .None
+    assert parse_u64_prefix("") is .None
+    assert format_mib(55_834_574_848u64) == "53248"
+}
+
+test "doctor parses sysfs uevent driver and pci fields" {
+    let uevent = "DRIVER=amdgpu\nPCI_CLASS=38000\nPCI_ID=1002:1586\nPCI_SLOT_NAME=0000:c3:00.0\n"
+    assert parse_uevent_value(uevent, "DRIVER=") == "amdgpu"
+    assert parse_uevent_value(uevent, "PCI_ID=") == "1002:1586"
+    assert parse_uevent_value(uevent, "MISSING=") == ""
+    let crlf = "DRIVER=amdgpu\r\nPCI_ID=1002:1586\r\n"
+    assert parse_uevent_value(crlf, "PCI_ID=") == "1002:1586"
+}
+
+test "doctor parses kernel manifest and kernel stems" {
+    let manifest = "# comment\n\ncoop k_blocksum\nwmma k_q4kf16gemm_wmma\n  # indented comment\ncoop k_rmsnorm\n"
+    let entries = parse_kernel_manifest(manifest)
+    assert entries.len() == 3u64
+    assert entries[0].kind == "coop" && entries[0].name == "k_blocksum"
+    assert entries[1].kind == "wmma" && entries[1].name == "k_q4kf16gemm_wmma"
+    assert entries[2].kind == "coop" && entries[2].name == "k_rmsnorm"
+    assert kernel_stem("k_blocksum") == "blocksum"
+    assert kernel_stem("plain") == "plain"
+    assert parse_kernel_manifest("").len() == 0u64
+}
+
+test "doctor spill gate accepts clean metadata and flags spills private bytes and missing fields" {
+    let clean = "amdhsa.kernels:\n  - .name: k_one\n    .vgpr_count: 10\n    .sgpr_count: 20\n    .vgpr_spill_count: 0\n    .sgpr_spill_count: 0\n    .private_segment_fixed_size: 0\namdhsa.target: amdgcn-amd-amdhsa--gfx1151\n"
+    let s = parse_spill_notes(clean)
+    assert s.kernels == 1u64
+    assert spill_summary_ok(s)
+    assert spill_summary_text(s) == "kernels=1 spill=0 private=0 missing=0 non_integer=0"
+
+    let bad = "amdhsa.kernels:\n  - .args:\n      - .name: a0\n    .name: k_bad\n    .vgpr_count: 32\n    .sgpr_count: 16\n    .vgpr_spill_count: 2\n    .sgpr_spill_count: 1\n    .private_segment_fixed_size: 12\n  - .name: k_missing\n    .vgpr_count: 4\n"
+    let b = parse_spill_notes(bad)
+    assert b.kernels == 2u64
+    assert b.spill_bad == 1u64
+    assert b.private_bad == 1u64
+    assert b.missing == 1u64
+    assert !spill_summary_ok(b)
+
+    let nonint = "amdhsa.kernels:\n  - .name: k_x\n    .vgpr_count: oops\n    .sgpr_count: 8\n    .vgpr_spill_count: 0\n    .sgpr_spill_count: 0\n"
+    let n = parse_spill_notes(nonint)
+    assert n.kernels == 1u64
+    assert n.non_integer == 1u64
+    assert !spill_summary_ok(n)
+    assert parse_spill_notes("nothing").kernels == 0u64
+    assert !spill_summary_ok(parse_spill_notes("nothing"))
+}
+
+test "doctor formats Vulkan versions types and report lines honestly" {
+    assert format_version(4_206_592u32) == "1.3.0"
+    assert format_hex32(0x1002u32) == "0x00001002"
+    assert format_hex32(0u32) == "0x00000000"
+    assert device_type_name(1u32) == "integrated"
+    assert device_type_name(4u32) == "cpu"
+    assert device_type_name(99u32) == "other"
+    assert doctor_status_word(DOCTOR_PASS) == "PASS"
+    assert doctor_status_word(DOCTOR_SKIP) == "SKIP"
+    assert doctor_status_word(DOCTOR_FAIL) == "FAIL"
+    assert doctor_line("vulkan", DOCTOR_SKIP, "no device") == "vulkan: SKIP (no device)\n"
+    assert doctor_line("driver", DOCTOR_PASS, "") == "driver: PASS\n"
+    assert doctor_exit_code(5u64, 0u64, 0u64, false) == 0u8
+    assert doctor_exit_code(4u64, 1u64, 0u64, false) == 1u8
+    assert doctor_exit_code(4u64, 1u64, 0u64, true) == 0u8
+    assert doctor_exit_code(4u64, 0u64, 1u64, true) == 1u8
+    let summary = doctor_summary_text(4u64, 1u64, 0u64, false)
+    assert summary == "doctor: FAIL (pass=4 skip=1 fail=0)\n"
+    assert doctor_summary_text(4u64, 0u64, 0u64, false) == "doctor: PASS (pass=4 skip=0 fail=0)\n"
+    assert doctor_summary_text(4u64, 1u64, 0u64, true).contains("skips allowed by --gpu-free")
+    let usage = doctor_usage()
+    assert usage.contains("--kernels DIR")
+    assert usage.contains("--model MODEL")
+    assert usage.contains("--gpu-free")
+}

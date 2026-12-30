@@ -1,0 +1,916 @@
+/// Hardware and self-test entry point for `vein doctor`.
+///
+/// Pure parsers/formatting stay in this module so the VM tests can cover them
+/// without a GPU. Runtime checks report SKIP when hardware, kernels, or a model
+/// are absent instead of pretending the check passed.
+namespace phase0
+
+pub const DOCTOR_PASS: u8 = 0u8
+pub const DOCTOR_SKIP: u8 = 1u8
+pub const DOCTOR_FAIL: u8 = 2u8
+
+pub const DOCTOR_DEFAULT_MODEL: str = "/mnt/ai_models/models/gufo-qwen4-q4kxl/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+
+pub fn doctor_usage() -> str {
+    let u = "usage: vein doctor [--kernels DIR] [--model MODEL] [--gpu-free]\n"
+    u.push("  Reports driver, Vulkan device, kernel build/spill status, free GTT/RAM, and a smoke token.\n")
+    u.push("  --kernels DIR  built kernel directory (default: $$VEIN_KERNELS_DIR, $$VEIN_BLOOD_FFN_DIR, ./kernels)\n")
+    u.push("  --model MODEL  GGUF model for the tokenizer smoke token (default: $$VEIN_DOCTOR_MODEL or Qwen4)\n")
+    u.push("  --gpu-free     allow absent GPU/Vulkan checks to be reported as SKIP and exit 0 if the rest pass\n")
+    u.push("  Exits nonzero if any check FAILs, or if a check is SKIP without --gpu-free.\n")
+    u
+}
+
+pub fn doctor_status_word(status: u8) -> str {
+    if status == DOCTOR_PASS {
+        "PASS"
+    } else if status == DOCTOR_SKIP {
+        "SKIP"
+    } else {
+        "FAIL"
+    }
+}
+
+pub fn doctor_line(name: str, status: u8, detail: str) -> str {
+    let out = name.clone()
+    out.push(": ")
+    out.push(doctor_status_word(status))
+    if detail.len() > 0u64 {
+        out.push(" (")
+        out.push(detail)
+        out.push(")")
+    }
+    out.push("\n")
+    out
+}
+
+pub fn doctor_exit_code(pass: u64, skip: u64, fail: u64, allow_skip: bool) -> u8 {
+    if fail > 0u64 || (skip > 0u64 && !allow_skip) {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+pub fn doctor_summary_text(pass: u64, skip: u64, fail: u64, allow_skip: bool) -> str {
+    let ok = fail == 0u64 && (skip == 0u64 || allow_skip)
+    let out = "doctor: "
+    out.push(if ok { "PASS" } else { "FAIL" })
+    out.push(" (pass=")
+    out.push_u64(pass)
+    out.push(" skip=")
+    out.push_u64(skip)
+    out.push(" fail=")
+    out.push_u64(fail)
+    if skip > 0u64 && allow_skip {
+        out.push("; skips allowed by --gpu-free")
+    }
+    out.push(")\n")
+    out
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+/// Parses a leading unsigned decimal integer, ignoring leading whitespace and
+/// any trailing text (for example the `kB` suffix in `/proc/meminfo`).
+pub fn parse_u64_prefix(text: str) -> Option<u64> {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len && is_space(bytes[i]) {
+        i += 1
+    }
+    let start = i
+    let v: u64 = 0
+    while i < bytes.len {
+        let c = bytes[i]
+        if c < 48u8 || c > 57u8 {
+            break
+        }
+        if v > 1_844_674_407_370_955_161u64 {
+            return .None
+        }
+        let d = (c - 48u8).to_u64()
+        if v == 1_844_674_407_370_955_161u64 && d > 5u64 {
+            return .None
+        }
+        v = v * 10u64 + d
+        i += 1
+    }
+    if i == start {
+        .None
+    } else {
+        .Some(v)
+    }
+}
+
+pub struct MemInfo {
+    pub total_kib: u64 = 0u64,
+    pub available_kib: u64 = 0u64,
+    pub has_total: bool = false,
+    pub has_available: bool = false,
+}
+
+pub fn parse_meminfo(text: str) -> MemInfo {
+    let out = MemInfo {}
+    for raw in text.lines() {
+        let line = if raw.ends_with("\r") { raw[0..(raw.len() - 1u64)].clone() } else { raw.clone() }
+        if line.starts_with("MemTotal:") {
+            if parse_u64_prefix(line[9..].clone()) is .Some(v) {
+                out.total_kib = v
+                out.has_total = true
+            }
+        } else if line.starts_with("MemAvailable:") {
+            if parse_u64_prefix(line[13..].clone()) is .Some(v) {
+                out.available_kib = v
+                out.has_available = true
+            }
+        }
+    }
+    out
+}
+
+/// Value of the first `KEY=` line in a sysfs uevent file.
+pub fn parse_uevent_value(text: str, key: str) -> str {
+    for raw in text.lines() {
+        let line = if raw.ends_with("\r") { raw[0..(raw.len() - 1u64)].clone() } else { raw.clone() }
+        if line.starts_with(key) {
+            return line[key.len()..].trim().clone()
+        }
+    }
+    ""
+}
+
+pub fn format_mib(bytes: u64) -> str {
+    let out = ""
+    out.push_u64(bytes / 1_048_576u64)
+    out
+}
+
+pub struct KernelExpectation {
+    pub kind: str = "",
+    pub name: str = "",
+}
+
+pub fn parse_kernel_manifest(text: str) -> Vec<KernelExpectation> {
+    let out: Vec<KernelExpectation> = Vec.new()
+    for raw in text.lines() {
+        let line = if raw.ends_with("\r") { raw[0..(raw.len() - 1u64)].clone() } else { raw.clone() }
+        let t = line.trim()
+        if t.len() == 0u64 || t.starts_with("#") {
+            continue
+        }
+        let parts = t.split_whitespace()
+        if parts.len() >= 2u64 {
+            out.push(KernelExpectation { kind: parts[0].clone(), name: parts[1].clone() })
+        }
+    }
+    out
+}
+
+pub fn kernel_stem(name: str) -> str {
+    if name.starts_with("k_") && name.len() > 2u64 {
+        name[2..].clone()
+    } else {
+        name.clone()
+    }
+}
+
+pub struct SpillFields {
+    pub has_vgpr: bool = false,
+    pub has_sgpr: bool = false,
+    pub has_vgpr_spill: bool = false,
+    pub has_sgpr_spill: bool = false,
+    pub vgpr: i64 = 0i64,
+    pub sgpr: i64 = 0i64,
+    pub vgpr_spill: i64 = 0i64,
+    pub sgpr_spill: i64 = 0i64,
+    pub private_bytes: i64 = 0i64,
+}
+
+pub struct SpillSummary {
+    pub kernels: u64 = 0u64,
+    pub spill_bad: u64 = 0u64,
+    pub private_bad: u64 = 0u64,
+    pub missing: u64 = 0u64,
+    pub non_integer: u64 = 0u64,
+}
+
+priv fn split_field(body: str) -> Option<(str, str)> {
+    let at = try {
+        body.find(":")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let key = body[0..at].trim().clone()
+    if key.len() == 0u64 {
+        return .None
+    }
+    .Some((key, body[at + 1..].trim().clone()))
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn spill_set(mut f: SpillFields, key: str, value: str) -> u64 {
+    if key == "vgpr_count" {
+        f.has_vgpr = true
+        if parse_i64_opt(value) is .Some(v) {
+            f.vgpr = v
+            return 0u64
+        }
+        return 1u64
+    } else if key == "sgpr_count" {
+        f.has_sgpr = true
+        if parse_i64_opt(value) is .Some(v) {
+            f.sgpr = v
+            return 0u64
+        }
+        return 1u64
+    } else if key == "vgpr_spill_count" {
+        f.has_vgpr_spill = true
+        if parse_i64_opt(value) is .Some(v) {
+            f.vgpr_spill = v
+            return 0u64
+        }
+        return 1u64
+    } else if key == "sgpr_spill_count" {
+        f.has_sgpr_spill = true
+        if parse_i64_opt(value) is .Some(v) {
+            f.sgpr_spill = v
+            return 0u64
+        }
+        return 1u64
+    } else if key == "private_segment_fixed_size" {
+        if parse_i64_opt(value) is .Some(v) {
+            f.private_bytes = v
+        }
+        return 0u64
+    }
+    0u64
+}
+
+/// Parses `llvm-readobj --notes` AMDGPU kernel metadata and checks the same
+/// spill/private-segment gate as `blood_gpu/check_spills`.
+pub fn parse_spill_notes(notes_text: str) -> SpillSummary {
+    let s = SpillSummary {}
+    let f = SpillFields {}
+    let have = false
+    let in_kernels = false
+    for raw in notes_text.lines() {
+        let line = if raw.ends_with("\r") { raw[0..(raw.len() - 1u64)].clone() } else { raw.clone() }
+        if line.trim() == "amdhsa.kernels:" {
+            in_kernels = true
+            continue
+        }
+        if in_kernels && line.len() > 0u64 && !line.starts_with(" ") {
+            if have {
+                s.kernels += 1u64
+                if !(f.has_vgpr && f.has_sgpr && f.has_vgpr_spill && f.has_sgpr_spill) {
+                    s.missing += 1u64
+                }
+                if f.vgpr_spill > 0i64 || f.sgpr_spill > 0i64 {
+                    s.spill_bad += 1u64
+                }
+                if f.private_bytes > 0i64 {
+                    s.private_bad += 1u64
+                }
+            }
+            have = false
+            in_kernels = false
+            continue
+        }
+        if !in_kernels {
+            continue
+        }
+        if line.starts_with("  -") {
+            let rest = line[3..].trim()
+            if rest.starts_with(".") {
+                if have {
+                    s.kernels += 1u64
+                    if !(f.has_vgpr && f.has_sgpr && f.has_vgpr_spill && f.has_sgpr_spill) {
+                        s.missing += 1u64
+                    }
+                    if f.vgpr_spill > 0i64 || f.sgpr_spill > 0i64 {
+                        s.spill_bad += 1u64
+                    }
+                    if f.private_bytes > 0i64 {
+                        s.private_bad += 1u64
+                    }
+                }
+                f = SpillFields {}
+                have = true
+                if split_field(rest[1..].clone()) is .Some((key, value)) {
+                    s.non_integer += spill_set(mut f, key, value)
+                }
+            }
+        } else if have && line.starts_with("    .") {
+            if split_field(line[5..].clone()) is .Some((key, value)) {
+                s.non_integer += spill_set(mut f, key, value)
+            }
+        }
+    }
+    if have {
+        s.kernels += 1u64
+        if !(f.has_vgpr && f.has_sgpr && f.has_vgpr_spill && f.has_sgpr_spill) {
+            s.missing += 1u64
+        }
+        if f.vgpr_spill > 0i64 || f.sgpr_spill > 0i64 {
+            s.spill_bad += 1u64
+        }
+        if f.private_bytes > 0i64 {
+            s.private_bad += 1u64
+        }
+    }
+    s
+}
+
+pub fn spill_summary_ok(s: SpillSummary) -> bool {
+    s.kernels > 0u64 && s.spill_bad == 0u64 && s.private_bad == 0u64 &&
+        s.missing == 0u64 && s.non_integer == 0u64
+}
+
+pub fn spill_summary_text(s: SpillSummary) -> str {
+    let out = "kernels="
+    out.push_u64(s.kernels)
+    out.push(" spill=")
+    out.push_u64(s.spill_bad)
+    out.push(" private=")
+    out.push_u64(s.private_bad)
+    out.push(" missing=")
+    out.push_u64(s.missing)
+    out.push(" non_integer=")
+    out.push_u64(s.non_integer)
+    out
+}
+
+pub fn format_version(v: u32) -> str {
+    let out = ""
+    out.push_u64(((v >> 22u32) & 127u32).to_u64())
+    out.push(".")
+    out.push_u64(((v >> 12u32) & 1023u32).to_u64())
+    out.push(".")
+    out.push_u64((v & 4095u32).to_u64())
+    out
+}
+
+pub fn format_hex32(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = "0x"
+    let shift: u32 = 28u32
+    let done = false
+    while !done {
+        let d = ((v >> shift) & 15u32).to_u64()
+        out.push(digits[d..(d + 1u64)].clone())
+        if shift == 0u32 {
+            done = true
+        } else {
+            shift = shift - 4u32
+        }
+    }
+    out
+}
+
+pub fn device_type_name(t: u32) -> str {
+    if t == 1u32 {
+        "integrated"
+    } else if t == 2u32 {
+        "discrete"
+    } else if t == 3u32 {
+        "virtual"
+    } else if t == 4u32 {
+        "cpu"
+    } else {
+        "other"
+    }
+}
+
+// ---- runtime checks ----
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn read_u64_file(path: str) -> u64 needs { std.sys.Fs } {
+    match read_text_opt(path) {
+        .Some(t) => parse_u64_prefix(t) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub struct DrmCard {
+    pub found: bool = false,
+    pub card: str = "",
+    pub driver: str = "",
+    pub pci_id: str = "",
+    pub gtt_total: u64 = 0u64,
+    pub gtt_used: u64 = 0u64,
+}
+
+pub fn read_drm_card() -> DrmCard needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/sys/class/drm") ?? Vec.new()
+    for e in entries {
+        if !e.name.starts_with("card") || e.name.contains("-") {
+            continue
+        }
+        let dev = std.path.join(std.path.join("/sys/class/drm", e.name), "device")
+        let uevent = read_text_opt(std.path.join(dev, "uevent")) ?? ""
+        if uevent.len() == 0u64 {
+            continue
+        }
+        let driver = parse_uevent_value(uevent.clone(), "DRIVER=")
+        let pci = parse_uevent_value(uevent, "PCI_ID=")
+        let gtt_total = read_u64_file(std.path.join(dev, "mem_info_gtt_total"))
+        let gtt_used = read_u64_file(std.path.join(dev, "mem_info_gtt_used"))
+        return DrmCard {
+            found: true,
+            card: e.name.clone(),
+            driver,
+            pci_id: pci,
+            gtt_total,
+            gtt_used,
+        }
+    }
+    DrmCard {}
+}
+
+pub struct VkDeviceInfo {
+    pub device_name: str = "",
+    pub driver_name: str = "",
+    pub driver_info: str = "",
+    pub api_version: u32 = 0u32,
+    pub driver_version: u32 = 0u32,
+    pub vendor_id: u32 = 0u32,
+    pub device_id: u32 = 0u32,
+    pub device_type: u32 = 0u32,
+}
+
+priv fn get_cstr(addr: u64, off: u64, max: u64) -> str needs { std.Unsafe } {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < max {
+        let b = std.ffi.Ptr<u8>.from_raw(addr + off + i).read()
+        if b == 0u8 {
+            break
+        }
+        bytes.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn vk_device_info_inner() -> VkDeviceInfo needs { std.Unsafe, CRt, VkSys } fails { std.Malformed } {
+    // VkApplicationInfo: sType@0 pNext@8 pAppName@16 appVer@24 pEngine@32 engVer@40 apiVer@44 (48)
+    let app = blob(48)?
+    put32(app, 44, 4_206_592u32) // Vulkan 1.3
+    // VkInstanceCreateInfo: sType@0 pNext@8 flags@16 pAppInfo@24 layers@32/40 exts@48/56 (64)
+    let ici = blob(64)?
+    put32(ici, 0, 1u32)
+    put64(ici, 24, app)
+    let inst_out = blob(8)?
+    if VkSys.vkCreateInstance(ici, 0u64, inst_out) < 0i32 {
+        for b in [app, ici, inst_out] { free_blob(b) }
+        fail std.Malformed { at: 50_001u64 }
+    }
+    let instance = get64(inst_out, 0)
+    let count = blob(8)?
+    let rc = VkSys.vkEnumeratePhysicalDevices(instance, count, 0u64)
+    if rc < 0i32 || get32(count, 0) == 0u32 {
+        VkSys.vkDestroyInstance(instance, 0u64)
+        for b in [app, ici, inst_out, count] { free_blob(b) }
+        fail std.Malformed { at: 50_002u64 }
+    }
+    let pds = blob(get32(count, 0).to_u64() * 8u64)?
+    if VkSys.vkEnumeratePhysicalDevices(instance, count, pds) < 0i32 {
+        VkSys.vkDestroyInstance(instance, 0u64)
+        for b in [app, ici, inst_out, count, pds] { free_blob(b) }
+        fail std.Malformed { at: 50_003u64 }
+    }
+    let physical = get64(pds, 0)
+    // VkPhysicalDeviceProperties2: sType@0 pad@4 pNext@8 properties@16 (1024 bytes enough)
+    let props2 = blob(1024)?
+    // VkPhysicalDeviceDriverProperties: sType@0 pad@4 pNext@8 driverID@16 driverName@20 driverInfo@276
+    let driver = blob(1024)?
+    put32(props2, 0, 1_000_059_001u32)
+    put64(props2, 8, driver)
+    put32(driver, 0, 1_000_196_000u32)
+    VkSys.vkGetPhysicalDeviceProperties2(physical, props2)
+    let info = VkDeviceInfo {
+        device_name: get_cstr(props2, 16u64 + 20u64, 256u64),
+        driver_name: get_cstr(driver, 20u64, 256u64),
+        driver_info: get_cstr(driver, 276u64, 256u64),
+        api_version: get32(props2, 16u64),
+        driver_version: get32(props2, 20u64),
+        vendor_id: get32(props2, 24u64),
+        device_id: get32(props2, 28u64),
+        device_type: get32(props2, 32u64),
+    }
+    VkSys.vkDestroyInstance(instance, 0u64)
+    for b in [app, ici, inst_out, count, pds, props2, driver] {
+        free_blob(b)
+    }
+    info
+}
+
+pub fn vk_device_info_opt() -> Option<VkDeviceInfo> needs { std.Unsafe, CRt, VkSys } {
+    try {
+        .Some(vk_device_info_inner()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn find_kernels_dir(opt: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if opt.len() > 0u64 {
+        return opt.clone()
+    }
+    if std.sys.Env.var("VEIN_KERNELS_DIR") is .Some(v) && v.len() > 0u64 {
+        return v
+    }
+    if std.sys.Env.var("VEIN_BLOOD_FFN_DIR") is .Some(v) && v.len() > 0u64 {
+        return v
+    }
+    if std.sys.Env.var("VEIN_BLOOD_DENSE_DIR") is .Some(v) && v.len() > 0u64 {
+        return v
+    }
+    for cand in ["kernels", "build/kernels", "out/kernels", "blood_gpu/kernels"] {
+        if is_dir(cand) {
+            return cand.clone()
+        }
+    }
+    ""
+}
+
+priv fn find_manifest() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("VEIN_KERNELS_MANIFEST") is .Some(v) && v.len() > 0u64 {
+        return v
+    }
+    for cand in ["blood_gpu/kernels.manifest", "../blood_gpu/kernels.manifest"] {
+        if file_exists(cand) {
+            return cand.clone()
+        }
+    }
+    ""
+}
+
+priv fn list_kernel_files(dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let entries = std.sys.Fs.list(dir) ?? Vec.new()
+    for e in entries {
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(suffix) {
+            out.push(std.path.join(dir, e.name))
+        }
+    }
+    out
+}
+
+priv fn smoke_token_check(model_opt: str) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.Unsafe, lbt.CAlloc } {
+    let model = if model_opt.len() > 0u64 {
+        model_opt.clone()
+    } else if std.sys.Env.var("VEIN_DOCTOR_MODEL") is .Some(v) && v.len() > 0u64 {
+        v
+    } else if file_exists(DOCTOR_DEFAULT_MODEL) {
+        DOCTOR_DEFAULT_MODEL.clone()
+    } else {
+        ""
+    }
+    if model.len() == 0u64 {
+        return (DOCTOR_SKIP, "no model (pass --model MODEL or set VEIN_DOCTOR_MODEL)")
+    }
+    if !file_exists(model.clone()) {
+        let d = "model not found: "
+        d.push(model)
+        return (DOCTOR_SKIP, d)
+    }
+    let result = try {
+            let st = tokenizer_open_file(model.clone())?
+            defer lbt.destroy(st)
+            if st == 0u64 {
+                (DOCTOR_FAIL, "unsupported tokenizer")
+            } else {
+                let text = "hello"
+                let ids = lbt.tokenize_text(st, std.bytes.of_str(text)[..], false, true)?
+                if ids.len() == 0u64 {
+                    (DOCTOR_FAIL, "tokenize returned no tokens")
+                } else {
+                    let raw = lbt.detokenize(st, ids[..], false)
+                    let detok = std.text.from_utf8_lossy(raw[..])
+                    if detok != text {
+                        (DOCTOR_FAIL, "tokenizer round-trip mismatch")
+                    } else {
+                        let d = "id="
+                        d.push_u64(ids[0].to_u64())
+                        d.push(" text=\"")
+                        d.push(detok)
+                        d.push("\" tokens=")
+                        d.push_u64(ids.len())
+                        d.push(" model=")
+                        d.push(model.clone())
+                        (DOCTOR_PASS, d)
+                    }
+                }
+            }
+        } catch {
+            std.Malformed { .. } => (DOCTOR_FAIL, "malformed GGUF tokenizer metadata"),
+            std.sys.IoError { .. } => (DOCTOR_FAIL, "I/O error reading model"),
+            lbt.OutOfMemory { .. } => (DOCTOR_FAIL, "out of memory loading tokenizer"),
+        }
+    result
+}
+
+pub fn run_doctor(kernels_opt: str, model_opt: str, allow_skip: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.Unsafe, CRt, VkSys, lbt.CAlloc } {
+    let out = ""
+    let pass: u64 = 0u64
+    let skip: u64 = 0u64
+    let fail: u64 = 0u64
+
+    // driver
+    let card = read_drm_card()
+    if card.found && card.driver.len() > 0u64 {
+        let release = (read_text_opt("/proc/sys/kernel/osrelease") ?? "").trim().clone()
+        let d = card.driver.clone()
+        if release.len() > 0u64 {
+            d.push(" kernel=")
+            d.push(release)
+        }
+        if card.pci_id.len() > 0u64 {
+            d.push(" pci=")
+            d.push(card.pci_id.clone())
+        }
+        d.push(" card=")
+        d.push(card.card.clone())
+        out.push(doctor_line("driver", DOCTOR_PASS, d))
+        pass += 1u64
+    } else {
+        out.push(doctor_line("driver", DOCTOR_SKIP, "no DRM card/driver under /sys/class/drm"))
+        skip += 1u64
+    }
+
+    // vulkan
+    let vk = vk_device_info_opt()
+    if vk is .Some(info) {
+        let d = "device=\""
+        d.push(info.device_name)
+        d.push("\" type=")
+        d.push(device_type_name(info.device_type))
+        d.push(" api=")
+        d.push(format_version(info.api_version))
+        d.push(" driver=\"")
+        d.push(info.driver_name)
+        d.push("\" driver_info=\"")
+        d.push(info.driver_info)
+        d.push("\" driver_version=")
+        d.push(format_hex32(info.driver_version))
+        d.push(" vendor=")
+        d.push(format_hex32(info.vendor_id))
+        d.push(" device=")
+        d.push(format_hex32(info.device_id))
+        out.push(doctor_line("vulkan", DOCTOR_PASS, d))
+        pass += 1u64
+    } else {
+        out.push(doctor_line("vulkan", DOCTOR_SKIP, "no Vulkan physical device (loader/ICD unavailable)"))
+        skip += 1u64
+    }
+
+    // kernel build
+    let kdir = find_kernels_dir(kernels_opt)
+    if kdir.len() == 0u64 || !is_dir(kdir.clone()) {
+        out.push(doctor_line("kernel build", DOCTOR_SKIP, "no kernels directory (pass --kernels DIR or set VEIN_KERNELS_DIR)"))
+        out.push(doctor_line("kernel spill", DOCTOR_SKIP, "no kernels directory"))
+        skip += 2u64
+    } else {
+        let hsacos = list_kernel_files(kdir.clone(), ".hsaco")
+        let spvs = list_kernel_files(kdir.clone(), ".spv")
+        let manifest_path = find_manifest()
+        if hsacos.len() == 0u64 {
+            let d = "no .hsaco files in "
+            d.push(kdir.clone())
+            out.push(doctor_line("kernel build", DOCTOR_FAIL, d))
+            fail += 1u64
+        } else if manifest_path.len() == 0u64 {
+            out.push(doctor_line("kernel build", DOCTOR_SKIP, "manifest missing (set VEIN_KERNELS_MANIFEST or run from repo root)"))
+            skip += 1u64
+        } else if read_text_opt(manifest_path.clone()) is .None {
+            out.push(doctor_line("kernel build", DOCTOR_SKIP, "manifest unreadable"))
+            skip += 1u64
+        } else {
+            let manifest_text = read_text_opt(manifest_path.clone()) ?? ""
+            let expected = parse_kernel_manifest(manifest_text)
+            if expected.len() == 0u64 {
+                out.push(doctor_line("kernel build", DOCTOR_FAIL, "manifest has no kernels"))
+                fail += 1u64
+            } else {
+                let missing: u64 = 0u64
+                let first_missing = ""
+                let coop: u64 = 0u64
+                for k in expected {
+                    let stem = kernel_stem(k.name)
+                    let hs = stem.clone()
+                    hs.push(".hsaco")
+                    if !file_exists(std.path.join(kdir, hs)) {
+                        missing += 1u64
+                        if first_missing.len() == 0u64 {
+                            first_missing = hs
+                        }
+                    }
+                    if k.kind == "coop" {
+                        coop += 1u64
+                        let sp = stem.clone()
+                        sp.push(".spv")
+                        if !file_exists(std.path.join(kdir, sp)) {
+                            missing += 1u64
+                            if first_missing.len() == 0u64 {
+                                first_missing = sp
+                            }
+                        }
+                    }
+                }
+                let d = "dir="
+                d.push(kdir.clone())
+                d.push(" hsaco=")
+                d.push_u64(hsacos.len())
+                d.push(" spv=")
+                d.push_u64(spvs.len())
+                d.push(" expected=")
+                d.push_u64(expected.len())
+                d.push(" coop_spv=")
+                d.push_u64(coop)
+                if missing > 0u64 {
+                    d.push(" missing=")
+                    d.push_u64(missing)
+                    d.push(" first=")
+                    d.push(first_missing)
+                    out.push(doctor_line("kernel build", DOCTOR_FAIL, d))
+                    fail += 1u64
+                } else {
+                    out.push(doctor_line("kernel build", DOCTOR_PASS, d))
+                    pass += 1u64
+                }
+            }
+        }
+
+        // kernel spill gate
+        if hsacos.len() == 0u64 {
+            out.push(doctor_line("kernel spill", DOCTOR_SKIP, "no .hsaco files to inspect"))
+            skip += 1u64
+        } else {
+            let readobj = std.sys.Env.var("VEIN_LLVM_READOBJ") ?? "llvm-readobj"
+            let total_kernels: u64 = 0u64
+            let bad_files: u64 = 0u64
+            let missing_fields: u64 = 0u64
+            let non_integer: u64 = 0u64
+            let spill_bad: u64 = 0u64
+            let private_bad: u64 = 0u64
+            let tool_missing = false
+            let first_bad = ""
+            let i: u64 = 0u64
+            while i < hsacos.len() && !tool_missing {
+                let path = hsacos[i].clone()
+                let cmd = std.sys.command(readobj)
+                std.sys.arg(mut cmd, "--notes")
+                std.sys.arg(mut cmd, path)
+                try {
+                    let res = std.sys.Process.run_status(cmd)?
+                    let ok = match res.status {
+                        std.sys.Exit.Code { code } => code == 0,
+                        std.sys.Exit.Signal { .. } => false,
+                        _ => false,
+                    }
+                    if !ok {
+                        bad_files += 1u64
+                        if first_bad.len() == 0u64 {
+                            first_bad = path.clone()
+                        }
+                    } else {
+                        let s = parse_spill_notes(res.stdout)
+                        total_kernels += s.kernels
+                        if !spill_summary_ok(s) {
+                            bad_files += 1u64
+                            if first_bad.len() == 0u64 {
+                                first_bad = path.clone()
+                            }
+                        }
+                        spill_bad += s.spill_bad
+                        private_bad += s.private_bad
+                        missing_fields += s.missing
+                        non_integer += s.non_integer
+                    }
+                } catch {
+                    std.sys.IoError { .. } => { tool_missing = true },
+                }
+                i += 1u64
+            }
+            if tool_missing {
+                out.push(doctor_line("kernel spill", DOCTOR_SKIP, "llvm-readobj unavailable (set VEIN_LLVM_READOBJ)"))
+                skip += 1u64
+            } else {
+                let agg = SpillSummary {
+                    kernels: total_kernels,
+                    spill_bad,
+                    private_bad,
+                    missing: missing_fields,
+                    non_integer,
+                }
+                let d = "hsaco="
+                d.push_u64(hsacos.len())
+                d.push(" ")
+                d.push(spill_summary_text(agg))
+                if bad_files == 0u64 && total_kernels > 0u64 {
+                    out.push(doctor_line("kernel spill", DOCTOR_PASS, d))
+                    pass += 1u64
+                } else {
+                    d.push(" bad_files=")
+                    d.push_u64(bad_files)
+                    if first_bad.len() > 0u64 {
+                        d.push(" first=")
+                        d.push(first_bad)
+                    }
+                    out.push(doctor_line("kernel spill", DOCTOR_FAIL, d))
+                    fail += 1u64
+                }
+            }
+        }
+    }
+
+    // free GTT/RAM
+    let mem = match read_text_opt("/proc/meminfo") {
+        .Some(t) => parse_meminfo(t),
+        .None => MemInfo {},
+    }
+    let ram_ok = mem.has_total && mem.has_available
+    let gtt_ok = card.found && card.gtt_total > 0u64
+    if ram_ok && gtt_ok {
+        let gtt_used = if card.gtt_used <= card.gtt_total { card.gtt_used } else { card.gtt_total }
+        let d = "GTT free="
+        d.push(format_mib(card.gtt_total - gtt_used))
+        d.push(" MiB / total=")
+        d.push(format_mib(card.gtt_total))
+        d.push(" MiB; RAM available=")
+        d.push(format_mib(mem.available_kib * 1024u64))
+        d.push(" MiB / total=")
+        d.push(format_mib(mem.total_kib * 1024u64))
+        d.push(" MiB")
+        out.push(doctor_line("memory", DOCTOR_PASS, d))
+        pass += 1u64
+    } else if ram_ok {
+        let d = "GTT unavailable; RAM available="
+        d.push(format_mib(mem.available_kib * 1024u64))
+        d.push(" MiB / total=")
+        d.push(format_mib(mem.total_kib * 1024u64))
+        d.push(" MiB")
+        out.push(doctor_line("memory", DOCTOR_SKIP, d))
+        skip += 1u64
+    } else if gtt_ok {
+        let d = "RAM unavailable; GTT total="
+        d.push(format_mib(card.gtt_total))
+        d.push(" MiB")
+        out.push(doctor_line("memory", DOCTOR_SKIP, d))
+        skip += 1u64
+    } else {
+        out.push(doctor_line("memory", DOCTOR_SKIP, "GTT and /proc/meminfo unavailable"))
+        skip += 1u64
+    }
+
+    // smoke token
+    let (st, detail) = smoke_token_check(model_opt)
+    out.push(doctor_line("smoke token", st, detail))
+    if st == DOCTOR_PASS {
+        pass += 1u64
+    } else if st == DOCTOR_SKIP {
+        skip += 1u64
+    } else {
+        fail += 1u64
+    }
+
+    out.push(doctor_summary_text(pass, skip, fail, allow_skip))
+    (out, doctor_exit_code(pass, skip, fail, allow_skip))
+}

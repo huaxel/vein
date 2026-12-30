@@ -20,6 +20,7 @@ pub fn root_usage() -> str {
     out.push("  prefix-probe [PORT] [MODEL] | gen-logits DIR [ROWS] [VOCAB]\n")
     out.push("  topk-bench DIR [VOCAB] [REPS] | sampler-bench DIR [VOCAB] [REPS]\n")
     out.push("  q4k-check TENSOR... | isa-stats DUMP...\n")
+    out.push("  doctor [--kernels DIR] [--model MODEL] [--gpu-free]  (hardware/self-test)\n")
     out.push("  qwen COMMAND ... | gemma4 COMMAND ... | metal-probe COMMAND ...  (macOS)\n")
     out.push("  blood-saxpy SPV [N] | blood-q8 SPV [BLOCKS] | blood-escape8 SPV [SIDE]\n")
     out.push("  blood-simd8 SPV [GROUPS] | blood-i8gemm SPV [M] [N] [K]\n")
@@ -234,7 +235,7 @@ priv fn cli_usage() -> str {
     u.push("  gemma4 <logits|prefill|prefill-bench|profile|prefill-debug|prefill-profile|gen|bench|bench-kernels|format|text|chat|spec|spec-text|spec-chat|serve> ...\n")
     u.push("  qwen <logits|gen|bench|profile|debug|text|chat|prefill-bench|prefill-profile|serve> ...\n")
     u.push("  metal-probe <info|gemv|gemv-repacked> ...\n")
-    u.push("  tokenize|detokenize|chat-format|geom|tensors|q4k-check|prefill-geom|roofline|vk-probe|coop-probe ...\n")
+    u.push("  tokenize|detokenize|chat-format|geom|tensors|q4k-check|prefill-geom|roofline|vk-probe|coop-probe|doctor ...\n")
     u.push("  vein EXP_DIR [REPO_ROOT]   rebuild the phase-0 ledger\n")
     u.push("Run 'vein gemma4 --help' or 'vein qwen --help' for the macOS engine commands.\n")
     u
@@ -1492,6 +1493,38 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         }
     }
     if std.os.target() is .Linux {
+    if args.len() >= 1 && args[0] == "doctor" {
+        if args.len() >= 2 && (args[1] == "--help" || args[1] == "-h") {
+            std.sys.Stdio.write_out(doctor_usage())?
+            return 0u8
+        }
+        let kernels_opt = ""
+        let model_opt = ""
+        let allow_skip = false
+        let ai: u64 = 1
+        while ai < args.len() {
+            if args[ai] == "--kernels" && ai + 1 < args.len() {
+                kernels_opt = args[ai + 1].clone()
+                ai += 2
+            } else if args[ai] == "--model" && ai + 1 < args.len() {
+                model_opt = args[ai + 1].clone()
+                ai += 2
+            } else if args[ai] == "--gpu-free" {
+                allow_skip = true
+                ai += 1
+            } else {
+                let msg = "vein: unknown doctor option '"
+                msg.push(args[ai].clone())
+                msg.push("'\n")
+                msg.push(doctor_usage())
+                std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(msg)[..])?
+                return 2u8
+            }
+        }
+        let (text, code) = provide { std.sys.SystemProcess, std.Unsafe, CRt, VkSys, lbt.CAlloc } { run_doctor(kernels_opt, model_opt, allow_skip) }
+        std.sys.Stdio.write_out(text)?
+        return code
+    }
     if args.len() >= 2 && args[0] == "blood-saxpy" {
         // blood-saxpy SPV [n]: run a Blood-compiled SPIR-V kernel and check every element
         let n = arg_u64(args[..], 2, 1048576u64)?
