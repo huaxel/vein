@@ -1,0 +1,115 @@
+/// Pure reference math for ggml's Q5_K and Q6_K block formats.
+///
+/// `q5k_dequant` and `q6k_dequant` mirror ggml's `dequantize_row_q5_K` and
+/// `dequantize_row_q6_K`; the row dot helpers match `q4k_row_dot_abs` and
+/// `q8_0_row_dot_abs` and accumulate left to right in f64.
+namespace vein.gguf_quant
+
+pub const Q5K_BLOCK_BYTES: u64 = 176
+pub const Q5K_BLOCK_ELEMS: u64 = 256
+pub const Q6K_BLOCK_BYTES: u64 = 210
+pub const Q6K_BLOCK_ELEMS: u64 = 256
+
+/// Dequantizes element `k` (0..255) of one 176-byte block_q5_K:
+/// d@0 (f16), dmin@2 (f16), scales[12]@4, qh[32]@16, qs[128]@48.
+/// qh holds the fifth (high) bit for each of the 8 sub-blocks; pairs of
+/// sub-blocks share 32 qs bytes (low nibble even sub-block, high nibble odd).
+pub fn q5k_dequant(block: [u8], k: u64) -> f64 fails { std.Malformed } {
+    if block.len < Q5K_BLOCK_BYTES || k >= Q5K_BLOCK_ELEMS {
+        fail std.Malformed { at: k }
+    }
+    let d = f16_value(block[0].to_u32() | (block[1].to_u32() << 8))?
+    let dmin = f16_value(block[2].to_u32() | (block[3].to_u32() << 8))?
+    let j = k / 32
+    let l = k % 32
+    let (sc, mn) = q4k_scale_min(block[4..16], j)
+    let byte = block[48 + 32 * (j / 2) + l].to_u32()
+    let q4 = if j % 2 == 0 { byte & 15u32 } else { byte >> 4 }
+    let q5 = (block[16 + l].to_u32() >> j.to_u32()) & 1u32
+    d * sc.to_f64() * (q4 | (q5 << 4)).to_f64() - dmin * mn.to_f64()
+}
+
+/// Dequantizes element `k` (0..255) of one 210-byte block_q6_K:
+/// ql[128]@0, qh[64]@128, sc[16] (signed int8)@192, d@208 (f16).
+/// The 16 signed sub-block scales cover 16 values each; q codes are 6-bit
+/// two's-complement values with a 32 bias.
+pub fn q6k_dequant(block: [u8], k: u64) -> f64 fails { std.Malformed } {
+    if block.len < Q6K_BLOCK_BYTES || k >= Q6K_BLOCK_ELEMS {
+        fail std.Malformed { at: k }
+    }
+    let d = f16_value(block[208].to_u32() | (block[209].to_u32() << 8))?
+    let hb = k / 128
+    let kk = k % 128
+    let g = kk / 32
+    let l = kk % 32
+    let is = l / 16
+    let qbyte = block[hb * 64 + (g % 2) * 32 + l]
+    let nibble = if g < 2 { qbyte.to_u32() } else { qbyte.to_u32() >> 4 }
+    let qhi = (block[128 + hb * 32 + l].to_u32() >> (g * 2).to_u32()) & 3u32
+    let q = (nibble & 15u32) | (qhi << 4)
+    let raw = block[192 + hb * 8 + g * 2 + is].to_i64()
+    let sc = if raw >= 128i64 { raw - 256i64 } else { raw }
+    d * sc.to_f64() * (q.to_i64() - 32i64).to_f64()
+}
+
+/// Dot product of one Q5_K weight row (`k_dim / 256` consecutive blocks) with
+/// activations given as f16 bits.
+pub fn q5k_row_dot(row: [u8], x_bits: [u16], k_dim: u64) -> f64 fails { std.Malformed } {
+    let (acc, _) = q5k_row_dot_abs(row, 0u64, x_bits, 0u64, k_dim)?
+    acc
+}
+
+/// Like `q5k_row_dot`, also returning sum |w * x|.
+pub fn q5k_row_dot_abs(weights: [u8], row_at: u64, x_bits: [u16], x_at: u64, k_dim: u64) -> (f64, f64) fails { std.Malformed } {
+    let blocks = k_dim / Q5K_BLOCK_ELEMS
+    if k_dim % Q5K_BLOCK_ELEMS != 0 || row_at > weights.len || blocks > (weights.len - row_at) / Q5K_BLOCK_BYTES || x_at > x_bits.len || blocks > (x_bits.len - x_at) / Q5K_BLOCK_ELEMS {
+        fail std.Malformed { at: k_dim }
+    }
+    let acc = 0.0
+    let mag = 0.0
+    let b: u64 = 0
+    while b < blocks {
+        let start = row_at + b * Q5K_BLOCK_BYTES
+        let blk = weights[start..start + Q5K_BLOCK_BYTES]
+        let k: u64 = 0
+        while k < Q5K_BLOCK_ELEMS {
+            let p = q5k_dequant(blk, k)? * f16_value(x_bits[x_at + b * Q5K_BLOCK_ELEMS + k].to_u32())?
+            acc = acc + p
+            mag = mag + (if p < 0.0 { 0.0 - p } else { p })
+            k += 1
+        }
+        b += 1
+    }
+    (acc, mag)
+}
+
+/// Dot product of one Q6_K weight row (`k_dim / 256` consecutive blocks) with
+/// activations given as f16 bits.
+pub fn q6k_row_dot(row: [u8], x_bits: [u16], k_dim: u64) -> f64 fails { std.Malformed } {
+    let (acc, _) = q6k_row_dot_abs(row, 0u64, x_bits, 0u64, k_dim)?
+    acc
+}
+
+/// Like `q6k_row_dot`, also returning sum |w * x|.
+pub fn q6k_row_dot_abs(weights: [u8], row_at: u64, x_bits: [u16], x_at: u64, k_dim: u64) -> (f64, f64) fails { std.Malformed } {
+    let blocks = k_dim / Q6K_BLOCK_ELEMS
+    if k_dim % Q6K_BLOCK_ELEMS != 0 || row_at > weights.len || blocks > (weights.len - row_at) / Q6K_BLOCK_BYTES || x_at > x_bits.len || blocks > (x_bits.len - x_at) / Q6K_BLOCK_ELEMS {
+        fail std.Malformed { at: k_dim }
+    }
+    let acc = 0.0
+    let mag = 0.0
+    let b: u64 = 0
+    while b < blocks {
+        let start = row_at + b * Q6K_BLOCK_BYTES
+        let blk = weights[start..start + Q6K_BLOCK_BYTES]
+        let k: u64 = 0
+        while k < Q6K_BLOCK_ELEMS {
+            let p = q6k_dequant(blk, k)? * f16_value(x_bits[x_at + b * Q6K_BLOCK_ELEMS + k].to_u32())?
+            acc = acc + p
+            mag = mag + (if p < 0.0 { 0.0 - p } else { p })
+            k += 1
+        }
+        b += 1
+    }
+    (acc, mag)
+}
