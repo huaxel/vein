@@ -390,7 +390,7 @@ pub fn q_constraint_build(st: u64, spec: QConstraintSpec, mut cache: QVocabCsr, 
 }
 
 /// Defer constraints until the `</think>` token is generated (Qwen thinking).
-pub fn q_constraint_wait_token(mut c: QConstraint, token_id: u32) {
+priv fn q_constraint_wait_token(mut c: QConstraint, token_id: u32) {
     if !c.active { return }
     c.wait_kind = 1u8
     c.wait_token = token_id

@@ -56,7 +56,6 @@ const NORM_PART_BASE: i32 = 7320
 
 @inline(always) @overflow(wrap) @device priv fn gdn_log1p(t: f32) -> f32 {
     if t < 0.0001f32 {
-        let q = t * t
         let r = t * (1.0f32 - t * (0.5f32 - t * (0.33333334f32 - t * 0.25f32)))
         r
     } else {
@@ -267,7 +266,6 @@ pub fn k_gdn_prefill_h(
     let row1 = row0 + 8
     let kh = h % k_heads
     let channels = 2 * k_heads * 128 + v_heads * 128
-    let last = n_tokens - 1
     let n_windows = (n_tokens + 3) >> 2
 
     let a_h = std.gpu.ld_f32(a, h.to_u64())

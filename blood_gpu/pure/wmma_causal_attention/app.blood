@@ -792,7 +792,6 @@ pub fn k_wmma_causal_attention_sparse(
                 let neg_inf = std.f32.NEG_INFINITY
                 let block_base = key_start >> 2
                 let cb = (abs_q + 1) >> 2
-                let tail_start = cb << 2
                 let mask_w = if live_row {
                     std.gpu.ld_u32(mask, (local_q * mask_words + (block_base >> 5)).to_u64())
                 } else { 0u32 }
