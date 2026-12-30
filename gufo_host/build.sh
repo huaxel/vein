@@ -133,6 +133,8 @@ if [[ "${VEIN_SKIP_PURE_KERNELS:-0}" != "1" ]]; then
   rm -f "$out/kernels_embedded.o"
   cc kernels_embedded "$gen"
   echo "pure kernels -> $out/kernels (embedded)"
+else
+  cc kernels_embedded_stub "$here/kernels_embedded_stub.cpp"
 fi
 if [ "${#pids[@]}" -gt 0 ]; then
   for x in "${pids[@]}"; do wait "$x"; done
