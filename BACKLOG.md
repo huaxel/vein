@@ -410,6 +410,17 @@ above:
   34.1/61.6-63.9 ms. At `B=8`, paired plain AR beats spec (229-230 vs
   213-220 t/s); at `B=4` adaptive spec is 1.50x plain. Validates `W*(B)`
   shrinking to 1 at high `B`. Table in `docs/roofline.md` §3.
+- **`RF-14` (Mac MoE repack — PARTIAL 2026-12-30):** Gemma-4 MoE repack
+  already landed in commit `b811605` (`q4_moe_pack`, 16-byte `uint4` loads).
+  Verified on M5 `2b12a09`: `just check-metal` PASS; `gemma4 bench` 20.03
+  ms/token (49.9 t/s; target >=55); `prefill-bench N=512` 472.5 ms
+  (1083.5 t/s; target >=1,170). `N=32/128` not measured. Qwen3.6 MoE experts remain original layouts;
+  target gap requires further kernel work.
+- **KL gate correction (2026-12-30):** near-lossless 12-bit K/V rounding
+  already gives mean KL ~0.009, so KL <= 0.01 cannot gate quality. Simulated
+  Q8 K/V matches that floor at 16k and 28k; int8 storage is not written.
+  `RF-09`'s quality rejection needs a many-position re-test. See
+  `docs/roofline.md`, "KV quantization and the KL noise floor".
 - **`RF-13` (KV quant + late-tool prefix — PARTIAL 2026-12-30):** late-tool
   prefix preservation is already implemented (system prefix includes
   reasoning/tools/developer messages; `cache_prefix_messages`/
@@ -417,18 +428,37 @@ above:
   `docs/server-api.md`). Remaining Q8/int16 KV requires Gufo attention-kernel
   dtype/quant changes or a new pure-Blood attention kernel; current
   `kernels_attention.hip.cpp` is f16-only.
-- **`RF-08` (Linux f16/bf16 GDN recurrent state):** opt-in half-precision
-  GDN state on `gufo_host` to halve per-slot state traffic (`~120 -> ~60 MiB`
-  per token/slot, `-504 MB/tick` at `B=8`), gated on `decode-check` through
-  29k context and needle recall.
-- **`RF-09` (Strix Halo Q4/IQ4 dense decode study — PARTIAL 2026-12-30):**
+- **`RF-08` (Linux f16/bf16 GDN recurrent state — REJECTED 2026-12-30):**
+  implemented opt-in `VEIN_GDN_F16=1` own f16-state GDN kernels
+  (`gufo_host/blood_q4_0.hip.cpp`: conv/prep/recur/epilogue + f32->f16 state
+  init) wired through `gufo_host/shim.cpp` and `host/decode.blood`.
+  `decode-check N=1024`: top1 matched, decode-vs-prefill KL 0.0188 vs baseline
+  0.01265 (relative L2 0.159 vs 0.132); `decode-gen graph=1`: 17.18 ms/step
+  (58.2 t/s) vs baseline 17.07 ms (58.6 t/s), no speed gain; greedy diverges.
+  Kill criterion (KL >0.01) triggered; default remains f32.
+- **`RF-09` (Strix Halo Q4/IQ4 dense decode study — REJECTED 2026-12-30):**
   opt-in `VEIN_Q4_DENSE=1` load-time Q8_0->Q4_K conversion
   (`QuantizeQ8_0ToQ4K`) + Q4_K dense vec dispatch in `gufo_host/shim.cpp` and
-  `host/model.blood`; decode-gen N=1024 K=16: 16.94 -> 14.43 ms/step
-  (59.0 -> 69.3 t/s device, +17.4%). Naive ggml Q4_K quantizer fails greedy
-  parity (first token 82 matches, then diverges; teacher-forced 12/16), so
-  default stays Q8. Needs calibrated 2-pass least-squares quantization and
-  KL/perplexity/needle/greedy gate.
+  `host/model.blood`, with `VEIN_Q4_GROUPS` bitmask. Default subset mask=3
+  (ssm_in+qkv): decode-gen N=1024 K=16 16.99 -> 15.07 ms/step
+  (58.9 -> 66.3 t/s, +12.7%); greedy tokens match baseline on 2/3 synthetic
+  streams; decode-vs-prefill KL 0.01388 vs baseline 0.01265; direct Q4-vs-Q8
+  logit MAE 0.163, top1 matched, top5/top10 overlap 2/5 and 3/10; natural-prompt
+  greedy matched 1/3 prompts (factual answers intact). Narrow subsets: qkv-only
+  mask=2 +2.2% (60.2 t/s, greedy 2/3 natural prompts), ssm_in-only mask=1 +9.2%
+  (64.3 t/s, greedy 0/3). Full mask=63: 14.22-14.43 ms/step (69.3-70.3 t/s,
+  +17-19%) but diverges on greedy parity and KL 0.0193. Also implemented own
+  Q4_0 2-pass least-squares quantizer + Q8_1 dense GEMV
+  (`gufo_host/blood_q4_0.hip.cpp`, `VEIN_Q4_MODE=q40`): runs at similar speed
+  (mask3 65.9 t/s, mask63 69.7 t/s) but worse quality than Q4_K (mask3 logit
+  MAE 0.196, decode-vs-prefill KL 0.0549; mask63 MAE 0.225, KL 0.0444).
+  Own Q6_K quantizer (`VEIN_Q4_MODE=q6k`) is also slower and not better
+  (mask3 60.9 t/s, MAE 0.215, KL 0.0159; mask63 60.7 t/s, MAE 0.179, KL
+  0.0426). Default stays Q8; no subset closes greedy parity; Q4_0/Q6_K
+  experiments do not beat Q4_K mask3; batch B=8 Q4_K mask3 gives only +1.3%
+  (36.22 vs 36.51 ms/step, 219.7 vs 216.8 agg t/s, identical first-session
+  greedy tokens). Kill criterion triggered: no subset closes natural-prompt
+  greedy parity (mask3 1/3, mask2 2/3, mask1 0/3); default stays Q8.
 - **`RF-16` / `RF-17` (Mac batched decode + ANE FFN offload):** implement
   `B=2..8` batched Metal decode with batch-adaptive DFlash/MTP width
   (`K=8` at `B=1`, `K=4` at `B=2`, `K<=2`/AR at `B=8`), followed by ANE FFN

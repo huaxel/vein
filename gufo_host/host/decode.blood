@@ -26,6 +26,7 @@ pub extern service Dk {
     fn attn_batch_set_sess_host(dst: u64, idx: u32, keys: u64, values: u64, ring: u64, blocks: u64, start_pos: u64, first_block: u64, n_tokens: u32) = "gk_attn_batch_set_sess_host";
     fn attn_batch_dense(packed: u64, q_norm: u64, k_norm: u64, query: u64, qgate: u64, ctx: u64, out_q8: u64, partials: u64, n_rows: u32, rows_table: u64, sess_table: u64, eps: f32) -> i32 = "gk_attn_batch_dense";
     fn gdn_fused_state_bytes() -> u64 = "gk_gdn_fused_state_bytes";
+    fn gdn_f16_init(state: u64) -> i32 = "gk_gdn_f16_init";
     fn gdn_fused(qkv: u64, z: u64, ab: u64, conv_w: u64, a: u64, dt: u64, norm_w: u64, conv_state: u64, conv_scratch: u64, qn: u64, kn: u64, raw: u64, state: u64, out: u64, out_q8_1: u64, fused_state: u64, ab_w: u64, ab_type: u32, ab_x: u64, ab_out: u64, ab_k: u32, n: u32, eps: f32, snap_state: u64, snap_conv: u64) -> i32 = "gk_gdn_fused";
     fn snap_state_floats() -> u64 = "gk_snap_state_floats";
     fn restore_reset() = "gk_restore_reset";
@@ -1042,7 +1043,7 @@ priv fn decode_all(d: Dec, ws: [Blk], sts: [LState], h: Head) needs { Gufo, Laye
 
 /// The decode oracle: decode token N after prefilling N, against row N of a
 /// prefill of N + 1 (residual after every layer, then logits).
-pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
     if n < 96 || n + 1 > CACHE {
         fail std.Malformed { at: 86u64 }
     }
@@ -1080,6 +1081,16 @@ pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs 
     }
     decode_head(d, h)?
     sync()?
+    let dump = std.sys.Env.var("VEIN_DUMP_LOGITS") ?? ""
+    if dump.len > 0u64 {
+        let db = std.bytes.of_str(dump)
+        let hdr: [u8] = []
+        let ptrs: Vec<u64> = Vec.new()
+        let sizes: Vec<u64> = Vec.new()
+        ptrs.push(d.logits)
+        sizes.push(VOCAB * 4)
+        let _ = Hip.write_device_segments(db[..], hdr[..], ptrs[..], sizes[..])
+    }
     let o = "decode-check N=$n: residual after each layer, decoded row N vs prefill N+1 row N (relative L2)\n"
     il = 0
     while il < LAYERS {
@@ -1143,6 +1154,11 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
             }
         }
         staged.push(x)
+    }
+    for st0 in sts.view_of() {
+        if st0.state != 0 {
+            hip_ok(Dk.gdn_f16_init(st0.state), 91)?
+        }
     }
     let step_ns: Vec<u64> = Vec.new()
     let prep_ns: Vec<u64> = Vec.new()
