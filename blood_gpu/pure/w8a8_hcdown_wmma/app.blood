@@ -1,0 +1,298 @@
+namespace w8a8_hcdown_wmma;
+
+// Narrow-m W8A8 HcDown GEMM (Gufo W8A8BlockedWmmaGEMMKernel<64,128,4,2,4,true>):
+//   w: row-major Q8_0 weights [m][k] (34 bytes per K32 block)
+//   x: Gufo tiled Q8 activations [ceil(n/128)*8][k/32] tiles of 576 bytes
+//   y: token-major F16 [n][m] = half(silu(0.25 * acc))
+// m is a multiple of 64, k a positive multiple of 32. Grid is
+// (ceil(n/128), ceil(m/64)); each 256-thread workgroup computes 64x128 outputs
+// as 4 row tiles x 8 token tiles, with 2x2 WMMA tiles per wave (8 waves).
+
+const A_BASE: i32 = 0
+const DW_BASE: i32 = 8192
+const B_BASE: i32 = 9216
+const DX_BASE: i32 = 25600
+
+@inline(always) @overflow(wrap) @device priv fn hcdown_st4(byte_off: i32, v: simd<i32, 4>) {
+    std.gpu.smem32_st_u32x4(byte_off >> 2, v)
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcdown_ld4(byte_off: i32) -> simd<i32, 4> {
+    std.gpu.smem32_ld_u32x4(byte_off >> 2)
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcdown_stf(byte_off: i32, v: f32) {
+    std.gpu.smem32_st_f32(byte_off >> 2, v)
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcdown_ldf(byte_off: i32) -> f32 {
+    std.gpu.smem32_ld_f32(byte_off >> 2)
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcdown_acc(
+    acc: simd<f32, 8>,
+    a0: simd<i32, 4>, a1: simd<i32, 4>,
+    b0: simd<i32, 4>, b1: simd<i32, 4>,
+    dx: f32, dw: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let z = std.simd.i32x8.splat(0i32)
+    let d0a = std.gpu.wmma_i8_i32(a0, b0, z)
+    let d0b = std.gpu.wmma_i8_i32(a1, b1, d0a)
+    let s = d0b.to_f32()
+    let dxs = std.simd.f32x8.splat(dx) * s
+    std.simd.f32x8.fma(dxs, dw, acc)
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcdown_kb(
+    acc00: simd<f32, 8>, acc01: simd<f32, 8>,
+    acc10: simd<f32, 8>, acc11: simd<f32, 8>,
+    kb: i32, wave_row: i32, wave_tok: i32, sub_lane: i32, half_id: i32,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let sw = ((kb & 1) << 1) | ((kb & 2) << 2)
+    let idx = sub_lane ^ sw
+    let rs0 = wave_row << 1
+    let rs1 = rs0 + 1
+    let akb = A_BASE + kb * 2048
+    let a0_0 = hcdown_ld4(akb + rs0 * 512 + idx * 16)
+    let a1_0 = hcdown_ld4(akb + rs0 * 512 + (16 + idx) * 16)
+    let a0_1 = hcdown_ld4(akb + rs1 * 512 + idx * 16)
+    let a1_1 = hcdown_ld4(akb + rs1 * 512 + (16 + idx) * 16)
+    let dw0 = std.gpu.smem32_ld_f32x8((DW_BASE + kb * 256 + rs0 * 64 + half_id * 32) >> 2)
+    let dw1 = std.gpu.smem32_ld_f32x8((DW_BASE + kb * 256 + rs1 * 64 + half_id * 32) >> 2)
+
+    let ts0 = wave_tok << 1
+    let bbase0 = B_BASE + kb * 4096 + ts0 * 512
+    let b0_0 = hcdown_ld4(bbase0 + sub_lane * 16)
+    let b1_0 = hcdown_ld4(bbase0 + (16 + sub_lane) * 16)
+    let dx0 = hcdown_ldf(DX_BASE + kb * 512 + ts0 * 64 + sub_lane * 4)
+    let n00 = hcdown_acc(acc00, a0_0, a1_0, b0_0, b1_0, dx0, dw0)
+    let n10 = hcdown_acc(acc10, a0_1, a1_1, b0_0, b1_0, dx0, dw1)
+
+    let ts1 = ts0 + 1
+    let bbase1 = B_BASE + kb * 4096 + ts1 * 512
+    let b0_1 = hcdown_ld4(bbase1 + sub_lane * 16)
+    let b1_1 = hcdown_ld4(bbase1 + (16 + sub_lane) * 16)
+    let dx1 = hcdown_ldf(DX_BASE + kb * 512 + ts1 * 64 + sub_lane * 4)
+    let n01 = hcdown_acc(acc01, a0_0, a1_0, b0_1, b1_1, dx1, dw0)
+    let n11 = hcdown_acc(acc11, a0_1, a1_1, b0_1, b1_1, dx1, dw1)
+    (n00, n01, n10, n11)
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcdown_fetch_a(
+    w: u64, r_clamped: i32, nq: i32, kb: i32, row_live: f32,
+) -> (simd<i32, 4>, simd<i32, 4>, f32) {
+    let kb_c = if kb < nq { kb } else { nq - 1 }
+    let row_base = w + (r_clamped.to_u64() * nq.to_u64() * 34u64)
+    let kb64 = kb_c.to_u64()
+    let q0 = std.gpu.ld_u32x4_at2(row_base, kb64 * 34u64 + 2u64)
+    let q1 = std.gpu.ld_u32x4_at2(row_base, kb64 * 34u64 + 18u64)
+    let d = std.gpu.ld_half_f32(row_base, kb64 * 17u64)
+    let dw = if kb < nq { d * row_live } else { 0.0f32 }
+    (q0, q1, dw)
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcdown_fetch_b(
+    x: u64, b_base_off: u64, lane: i32, nq: i32, kb: i32,
+) -> (simd<i32, 4>, f32) {
+    let kb_c = if kb < nq { kb } else { nq - 1 }
+    let off = b_base_off + kb_c.to_u64() * 576u64
+    let q = std.gpu.ld_u32x4_at2(x, off + (lane * 16).to_u64())
+    let dxraw = std.gpu.ld_f32(x, (off + 512u64 + ((lane & 15) * 4).to_u64()) >> 2u64)
+    let dx = if kb < nq { dxraw } else { 0.0f32 }
+    (q, dx)
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcdown_silu(value: f32) -> f32 {
+    let scaled = value * 0.25f32
+    let neg_log2e = std.f32.from_bits(0xBFB8AA3Bu32)
+    let e = std.gpu.exp2_f32(scaled * neg_log2e)
+    let sig = std.gpu.rcp_f32(1.0f32 + e)
+    scaled * sig
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcdown_st4h(
+    y: u64, half_idx: u64, v0: f32, v1: f32, v2: f32, v3: f32,
+) {
+    let h0 = std.f16.to_bits(hcdown_silu(v0).to_f16()).to_u64()
+    let h1 = std.f16.to_bits(hcdown_silu(v1).to_f16()).to_u64()
+    let h2 = std.f16.to_bits(hcdown_silu(v2).to_f16()).to_u64()
+    let h3 = std.f16.to_bits(hcdown_silu(v3).to_f16()).to_u64()
+    let packed = h0 | (h1 << 16u64) | (h2 << 32u64) | (h3 << 48u64)
+    std.gpu.st_u64(y, half_idx >> 2u64, packed)
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcdown_epi_j(
+    acc0: simd<f32, 8>, acc1: simd<f32, 8>,
+    j: i32, wave_id: i32, wave_row: i32, wave_tok: i32,
+    sub_lane: i32, half_id: i32, lane: i32,
+    y: u64, m: i32, n: i32, r_block: i32, t_block: i32,
+) {
+    let sbase = wave_id * 576
+    let sl = sub_lane * 36
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let off = (sbase + sl + i.to_i32() * 2 + half_id) * 4
+        hcdown_stf(off, acc0.lane(i))
+        hcdown_stf(off + 64, acc1.lane(i))
+        i += 1u64
+    }
+    std.gpu.sync()
+    let r0 = r_block + wave_row * 32
+    let t0 = t_block + (wave_tok * 2 + j) * 16
+    let tok_l = lane >> 1
+    let row_l = (lane & 1) * 16
+    let tok = t0 + tok_l
+    let m64 = m.to_u64()
+    let tok_live = tok < n
+    let row_ok = r0 + 32 <= m
+    let m_al = (m & 3) == 0
+    if tok_live && row_ok && m_al {
+        let src = sbase + tok_l * 36 + row_l
+        let dst = tok.to_u64() * m64 + (r0 + row_l).to_u64()
+        let q: i32 = 0i32
+        while q < 4 {
+            let v = std.gpu.smem32_ld_f32x4(src + q * 4)
+            hcdown_st4h(y, dst + (q * 4).to_u64(), v.lane(0u64), v.lane(1u64), v.lane(2u64), v.lane(3u64))
+            q += 1i32
+        }
+    } else if tok_live {
+        let ybase = tok.to_u64() * m64
+        let q: i32 = 0i32
+        while q < 16 {
+            let r = r0 + row_l + q
+            if r < m {
+                let value = hcdown_ldf((sbase + tok_l * 36 + row_l + q) * 4)
+                std.gpu.st_half_f32(y, ybase + r.to_u64(), hcdown_silu(value))
+            }
+            q += 1i32
+        }
+    }
+    std.gpu.sync()
+}
+
+@overflow(wrap)
+@kernel("k_w8a8_hcdown_wmma_kernel")
+pub fn k_w8a8_hcdown_wmma(w: u64, x: u64, y: u64, m: i32, n: i32, k: i32) {
+    std.gpu.launch_bounds(256, 1)
+    let tid = std.gpu.tid()
+    let bx = std.gpu.bid_x().to_i32()
+    let by = std.gpu.bid_y().to_i32()
+    if m <= 0 || n <= 0 || k <= 0 { return }
+    let gx = (n + 127) >> 7
+    let gy = (m + 63) >> 6
+    // Grouped raster: 2 token tiles (256 tokens) per group, sweeping row tiles.
+    let linear = by * gx + bx
+    let per_group = 2 * gy
+    let group = linear / per_group
+    let first = group * 2
+    let left = gx - first
+    let width = if left < 2 { left } else { 2 }
+    let rem = linear - group * per_group
+    let token_tile = first + rem % width
+    let row_tile = rem / width
+    let r_block = row_tile * 64
+    let t_block = token_tile * 128
+
+    let wave_id = tid >> 5
+    let lane = tid & 31
+    let sub_lane = tid & 15
+    let half_id = lane >> 4
+    let wave_row = wave_id >> 2
+    let wave_tok = wave_id & 3
+    let nq = k >> 5
+    let nq64 = nq.to_u64()
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let acc00 = zero8
+    let acc01 = zero8
+    let acc10 = zero8
+    let acc11 = zero8
+    if nq > 0 {
+        let rr = tid >> 2
+        let kk = tid & 3
+        let rs = rr >> 4
+        let rl = rr & 15
+        let r = r_block + rr
+        let r_clamped = if r < m { r } else { m - 1 }
+        let row_live = if r < m { 1.0f32 } else { 0.0f32 }
+        let sw = ((kk & 1) << 1) | ((kk & 2) << 2)
+        let ax = kk * 2048 + rs * 512 + ((rl ^ sw) << 4)
+        let slot = (rl >> 1) + ((rl & 1) << 3)
+        let dw_off = DW_BASE + kk * 256 + rs * 64 + slot * 4
+        let b_wave = B_BASE + wave_id * 512 + lane * 16
+        let dx_wave = DX_BASE + wave_id * 64 + lane * 4
+
+        // Token tile loaded by this wave (clamp padding tiles to tile 0).
+        let ntiles = (n + 15) >> 4
+        let tt_block = t_block >> 4
+        let b_abs = tt_block + wave_id
+        let b_safe = if b_abs < ntiles { b_abs } else { 0 }
+        let b_base_off = b_safe.to_u64() * nq64 * 576u64
+
+        let (q0, q1, dw) = hcdown_fetch_a(w, r_clamped, nq, kk, row_live)
+        let (b0, d0) = hcdown_fetch_b(x, b_base_off, lane, nq, 0i32)
+        let (b1, d1) = hcdown_fetch_b(x, b_base_off, lane, nq, 1i32)
+        let (b2, d2) = hcdown_fetch_b(x, b_base_off, lane, nq, 2i32)
+        let (b3, d3) = hcdown_fetch_b(x, b_base_off, lane, nq, 3i32)
+        let cur_q0 = q0
+        let cur_q1 = q1
+        let cur_dw = dw
+        let cur_b0 = b0
+        let cur_b1 = b1
+        let cur_b2 = b2
+        let cur_b3 = b3
+        let cur_d0 = d0
+        let cur_d1 = d1
+        let cur_d2 = d2
+        let cur_d3 = d3
+        let kb0 = 0i32
+        while kb0 < nq {
+            hcdown_st4(ax, cur_q0)
+            hcdown_st4(ax + 256, cur_q1)
+            hcdown_stf(dw_off, cur_dw)
+            hcdown_st4(b_wave, cur_b0)
+            hcdown_st4(b_wave + 4096, cur_b1)
+            hcdown_st4(b_wave + 8192, cur_b2)
+            hcdown_st4(b_wave + 12288, cur_b3)
+            if lane < 16 {
+                hcdown_stf(dx_wave, cur_d0)
+                hcdown_stf(dx_wave + 512, cur_d1)
+                hcdown_stf(dx_wave + 1024, cur_d2)
+                hcdown_stf(dx_wave + 1536, cur_d3)
+            }
+            std.gpu.sync()
+            let next = kb0 + 4
+            let fk = if next < nq { next } else { kb0 }
+            let (nq0, nq1, ndw) = hcdown_fetch_a(w, r_clamped, nq, fk + kk, row_live)
+            let (nb0, nd0) = hcdown_fetch_b(x, b_base_off, lane, nq, fk)
+            let (nb1, nd1) = hcdown_fetch_b(x, b_base_off, lane, nq, fk + 1)
+            let (nb2, nd2) = hcdown_fetch_b(x, b_base_off, lane, nq, fk + 2)
+            let (nb3, nd3) = hcdown_fetch_b(x, b_base_off, lane, nq, fk + 3)
+            let (u00, u01, u10, u11) = hcdown_kb(acc00, acc01, acc10, acc11, 0i32, wave_row, wave_tok, sub_lane, half_id)
+            let (v00, v01, v10, v11) = hcdown_kb(u00, u01, u10, u11, 1i32, wave_row, wave_tok, sub_lane, half_id)
+            let (w00, w01, w10, w11) = hcdown_kb(v00, v01, v10, v11, 2i32, wave_row, wave_tok, sub_lane, half_id)
+            let (z00, z01, z10, z11) = hcdown_kb(w00, w01, w10, w11, 3i32, wave_row, wave_tok, sub_lane, half_id)
+            acc00 = z00
+            acc01 = z01
+            acc10 = z10
+            acc11 = z11
+            std.gpu.sync()
+            kb0 = next
+            cur_q0 = nq0
+            cur_q1 = nq1
+            cur_dw = ndw
+            cur_b0 = nb0
+            cur_b1 = nb1
+            cur_b2 = nb2
+            cur_b3 = nb3
+            cur_d0 = nd0
+            cur_d1 = nd1
+            cur_d2 = nd2
+            cur_d3 = nd3
+        }
+    }
+    std.gpu.sync()
+    hcdown_epi_j(acc00, acc10, 0i32, wave_id, wave_row, wave_tok, sub_lane, half_id, lane, y, m, n, r_block, t_block)
+    hcdown_epi_j(acc01, acc11, 1i32, wave_id, wave_row, wave_tok, sub_lane, half_id, lane, y, m, n, r_block, t_block)
+}
+
+pub fn main() {}

@@ -610,6 +610,119 @@ static int RunW8A8TiledGemm(const char* module, size_t m, size_t n, size_t k, in
   return bad != 0;
 }
 
+
+// Runs k_w8a8_hcdown_wmma_kernel (w8a8_hcdown_wmma.hsaco): args (uint8_t* w,
+// uint8_t* x_tiled, __half* y, i32 m, i32 n, i32 k). `w` is row-major Q8_0
+// weights [m][k], `x_tiled` is Gufo's 16-token tiled Q8 layout, and y is
+// token-major F16 [n][m] = half(Silu(0.25 * acc)). Checked against a CPU
+// reference with the same block accumulation order (tolerance for F16 output).
+static int RunW8A8HcDownGemm(const char* module, size_t m, size_t n, size_t k, int reps) {
+  if (k % 32 != 0 || k == 0) { std::fprintf(stderr, "w8a8hcdown: k must be a positive multiple of 32\n"); return 2; }
+  const size_t blocks = k / 32;
+  const size_t wrow = blocks * 34;
+  const size_t tiles = (n + 15) / 16;
+  const size_t xbytes = tiles * blocks * 576;
+  std::vector<uint8_t> w(m * wrow), xt(xbytes, 0);
+  std::vector<uint16_t> y(n * m);
+  uint64_t s = 0x08A5A123ULL;
+  auto rnd = [](uint64_t& st) {
+    st ^= st << 13; st ^= st >> 7; st ^= st << 17; return st;
+  };
+  for (size_t r = 0; r < m; ++r) {
+    for (size_t b = 0; b < blocks; ++b) {
+      uint8_t* p = &w[r * wrow + b * 34];
+      float d = 0.015625f * (1.0f + float(rnd(s) & 4095) / 4096.0f);
+      if (rnd(s) & 0x10000u) d = -d;
+      const uint16_t sc = ToF16(d);
+      p[0] = uint8_t(sc & 0xFF); p[1] = uint8_t(sc >> 8);
+      for (size_t j = 0; j < 32; ++j) p[2 + j] = uint8_t(rnd(s) & 0xFF);
+    }
+  }
+  for (size_t t = 0; t < n; ++t) {
+    const size_t tt = t / 16, tl = t % 16;
+    for (size_t b = 0; b < blocks; ++b) {
+      uint8_t* tile = &xt[((tt * blocks + b) * 576)];
+      int8_t q[32];
+      for (size_t j = 0; j < 32; ++j) q[j] = int8_t(rnd(s) & 0xFF);
+      for (size_t j = 0; j < 16; ++j) tile[tl * 16 + j] = uint8_t(q[j]);
+      for (size_t j = 0; j < 16; ++j) tile[256 + tl * 16 + j] = uint8_t(q[16 + j]);
+      float d = 0.0078125f * (1.0f + float(rnd(s) & 1023) / 1024.0f);
+      std::memcpy(tile + 512 + tl * 4, &d, 4);
+    }
+  }
+  Ok(hipInit(0), "init");
+  hipModule_t mod; hipFunction_t fn;
+  Ok(hipModuleLoad(&mod, module), "module load");
+  Ok(hipModuleGetFunction(&fn, mod, "k_w8a8_hcdown_wmma_kernel"), "get function");
+  uint8_t *dw, *dx; uint16_t* dy;
+  Ok(hipMalloc(&dw, w.size() ? w.size() : 16), "malloc");
+  Ok(hipMalloc(&dx, xbytes ? xbytes : 16), "malloc");
+  Ok(hipMalloc(&dy, n * m * 2 ? n * m * 2 : 16), "malloc");
+  if (!w.empty()) Ok(hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice), "h2d");
+  if (xbytes) Ok(hipMemcpy(dx, xt.data(), xbytes, hipMemcpyHostToDevice), "h2d");
+  struct { uint8_t* a; uint8_t* b; uint16_t* y; int32_t m; int32_t n; int32_t k; } args{
+      dw, dx, dy, int32_t(m), int32_t(n), int32_t(k)};
+  size_t size = sizeof args;
+  void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
+  const unsigned gx = unsigned((n + 127) / 128);
+  const unsigned gy = unsigned((m + 63) / 64);
+  if (reps > 0) {
+    for (int wrm = 0; wrm < 5; ++wrm)
+      Ok(hipModuleLaunchKernel(fn, gx, gy, 1, 256, 1, 1, 0, nullptr, nullptr, cfg), "warmup");
+    Ok(hipDeviceSynchronize(), "sync");
+    hipEvent_t e0, e1; Ok(hipEventCreate(&e0), "event"); Ok(hipEventCreate(&e1), "event");
+    Ok(hipEventRecord(e0), "record");
+    for (int r = 0; r < reps; ++r)
+      Ok(hipModuleLaunchKernel(fn, gx, gy, 1, 256, 1, 1, 0, nullptr, nullptr, cfg), "bench");
+    Ok(hipEventRecord(e1), "record");
+    Ok(hipDeviceSynchronize(), "sync");
+    float ms = 0; Ok(hipEventElapsedTime(&ms, e0, e1), "elapsed");
+    const double per_ms = double(ms) / double(reps);
+    const double tf = (2.0 * double(m) * double(n) * double(k)) / (per_ms * 1e9);
+    std::printf("w8a8_hcdown m=%zu n=%zu k=%zu grid=%ux%u reps=%d per_ms=%.4f TF=%.2f\n",
+                m, n, k, gx, gy, reps, per_ms, tf);
+    Ok(hipModuleUnload(mod), "unload");
+    return 0;
+  }
+  Ok(hipModuleLaunchKernel(fn, gx, gy, 1, 256, 1, 1, 0, nullptr, nullptr, cfg), "launch");
+  Ok(hipDeviceSynchronize(), "sync");
+  if (!y.empty()) Ok(hipMemcpy(y.data(), dy, y.size() * 2, hipMemcpyDeviceToHost), "d2h");
+  size_t bad = 0;
+  double max_err = 0.0, max_mag = 0.0;
+  for (size_t t = 0; t < n; ++t) {
+    const size_t tt = t / 16, tl = t % 16;
+    for (size_t r = 0; r < m; ++r) {
+      float acc = 0.0f;
+      for (size_t b = 0; b < blocks; ++b) {
+        const uint8_t* wp = &w[r * wrow + b * 34];
+        const uint16_t ha = uint16_t(wp[0]) | (uint16_t(wp[1]) << 8);
+        const uint8_t* tile = &xt[((tt * blocks + b) * 576)];
+        int32_t dot = 0;
+        for (size_t j = 0; j < 16; ++j) {
+          dot += int32_t(int8_t(wp[2 + j])) * int32_t(int8_t(tile[tl * 16 + j]));
+          dot += int32_t(int8_t(wp[2 + 16 + j])) * int32_t(int8_t(tile[256 + tl * 16 + j]));
+        }
+        float dx = 0.0f; std::memcpy(&dx, tile + 512 + tl * 4, 4);
+        const float dxs = dx * float(dot);
+        const float da = FromF16(ha);
+        acc = std::fmaf(dxs, da, acc);
+      }
+      const double scaled = 0.25 * double(acc);
+      const double want = scaled / (1.0 + std::exp(-scaled));
+      const double mag = std::fabs(want);
+      const double got = double(FromF16(y[t * m + r]));
+      const double err = std::fabs(got - want);
+      if (err > max_err) max_err = err;
+      if (mag > max_mag) max_mag = mag;
+      if (err > 2e-3 * mag + 2e-4) ++bad;
+    }
+  }
+  std::printf("native gfx1151 k_w8a8_hcdown_wmma_kernel: m=%zu n=%zu k=%zu bad=%zu max_err=%.3g max_mag=%.3g %s\n",
+              m, n, k, bad, max_err, max_mag, bad == 0 ? "PASS" : "FAIL");
+  Ok(hipModuleUnload(mod), "unload");
+  return bad != 0;
+}
+
 // Runs k_q6kgemm_wmma_kernel (q6kgemm_wmma.hsaco): args (uint8_t* a, uint8_t* b,
 // float* y, i32 m, i32 n, i32 k), grid (ceil(m/32), ceil(n/32)), 32 threads (2x2 tile block).
 // a is ggml block_q6_K rows (210 bytes per 256 values, k multiple of 256),
@@ -1454,6 +1567,19 @@ int main(int argc, char** argv) {
     const size_t k = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 4096u;
     const int reps = argc > 6 ? std::atoi(argv[6]) : 50;
     return RunW8A8TiledGemm(argv[1], m, n, k, reps);
+  }
+  if (argc >= 3 && std::strcmp(argv[2], "w8a8hcdownwmma") == 0) {
+    const size_t m = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 256u;
+    const size_t n = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 128u;
+    const size_t k = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 512u;
+    return RunW8A8HcDownGemm(argv[1], m, n, k, 0);
+  }
+  if (argc >= 3 && std::strcmp(argv[2], "w8a8hcdownbench") == 0) {
+    const size_t m = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 256u;
+    const size_t n = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 4096u;
+    const size_t k = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 8192u;
+    const int reps = argc > 6 ? std::atoi(argv[6]) : 50;
+    return RunW8A8HcDownGemm(argv[1], m, n, k, reps);
   }
   if (argc >= 3 && std::strcmp(argv[2], "q8wmma") == 0) {
     const size_t m = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 64u;

@@ -1,7 +1,8 @@
 // Optional Blood GPU dense prefill paths.
 // Loads q8f16reg_wmma.hsaco (Q8_0 x F16 dense, k multiple of 64, contiguous or
-// padded F16 rows) and w8a8gemm_wmma.hsaco (Q8_0 x Gufo tiled-Q8, k multiple
-// of 32) from VEIN_BLOOD_DENSE_DIR, kernels/ beside the executable, or the
+// padded F16 rows), w8a8gemm_wmma.hsaco (Q8_0 x Gufo tiled-Q8, k multiple of
+// 32), and w8a8_hcdown_wmma.hsaco (narrow-m W8A8 HcDown with fused
+// ScaledSilu + F16 output) from VEIN_BLOOD_DENSE_DIR, kernels/ beside the executable, or the
 // Blood BLDGPU01 table embedded in the host executable. Falls
 // back to Gufo's DenseF16Gemm / W8A8Gemm otherwise.
 #include <hip/hip_runtime.h>
@@ -25,6 +26,7 @@ struct BloodDenseState {
 
 BloodDenseState g_dense;
 BloodDenseState g_w8a8;
+BloodDenseState g_w8a8_hcdown;
 
 void CleanupDense() {
   if (g_dense.mod != nullptr) {
@@ -35,8 +37,13 @@ void CleanupDense() {
     (void)hipModuleUnload(g_w8a8.mod);
     g_w8a8.mod = nullptr;
   }
+  if (g_w8a8_hcdown.mod != nullptr) {
+    (void)hipModuleUnload(g_w8a8_hcdown.mod);
+    g_w8a8_hcdown.mod = nullptr;
+  }
   g_dense.fn = nullptr;
   g_w8a8.fn = nullptr;
+  g_w8a8_hcdown.fn = nullptr;
   g_dense.arg_size = 0;
 }
 
@@ -140,6 +147,37 @@ bool EnsureW8A8Init() {
   return true;
 }
 
+
+bool EnsureW8A8HcDownInit() {
+  if (g_w8a8_hcdown.init_state != 0) {
+    return g_w8a8_hcdown.init_state == 1;
+  }
+  const std::string dir = vein_blood::KernelDir("VEIN_BLOOD_DENSE_DIR");
+  if (dir.empty() && !vein_blood::HasKernel(dir, "w8a8_hcdown_wmma.hsaco")) {
+    g_w8a8_hcdown.init_state = -1;
+    return false;
+  }
+  const int ksize = vein_blood::KernelKernargSize(dir, "w8a8_hcdown_wmma.hsaco");
+  if (ksize != 36) {
+    if (ksize >= 0) {
+      std::fprintf(stderr,
+                   "blood_w8a8_hcdown: w8a8_hcdown_wmma.hsaco has kernarg size %d, expected 36 "
+                   "(incompatible Blood kernel ABI; rebuild with blood_gpu/build_pure.sh); "
+                   "disabling Blood W8A8 HcDown\n", ksize);
+    }
+    g_w8a8_hcdown.init_state = -1;
+    return false;
+  }
+  if (!LoadDenseKernel(dir, "w8a8_hcdown_wmma.hsaco", "k_w8a8_hcdown_wmma_kernel",
+                       "blood_w8a8_hcdown", &g_w8a8_hcdown.mod, &g_w8a8_hcdown.fn)) {
+    g_w8a8_hcdown.init_state = -1;
+    return false;
+  }
+  g_w8a8_hcdown.init_state = 1;
+  std::atexit(CleanupDense);
+  return true;
+}
+
 struct DenseArgs {
   const void* a;
   const void* b;
@@ -228,6 +266,36 @@ extern "C" int blood_w8a8_gemm(const void* w, const void* x_tiled, void* out,
       hipModuleLaunchKernel(g_w8a8.fn, gx, gy, 1, 256, 1, 1, 0, stream, nullptr, cfg);
   if (e != hipSuccess) {
     std::fprintf(stderr, "blood_w8a8: launch failed: %s\n", hipGetErrorString(e));
+    return -1;
+  }
+  return 1;
+}
+
+// Narrow-m W8A8 HcDown (Q8_0 weights x Gufo tiled-Q8 activations -> token-major
+// F16 [batch][m] with fused half(Silu(0.25 * acc))). Returns 1 if handled,
+// 0 if unsupported/disabled (fall back to Gufo), -1 on error.
+extern "C" int blood_w8a8_hcdown(const void* w, const void* x_tiled, void* out,
+                                 std::uint64_t batch, std::uint64_t m, std::uint64_t k,
+                                 hipStream_t stream) {
+  if ((k & 31u) != 0 || k == 0 || k > 10240u || m == 0 || m > 512u ||
+      (m & 63u) != 0 || batch < 96 || m > 0x7fffffffu || batch > 0x7fffffffu ||
+      k > 0x7fffffffu) {
+    return 0;
+  }
+  if (!EnsureW8A8HcDownInit()) {
+    return 0;
+  }
+  DenseArgs args{w, x_tiled, out, static_cast<std::int32_t>(m),
+                 static_cast<std::int32_t>(batch), static_cast<std::int32_t>(k)};
+  std::size_t arg_sz = 36;  // 3 pointers + 3 int32
+  void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_sz,
+                 HIP_LAUNCH_PARAM_END};
+  const unsigned gx = static_cast<unsigned>((batch + 127u) / 128u);
+  const unsigned gy = static_cast<unsigned>((m + 63u) / 64u);
+  const hipError_t e =
+      hipModuleLaunchKernel(g_w8a8_hcdown.fn, gx, gy, 1, 256, 1, 1, 0, stream, nullptr, cfg);
+  if (e != hipSuccess) {
+    std::fprintf(stderr, "blood_w8a8_hcdown: launch failed: %s\n", hipGetErrorString(e));
     return -1;
   }
   return 1;
