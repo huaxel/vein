@@ -83,6 +83,82 @@ struct QGemvParams {
     uint x_stride;
 };
 
+struct QMoeRepackParams {
+    uint K;
+    uint row_stride;
+    uint n_rows;
+    uint pad;
+};
+
+struct QMoeRepackCopyParams {
+    uint nwords;
+    uint pad;
+};
+
+// Repack routed IQ4_XS rows: per-row headers [nb][8] followed by qs [nb][128].
+kernel void q_repack_iq4xs(
+    device const uchar* W [[buffer(0)]],
+    device uchar* D [[buffer(1)]],
+    constant QMoeRepackParams& p [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    constexpr uint NR = 4u;
+    const uint ru4 = p.row_stride >> 4u;
+    const uint nb = p.K >> 8u;
+    const uint qs_b = nb * 128u;
+    threadgroup uint4 sbuf[NR * 68u];
+    const threadgroup uchar* sbytes = (const threadgroup uchar*)sbuf;
+    for (uint row0 = tg * NR; row0 < p.n_rows; row0 += p.pad * NR) {
+    const uint nr = min(NR, p.n_rows - row0);
+    const uint total = nr * ru4;
+    const device uint4* src = (const device uint4*)(W + (size_t)row0 * p.row_stride);
+    for (uint i = tid; i < total; i += 256u) sbuf[i] = src[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device uint4* dst = (device uint4*)(D + (size_t)row0 * p.row_stride);
+    for (uint i = tid; i < total; i += 256u) {
+        const uint r = i / ru4;
+        const uint j = i - r * ru4;
+        const threadgroup uchar* srow = sbytes + r * p.row_stride;
+        const uint dbase = j * 16u;
+        uchar tmp[16];
+        #pragma unroll
+        for (uint b = 0; b < 16u; ++b) {
+            const uint dp = dbase + b;
+            uint sp;
+            if (dp < qs_b) {
+                const uint qb = dp >> 7u;
+                sp = qb * 136u + 8u + (dp & 127u);
+            } else {
+                const uint d2 = dp - qs_b;
+                const uint qb = d2 >> 3u;
+                sp = qb * 136u + (d2 & 7u);
+            }
+            tmp[b] = srow[sp];
+        }
+        uint4 out;
+        out.x = uint(tmp[0]) | (uint(tmp[1]) << 8u) | (uint(tmp[2]) << 16u) | (uint(tmp[3]) << 24u);
+        out.y = uint(tmp[4]) | (uint(tmp[5]) << 8u) | (uint(tmp[6]) << 16u) | (uint(tmp[7]) << 24u);
+        out.z = uint(tmp[8]) | (uint(tmp[9]) << 8u) | (uint(tmp[10]) << 16u) | (uint(tmp[11]) << 24u);
+        out.w = uint(tmp[12]) | (uint(tmp[13]) << 8u) | (uint(tmp[14]) << 16u) | (uint(tmp[15]) << 24u);
+        dst[i] = out;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void q_repack_copy(
+    device const uchar* src [[buffer(0)]],
+    device uchar* dst [[buffer(1)]],
+    constant QMoeRepackCopyParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint stride = 32768u * 256u;
+    for (uint i = gid; i < p.nwords; i += stride) {
+        ((device uint4*)dst)[i] = ((const device uint4*)src)[i];
+    }
+}
+
 // Generic f32-activation GEMV over slot-indexed rows (expert id from ids[slot]).
 // Dense tensors use gy=1 and ids[0]=0, x_stride=0.
 
@@ -292,21 +368,24 @@ kernel void q_gemv_iq4xs(
     const uint row = tg.x * 4u + sg;
     if (row >= p.M) return;
     const uint e = ids[slot];
-    const uint nb = p.K >> 8;
+    const uint nb = p.K >> 8u;
     const uint b = (nb == 2u) ? (lane >> 4u) : (lane >> 2u);
     const uint sub = (nb == 2u) ? (lane & 15u) : (lane & 3u);
+    if (b >= nb) return;
     const device uchar* wrow = W + (size_t)e * p.expert_bytes + (size_t)row * p.row_stride;
     const device float* xs = X + (size_t)slot * p.x_stride;
-    const device uchar* block = wrow + (size_t)b * 136u;
+    const device uchar* hdr = wrow + nb * 128u + b * 8u;
+    const device uchar* qs = wrow + b * 128u;
     const device float* xb = xs + (size_t)b * 256u;
-    const float d = float(*(const device half*)block);
-    const uint sh = uint(*(const device ushort*)(block + 2u));
+    const float d = float(*(const device half*)hdr);
+    const uint sh = uint(*(const device ushort*)(hdr + 2u));
     float acc = 0.0f;
     if (nb == 2u) {
         const uint ib = sub >> 1u;
         const uint jj = (sub & 1u) * 8u;
-        const uint2 q8 = *(const device uint2*)(block + 8u + sub * 8u);
-        const uint ls = ((uint(block[4u + (ib >> 1)]) >> (4u * (ib & 1u))) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+        const uint2 q8 = *(const device uint2*)(qs + sub * 8u);
+        const uint scbyte = uint(hdr[4u + (ib >> 1u)]);
+        const uint ls = ((scbyte >> (4u * (ib & 1u))) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
         const float dl = d * (float(ls) - 32.0f);
         const device float4* xa = (const device float4*)(xb + ib * 32u + jj);
         const device float4* xc = (const device float4*)(xb + ib * 32u + 16u + jj);
@@ -329,8 +408,9 @@ kernel void q_gemv_iq4xs(
             const uint idx = sub + k * 4u;
             const uint ib = idx >> 4;
             const uint jj = idx & 15u;
-            const uchar qb = block[8u + idx];
-            const uint ls = ((uint(block[4u + (ib >> 1)]) >> (4u * (ib & 1u))) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+            const uchar qb = qs[idx];
+            const uint scbyte = uint(hdr[4u + (ib >> 1u)]);
+            const uint ls = ((scbyte >> (4u * (ib & 1u))) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
             const float dl = d * (float(ls) - 32.0f);
             const device float* xp = xb + ib * 32u + jj;
             acc += dl * (kvalues_iq4nl[qb & 0xFu] * xp[0] + kvalues_iq4nl[qb >> 4] * xp[16]);
@@ -2236,6 +2316,179 @@ kernel void q_attn_v_store_batch(
         half(vin_all[((size_t)t * p.n_head_kv + h) * hd + tid]);
 }
 
+// ---- TensorOps prefill attention (QK -> softmax -> PV + gate) -------------
+
+struct QAttnQkParams {
+    uint n_head;
+    uint n_kv;
+    uint hd;
+    uint N;
+    uint max_ctx;
+    uint pad;
+};
+
+kernel void q_attn_qk_tensor(
+    device const half* Q [[buffer(0)]],
+    device const half* K [[buffer(1)]],
+    device float* S [[buffer(2)]],
+    constant QAttnQkParams& p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]])
+{
+    const uint h = tg.x;
+    const uint qt = tg.y;
+    const uint kt = tg.z;
+    const uint q0 = qt * 32u;
+    const uint k0 = kt * 32u;
+    if (k0 > q0 + 31u) return;
+    const uint group = p.n_head / p.n_kv;
+    const uint kvh = h / group;
+    const uint hd = p.hd;
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 32, static_cast<int>(metal::dynamic_extent), false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+    auto tQ = metal::tensor((device half*)(Q + (size_t)q0 * p.n_head * hd + (size_t)h * hd),
+        extents_t((int)hd, 32), strides_t{1, (int)(p.n_head * hd)});
+    auto tK = metal::tensor((device half*)(K + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd),
+        extents_t((int)hd, 32), strides_t{1, (int)hd});
+    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+    for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+    op.run(tQ, tK, ct_c);
+    device float* sp = S + (size_t)h * p.pad * p.pad + (size_t)q0 * p.pad + k0;
+    auto tD = metal::tensor(sp, extents_t(32, 32), strides_t{1, (int)p.pad});
+    ct_c.store(tD);
+}
+
+struct QAttnSoftmaxParams {
+    uint N;
+    uint scale_bits;
+    uint pad;
+    uint pad1;
+};
+
+kernel void q_attn_softmax(
+    device const float* S [[buffer(0)]],
+    device half* P [[buffer(1)]],
+    constant QAttnSoftmaxParams& p [[buffer(2)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint h = tg.x;
+    const uint q = tg.y;
+    const uint N = p.N;
+    const uint pad = p.pad;
+    const uint kend = min(((q >> 5u) + 1u) << 5u, N);
+    const float scale = as_type<float>(p.scale_bits);
+    const device float* srow = S + ((size_t)h * pad + q) * pad;
+    device half* prow = P + ((size_t)h * pad + q) * pad;
+    threadgroup float scores[1024];
+    threadgroup float red[8];
+    float mx = -INFINITY;
+    for (uint k = tid; k < kend; k += 256u) {
+        const float v = (k <= q) ? (srow[k] * scale) : -INFINITY;
+        scores[k] = v;
+        mx = max(mx, v);
+    }
+    mx = simd_max(mx);
+    if (lane == 0u) red[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? red[lane] : -INFINITY;
+        v = simd_max(v);
+        if (lane == 0u) red[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    for (uint k = tid; k < kend; k += 256u) {
+        const float e = (k <= q) ? exp(scores[k] - mx) : 0.0f;
+        scores[k] = e;
+        sum += e;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) red[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? red[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0u) red[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = 1.0f / red[0];
+    for (uint k = tid; k < kend; k += 256u) {
+        prow[k] = half(scores[k] * inv);
+    }
+}
+
+struct QAttnPvParams {
+    uint n_head;
+    uint n_kv;
+    uint hd;
+    uint N;
+    uint max_ctx;
+    uint pad;
+};
+
+kernel void q_attn_pv_tensor(
+    device const half* P [[buffer(0)]],
+    device const half* V [[buffer(1)]],
+    device float* O [[buffer(2)]],
+    device half* Oh [[buffer(3)]],
+    constant QAttnPvParams& p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]])
+{
+    const uint h = tg.x;
+    const uint qt = tg.y;
+    const uint dt = tg.z;
+    const uint q0 = qt * 32u;
+    const uint d0 = dt * 64u;
+    const uint group = p.n_head / p.n_kv;
+    const uint kvh = h / group;
+    const uint hd = p.hd;
+    const uint K = min(q0 + 32u, p.N);
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 64, static_cast<int>(metal::dynamic_extent), false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+    auto tP = metal::tensor((device half*)(P + (size_t)h * p.pad * p.pad + (size_t)q0 * p.pad),
+        extents_t((int)K, 32), strides_t{1, (int)p.pad});
+    auto tV = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + d0),
+        extents_t(64, (int)K), strides_t{1, (int)hd});
+    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+    op.run(tP, tV, ct_c);
+    device float* op_ = O + (size_t)q0 * p.n_head * hd + (size_t)h * hd + d0;
+    auto tD = metal::tensor(op_, extents_t(64, 32), strides_t{1, (int)(p.n_head * hd)});
+    ct_c.store(tD);
+    auto ct_h = op.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), half>();
+    for (uint i = 0; i < ct_h.get_capacity(); ++i) ct_h[i] = half(ct_c[i]);
+    device half* oph = Oh + (size_t)q0 * p.n_head * hd + (size_t)h * hd + d0;
+    auto tDh = metal::tensor(oph, extents_t(64, 32), strides_t{1, (int)(p.n_head * hd)});
+    ct_h.store(tDh);
+}
+
+struct QAttnGateParams { uint n4; uint pad; };
+
+kernel void q_attn_gate_half(
+    device const float* O [[buffer(0)]],
+    device const float* G [[buffer(1)]],
+    device half* H [[buffer(2)]],
+    constant QAttnGateParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n4) return;
+    const float4 o = ((const device float4*)O)[gid];
+    const float4 g = ((const device float4*)G)[gid];
+    ((device half4*)H)[gid] = half4(half(o.x * g.x), half(o.y * g.y), half(o.z * g.z), half(o.w * g.w));
+}
+
 struct QAttnBatchRunParams {
     uint n_heads;
     uint n_kv_heads;
@@ -2495,13 +2748,15 @@ inline void q_moe_tensor_impl(
             } else if (KIND == 1) {
                 const uint qb = kb >> 3;
                 const uint ib = kb & 7u;
-                const device uchar* block = wrow + (size_t)qb * 136u;
-                const float d = float(*(const device half*)block);
-                const uint sh = uint(*(const device ushort*)(block + 2u));
-                const uint ls = ((uint(block[4u + (ib >> 1)]) >> (4u * (ib & 1u))) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+                const uint nb = p.K >> 8u;
+                const device uchar* hdr = wrow + nb * 128u + (size_t)qb * 8u;
+                const float d = float(*(const device half*)hdr);
+                const uint sh = uint(*(const device ushort*)(hdr + 2u));
+                const uint scbyte = uint(hdr[4u + (ib >> 1u)]);
+                const uint ls = ((scbyte >> (4u * (ib & 1u))) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
                 const float dl = d * (float(ls) - 32.0f);
-                const device uint* qs = (const device uint*)(block + 8u + ib * 16u);
-                const uint words[4] = {qs[0], qs[1], qs[2], qs[3]};
+                const uint4 qv = *(const device uint4*)(wrow + (size_t)qb * 128u + ib * 16u);
+                const uint words[4] = {qv.x, qv.y, qv.z, qv.w};
                 const uint shift = kc * 4u;
                 const uint base_t = kc * 16u;
                 threadgroup half* sd = sa + row * 40u + base_t;

@@ -198,6 +198,8 @@ pub struct QEngine {
     pub p_moe_iq3s_b: u64,
     pub p_moe_iq4xs_b: u64,
     pub p_moe_q6k_b: u64,
+    pub p_repack_iq4xs: u64,
+    pub p_repack_copy: u64,
     pub p_gather_x: u64,
     pub p_gather_xf: u64,
     pub p_combine_tokens: u64,
@@ -223,6 +225,10 @@ pub struct QEngine {
     pub p_attn_k_b: u64,
     pub p_attn_v_b: u64,
     pub p_attn_b: u64,
+    pub p_attn_qk_t: u64,
+    pub p_attn_sm: u64,
+    pub p_attn_pv: u64,
+    pub p_attn_gate: u64,
     // prefill buffers
     pub pre_x: MetalBuf,
     pub pre_xn: MetalBuf,
@@ -248,6 +254,8 @@ pub struct QEngine {
     pub pre_gate_out: MetalBuf,
     pub pre_attn_out: MetalBuf,
     pub pre_attn_h: MetalBuf,
+    pub pre_attn_s: MetalBuf,
+    pub pre_attn_p: MetalBuf,
     pub pre_router_logits: MetalBuf,
     pub pre_router_ids: MetalBuf,
     pub pre_router_wts: MetalBuf,
@@ -492,6 +500,28 @@ pub fn q_load_config(model_path: str) -> QConfig needs { std.sys.Fs, std.sys.Env
         n_expert, n_expert_used, n_ff_exp, n_ff_shexp, ssm_state, ssm_inner, ssm_k_heads, ssm_v_heads, ssm_conv, full_interval, q4_mask, head_q4, nextn }
 }
 
+priv fn q_repack_tensor(
+    mut e: QEngine,
+    tmp: MetalBuf,
+    w: u64,
+    q: u64,
+    m: u64, k: u64,
+    row_stride: u64,
+    n_expert: u64,
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    if q != 23u64 { return () }
+    let n_rows = m * n_expert
+    let n_groups = (n_rows + 3u64) / 4u64
+    let gx = if n_groups < 32768u64 { n_groups } else { 32768u64 }
+    let p = q_params([k.to_u32(), row_stride.to_u32(), n_rows.to_u32(), gx.to_u32()])
+    q_dispatch(mut e, e.p_repack_iq4xs, [e.wbuf.h, tmp.h], [w, 0u64], gx.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+    let nwords = (n_rows * row_stride) / 16u64
+    let cp = q_params([nwords.to_u32(), 0u32])
+    let cgx = (nwords + 255u64) / 256u64
+    let cgxu = if cgx < 32768u64 { cgx } else { 32768u64 }
+    q_dispatch(mut e, e.p_repack_copy, [tmp.h, e.wbuf.h], [0u64, w], cgxu.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cp[..])?
+}
+
 pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let cfg = q_load_config(model_path)?
     let tensors: Map<str, vein.gguf_quant.TensorInfo> = Map.new()
@@ -555,6 +585,8 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let p_moe_iq3s_b = metal_pipe_new(ctx, lib, "q_moe_iq3s_batch")?
     let p_moe_iq4xs_b = metal_pipe_new(ctx, lib, "q_moe_iq4xs_batch")?
     let p_moe_q6k_b = metal_pipe_new(ctx, lib, "q_moe_q6k_batch")?
+    let p_repack_iq4xs = metal_pipe_new(ctx, lib, "q_repack_iq4xs")?
+    let p_repack_copy = metal_pipe_new(ctx, lib, "q_repack_copy")?
     let p_gather_x = metal_pipe_new(ctx, lib, "q_moe_gather_x")?
     let p_gather_xf = metal_pipe_new(ctx, lib, "q_moe_gather_xf")?
     let p_combine_tokens = metal_pipe_new(ctx, lib, "q_moe_combine_tokens")?
@@ -580,6 +612,10 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let p_attn_k_b = metal_pipe_new(ctx, lib, "q_attn_k_store_batch")?
     let p_attn_v_b = metal_pipe_new(ctx, lib, "q_attn_v_store_batch")?
     let p_attn_b = metal_pipe_new(ctx, lib, "q_attention_batch")?
+    let p_attn_qk_t = metal_pipe_new(ctx, lib, "q_attn_qk_tensor")?
+    let p_attn_sm = metal_pipe_new(ctx, lib, "q_attn_softmax")?
+    let p_attn_pv = metal_pipe_new(ctx, lib, "q_attn_pv_tensor")?
+    let p_attn_gate = metal_pipe_new(ctx, lib, "q_attn_gate_half")?
 
     let tok_embd = q_tensor(tensors, "token_embd.weight")?
     let out_w = q_tensor(tensors, "output.weight")?
@@ -807,6 +843,8 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let pre_gate_out = metal_buf_new(ctx, tmax * qrows * 4u64)?
     let pre_attn_out = metal_buf_new(ctx, tmax * qrows * 4u64)?
     let pre_attn_h = metal_buf_new(ctx, tmax * qrows * 2u64)?
+    let pre_attn_s = metal_buf_new(ctx, cfg.n_head * tmax * tmax * 4u64)?
+    let pre_attn_p = metal_buf_new(ctx, cfg.n_head * tmax * tmax * 2u64)?
     let pre_router_logits = metal_buf_new(ctx, tmax * cfg.n_expert * 4u64)?
     let pre_router_ids = metal_buf_new(ctx, total_slots_max * 4u64)?
     let pre_router_wts = metal_buf_new(ctx, total_slots_max * 4u64)?
@@ -884,15 +922,17 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
         p_embed_b, p_to_half, p_gemm_q4, p_gemm_q4_16, p_gemm_q8, p_gemm_half, p_gemm_half_16, p_gemm_f32, p_conv_b, p_l2_b, p_gdn_gate_b,
         p_gdn_step_b, p_gdn_norm_b, p_router_sel_b, p_hist, p_build_tasks, p_scatter,
         p_moe_iq3s_b, p_moe_iq4xs_b, p_moe_q6k_b,
+        p_repack_iq4xs, p_repack_copy,
         p_gather_x, p_gather_xf, p_combine_tokens, p_moe_t_iq3s, p_moe_t_iq4xs, p_moe_t_q6k,
         p_moe_t16_iq3s, p_moe_t16_iq4xs, p_moe_t16_q6k,
         p_moe_t8_iq3s, p_moe_t8_iq4xs, p_moe_t8_q6k,
         p_q3k, p_q4k, p_mtp_concat_b, p_mtp_concat_one, p_copy, p_copy_half, p_bf16, p_combine_b, p_finish_b,
         p_attn_q_b, p_attn_k_b, p_attn_v_b, p_attn_b,
+        p_attn_qk_t, p_attn_sm, p_attn_pv, p_attn_gate,
         pre_x, pre_xn, pre_xn_h, pre_proj, pre_z, pre_conv, pre_qn, pre_kn,
         pre_alpha, pre_beta, pre_beta_sig, pre_gate, pre_core, pre_gdn_out, pre_gdn_h,
         pre_out_proj, pre_post_norm, pre_pn_h, pre_kin, pre_vin, pre_qout, pre_gate_out,
-        pre_attn_out, pre_attn_h, pre_router_logits, pre_router_ids, pre_router_wts,
+        pre_attn_out, pre_attn_h, pre_attn_s, pre_attn_p, pre_router_logits, pre_router_ids, pre_router_wts,
         pre_gate_buf, pre_up_buf, pre_act_buf, pre_act_h, pre_gather_h, pre_q_pos, pre_moe_part, pre_moe_out,
         pre_shexp1, pre_shexp2, pre_shexp_h, pre_shexp_down, pre_ids,
         pre_hist, pre_cursor, pre_task_expert, pre_task_start, pre_task_count, pre_sorted_q, pre_task_n,
@@ -984,6 +1024,31 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let mb_shed = e.cfg.n_embd * (e.cfg.n_ff_shexp / 32u64)
     let pmshed = q_params([mb_shed.to_u32(), (e.cfg.n_ff_shexp / 32u64).to_u32()])
     q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [m_shexp_down.offset, m_d_shexp_down], ((mb_shed + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pmshed[..])?
+    // Repack routed IQ3_S/IQ4_XS expert weights in place (aligned per-row layout).
+    let repack_max: u64 = 0u64
+    let rmi: u64 = 0u64
+    while rmi < e.cfg.n_layer {
+        let RML = e.layers[rmi]
+        let gt = RML.gate_eb * e.cfg.n_expert
+        let ut = RML.up_eb * e.cfg.n_expert
+        let dt = RML.down_eb * e.cfg.n_expert
+        if gt > repack_max { repack_max = gt }
+        if ut > repack_max { repack_max = ut }
+        if dt > repack_max { repack_max = dt }
+        rmi += 1u64
+    }
+    if repack_max > 0u64 {
+        let repack_tmp = metal_buf_new(e.ctx, repack_max)?
+        defer metal_buf_free(repack_tmp)
+        let rmi2: u64 = 0u64
+        while rmi2 < e.cfg.n_layer {
+            let RPL = e.layers[rmi2]
+            q_repack_tensor(mut e, repack_tmp, RPL.gate_exps, RPL.gate_q, e.cfg.n_ff_exp, e.cfg.n_embd, RPL.gate_rs, e.cfg.n_expert)?
+            q_repack_tensor(mut e, repack_tmp, RPL.up_exps, RPL.up_q, e.cfg.n_ff_exp, e.cfg.n_embd, RPL.up_rs, e.cfg.n_expert)?
+            q_repack_tensor(mut e, repack_tmp, RPL.down_exps, RPL.down_q, e.cfg.n_embd, e.cfg.n_ff_exp, RPL.down_rs, e.cfg.n_expert)?
+            rmi2 += 1u64
+        }
+    }
     // convert router F32 weights to half once
     let rhn = e.cfg.n_layer
     let rhi: u64 = 0
@@ -1059,6 +1124,8 @@ pub fn q_free(mut e: QEngine) needs { MetalSys } {
     metal_pipe_free(e.p_moe_iq3s_b)
     metal_pipe_free(e.p_moe_iq4xs_b)
     metal_pipe_free(e.p_moe_q6k_b)
+    metal_pipe_free(e.p_repack_iq4xs)
+    metal_pipe_free(e.p_repack_copy)
     metal_pipe_free(e.p_gather_x)
     metal_pipe_free(e.p_gather_xf)
     metal_pipe_free(e.p_combine_tokens)
@@ -1084,6 +1151,10 @@ pub fn q_free(mut e: QEngine) needs { MetalSys } {
     metal_pipe_free(e.p_attn_k_b)
     metal_pipe_free(e.p_attn_v_b)
     metal_pipe_free(e.p_attn_b)
+    metal_pipe_free(e.p_attn_qk_t)
+    metal_pipe_free(e.p_attn_sm)
+    metal_pipe_free(e.p_attn_pv)
+    metal_pipe_free(e.p_attn_gate)
     metal_buf_free(e.pre_x)
     metal_buf_free(e.pre_xn)
     metal_buf_free(e.pre_xn_h)
@@ -1108,6 +1179,8 @@ pub fn q_free(mut e: QEngine) needs { MetalSys } {
     metal_buf_free(e.pre_gate_out)
     metal_buf_free(e.pre_attn_out)
     metal_buf_free(e.pre_attn_h)
+    metal_buf_free(e.pre_attn_s)
+    metal_buf_free(e.pre_attn_p)
     metal_buf_free(e.pre_router_logits)
     metal_buf_free(e.pre_router_ids)
     metal_buf_free(e.pre_router_wts)
@@ -1656,9 +1729,27 @@ priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, wan
                 [0u64, L.k_norm, 0u64], cfg.n_head_kv.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, akp[..])?
             q_dispatch(mut e, e.p_attn_v_b, [e.pre_vin.h, e.kv_v[il].h],
                 [0u64, 0u64], cfg.n_head_kv.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, akp[..])?
-            let atp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), base_pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32())), t.to_u32(), 0u32])
-            q_dispatch(mut e, e.p_attn_b, [e.pre_qout.h, e.pre_gate_out.h, e.kv_k[il].h, e.kv_v[il].h, e.pre_attn_h.h],
-                [0u64, 0u64, 0u64, 0u64, 0u64], cfg.n_head.to_u32(), ((t + 3u64) / 4u64).to_u32(), 1u32, 32u32, 1u32, 1u32, atp[..])?
+            if t >= 64u64 {
+                let npad = ((t.to_u32() + 31u32) / 32u32) * 32u32
+                q_to_half_off_b(mut e, e.pre_qout, 0u64, e.pre_attn_h, 0u64, t * qrows)?
+                let qkp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), npad])
+                q_dispatch(mut e, e.p_attn_qk_t, [e.pre_attn_h.h, e.kv_k[il].h, e.pre_attn_s.h], [0u64, 0u64, 0u64],
+                    cfg.n_head.to_u32(), ((t + 31u64) / 32u64).to_u32(), ((t + 31u64) / 32u64).to_u32(), 128u32, 1u32, 1u32, qkp[..])?
+                let smp = q_params([t.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32())), npad, 0u32])
+                q_dispatch(mut e, e.p_attn_sm, [e.pre_attn_s.h, e.pre_attn_p.h], [0u64, 0u64],
+                    cfg.n_head.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, smp[..])?
+                let pvp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), npad])
+                q_dispatch(mut e, e.p_attn_pv, [e.pre_attn_p.h, e.kv_v[il].h, e.pre_attn_out.h, e.pre_attn_h.h], [0u64, 0u64, 0u64, 0u64],
+                    cfg.n_head.to_u32(), ((t + 31u64) / 32u64).to_u32(), ((cfg.head_dim + 63u64) / 64u64).to_u32(), 128u32, 1u32, 1u32, pvp[..])?
+                let n4 = (t * qrows) / 4u64
+                let gtp = q_params([n4.to_u32(), 0u32])
+                q_dispatch(mut e, e.p_attn_gate, [e.pre_attn_out.h, e.pre_gate_out.h, e.pre_attn_h.h], [0u64, 0u64, 0u64],
+                    ((n4 + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, gtp[..])?
+            } else {
+                let atp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), base_pos.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32())), t.to_u32(), 0u32])
+                q_dispatch(mut e, e.p_attn_b, [e.pre_qout.h, e.pre_gate_out.h, e.kv_k[il].h, e.kv_v[il].h, e.pre_attn_h.h],
+                    [0u64, 0u64, 0u64, 0u64, 0u64], cfg.n_head.to_u32(), ((t + 3u64) / 4u64).to_u32(), 1u32, 32u32, 1u32, 1u32, atp[..])?
+            }
             q_gemm_q4_b(mut e, L.d_wo, e.pre_attn_h, e.pre_out_proj, n_embd, t, qrows)?
         }
         if dump { q_dump_active(mut e, "attn_output-${il}", e.pre_out_proj, row * n_embd * 4u64, n_embd * 4u64)? }
@@ -2164,6 +2255,10 @@ priv fn q_pipe_name(e: QEngine, pipe: u64) -> str {
     if pipe == e.p_attn_k_b { return "attn_k_b" }
     if pipe == e.p_attn_v_b { return "attn_v_b" }
     if pipe == e.p_attn_b { return "attn_b" }
+    if pipe == e.p_attn_qk_t { return "attn_qk_t" }
+    if pipe == e.p_attn_sm { return "attn_sm" }
+    if pipe == e.p_attn_pv { return "attn_pv" }
+    if pipe == e.p_attn_gate { return "attn_gate" }
     "unknown"
 }
 
