@@ -46,7 +46,7 @@ bool LoadDenseKernel(const std::string& dir, const char* name, const char* sym, 
   if (embedded) {
     const unsigned char* data = nullptr;
     std::size_t len = 0;
-    if (!vein_blood_embedded_kernel(name, &data, &len)) {
+    if (!vein_blood::EmbeddedKernel(name, &data, &len)) {
       std::fprintf(stderr, "%s: kernel %s not found\n", who, name);
       return false;
     }

@@ -16,6 +16,94 @@ extern "C" bool vein_blood_embedded_kernel(const char* name, const unsigned char
 
 namespace vein_blood {
 
+inline uint32_t TableU32(const unsigned char* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+/// Looks up `name` (a `.hsaco` filename) in the `BLDGPU01` table a Blood host
+/// embeds in its executable. The table is keyed by package and GPU arch; the
+/// kernel package name is the filename without `.hsaco`.
+inline bool FindNativeEmbeddedKernel(const char* name, const unsigned char** data,
+                                     std::size_t* len) {
+  static bool loaded = false;
+  static std::vector<unsigned char> exe;
+  if (!loaded) {
+    loaded = true;
+    std::FILE* f = std::fopen("/proc/self/exe", "rb");
+    if (f != nullptr) {
+      unsigned char chunk[65536];
+      for (;;) {
+        const std::size_t got = std::fread(chunk, 1, sizeof(chunk), f);
+        if (got == 0) break;
+        exe.insert(exe.end(), chunk, chunk + got);
+      }
+      std::fclose(f);
+    }
+  }
+  if (exe.empty() || name == nullptr) return false;
+  std::string pkg(name);
+  const std::string suffix = ".hsaco";
+  if (pkg.size() > suffix.size() &&
+      pkg.compare(pkg.size() - suffix.size(), suffix.size(), suffix) == 0) {
+    pkg.resize(pkg.size() - suffix.size());
+  }
+  static const unsigned char kMagic[8] = {'B','L','D','G','P','U','0','1'};
+  for (std::size_t off = 0; off + 16 <= exe.size(); ++off) {
+    bool magic = true;
+    for (std::size_t i = 0; i < 8; ++i) {
+      if (exe[off + i] != kMagic[i]) { magic = false; break; }
+    }
+    if (!magic) continue;
+    const uint32_t count = TableU32(exe.data() + off + 8);
+    const uint32_t total = TableU32(exe.data() + off + 12);
+    if (total < 16 || total > exe.size() - off) continue;
+    const std::size_t dir_end = 16u + static_cast<std::size_t>(count) * 24u;
+    if (dir_end > total || count > (total - 16u) / 24u) continue;
+    bool found = false;
+    const unsigned char* hit = nullptr;
+    std::size_t hit_len = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      const unsigned char* e = exe.data() + off + 16u + static_cast<std::size_t>(i) * 24u;
+      const uint32_t pkg_off = TableU32(e), pkg_len = TableU32(e + 4);
+      const uint32_t arch_off = TableU32(e + 8), arch_len = TableU32(e + 12);
+      const uint32_t data_off = TableU32(e + 16), data_len = TableU32(e + 20);
+      if (pkg_len == 0 || arch_len == 0 || pkg_off < dir_end || arch_off < dir_end ||
+          data_off < dir_end || static_cast<uint64_t>(data_off) + data_len > total ||
+          static_cast<uint64_t>(pkg_off) + pkg_len >= total ||
+          static_cast<uint64_t>(arch_off) + arch_len >= total) {
+        continue;
+      }
+      const unsigned char* p = exe.data() + off + pkg_off;
+      const unsigned char* a = exe.data() + off + arch_off;
+      if (pkg_len != pkg.size() ||
+          std::string(reinterpret_cast<const char*>(p), pkg_len) != pkg) {
+        continue;
+      }
+      if (arch_len < 3 || a[0] != 'g' || a[1] != 'f' || a[2] != 'x') continue;
+      // Prefer gfx1151 when present, otherwise take the first gfx entry.
+      const bool exact = arch_len == 7 && a[3] == '1' && a[4] == '1' && a[5] == '5' && a[6] == '1';
+      if (!found || exact) {
+        found = true;
+        hit = exe.data() + off + data_off;
+        hit_len = data_len;
+        if (exact) break;
+      }
+    }
+    if (found) {
+      if (data != nullptr) *data = hit;
+      if (len != nullptr) *len = hit_len;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool EmbeddedKernel(const char* name, const unsigned char** data, std::size_t* len) {
+  if (vein_blood_embedded_kernel(name, data, len)) return true;
+  return FindNativeEmbeddedKernel(name, data, len);
+}
+
 /// Directory holding compiled Blood kernels: the environment override when set,
 /// otherwise `kernels/` beside the running executable (Linux /proc/self/exe).
 inline std::string KernelDir(const char* env_name) {
@@ -48,7 +136,7 @@ inline bool HasKernel(const std::string& base, const char* name) {
   }
   const unsigned char* data = nullptr;
   std::size_t len = 0;
-  return vein_blood_embedded_kernel(name, &data, &len);
+  return EmbeddedKernel(name, &data, &len);
 }
 
 /// Kernarg size of `name` from `base` when present there, otherwise embedded bytes.
@@ -111,7 +199,7 @@ inline int KernelKernargSize(const std::string& base, const char* name) {
   }
   const unsigned char* data = nullptr;
   std::size_t len = 0;
-  if (vein_blood_embedded_kernel(name, &data, &len)) {
+  if (EmbeddedKernel(name, &data, &len)) {
     return ReadKernargSizeBytes(data, len);
   }
   return -1;

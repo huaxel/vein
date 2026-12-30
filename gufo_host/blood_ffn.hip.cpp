@@ -259,7 +259,7 @@ bool LoadKernelFor(const std::string& base, const char* name, const char* sym,
   }
   const unsigned char* data = nullptr;
   std::size_t len = 0;
-  if (vein_blood_embedded_kernel(name, &data, &len)) {
+  if (vein_blood::EmbeddedKernel(name, &data, &len)) {
     return LoadKernelBytes(name, data, sym, mod, fn, quiet);
   }
   if (!quiet) std::fprintf(stderr, "blood_ffn: kernel %s not found\n", name);
