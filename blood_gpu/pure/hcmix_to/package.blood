@@ -1,0 +1,6 @@
+Package {
+    name: "hcmix_to"
+    version: "0.1.0"
+    entry: "hcmix_to.main"
+    ffi: Ffi { symbols: ["__blood_gpu_*"] }
+}

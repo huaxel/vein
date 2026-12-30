@@ -374,6 +374,23 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   there. Native check/bench:
   `run_native OUT/w8a8gemm_wmma.hsaco w8a8wmma 2048 4096 4096` and
   `run_native OUT/w8a8gemm_wmma.hsaco w8a8bench 2048 4096 4096 50`.
+- `k_hcmix_to`: Gufo-compatible `DenseF16GEMM<kHcMix>` port. Q8_0 weights
+  `[4*hidden, rank]` (interleaved four-stream rows) times F16 low-rank rows
+  `[n, rank]`, with the fused four-stream gate/SiLU epilogue reading F16
+  `xn [n, 4*hidden + xn_pad]` and writing optional F32 `mixed`, F16
+  `mixed_half` (with `half_stride`), and Gufo's tiled-Q8 `mixed_q8` layout.
+  Uses a 128x128 workgroup tile (32 hidden, 8 waves = 4 row groups x 2 token
+  groups), one K32 stage per barrier, grouped raster token-tile order, and a
+  single 16 KiB `smem16` window for weights, activations, and the epilogue
+  gates (`gfx1151` 24,576 B LDS including the runtime trap table, 167 VGPR /
+  34 SGPR, 0 spills). Supports Gufo's `n >= 96`, `hidden % 64 == 0`,
+  `rank % 32 == 0` contract and the 68-byte kernarg ABI
+  (`6 pointers + n, hidden, rank, half_stride, xn_pad`). Verified against
+  pinned Gufo `HcMixF16Gemm` on Qwen4 shapes `hidden=2048, rank=256`
+  (n=100/128/1024/4096): F32 `bad=0` (max abs <= 1.2e-7), F16 `bad=0`
+  (<= 1 ULP, max abs 2.4e-4), tiled-Q8 scales/codes match (0/1 code ULP).
+  Native CPU-reference checks cover `hidden=64/128`, `n=100/129/300`,
+  `rank=64/96/320`, `xn_pad=0/32` and `half_stride=0`.
 - `k_q8q8gemm_wmma`: workgroup-level fused Q8_0×Q8_0 GEMM:
   `y[row,col] = sum_k dequant_q8_0(a[row,k]) * dequant_q8_0(b[col,k])`.
   Both operands are standard ggml row-major `block_q8_0` (34 bytes per 32

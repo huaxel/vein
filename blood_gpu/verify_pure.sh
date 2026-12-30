@@ -17,6 +17,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 for k in blocksum blocksum_wave i8gemm f32sum f32gemm rmsnorm bf16gemm_wmma \
   i8gemm_wmma q8gemm_wmma q4kgemm_wmma q6kgemm_wmma q8f16gemm_wmma q8f16reg_wmma \
   q8q8gemm_wmma w8a8gemm_wmma q4kf16gemm_wmma q5kf16gemm_wmma q6kf16gemm_wmma \
+  hcmix_to \
   q4kf16gemm_wmma_h q5kf16gemm_wmma_h q6kf16gemm_wmma_h; do
   if [ ! -f "$out/$k.hsaco" ]; then
     echo "error: missing kernel $out/$k.hsaco (run blood_gpu/build_pure.sh first)" >&2

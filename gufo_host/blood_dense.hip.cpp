@@ -1,9 +1,10 @@
 // Optional Blood GPU dense prefill paths.
 // Loads q8f16reg_wmma.hsaco (Q8_0 x F16 dense, k multiple of 64, contiguous or
-// padded F16 rows) and w8a8gemm_wmma.hsaco (Q8_0 x Gufo tiled-Q8, k multiple
-// of 32) from VEIN_BLOOD_DENSE_DIR, kernels/ beside the executable, or the
-// Blood BLDGPU01 table embedded in the host executable. Falls
-// back to Gufo's DenseF16Gemm / W8A8Gemm otherwise.
+// padded F16 rows), w8a8gemm_wmma.hsaco (Q8_0 x Gufo tiled-Q8, k multiple
+// of 32), and hcmix_to.hsaco (Q8_0 x F16 fused 4-stream HcMix gate/SiLU +
+// F32/F16/Q8 epilogue) from VEIN_BLOOD_DENSE_DIR, kernels/ beside the
+// executable, or the Blood BLDGPU01 table embedded in the host executable.
+// Falls back to Gufo's DenseF16Gemm / W8A8Gemm / HcMixF16Gemm otherwise.
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
@@ -25,6 +26,7 @@ struct BloodDenseState {
 
 BloodDenseState g_dense;
 BloodDenseState g_w8a8;
+BloodDenseState g_hcmix;
 
 void CleanupDense() {
   if (g_dense.mod != nullptr) {
@@ -35,9 +37,15 @@ void CleanupDense() {
     (void)hipModuleUnload(g_w8a8.mod);
     g_w8a8.mod = nullptr;
   }
+  if (g_hcmix.mod != nullptr) {
+    (void)hipModuleUnload(g_hcmix.mod);
+    g_hcmix.mod = nullptr;
+  }
   g_dense.fn = nullptr;
   g_w8a8.fn = nullptr;
+  g_hcmix.fn = nullptr;
   g_dense.arg_size = 0;
+  g_hcmix.arg_size = 0;
 }
 
 bool LoadDenseKernel(const std::string& dir, const char* name, const char* sym, const char* who,
@@ -140,6 +148,37 @@ bool EnsureW8A8Init() {
   return true;
 }
 
+bool EnsureHcmixInit() {
+  if (g_hcmix.init_state != 0) {
+    return g_hcmix.init_state == 1;
+  }
+  const std::string dir = vein_blood::KernelDir("VEIN_BLOOD_DENSE_DIR");
+  if (dir.empty() && !vein_blood::HasKernel(dir, "hcmix_to.hsaco")) {
+    g_hcmix.init_state = -1;
+    return false;
+  }
+  const int ksize = vein_blood::KernelKernargSize(dir, "hcmix_to.hsaco");
+  if (ksize != 68) {
+    if (ksize >= 0) {
+      std::fprintf(stderr,
+                   "blood_hcmix: hcmix_to.hsaco has kernarg size %d, expected 68 "
+                   "(incompatible Blood kernel ABI; rebuild with blood_gpu/build_pure.sh); "
+                   "disabling Blood HcMix\n", ksize);
+    }
+    g_hcmix.init_state = -1;
+    return false;
+  }
+  if (!LoadDenseKernel(dir, "hcmix_to.hsaco", "k_hcmix_to_kernel", "blood_hcmix",
+                       &g_hcmix.mod, &g_hcmix.fn)) {
+    g_hcmix.init_state = -1;
+    return false;
+  }
+  g_hcmix.arg_size = ksize;
+  g_hcmix.init_state = 1;
+  std::atexit(CleanupDense);
+  return true;
+}
+
 struct DenseArgs {
   const void* a;
   const void* b;
@@ -228,6 +267,59 @@ extern "C" int blood_w8a8_gemm(const void* w, const void* x_tiled, void* out,
       hipModuleLaunchKernel(g_w8a8.fn, gx, gy, 1, 256, 1, 1, 0, stream, nullptr, cfg);
   if (e != hipSuccess) {
     std::fprintf(stderr, "blood_w8a8: launch failed: %s\n", hipGetErrorString(e));
+    return -1;
+  }
+  return 1;
+}
+
+
+namespace {
+struct HcmixArgs {
+  const void* up;
+  const void* low_rank;
+  const void* xn;
+  void* mixed;
+  void* mixed_half;
+  void* mixed_q8;
+  std::int32_t n;
+  std::int32_t hidden;
+  std::int32_t rank;
+  std::int32_t half_stride;
+  std::int32_t xn_pad;
+};
+}  // namespace
+
+// Q8_0 up weights [4*hidden, rank] x F16 low-rank [n, rank], fused with the
+// 4-stream gate/SiLU epilogue and optional F32/F16/tiled-Q8 outputs.
+// Returns 1 if handled, 0 if unsupported/disabled (fall back to Gufo), -1 on error.
+extern "C" int blood_hcmix_f16(const void* up, const void* low_rank, const void* xn,
+                               void* mixed, void* mixed_half, void* mixed_q8,
+                               std::uint64_t n, std::uint64_t hidden, std::uint64_t rank,
+                               std::uint64_t half_stride, std::uint64_t xn_pad,
+                               hipStream_t stream) {
+  if (n < 96 || hidden == 0 || (hidden & 63u) != 0 || rank == 0 || (rank & 31u) != 0 ||
+      hidden > 0x7fffffffu || n > 0x7fffffffu || rank > 0x7fffffffu ||
+      half_stride > 0x7fffffffu || xn_pad > 0x7fffffffu || up == nullptr ||
+      low_rank == nullptr || xn == nullptr ||
+      (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr)) {
+    return 0;
+  }
+  if (!EnsureHcmixInit()) {
+    return 0;
+  }
+  HcmixArgs args{up, low_rank, xn, mixed, mixed_half, mixed_q8,
+                 static_cast<std::int32_t>(n), static_cast<std::int32_t>(hidden),
+                 static_cast<std::int32_t>(rank), static_cast<std::int32_t>(half_stride),
+                 static_cast<std::int32_t>(xn_pad)};
+  std::size_t arg_sz = 68;  // 6 pointers + 5 int32
+  void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_sz,
+                 HIP_LAUNCH_PARAM_END};
+  const unsigned gx = static_cast<unsigned>((n + 127u) / 128u);
+  const unsigned gy = static_cast<unsigned>(hidden / 32u);
+  const hipError_t e =
+      hipModuleLaunchKernel(g_hcmix.fn, gx, gy, 1, 256, 1, 1, 0, stream, nullptr, cfg);
+  if (e != hipSuccess) {
+    std::fprintf(stderr, "blood_hcmix: launch failed: %s\n", hipGetErrorString(e));
     return -1;
   }
   return 1;

@@ -30,6 +30,10 @@ int blood_dense_f16(const void* w, const void* x, void* out, std::uint64_t n,
                     hipStream_t stream);
 int blood_w8a8_gemm(const void* w, const void* x_tiled, void* out, std::uint64_t batch,
                     std::uint64_t m, std::uint64_t k, hipStream_t stream);
+int blood_hcmix_f16(const void* up, const void* low_rank, const void* xn, void* mixed,
+                    void* mixed_half, void* mixed_q8, std::uint64_t n, std::uint64_t hidden,
+                    std::uint64_t rank, std::uint64_t half_stride, std::uint64_t xn_pad,
+                    hipStream_t stream);
 std::uint64_t gk_q8_bytes(std::uint64_t, std::uint64_t);
 std::int32_t gk_quantize_q8(const void*, void*, std::uint64_t, std::uint64_t);
 std::int32_t gk_write_device_segments(const char*, std::uint64_t, const std::uint8_t*, std::uint64_t, const std::uint64_t*, std::uint64_t, const std::uint64_t*, std::uint64_t);

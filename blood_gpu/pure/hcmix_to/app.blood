@@ -1,0 +1,375 @@
+namespace hcmix_to;
+
+// 128-row (32 hidden) x 128-token tile, 8 waves (4 row groups x 2 token
+// groups), one K32 block per stage. Data fits in the 16 KiB smem16 window:
+// weights 128 x 64 B = 2048 words, activations 128 x 64 B = 2048 words.
+const S_B: i32 = 2048
+const SCRATCH: i32 = 2304
+const K_STRIDE: i32 = 36
+const K_PLANE: i32 = 576
+const Q8_TILE_BYTES: u64 = 576u64
+
+@inline(always) @overflow(wrap) @device priv fn hcmix_dequant_word(
+    rw: u32, scale2: simd<f16, 2>, magic2: simd<f16, 2>,
+) -> (u32, u32) {
+    let p0 = std.gpu.wave_perm_u32(rw, 1684300900u32, 17104900u32)
+    let p1 = std.gpu.wave_perm_u32(rw, 1684300900u32, 50790918u32)
+    let p0h = std.gpu.f16x2_from_bits_u32(p0)
+    let p1h = std.gpu.f16x2_from_bits_u32(p1)
+    let q0 = p0h + magic2
+    let q1 = p1h + magic2
+    let h0 = q0 * scale2
+    let h1 = q1 * scale2
+    (std.gpu.f16x2_to_bits_u32(h0), std.gpu.f16x2_to_bits_u32(h1))
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcmix_ld_a(row: i32) -> (simd<f16, 16>, simd<f16, 16>) {
+    let sw = (row >> 1) & 3
+    let base = row << 4
+    let c0 = std.gpu.smem16_ld_u32x4(base + ((0 ^ sw) << 2))
+    let c1 = std.gpu.smem16_ld_u32x4(base + ((1 ^ sw) << 2))
+    let c2 = std.gpu.smem16_ld_u32x4(base + ((2 ^ sw) << 2))
+    let c3 = std.gpu.smem16_ld_u32x4(base + ((3 ^ sw) << 2))
+    let lo = std.simd.i32x8.from_array([
+        c0.lane(0u64), c0.lane(1u64), c0.lane(2u64), c0.lane(3u64),
+        c1.lane(0u64), c1.lane(1u64), c1.lane(2u64), c1.lane(3u64),
+    ])
+    let hi = std.simd.i32x8.from_array([
+        c2.lane(0u64), c2.lane(1u64), c2.lane(2u64), c2.lane(3u64),
+        c3.lane(0u64), c3.lane(1u64), c3.lane(2u64), c3.lane(3u64),
+    ])
+    (std.simd.i32x8.bitcast_f16x16(lo), std.simd.i32x8.bitcast_f16x16(hi))
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcmix_ld_b(t: i32) -> (simd<f16, 16>, simd<f16, 16>) {
+    let sw = (t >> 1) & 3
+    let base = S_B + (t << 4)
+    let c0 = std.gpu.smem16_ld_u32x4(base + ((0 ^ sw) << 2))
+    let c1 = std.gpu.smem16_ld_u32x4(base + ((1 ^ sw) << 2))
+    let c2 = std.gpu.smem16_ld_u32x4(base + ((2 ^ sw) << 2))
+    let c3 = std.gpu.smem16_ld_u32x4(base + ((3 ^ sw) << 2))
+    let lo = std.simd.i32x8.from_array([
+        c0.lane(0u64), c0.lane(1u64), c0.lane(2u64), c0.lane(3u64),
+        c1.lane(0u64), c1.lane(1u64), c1.lane(2u64), c1.lane(3u64),
+    ])
+    let hi = std.simd.i32x8.from_array([
+        c2.lane(0u64), c2.lane(1u64), c2.lane(2u64), c2.lane(3u64),
+        c3.lane(0u64), c3.lane(1u64), c3.lane(2u64), c3.lane(3u64),
+    ])
+    (std.simd.i32x8.bitcast_f16x16(lo), std.simd.i32x8.bitcast_f16x16(hi))
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcmix_wmma2(
+    acc: simd<f32, 8>, a_lo: simd<f16, 16>, a_hi: simd<f16, 16>,
+    b_lo: simd<f16, 16>, b_hi: simd<f16, 16>,
+) -> simd<f32, 8> {
+    let m = std.gpu.wmma_f16_f32(a_lo, b_lo, acc)
+    std.gpu.wmma_f16_f32(a_hi, b_hi, m)
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcmix_unpack(
+    raw: u64,
+) -> (f32, f32, f32, f32) {
+    let lo = (raw & 0xFFFF_FFFFu64).to_u32()
+    let hi = (raw >> 32u64).to_u32()
+    let h01 = std.gpu.f16x2_from_bits_u32(lo)
+    let h23 = std.gpu.f16x2_from_bits_u32(hi)
+    (h01.lane(0u64).to_f32(), h01.lane(1u64).to_f32(),
+     h23.lane(0u64).to_f32(), h23.lane(1u64).to_f32())
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcmix_sigmoid(x: f32) -> f32 {
+    let neg_log2e = std.f32.from_bits(0xBFB8AA3Bu32)
+    1.0f32 / (1.0f32 + std.gpu.exp2_f32(x * neg_log2e))
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcmix_round_i8(x: f32) -> i32 {
+    if x >= 0.0f32 { (x + 0.5f32).to_i32() } else { (x - 0.5f32).to_i32() }
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcmix_write_acc(
+    acc: simd<f32, 8>, row_base: i32, sub_lane: i32, half_id: i32,
+) {
+    let l: i32 = 0
+    while l < 8 {
+        let row = row_base + (l << 1) + half_id
+        let stream = row & 3
+        let hloc = row >> 2
+        let off = stream * K_PLANE + sub_lane * K_STRIDE + hloc
+        std.gpu.smem16_st_f32(off, acc.lane(l.to_u64()))
+        l += 1
+    }
+}
+
+@inline(always) @overflow(wrap) @device priv fn hcmix_epi_tile(
+    acc0: simd<f32, 8>, acc1: simd<f32, 8>,
+    j: i32, wave_tok: i32, wave_row: i32, sub_lane: i32, half_id: i32,
+    tid: i32, active: bool, token_in_tile: i32, h_local: i32, h_global: i32,
+    t_block: i32, n: i32, hidden: i32, half_stride: i32, xn_pad: i32,
+    xn: u64, mixed: u64, mixed_half: u64, mixed_q8: u64,
+) {
+    let hs = if half_stride > 0 { half_stride } else { hidden }
+    let xn_stride = (hidden << 2) + xn_pad
+    let tg: i32 = 0
+    while tg < 2 {
+        if wave_tok == tg {
+            let rb = wave_row << 5
+            hcmix_write_acc(acc0, rb + 0, sub_lane, half_id)
+            hcmix_write_acc(acc1, rb + 16, sub_lane, half_id)
+        }
+        std.gpu.sync()
+        let token = t_block + ((tg * 4 + j) * 16) + token_in_tile
+        let live = active && token < n
+        let vx = 0.0f32
+        let vy = 0.0f32
+        let vz = 0.0f32
+        let vw = 0.0f32
+        let local_max = 0.0f32
+        if live {
+            let gbase = token_in_tile * K_STRIDE + h_local
+            let s: i32 = 0
+            while s < 4 {
+                let xoff = (token.to_u64() * xn_stride.to_u64() +
+                            (s * hidden + h_global).to_u64()) * 2u64
+                let raw_lo = std.gpu.ld_u32_at(xn, xoff)
+                let raw_hi = std.gpu.ld_u32_at(xn, xoff + 4u64)
+                let raw = raw_lo.to_u64() | (raw_hi.to_u64() << 32u64)
+                let (ax, ay, az, aw) = hcmix_unpack(raw)
+                let gv_i = std.gpu.smem16_ld_u32x4(s * K_PLANE + gbase)
+                let g0 = std.f32.from_bits(gv_i.lane(0u64).to_u32())
+                let g1 = std.f32.from_bits(gv_i.lane(1u64).to_u32())
+                let g2 = std.f32.from_bits(gv_i.lane(2u64).to_u32())
+                let g3 = std.f32.from_bits(gv_i.lane(3u64).to_u32())
+                vx = std.gpu.fma_f32(ax, hcmix_sigmoid(g0), vx)
+                vy = std.gpu.fma_f32(ay, hcmix_sigmoid(g1), vy)
+                vz = std.gpu.fma_f32(az, hcmix_sigmoid(g2), vz)
+                vw = std.gpu.fma_f32(aw, hcmix_sigmoid(g3), vw)
+                s += 1
+            }
+            vx = vx * 0.25f32
+            vy = vy * 0.25f32
+            vz = vz * 0.25f32
+            vw = vw * 0.25f32
+            if mixed != 0u64 {
+                let idx = token.to_u64() * hidden.to_u64() + h_global.to_u64()
+                std.gpu.st_f32x4(mixed, idx, std.simd.f32x4.from_array([vx, vy, vz, vw]))
+            }
+            if mixed_half != 0u64 {
+                let hb = token.to_u64() * hs.to_u64() + h_global.to_u64()
+                std.gpu.st_half_f32(mixed_half, hb, vx)
+                std.gpu.st_half_f32(mixed_half, hb + 1u64, vy)
+                std.gpu.st_half_f32(mixed_half, hb + 2u64, vz)
+                std.gpu.st_half_f32(mixed_half, hb + 3u64, vw)
+            }
+            if mixed_q8 != 0u64 {
+                local_max = std.f32.max(
+                    std.f32.max(std.f32.abs(vx), std.f32.abs(vy)),
+                    std.f32.max(std.f32.abs(vz), std.f32.abs(vw)),
+                )
+            }
+        }
+        if mixed_q8 != 0u64 {
+            if active {
+                std.gpu.smem16_st_f32(SCRATCH + tid, local_max)
+            }
+            std.gpu.sync()
+            if active {
+                let group_base = (tid >> 3) << 3
+                let gm = 0.0f32
+                let r: i32 = 0
+                while r < 8 {
+                    gm = std.f32.max(gm, std.gpu.smem16_ld_f32(SCRATCH + group_base + r))
+                    r += 1
+                }
+                if live {
+                    let pos = h_global & 31
+                    let d = gm / 127.0f32
+                    let id = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+                    let q0 = hcmix_round_i8(vx * id).to_u32() & 255u32
+                    let q1 = hcmix_round_i8(vy * id).to_u32() & 255u32
+                    let q2 = hcmix_round_i8(vz * id).to_u32() & 255u32
+                    let q3 = hcmix_round_i8(vw * id).to_u32() & 255u32
+                    let packed = q0 | (q1 << 8u32) | (q2 << 16u32) | (q3 << 24u32)
+                    let num_blocks = (hidden >> 5).to_u64()
+                    let tt = (token >> 4).to_u64()
+                    let kb = (h_global >> 5).to_u64()
+                    let tl = (token & 15).to_u64()
+                    let tile_off = (tt * num_blocks + kb) * Q8_TILE_BYTES
+                    let code_off = tile_off +
+                        ((pos >> 4) << 8).to_u64() + tl * 16u64 + (pos & 15).to_u64()
+                    std.gpu.st_u32(mixed_q8, code_off >> 2u64, packed)
+                    if pos == 0 {
+                        std.gpu.st_f32(
+                            mixed_q8,
+                            (tile_off + 512u64 + tl * 4u64) >> 2u64,
+                            d,
+                        )
+                    }
+                }
+            }
+        }
+        std.gpu.sync()
+        tg += 1
+    }
+}
+
+@overflow(wrap)
+@kernel("k_hcmix_to_kernel")
+pub fn k_hcmix_to(
+    up: u64, lo: u64, xn: u64, mixed: u64, mixed_half: u64, mixed_q8: u64,
+    n: i32, hidden: i32, k: i32, half_stride: i32, xn_pad: i32,
+) {
+    std.gpu.launch_bounds(256, 1)
+    let tid = std.gpu.tid()
+    let bx = std.gpu.bid_x().to_i32()
+    let by = std.gpu.bid_y().to_i32()
+    if n <= 0 || hidden <= 0 || k <= 0 { return }
+    let gx = (n + 127) >> 7
+    let gy = hidden >> 5
+    // Gufo's grouped raster order: sweep every row tile for a small group of
+    // token tiles so the group's low-rank activation tile stays in the cache.
+    let weight_bytes = (hidden.to_u64() << 2u64) * (k >> 5).to_u64() * 34u64
+    let group_tokens = if weight_bytes <= (8u64 << 20u64) {
+        256i32
+    } else if n >= 4096 {
+        1024i32
+    } else {
+        4096i32
+    }
+    let gt0 = group_tokens >> 7
+    let group_tiles = if gt0 < 1 { 1 } else { gt0 }
+    let per_group = group_tiles * gy
+    let linear = by * gx + bx
+    let group: i32 = 0
+    let base: i32 = 0
+    while base + per_group <= linear {
+        base += per_group
+        group += 1
+    }
+    let first = group * group_tiles
+    let gx_left = gx - first
+    let width = if group_tiles < gx_left { group_tiles } else { gx_left }
+    let rem = linear - base
+    let token_local: i32 = 0
+    let row_tile: i32 = 0
+    while rem - token_local >= width {
+        token_local += width
+        row_tile += 1
+    }
+    let token_tile = first + (rem - token_local)
+    let t_block = token_tile * 128
+    let wave_id = tid >> 5
+    let lane = tid & 31
+    let sub_lane = tid & 15
+    let half_id = lane >> 4
+    let wave_row = wave_id >> 1
+    let wave_tok = wave_id & 1
+    let active = tid < 128
+    let token_in_tile = tid >> 3
+    let h_local = (tid & 7) << 2
+    let h_global = row_tile * 32 + h_local
+    let num_kb = k >> 5
+    let k64 = k.to_u64()
+    let q8row = num_kb.to_u64() * 34u64
+    let wrow = ((tid & 3) * hidden + row_tile * 32 + (tid >> 2)).to_u64()
+    let wbase = wrow * q8row
+    let magic2 = std.gpu.f16x2_from_bits_u32(0xe480e480u32)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let zero4 = std.simd.i32x4.splat(0)
+    let acc00 = zero8
+    let acc01 = zero8
+    let acc02 = zero8
+    let acc03 = zero8
+    let acc10 = zero8
+    let acc11 = zero8
+    let acc12 = zero8
+    let acc13 = zero8
+    let kb: i32 = 0
+    while kb < num_kb {
+        if tid < 128 {
+            let woff = wbase + kb.to_u64() * 34u64
+            let dw = std.gpu.ld_half_f32(up, woff >> 1u64)
+            let qs0r = std.gpu.ld_u32x4_at2(up, woff + 2u64)
+            let qs1r = std.gpu.ld_u32x4_at2(up, woff + 18u64)
+            let flip = std.simd.i32x4.splat(-2139062144)
+            let qs0 = qs0r ^ flip
+            let qs1 = qs1r ^ flip
+            let scale2 = std.simd.f16x2.splat(dw.to_f16())
+            let (u0, u1) = hcmix_dequant_word(qs0.lane(0u64).to_u32(), scale2, magic2)
+            let (u2, u3) = hcmix_dequant_word(qs0.lane(1u64).to_u32(), scale2, magic2)
+            let (u4, u5) = hcmix_dequant_word(qs0.lane(2u64).to_u32(), scale2, magic2)
+            let (u6, u7) = hcmix_dequant_word(qs0.lane(3u64).to_u32(), scale2, magic2)
+            let (u8, u9) = hcmix_dequant_word(qs1.lane(0u64).to_u32(), scale2, magic2)
+            let (u10, u11) = hcmix_dequant_word(qs1.lane(1u64).to_u32(), scale2, magic2)
+            let (u12, u13) = hcmix_dequant_word(qs1.lane(2u64).to_u32(), scale2, magic2)
+            let (u14, u15) = hcmix_dequant_word(qs1.lane(3u64).to_u32(), scale2, magic2)
+            let sw = (tid >> 1) & 3
+            let abase = tid << 4
+            std.gpu.smem16_st_u32x4(abase + ((0 ^ sw) << 2), std.simd.i32x4.from_array([
+                u0.to_i32(), u1.to_i32(), u2.to_i32(), u3.to_i32(),
+            ]))
+            std.gpu.smem16_st_u32x4(abase + ((1 ^ sw) << 2), std.simd.i32x4.from_array([
+                u4.to_i32(), u5.to_i32(), u6.to_i32(), u7.to_i32(),
+            ]))
+            std.gpu.smem16_st_u32x4(abase + ((2 ^ sw) << 2), std.simd.i32x4.from_array([
+                u8.to_i32(), u9.to_i32(), u10.to_i32(), u11.to_i32(),
+            ]))
+            std.gpu.smem16_st_u32x4(abase + ((3 ^ sw) << 2), std.simd.i32x4.from_array([
+                u12.to_i32(), u13.to_i32(), u14.to_i32(), u15.to_i32(),
+            ]))
+        } else {
+            let t = tid - 128
+            let token = t_block + t
+            let v0 = zero4
+            let v1 = zero4
+            let v2 = zero4
+            let v3 = zero4
+            if token < n {
+                let aoff = token.to_u64() * k64 * 2u64 + kb.to_u64() * 64u64
+                v0 = std.gpu.ld_u32x4_at(lo, aoff)
+                v1 = std.gpu.ld_u32x4_at(lo, aoff + 16u64)
+                v2 = std.gpu.ld_u32x4_at(lo, aoff + 32u64)
+                v3 = std.gpu.ld_u32x4_at(lo, aoff + 48u64)
+            }
+            let bsw = (t >> 1) & 3
+            let bbase = S_B + (t << 4)
+            std.gpu.smem16_st_u32x4(bbase + ((0 ^ bsw) << 2), v0)
+            std.gpu.smem16_st_u32x4(bbase + ((1 ^ bsw) << 2), v1)
+            std.gpu.smem16_st_u32x4(bbase + ((2 ^ bsw) << 2), v2)
+            std.gpu.smem16_st_u32x4(bbase + ((3 ^ bsw) << 2), v3)
+        }
+        std.gpu.sync()
+        let rbase = wave_row << 5
+        let (a0_lo, a0_hi) = hcmix_ld_a(rbase + sub_lane)
+        let (a1_lo, a1_hi) = hcmix_ld_a(rbase + 16 + sub_lane)
+        let tbase = (wave_tok << 6) + sub_lane
+        let (b0_lo, b0_hi) = hcmix_ld_b(tbase)
+        acc00 = hcmix_wmma2(acc00, a0_lo, a0_hi, b0_lo, b0_hi)
+        acc10 = hcmix_wmma2(acc10, a1_lo, a1_hi, b0_lo, b0_hi)
+        let (b1_lo, b1_hi) = hcmix_ld_b(tbase + 16)
+        acc01 = hcmix_wmma2(acc01, a0_lo, a0_hi, b1_lo, b1_hi)
+        acc11 = hcmix_wmma2(acc11, a1_lo, a1_hi, b1_lo, b1_hi)
+        let (b2_lo, b2_hi) = hcmix_ld_b(tbase + 32)
+        acc02 = hcmix_wmma2(acc02, a0_lo, a0_hi, b2_lo, b2_hi)
+        acc12 = hcmix_wmma2(acc12, a1_lo, a1_hi, b2_lo, b2_hi)
+        let (b3_lo, b3_hi) = hcmix_ld_b(tbase + 48)
+        acc03 = hcmix_wmma2(acc03, a0_lo, a0_hi, b3_lo, b3_hi)
+        acc13 = hcmix_wmma2(acc13, a1_lo, a1_hi, b3_lo, b3_hi)
+        std.gpu.sync()
+        kb += 1
+    }
+    hcmix_epi_tile(acc00, acc10, 0, wave_tok, wave_row, sub_lane,
+        half_id, tid, active, token_in_tile, h_local, h_global, t_block, n,
+        hidden, half_stride, xn_pad, xn, mixed, mixed_half, mixed_q8)
+    hcmix_epi_tile(acc01, acc11, 1, wave_tok, wave_row, sub_lane,
+        half_id, tid, active, token_in_tile, h_local, h_global, t_block, n,
+        hidden, half_stride, xn_pad, xn, mixed, mixed_half, mixed_q8)
+    hcmix_epi_tile(acc02, acc12, 2, wave_tok, wave_row, sub_lane,
+        half_id, tid, active, token_in_tile, h_local, h_global, t_block, n,
+        hidden, half_stride, xn_pad, xn, mixed, mixed_half, mixed_q8)
+    hcmix_epi_tile(acc03, acc13, 3, wave_tok, wave_row, sub_lane,
+        half_id, tid, active, token_in_tile, h_local, h_global, t_block, n,
+        hidden, half_stride, xn_pad, xn, mixed, mixed_half, mixed_q8)
+}
+
+pub fn main() {}
