@@ -355,14 +355,80 @@ above:
   clears >=1%; keep Gufo specialized kernels and current pure-Blood routes;
   further gains need structural work on `hc_mix_to`/`small_f16` or native
   W8A8 where quality holds. Full table in `docs/roofline.md` §1.
+- **`RF-04` (MoE combine + residual + norm/quantize fusion — DONE 2026-12-30,
+  already fused):** `combine_moe_next` calls Gufo `HcCombineMoeF16` with
+  gamma/xn/xn_q8/inject_w and `combine_mixer` calls `HcCombineVec4` with the
+  same fused epilogue, so residual + next norm + tiled Q8 + inject partials are
+  already in the combine kernel. Trace: `HcCombineMoeF16` 93.6 ms/pass (37
+  calls), `HcCombineVec4` 40.5 ms/pass (38 calls); remaining standalone glue
+  ~25 ms (`RmsNorm` 7.7, `QuantizeQ8Tiled` 5.4, `RouterTopK` 4.5, `Narrow`
+  4.0, `PleInject` 2.4, `Swiglu` 1.3). Do not re-implement; target only
+  concrete producer/consumer fusion of the remaining glue.
+- **`RF-07` (Vulkan/RADV prefill diagnosis — DONE 2026-12-30, kill criterion
+  applied):** reproduced `dense-probe` 12.83 TF and routed v2 13.4-14.2 TF
+  across BM=64/128/256 (throughput flat despite 4x traffic change -> not
+  LLC/DRAM bandwidth). ACO ISA: dense `wmma=8 valu=200 lds=58 wait=67`
+  (issue 0.39-0.56, ~21-30 TF), routed `wmma=64 valu=233 lds=294 wait=139`
+  (issue 0.82-0.90, ~40-45 TF); measured ~13-14 TF -> barrier/latency stalls
+  dominate, and dense needs `VK_NV_cooperative_matrix2` W8A8 rescale to clear
+  30 TF. No Vulkan prefill win claim without clearing 30 TF; ROCm/HIP stays
+  first-class for prefill per `VISION.md`; Vulkan/RADV remains kernel lab.
+- **`RF-10` (grammar-guided sparse head skipping — DONE 2026-12-30, already
+  implemented):** current `serve_multi.blood` builds per-token constraint masks
+  (`m_refresh_constraint`), feeds them to the screened head
+  (`decode_heads_mask` -> `gk_head_screen_masks`), bypasses the head entirely
+  when all active slots are forced (`all_forced`), and masks full logits on the
+  `full_logits` fallback. VM test `m_refresh_constraint tracks forced tokens
+  and advances` passes; `blood check` passes; rebuilt-host live
+  `tools/server_protocol_test.py::test_constrained_decoding` passes (25.9 s).
+- **`RF-11` (continuous prefill/decode chunk mixing — DONE 2026-12-30,
+  already implemented):** `m_prefill_step` advances one chunk
+  (`PREFILL_SLICE`) or short suffix (`<96`) per tick while active slots
+  decode; packed prefill advances one layer per tick; cached suffix bases and
+  `>4,096` prompts use the chunked path. Rebuilt current host, live
+  `test_busy_packed_prefill_overlaps_active_decode` PASS (33.6 s; health max
+  latency <0.35 s during 9.5k-token prefill). Mixed-load replenishing bench
+  not run.
+- **`RF-05` (MoE gate/up/SwiGLU -> down fusion — DONE 2026-12-30, audit;
+  ceiling below gate):** pp4096 pure-Blood MoE 263.8 ms/pass = gate/up+SwiGLU
+  163.5 ms (~33.6 TF) + down 100.3 ms (~27.4 TF). The 512-wide F16 intermediate
+  is 33.5 MB -> eliminating write+read saves at most 0.30 ms/pass (0.03% of
+  pp4096); down-vs-gate/up TF gap is ~18.5 ms/pass (1.7%), below the 5% gate,
+  and fusion risks the 177-VGPR cliff. Not pursued; improve down TF directly.
+- **`RF-18` (roofline intake gate — DONE 2026-12-30, worked on Qwen3.8-27B
+  Q4_K_XL on gfx1151):** `vein roofline`: dense 24.72 B params, 4,501-token
+  prefill roof 4,083.6 ms/1,102 t/s, decode-with-state roof 79.9 ms/12.5 t/s.
+  Pinned llama.cpp Vulkan baseline: prefill 432.6 t/s (10,403.5 ms, 39.2% of
+  roof -> 2.55x headroom), decode 11.79 t/s (84.8 ms/tok, 93.4% of roof ->
+  1.06x headroom, do not build). Prefill work is justified on ROCm/HIP
+  (Vulkan dense probe 12.8 TF is below baseline 21.4 TF). Worked table in
+  `docs/roofline.md` §5.
+- **`RF-12` (joint `(B, W)` sweep — DONE 2026-12-30):** pure-Blood host,
+  Qwen4 Q4_K_XL, `N=1024 K=16`, synthetic deterministic tokens. Plain
+  `batch-gen` 57.7/95.5/141.8/229-230 t/s vs adaptive `batch-dflash-gen`
+  70.6/173.6/212.3/212.6-219.9 t/s for `B=1/2/4/8`; verify pass 20.6/26.7/
+  34.1/61.6-63.9 ms. At `B=8`, paired plain AR beats spec (229-230 vs
+  213-220 t/s); at `B=4` adaptive spec is 1.50x plain. Validates `W*(B)`
+  shrinking to 1 at high `B`. Table in `docs/roofline.md` §3.
+- **`RF-13` (KV quant + late-tool prefix — PARTIAL 2026-12-30):** late-tool
+  prefix preservation is already implemented (system prefix includes
+  reasoning/tools/developer messages; `cache_prefix_messages`/
+  `cache_prefix_tokens` capture custom boundaries; documented in
+  `docs/server-api.md`). Remaining Q8/int16 KV requires Gufo attention-kernel
+  dtype/quant changes or a new pure-Blood attention kernel; current
+  `kernels_attention.hip.cpp` is f16-only.
 - **`RF-08` (Linux f16/bf16 GDN recurrent state):** opt-in half-precision
   GDN state on `gufo_host` to halve per-slot state traffic (`~120 -> ~60 MiB`
   per token/slot, `-504 MB/tick` at `B=8`), gated on `decode-check` through
   29k context and needle recall.
-- **`RF-09` (Strix Halo Q4/IQ4 dense decode study):** prototype opt-in
-  Q8->Q4 dense projections (matching Mac `qwen.blood` 2-pass least-squares)
-  to test whether plain `B=1` decode can move past the ~70 t/s Q8 DRAM roof
-  while passing KL/needle/greedy quality gates.
+- **`RF-09` (Strix Halo Q4/IQ4 dense decode study — PARTIAL 2026-12-30):**
+  opt-in `VEIN_Q4_DENSE=1` load-time Q8_0->Q4_K conversion
+  (`QuantizeQ8_0ToQ4K`) + Q4_K dense vec dispatch in `gufo_host/shim.cpp` and
+  `host/model.blood`; decode-gen N=1024 K=16: 16.94 -> 14.43 ms/step
+  (59.0 -> 69.3 t/s device, +17.4%). Naive ggml Q4_K quantizer fails greedy
+  parity (first token 82 matches, then diverges; teacher-forced 12/16), so
+  default stays Q8. Needs calibrated 2-pass least-squares quantization and
+  KL/perplexity/needle/greedy gate.
 - **`RF-16` / `RF-17` (Mac batched decode + ANE FFN offload):** implement
   `B=2..8` batched Metal decode with batch-adaptive DFlash/MTP width
   (`K=8` at `B=1`, `K=4` at `B=2`, `K<=2`/AR at `B=8`), followed by ANE FFN

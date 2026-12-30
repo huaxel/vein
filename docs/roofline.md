@@ -102,11 +102,18 @@ From `vein roofline` on the real `Qwen4-35B-A3B-UD-Q4_K_XL` shards (`libs/gguf_q
 
 ### Working backward: what must be true to approach roofline
 
-1. **Eliminate the 144.5 ms (13.4%) unfused mixers/combine + ~47 ms glue:**
-   `HcCombineMoe`, `HcCombineVec4`, compact, and quantize are DRAM round-trips
-   of intermediate activations. Fusing combine + residual + next-layer
-   norm/quantize into producer/consumer epilogues removes up to ~18% of pass
-   time before touching GEMM throughput.
+1. **Audit mixers/combine + ~25 ms remaining glue (RF-04 already fused):**
+   `combine_moe_next` already calls Gufo `HcCombineMoeF16` with
+   gamma/xn/xn_q8/inject_w, and `combine_mixer` calls `HcCombineVec4` with
+   gamma/xn/xn_q8/inject_w, so residual + next-layer norm/quantize + inject
+   partials are already fused into the combine epilogue (pp4096 trace:
+   `HcCombineMoeF16` 93.6 ms/pass, 37 calls; `HcCombineVec4` 40.5 ms/pass,
+   38 calls). Their cost is the memory-bound read of `expert_out`/`shared_out`
+   + `inject` and write of `res`/`xn`/`xn_q8`, not an unfused glue kernel.
+   The standalone glue left in the trace is ~25 ms/pass: `RmsNorm` 7.7,
+   `QuantizeQ8Tiled` 5.4, `RouterTopK` 4.5, `Narrow` 4.0, `PleInject` 2.4,
+   `Swiglu` 1.3, etc. Further gains here need fusing those standalone kernels
+   into producers/consumers, not re-fusing the combine.
 2. **Close the 492.3 ms (45.5%) dense gap:** Pure-Blood dense is 110.4 ms, but
    Gufo dense is still 381.9 ms (`RegWGemmKernel` 172.0 + `DenseF16GEMM` 162.3
    + `W8A8BlockedWmma` 47.7). Dense is 64.2% of prefill FLOPs and now 45.5% of
@@ -116,13 +123,16 @@ From `vein roofline` on the real `Qwen4-35B-A3B-UD-Q4_K_XL` shards (`libs/gguf_q
    work on `hc_mix_to` (64.3 ms, 20.8 TF), narrow `HcDown` (47.7 ms, 28.1 TF),
    or the 70 tiny `router`/`ssm_ab` F16 GEMMs (38.6 ms, 5.3 TF), plus native
    W8A8 int8 WMMA where quality holds.
-3. **Fuse MoE gate/up/SwiGLU -> down:** Pure-Blood MoE is 263.8 ms (24.4%) vs
-   the old Gufo 293.2 ms (`RoutedPair` 173.1 + `RoutedDown` 120.1). Down still
-   has `K = 512` (only 2 quant superblocks), so prologue/epilogue and
-   scale-unpack overhead are poorly amortized and the 512-wide SwiGLU
-   intermediate round-trips through DRAM. Cross-boundary MoE fusion holds the
-   intermediate in LDS/registers; single-kernel parity work is largely
-   exhausted ([`../BACKLOG.md`](../BACKLOG.md) item 11).
+3. **MoE gate/up/SwiGLU -> down fusion (RF-05 audit: bounded upside):**
+   Pure-Blood MoE is 263.8 ms/pass (24.4%): gate/up+SwiGLU **163.5 ms**
+   (q4k 97.3 + q5k 66.2; ~33.6 TF) and down **100.3 ms** (q6k 59.6 + q5k
+   40.7; ~27.4 TF). The 512-wide F16 intermediate is 32,768 rows x 512 x 2 B
+   = **33.5 MB**, so eliminating its write+read saves at most **0.30 ms/pass**
+   at 222.7 GB/s DRAM (0.03% of pp4096) — the intermediate round-trip is not
+   the cost. The remaining down-vs-gate/up TF gap is ~18.5 ms/pass (1.7% of
+   pp4096), below RF-05's 5% acceptance gate, and a fused kernel risks the
+   VGPR cliff already seen at 177 VGPR. Cross-boundary fusion is therefore
+   not pursued; improve down TF directly or gate/up efficiency first.
 4. **Keep tile padding low and VGPR spills at zero:** 16-32 token expert tiles
    (~5-11% padding vs 20% at 64 rows), wide feature tiles (`BM = 256` cuts
    no-cache activation traffic from 770 to 288 GB/s so the 16.8 MB activations
@@ -134,11 +144,20 @@ From `vein roofline` on the real `Qwen4-35B-A3B-UD-Q4_K_XL` shards (`libs/gguf_q
    (~640 GB/s activation LLC + ~130 GB/s weight DRAM: ~60% of LLC and ~58% of
    DRAM). LLC re-read bandwidth is therefore not the primary prefill ceiling;
    issue share, unfused glue, and weight DRAM remain the binding constraints.
-5. **Vulkan/RADV condition (if chasing Vulkan parity with ROCm):** Vulkan
-   `routed_q4k` and `dense_q8_0` stalled at ~12.8 TF (~3x below static ISA
-   upper bounds). With `B_LLC` now measured at ~1.06-1.09 TB/s, the remaining
-   suspects are ACO barrier/latency stalls and the missing
-   `VK_NV_cooperative_matrix2` per-element rescale for W8A8.
+5. **Vulkan/RADV condition (diagnosed; keep as kernel lab, ROCm for prefill claims):**
+   Reproduced `dense-probe` **12.83 TF** (M=12288,K=2048,N=256) and routed v2
+   **13.4-14.2 TF** across BM=64/128/256 (traffic need at 38.7 TF: 770/449/288
+   GB/s, yet throughput is flat despite a 4x traffic change -> not LLC/DRAM
+   bandwidth). ACO ISA loop stats (`./vein isa-stats`): dense `wmma=8 valu=200
+   lds=58 vmem=11 wait=67` (issue upper 0.39-0.56, ~21-30 TF); routed v2
+   BM=256 `wmma=64 valu=233 lds=294 vmem=10 wait=139` (issue upper 0.82-0.90,
+   ~40-45 TF). Measured ~13-14 TF is ~50% of dense's issue bound and ~30% of
+   routed's, so wait/barrier/latency stalls dominate; dense additionally needs
+   `VK_NV_cooperative_matrix2` per-element W8A8 rescale to lift its f16-dequant
+   issue ceiling above 30 TF. Hardware counters were not available; ACO ISA +
+   BM sweep is the reproducible evidence. **Kill criterion applied:** no
+   Vulkan prefill win claim without clearing 30 TF; ROCm/HIP remains the
+   first-class path for prefill per `VISION.md`.
 
 ---
 
@@ -183,7 +202,7 @@ TPS_spec(W) <= (1 + E[accepted(W)]) / (T_draft(W) + D_verify(W) / B_DRAM + T_ove
 1. **To move plain `B = 1` past ~70 t/s, reduce `D_min` itself:**
    - Quantize dense projections Q8_0 -> Q4/IQ4 (cuts ~1.0 GB/token, lifting the DRAM roof from ~70 to ~95-105 t/s; must pass KL/needle/greedy quality gates).
    - Store GDN state in f16/bf16 instead of f32 (cuts ~120 MiB -> ~60 MiB, ~126 -> 63 MB per token; already validated on Mac `qwen.blood` with MAE delta ~0.004).
-   - Keep screened/sparse head for greedy and add grammar-guided sparse head skipping for constrained decoding ([`../BACKLOG.md`](../BACKLOG.md) item 14).
+   - Keep screened/sparse head for greedy; grammar-guided sparse head masking/skipping for constrained decoding is already wired in `serve_multi.blood` (`m_refresh_constraint` mask, `decode_heads_mask`, `all_forced` head bypass) and covered by the `m_refresh_constraint` VM test.
 2. **Eliminate dispatch gaps and unfused activations:** Keep fused decode
    mixers, router, GDN (`HcMixQ8Fused`, `RouterFused`, `GdnDecodeFused`),
    HIP graph replay (337 us -> 9-14 us host submit), and side-stream weight
@@ -217,6 +236,16 @@ D_tick(B, W) = D_dense
   - Current pure-Blood default host (`batch-gen N=1024 K=16 graph=1`, 2026-12-30): `B=4` **27.68 ms/step, 141.8 t/s aggregate (35.45 t/s/slot)**; `B=8` **34.96 ms/step, 226.2 t/s aggregate (28.27 t/s/slot)**. `rocprofv3` kernel busy: `B=4` ~31.8 ms/step (dense batch Q8 GEMV 23.6%, MoE grouped+down 42.7%, GDN 8.6%, `HcMixQ8Fused` 10.5%); `B=8` 33.94 ms/step (dense batch Q8 GEMV 20.4%, MoE grouped+down 37.0%, GDN 14.2%, `HcMixQ8Fused` 11.2%, attention+indexer 5.7%, screen/rescore 4.2%, router/small/other ~3.4 ms).
   - **Real-model roof check (`vein roofline` Qwen4 Q4_K_XL, `--mode batch --batch 8 --width 1 --context 2048`):** tick weight bytes **7.3909 GB** (dense + 22.43% of routed total + head + vector) + tick state **1.3422 GB** (8 x 0.1678 GB) = **8.7331 GB** -> **39.21 ms**, **204.0 t/s** aggregate roof; at context 1,024 the roof is 208 t/s (38.46 ms). Measured `batch-gen B=8` **226.2 t/s** exceeds the uniform-routing model by ~9-11% because real prompt routing is skewed (more expert collisions) and batch uses the screened head, so treat uniform `E_hit` as a conservative byte upper bound; the earlier 187.8 t/s measurement was a previous build (42.6 ms, 92% of the 204 t/s roof).
   - Batched DFlash2 (`serve_multi`): `users4` **230-252 t/s** aggregate; `users8` (`docs`/`edit` with prompt lookup) **477-486 t/s** aggregate.
+  - **RF-12 joint `(B, W)` sweep (2026-12-30, pure-Blood host, Qwen4 Q4_K_XL, `N=1024 K=16`, synthetic deterministic tokens `i % 248320`, `copy=0`):**
+
+    | `B` | plain `batch-gen` | `batch-dflash-gen` adaptive depth=3 | best fixed depth observed | verify ms/pass (adaptive) | accepted tok/session/pass |
+    |---:|---:|---:|---|---:|---:|
+    | 1 | 57.7 t/s | **70.6 t/s** | depth=1 (`W=2`) 74.0 t/s | 20.6 | 1.55 |
+    | 2 | 95.5 t/s | **173.6 t/s** | depth=3 (`W=4`) 156.5 t/s | 26.7 | 2.36 |
+    | 4 | 141.8 t/s | **212.3 t/s** | depth=1 (`W=2`) 185.5 t/s | 34.1 | 1.88 |
+    | 8 | **229.1-230.2 t/s** (paired) | 212.6-219.9 t/s | depth=1 (`W=2`) 209.3 t/s | 61.6-63.9 | 1.75 |
+
+    The verify pass grows superlinearly with `M = B * W` (20.6 -> 61.6-63.9 ms/pass from `B=1` to `B=8`) while accepted tokens/session/pass peak at `B=2` and fall by `B=8`. At `B=8`, plain AR decode beats every speculative configuration (paired 229-230 vs 213-220 t/s), validating the `W*(B)` rule: shrink speculative width as `B` rises and fall back to AR once verify fanout dominates. At `B=4`, adaptive spec is 1.50x plain (212.3 vs 141.8 t/s). Absolute acceptance is sequence-dependent; the crossover and width trend use the same deterministic token stream for all rows.
 - **Three distinct regimes:**
   1. **`M << E / k = 32` (`B = 1..8` plain decode):** Dense weights amortize linearly; MoE distinct experts grow nearly linearly (8 -> 57.5).
   2. **`M ~ 32..64` (`B = 4..8` + DFlash2):** 64-87% of all 256 experts (~12-16 GB) are read every tick, so **MoE weights begin amortizing across colliding tokens too**. Step time is 30-60 ms, so eager host dispatch (<0.4 ms) is <1% of tick time.
@@ -235,11 +264,14 @@ D_tick(B, W) = D_dense
    ([`../BACKLOG.md`](../BACKLOG.md) item 12: 0-1 hits / 7 captures and
    over-launched sparse grids, slower than eager). Keep graphs only for
    fixed-width low-`B` passes.
-4. **Piggyback chunked prefill onto active decode ticks:** Layer-incremental
-   packed prefill already overlaps fresh prompts with decode; extending
-   continuous batching to mix cached-suffix / `<96` / `>4,096` prefill chunks
-   directly into active decode ticks lets prefill tokens ride on already-read
-   dense and MoE weights.
+4. **Piggyback chunked prefill onto active decode ticks:** already implemented
+   in `serve_multi.blood`: `m_prefill_step` advances one chunk (`PREFILL_SLICE`)
+   or an 8-row short suffix (`<96`) per tick while active slots decode, and
+   layer-incremental packed prefill advances one layer per tick; cached suffix
+   bases (`pf_base`) and `>4,096` busy prompts use the chunked path. Live
+   `test_busy_packed_prefill_overlaps_active_decode` passes (max health latency
+   <0.35 s while a 9.5k-token prompt prefills). Remaining work is only a
+   replenishing mixed-load benchmark, not new scheduler code.
 5. **Eliminate repeated prefix work and compress per-slot state:** Keep
    donor-slot reuse, prefix-boundary capture, and `VEIN_PROMPT_CACHE_DIR`;
    add f16 GDN state (and opt-in Q8/int16 KV for non-sparse/long-context
@@ -346,6 +378,13 @@ Before writing any model-specific kernel:
 3. **State-vs-weight crossover (`S*`):** Solve `D_KV(S*) = D_weights`. Past `S*`, weight tuning stops moving the needle — only KV quantization, MLA/GQA, sparse indexing, or recurrent state compression moves the roof.
 4. **Amdahl gate (`>=15%` share):** Do not build a custom kernel for a class representing `<15%` of `T_roof` while larger classes sit below 80% of their roof.
 
+### Worked RF-18 intake gate: Qwen3.8-27B Q4_K_XL on `gfx1151` (2026-12-30)
+
+1. **Hardware probes (gfx1151):** `P_max = 54.5 TF`, `B_DRAM = 222.7 GB/s`, `B_LLC = 1064.5 GB/s`, `I*_DRAM = 244.7 FLOP/B`, `I*_LLC = 51.2 FLOP/B` (RF-02/RF-03).
+2. **Roofline (`vein roofline --hw gfx1151 --tokens 4501 --context 4501`):** dense 24.7228 B matmul params (no routed MoE), 16.1006 GB dense + 1.0429 GB head; dense ridge `N = 79.7`; at 4,501 prompt tokens `F = 222.55 TFLOP`, compute roof **4,083.6 ms / 1,102 t/s**, DRAM floor 77.0 ms; decode weights 17.197 GB -> 77.22 ms (12.9 t/s), with 0.597 GB state at context 4,501 -> 79.90 ms (12.5 t/s).
+3. **Pinned baseline (`llama-server` release `4a0c3570...`, Vulkan RADV, `-ngl 99 -c 8192 -b 2048 -ub 512`):** prompt 4,501 tokens in 10,403.5 ms = **432.6 t/s** (~21.4 TF); decode 64 tokens in 5,342.0 ms = **11.79 t/s** (84.8 ms/tok).
+4. **Gate:** prefill is **39.2% of the 4,083.6 ms roof (2.55x headroom)** -> prefill kernel work is justified; decode is **93.4% of the 79.9 ms roof (1.06x headroom)** -> record **do not build** a decode path for this model. Because Vulkan dense probe is only 12.8 TF (below the 21.4 TF baseline; RF-07), prefill work must start on ROCm/HIP per `VISION.md`, targeting dense W8A8/grouped-raster kernels.
+
 ---
 
 ## 6. Task Inventory
@@ -368,26 +407,26 @@ in one place.
 
 | ID | Task | Platform | Lever | Concrete command / acceptance gate | Kill / stop criterion | Backlog ref |
 |---|---|---|---|---|---|---|
-| **RF-04** | **Fuse MoE `HcCombineMoe` + residual + next-layer norm/quantize epilogue** | Strix Halo (ROCm) | `eta_traffic` (attacks 125+54 ms = 14.7% of `pp4096`) | Paired A/B on resident `pp4096` and `pp1024`; logits KL/top-1 within existing reference gate (`model.blood`); >=5% end-to-end `pp4096` speedup; 0 VGPR spills | Revert if VGPR spills >0 or end-to-end `pp4096` gain <2% | Item 11 |
-| **RF-05** | **Fuse routed MoE gate/up/SwiGLU -> down** (register/LDS 512-wide handoff) | Strix Halo (ROCm) | `eta_traffic` + `eta_issue` (`RoutedDown` 23 TF -> 35+ TF) | Bit-exact or within Q4_K/Q5_K/Q6_K reference tolerance on 4,096 tokens; beats separate `RoutedPair` + `RoutedDown` in same-process A/B; 0 VGPR spills | Revert if VGPR pressure forces occupancy drop that regresses total FFN time (note: 2-stage ping-pong already reverted at 177 VGPR) | Item 11 |
+| **RF-04** | **Fuse MoE `HcCombineMoe` + residual + next-layer norm/quantize epilogue** — **DONE 2026-12-30 (already fused in Gufo)** | Strix Halo (ROCm) | `eta_traffic` (attacks 125+54 ms = 14.7% of `pp4096`) | Audit of `gufo_host/host/model.blood` + Gufo `HcCombineMoeF16`/`HcCombineVec4`: `combine_moe_next` and `combine_mixer` already fuse residual, next-layer norm, tiled Q8 quantize, and inject partials. Trace: `HcCombineMoeF16` 93.6 ms/pass (37 calls), `HcCombineVec4` 40.5 ms/pass (38 calls); remaining standalone glue ~25 ms (`RmsNorm` 7.7, `QuantizeQ8Tiled` 5.4, `RouterTopK` 4.5, `Narrow` 4.0, `PleInject` 2.4, `Swiglu` 1.3). | No separate fusion remains; do not re-implement. Target standalone glue only if a concrete producer/consumer fusion is identified | Item 11 |
+| **RF-05** | **Fuse routed MoE gate/up/SwiGLU -> down** (register/LDS 512-wide handoff) — **DONE 2026-12-30 (audit; fusion ceiling below gate)** | Strix Halo (ROCm) | `eta_traffic` + `eta_issue` (`RoutedDown` 23 TF -> 35+ TF) | Audit pp4096: gate/up+SwiGLU 163.5 ms (~33.6 TF), down 100.3 ms (~27.4 TF); 512-wide F16 intermediate is 33.5 MB -> max 0.30 ms/pass traffic saving (0.03% pp4096). Down-vs-gate/up TF gap is ~18.5 ms/pass (1.7% pp4096), below the 5% gate; fused kernel risks 177-VGPR cliff. | Do not pursue cross-boundary fusion; improve down TF directly or gate/up first | Item 11 |
 | **RF-06** | **Audit and shrink the 416 ms `DenseF16GEMM` share** — **DONE 2026-12-30 (audit; no promotion clears gate)** | Strix Halo (ROCm) | `eta_issue` + `eta_traffic` (dense is 64.2% of FLOPs) | Audited 493.6 ms/pass dense on pp4096: `ssm_in` 172.0 ms (35.9 TF), `hc_mix_to` 64.3 (20.8), `ssm_out` pure 50.3 (41.0), `HcDown` 47.7 (28.1), pure W8A8 46.8 (29.4), `attn_in` 44.8 (34.5), `small_f16` 38.6 (5.3), `sh_down`/`attn_up` pure 13.3, PLE 7.4, indexer 7.1. A/B disabling pure small-K dense: 1,077.5 vs 1,081.4 ms (noise), bit-identical logits hash; no existing shape promotion clears >=1%. See §1 table. | Kill criterion applied: keep Gufo specialized kernels (`HcMix`, narrow `HcDown`, `attn_in`, `small_f16`) and current pure-Blood promotions (`ssm_out`, `sh_*`, `m>=512` W8A8) | Item 11 |
-| **RF-07** | **Vulkan/RADV prefill diagnosis (`routed_q4k` / `dense_q8_0` 12.8 TF gap)** | Strix Halo (Vulkan) | `eta_issue` + `eta_traffic` | Use measured `B_LLC` (~1.06-1.09 TB/s, RF-02 done) with ACO ISA + counter profiling to separate barrier stalls vs missing `VK_NV_cooperative_matrix2` W8A8 rescale; target >=30 TF gate | If Vulkan cannot clear 30 TF after barrier/W8A8 diagnosis, formally document ROCm-only for prefill win claims per `VISION.md` | Item 11 |
+| **RF-07** | **Vulkan/RADV prefill diagnosis (`routed_q4k` / `dense_q8_0` 12.8 TF gap)** — **DONE 2026-12-30 (diagnosed; kill criterion applied)** | Strix Halo (Vulkan) | `eta_issue` + `eta_traffic` | Reproduced dense 12.83 TF and routed v2 13.4-14.2 TF across BM=64/128/256 (flat despite 4x traffic change -> not bandwidth). ACO ISA: dense `wmma=8/valu=200/lds=58/wait=67` (issue 0.39-0.56, ~21-30 TF), routed `wmma=64/valu=233/lds=294/wait=139` (issue 0.82-0.90, ~40-45 TF); measured ~13-14 TF -> barrier/latency stalls dominate; dense f16-dequant ceiling <30 TF without `VK_NV_cooperative_matrix2` W8A8 rescale. | No Vulkan prefill win claim without clearing 30 TF; ROCm/HIP is first-class for prefill per `VISION.md`; keep Vulkan/RADV as kernel lab | Item 11 |
 
 ### Group C — Workload 2: Strix Halo Decode and Speculative Decode (`B = 1`)
 
 | ID | Task | Platform | Lever | Concrete command / acceptance gate | Kill / stop criterion | Backlog ref |
 |---|---|---|---|---|---|---|
 | **RF-08** | **FP16/BF16 GDN recurrent state on Linux host** (halving ~120 MiB -> ~60 MiB per token/slot) | Strix Halo (ROCm) | Roof shift (`-63 MB/tok` per slot, `-504 MB/tick` at `B=8`) | Opt-in flag first; verify `decode-check` at `N=1024/12000/29000` (KL <= 0.005, needle recall intact) and measure `decode-gen` / `batch-gen B=8` gain | Reject if recurrent numerical drift degrades 16k+ needle recall or KL >0.01 | New (item 15) |
-| **RF-09** | **Evaluate Q4/IQ4 dense projection decode path** (halving ~1.96 GB dense decode traffic) | Strix Halo (ROCm) | Roof shift (`~70 -> ~95-105 t/s` plain `B=1` roof) | Prototype load-time Q8->Q4 dense (matching Mac `qwen.blood` 2-pass least-squares) behind opt-in flag; gate on calibrated KL/perplexity + needle + greedy parity before any speed claim | Kill if quality gate fails (per `VISION.md` principle 5) | New (item 15) |
-| **RF-10** | **Grammar-guided sparse head skipping for constrained decoding** | Strix Halo (ROCm) | Roof shift (recovers full-head cost on constrained greedy) | Skip disallowed vocab rows / bypass head on single forced token in `serve_multi.blood` + `libs/grammar`; `tools/server_protocol_test.py::test_constrained_decoding` bit-identical vs full-head mask | Keep full-head mask fallback when allowed set is large | Item 14 |
+| **RF-09** | **Evaluate Q4/IQ4 dense projection decode path** (halving ~1.96 GB dense decode traffic) — **PARTIAL 2026-12-30 (prototype +17% speed; naive Q4 quality fails greedy gate)** | Strix Halo (ROCm) | Roof shift (`~70 -> ~95-105 t/s` plain `B=1` roof) | Opt-in `VEIN_Q4_DENSE=1` load-time Q8_0->Q4_K conversion (`QuantizeQ8_0ToQ4K`) + Q4_K dense vec dispatch in `gufo_host/shim.cpp`/`host/model.blood`; decode-gen N=1024 K=16: **16.94 -> 14.43 ms/step (59.0 -> 69.3 t/s device, +17.4%)**. Naive ggml Q4_K quantizer fails quality: greedy first token matches (82) then diverges, teacher-forced agreement 12/16; not default. | Do not enable by default; needs calibrated 2-pass least-squares quantization and KL/perplexity/needle/greedy gate (per `VISION.md` principle 5) | New (item 15) |
+| **RF-10** | **Grammar-guided sparse head skipping for constrained decoding** — **DONE 2026-12-30 (already implemented; live test PASS)** | Strix Halo (ROCm) | Roof shift (recovers full-head cost on constrained greedy) | Audit: `serve_multi.blood` `m_refresh_constraint` builds per-token allowed bitmasks when `!full_logits`; `decode_heads_mask` feeds them to `decode_head_screen_mask`/`gk_head_screen_masks`; `all_forced` skips the head entirely when every active slot has exactly one allowed token; `m_apply_constraint` masks full logits on the `full_logits` fallback path. VM test `m_refresh_constraint tracks forced tokens and advances` passes (1/1); rebuilt host `blood check` PASS; live `tools/server_protocol_test.py::test_constrained_decoding` PASS (25.9 s). | Implementation already in shared tree; no duplicate work | Item 14 |
 
 ### Group D — Workload 3: Strix Halo Multi-User Serving (`B = 2..8`, Long Context)
 
 | ID | Task | Platform | Lever | Concrete command / acceptance gate | Kill / stop criterion | Backlog ref |
 |---|---|---|---|---|---|---|
-| **RF-11** | **Unify continuous prefill/decode chunk mixing** (cover cached suffixes, `<96`, and `>4,096` busy prompts without stalling decode slots) | Strix Halo (ROCm) | `eta_sched` + `eta_traffic` (weight reuse across decode+prefill) | Live test `test_busy_packed_prefill_overlaps_active_decode` on quiet GPU + replenishing mixed-load bench (`steady_tps`, `agg_tps`, p95 ITL, `tail_s`); output hashes identical to solo | Never regress solo decode latency or violate slot isolation | Items 12, 14 |
-| **RF-12** | **Sweep and verify joint `(B, W)` MoE kernel crossover & width table** (`B = 1, 2, 4, 8`) | Strix Halo (ROCm) | `eta_algo` + `eta_traffic` (avoid MoE re-reads and over-drafting) | Measure `batch-dflash-gen` and `serve_multi` across `B = 1..8` with `VEIN_MTP_STATS=1`; verify grouped GEMV -> WMMA GEMM crossover point (`M = B * W`) matches byte model | Do not re-enable adaptive-width HIP graphs (already measured slower in item 12) | Items 2, 12 |
-| **RF-13** | **Opt-in Q8 / int16 KV cache + late-tool prefix preservation** | Strix Halo (ROCm) | Roof shift (long-context multi-user KV & prefix reuse) | Default f16 logits byte-identical; ~2x KV & disk snapshot reduction; long-prompt parity gate; mid-chat tool addition preserves prior `cache_n` | Keep default-off until quality gate passes across 16k-32k | Item 14 |
+| **RF-11** | **Unify continuous prefill/decode chunk mixing** (cover cached suffixes, `<96`, and `>4,096` busy prompts without stalling decode slots) — **DONE 2026-12-30 (already implemented; live test PASS)** | Strix Halo (ROCm) | `eta_sched` + `eta_traffic` (weight reuse across decode+prefill) | Audit: `m_prefill_step` runs chunked prefill (`PREFILL_SLICE`) or short suffix (`<96`) per tick while active slots decode; packed prefill advances one layer per tick; cached suffix bases (`pf_base`) and `>4,096` prompts use chunked path. Rebuilt current host, live `test_busy_packed_prefill_overlaps_active_decode` **PASS** (33.6 s; health max latency <0.35 s while 9.5k-token prompt prefills). | Mixed-load replenishing bench (`steady_tps`, `agg_tps`, p95 ITL, `tail_s`) not run in this step; no scheduler code changes needed | Items 12, 14 |
+| **RF-12** | **Sweep and verify joint `(B, W)` MoE kernel crossover & width table** — **DONE 2026-12-30** | Strix Halo (ROCm) | `eta_algo` + `eta_traffic` (avoid MoE re-reads and over-drafting) | Measured `batch-gen` and `batch-dflash-gen` (adaptive depth=3 + fixed depth 1-3) across `B=1,2,4,8`: plain 57.7/95.5/141.8/229-230 t/s; adaptive spec 70.6/173.6/212.3/212.6-219.9 t/s; verify pass 20.6/26.7/34.1/61.6-63.9 ms. At `B=8` plain AR beats spec (paired 229-230 vs 213-220 t/s); at `B=4` spec is 1.50x plain. Table in §3. | Adaptive-width HIP graphs stay disabled (item 12); `W*(8)=1` (AR) | Items 2, 12 |
+| **RF-13** | **Opt-in Q8 / int16 KV cache + late-tool prefix preservation** — **PARTIAL 2026-12-30 (prefix preservation already implemented; KV quantization blocked)** | Strix Halo (ROCm) | Roof shift (long-context multi-user KV & prefix reuse) | Late-tool prefix preservation is already implemented: system prefix includes reasoning/tools/developer messages, `cache_prefix_messages`/`cache_prefix_tokens` capture custom boundaries, and `docs/server-api.md` documents reuse; VM tests cover prefix copy. Remaining Q8/int16 KV needs Gufo attention-kernel dtype/quant changes or a new pure-Blood attention kernel; no KV-quant path exists in current `kernels_attention.hip.cpp` (f16 cache only). | Keep KV quant default-off until 16k-32k quality gate; prefix-preservation portion done | Item 14 |
 
 ### Group E — Workload 4: Apple Silicon (M5 Metal)
 
@@ -402,4 +441,4 @@ in one place.
 
 | ID | Task | Platform | Lever | Concrete command / acceptance gate | Kill / stop criterion | Backlog ref |
 |---|---|---|---|---|---|---|
-| **RF-18** | **Run the 4-step roofline intake gate before writing any code for a new model or hardware target** | All | Prevents wasted kernel work | 1. Run hardware probes (`vk-probe`/`read-bw`/`coop-probe`/`metal-probe`) on target.<br>2. Run `vein roofline MODEL.gguf` (`RF-01`) to compute `T_roof`, `N_ridge`, `S*`, `W*`, and per-class Amdahl caps.<br>3. Measure pinned baseline (`llama.cpp` / MLX / Gufo) in the same thermal/load window and compute `T_actual / T_roof`.<br>4. Confirm >=1.5x end-to-end headroom exists (per [`../VISION.md`](../VISION.md)) before starting kernel work; otherwise record a measured "do not build". | Stop immediately if baseline is already >=75% of `T_roof` on the target workload and no roof-shifting lever (quant, spec, batching, state compression) is acceptable | New (item 15) |
+| **RF-18** | **Run the 4-step roofline intake gate before writing any code for a new model or hardware target** — **DONE 2026-12-30 (worked on Qwen3.8-27B/gfx1151)** | All | Prevents wasted kernel work | 1. Hardware probes: `P_max=54.5 TF`, `B_DRAM=222.7 GB/s`, `B_LLC=1064.5 GB/s` (gfx1151).<br>2. `vein roofline` Qwen3.8-27B Q4_K_XL: dense 24.72 B params; 4,501-token prefill roof 4,083.6 ms/1,102 t/s; decode with state roof 79.9 ms/12.5 t/s.<br>3. Pinned llama.cpp Vulkan baseline: prefill 432.6 t/s (10,403.5 ms), decode 11.79 t/s (84.8 ms/tok).<br>4. Prefill 39.2% of roof (2.55x headroom) -> proceed on ROCm dense kernels; decode 93.4% of roof (1.06x) -> record do not build. Worked table in §5. | Stop if baseline >=75% of roof on target workload and no roof-shifting lever; decode path rejected | New (item 15) |
