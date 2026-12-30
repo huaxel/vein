@@ -7,6 +7,8 @@ const MSLOTS: u64 = 8
 /// Rows processed in one synchronous prefill step. Long passes otherwise
 /// block HTTP handling for the whole pass; keep slices aligned to four rows.
 const PREFILL_SLICE: u64 = 512
+/// Grace period for active streams after SIGINT/SIGTERM before aborting them.
+const SHUTDOWN_GRACE_NS: u64 = 5_000_000_000u64
 
 struct MSlot {
     active: bool,
@@ -141,12 +143,14 @@ priv fn m_slot_new() -> MSlot {
 }
 
 priv fn m_allow_for(path: str, webui: bool) -> str {
-    if path == "/health" || path == "/v1/models" || path == "/props" || path == "/slots" {
+    if path == "/health" || path == "/v1/models" || path == "/props" || path == "/slots" ||
+       path == "/models/status" {
         return "GET, HEAD, OPTIONS"
     }
-    if path == "/tokenize" || path == "/slots/unpin" || path == "/v1/completions" ||
-       path == "/completion" || path == "/v1/completion" || path == "/v1/chat/completions" ||
-       path == "/chat/completions" || path == "/v1/messages" || path == "/v1/messages/count_tokens" {
+    if path == "/tokenize" || path == "/slots/unpin" || path == "/models/unload" ||
+       path == "/v1/completions" || path == "/completion" || path == "/v1/completion" ||
+       path == "/v1/chat/completions" || path == "/chat/completions" ||
+       path == "/v1/messages" || path == "/v1/messages/count_tokens" {
         return "POST, OPTIONS"
     }
     if path == "/" && webui { return "GET, OPTIONS" }
@@ -157,14 +161,23 @@ priv fn m_method_ok(method: str, path: str, webui: bool) -> bool {
     if method == "OPTIONS" { return true }
     if method == "GET" || method == "HEAD" {
         return path == "/health" || path == "/v1/models" || path == "/props" || path == "/slots" ||
-            (path == "/" && method == "GET" && webui)
+            path == "/models/status" || (path == "/" && method == "GET" && webui)
     }
     if method == "POST" {
-        return path == "/tokenize" || path == "/slots/unpin" || path == "/v1/completions" ||
-            path == "/completion" || path == "/v1/completion" || path == "/v1/chat/completions" ||
-            path == "/chat/completions" || path == "/v1/messages" || path == "/v1/messages/count_tokens"
+        return path == "/tokenize" || path == "/slots/unpin" || path == "/models/unload" ||
+            path == "/v1/completions" || path == "/completion" || path == "/v1/completion" ||
+            path == "/v1/chat/completions" || path == "/chat/completions" ||
+            path == "/v1/messages" || path == "/v1/messages/count_tokens"
     }
     false
+}
+
+/// Routes whose handling needs the loaded model (or its tokenizer/chat
+/// template) and therefore trigger a lazy reload when unloaded.
+priv fn m_is_inference_path(path: str) -> bool {
+    path == "/v1/completions" || path == "/completion" || path == "/v1/completion" ||
+        path == "/v1/chat/completions" || path == "/chat/completions" ||
+        path == "/v1/messages" || path == "/v1/messages/count_tokens"
 }
 
 priv fn sr_err_for(anthropic: bool, status: u64, msg: str) -> str {
@@ -521,6 +534,192 @@ priv fn m_slots_body(slots: Vec<MSlot>) -> str {
     }
     b.push("]")
     b
+}
+
+priv fn m_models_status_body(model_id: str, loaded: bool, slots: Vec<MSlot>) -> str {
+    let c = m_slot_counts(slots)
+    let pinned: u64 = 0u64
+    let i: u64 = 0u64
+    while i < MSLOTS && i < slots.len() {
+        if slots[i].pinned_prefix { pinned += 1u64 }
+        i += 1u64
+    }
+    let busy = loaded && (c.active > 0u64 || c.prefilling > 0u64 || c.pending > 0u64)
+    let b = "{\"model\":"
+    b.push(vein.api_core.sr_json_str(model_id))
+    b.push(",\"loaded\":")
+    b.push(if loaded { "true" } else { "false" })
+    b.push(",\"busy\":")
+    b.push(if busy { "true" } else { "false" })
+    b.push(",\"active\":")
+    b.push_u64(c.active)
+    b.push(",\"prefilling\":")
+    b.push_u64(c.prefilling)
+    b.push(",\"pending\":")
+    b.push_u64(c.pending)
+    b.push(",\"pinned\":")
+    b.push_u64(pinned)
+    b.push(",\"slots\":")
+    b.push_u64(MSLOTS)
+    b.push("}")
+    b
+}
+
+priv fn m_unload_body(model_id: str) -> str {
+    let b = "{\"model\":"
+    b.push(vein.api_core.sr_json_str(model_id))
+    b.push(",\"unloaded\":true,\"loaded\":false}")
+    b
+}
+
+/// Drain every pending watched signal; true when at least one arrived.
+priv fn m_drain_signals(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { std.sys.IoError } {
+    let any = false
+    let done = false
+    while !done {
+        match std.sys.Signals.try_recv(w)? {
+            .Some { value: _ } => { any = true },
+            .None => { done = true },
+        }
+    }
+    any
+}
+
+/// Remove all temporary prompt-cache save files in the server's cache directory.
+priv fn m_disk_clean_tmp(dir: str) needs { std.sys.Fs } {
+    if dir.len() == 0u64 { return () }
+    let entries = std.sys.Fs.list(dir) ?? Vec.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.kind == std.sys.FileKind.File && e.name.contains(".tmp") {
+            let path = std.path.join(dir, e.name)
+            let _ = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn m_free_wide(wide: [WideSnap]) needs { Hip } {
+    let i: u64 = 0u64
+    while i < wide.len {
+        let w = wide[i]
+        for p in [w.snap_state, w.snap_conv, w.snap_ple, w.w_state, w.w_conv, w.w_ple] {
+            if p != 0u64 {
+                let _r = Hip.hipFree(p)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Free per-slot GPU snapshot buffers and host snapshot allocations.
+priv fn m_free_slots_gpu(slots: Vec<MSlot>) needs { Hip, CMem, std.Unsafe } {
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        let sl = slots[i]
+        let l: u64 = 0u64
+        while l < sl.snap_conv.len() {
+            if sl.snap_conv[l] != 0u64 { let _r = Hip.hipFree(sl.snap_conv[l]) }
+            l += 1u64
+        }
+        l = 0u64
+        while l < sl.snap_state.len() {
+            if sl.snap_state[l] != 0u64 { let _r = Hip.hipFree(sl.snap_state[l]) }
+            l += 1u64
+        }
+        l = 0u64
+        while l < sl.snap_ple.len() {
+            if sl.snap_ple[l] != 0u64 { let _r = Hip.hipFree(sl.snap_ple[l]) }
+            l += 1u64
+        }
+        if sl.snap_logits != 0u64 { let _r = Hip.hipFree(sl.snap_logits) }
+        if sl.sys_snap_logits != 0u64 { let _r = Hip.hipFree(sl.sys_snap_logits) }
+        if sl.usr_snap_logits != 0u64 { let _r = Hip.hipFree(sl.usr_snap_logits) }
+        if sl.pf_feats != 0u64 { let _r = Hip.hipFree(sl.pf_feats) }
+        l = 0u64
+        while l < sl.sys_snap_conv.len() {
+            if sl.sys_snap_conv[l] != 0u64 { CMem.free(std.ffi.Ptr<u8>.from_raw(sl.sys_snap_conv[l])) }
+            if sl.sys_snap_state[l] != 0u64 { CMem.free(std.ffi.Ptr<u8>.from_raw(sl.sys_snap_state[l])) }
+            if sl.sys_snap_ple[l] != 0u64 { CMem.free(std.ffi.Ptr<u8>.from_raw(sl.sys_snap_ple[l])) }
+            l += 1u64
+        }
+        l = 0u64
+        while l < sl.usr_snap_conv.len() {
+            if sl.usr_snap_conv[l] != 0u64 { CMem.free(std.ffi.Ptr<u8>.from_raw(sl.usr_snap_conv[l])) }
+            if sl.usr_snap_state[l] != 0u64 { CMem.free(std.ffi.Ptr<u8>.from_raw(sl.usr_snap_state[l])) }
+            if sl.usr_snap_ple[l] != 0u64 { CMem.free(std.ffi.Ptr<u8>.from_raw(sl.usr_snap_ple[l])) }
+            l += 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Close every connection still waiting for request bytes.
+priv fn m_close_conns(mut poller: std.sys.Poller, mut conns: Vec<SrConn>) needs { std.sys.Poll, std.sys.Net } {
+    let i: u64 = 0u64
+    while i < conns.len() {
+        let c = conns[i]
+        let _ = try {
+            std.sys.Poll.deregister(mut poller, c.raw)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        m_close_raw(c.raw)
+        i += 1u64
+    }
+    conns.clear()
+}
+
+/// Reject queued (not yet prefilling) slots and any packed prefill when
+/// shutdown begins; active and prefilling work may still drain.
+priv fn m_shutdown_reject_pending(mut slots: Vec<MSlot>, mut pack: PackRun) needs { std.Unsafe, Hip, std.sys.Net } {
+    if pack.feats != 0u64 {
+        let _r = Hip.hipFree(pack.feats)
+        pack.feats = 0u64
+    }
+    pack.active = false
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        if slots[i].pending {
+            m_prefill_error(mut slots, i, 503u64, "server shutting down")
+        }
+        i += 1u64
+    }
+}
+
+/// Finish or abort every in-flight slot cleanly: active streams receive their
+/// final frames, pending/prefilling requests receive a 503 or SSE error.
+priv fn m_abort_all_slots(
+    mut slots: Vec<MSlot>, model_id: str, mut pack: PackRun
+) needs { std.Unsafe, Hip, std.sys.Net, lbs.CAlloc, std.sys.Clock } {
+    if pack.feats != 0u64 {
+        let _r = Hip.hipFree(pack.feats)
+        pack.feats = 0u64
+    }
+    pack.active = false
+    let now = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        if slots[i].pending || slots[i].prefilling {
+            m_prefill_error(mut slots, i, 503u64, "server shutting down")
+        } else if slots[i].active {
+            slots[i].finish = "stop"
+            let dec = if slots[i].decode_start_ns > 0u64 && now > slots[i].decode_start_ns {
+                now - slots[i].decode_start_ns
+            } else {
+                0u64
+            }
+            m_finish_slot(mut slots, i, model_id, dec)
+        }
+        i += 1u64
+    }
 }
 
 priv fn m_snapshot_cache(mut slots: Vec<MSlot>, si: u64) {
@@ -1576,25 +1775,87 @@ priv fn m_prompt_text(parsed: std.json.Value, is_chat: bool) -> (str, bool) fail
 }
 
 /// Handle one parsed request; static endpoints are answered directly.
-priv fn m_handle_request(
-    req: vein.api_core.ServeRequest, raw: i32, tok: u64, eos: u64, think_end_id: u64, model_id: str,
-    chat_tmpl: str, webui_path: str, cache_dir: str, cache_max: u64, ws: [Blk], sts_all: Vec<LState>, h: Head,
-    src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
-    mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
-    mut sw: lbs.Work, mut vcache: MVocabCsr
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+priv fn m_serve_tokenize(
+    req: vein.api_core.ServeRequest, raw: i32, tok: u64, rid: str, is_anthropic: bool
+) needs { std.sys.Net, lbt.CAlloc, std.Unsafe } {
+    let parsed = try {
+        std.json.Value.parse_bytes(req.body[..])?
+    } catch {
+        std.json.Bad { .. } => {
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: malformed JSON body"), req.origin, rid)
+            m_close_raw(raw)
+            return ()
+        },
+    }
+    let content = ""
+    let have_content = false
+    match vein.chat_template.jget(parsed, "content") {
+        .Some(v) => match v {
+            .Str { value } => {
+                content = value
+                have_content = true
+            },
+            _ => {
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: content must be a string"), req.origin, rid)
+                m_close_raw(raw)
+                return ()
+            },
+        },
+        .None => (),
+    }
+    if !have_content {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: missing content"), req.origin, rid)
+        m_close_raw(raw)
+        return ()
+    }
+    let add_special = sr_get_bool(parsed, "add_special", true)
+    let parse_special = sr_get_bool(parsed, "parse_special", true)
+    let cb = std.bytes.of_str(content)
+    let ids = try {
+        lbt.tokenize_text(tok, cb[..], add_special, parse_special)?
+    } catch {
+        std.Malformed { .. } => {
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid)
+            m_close_raw(raw)
+            return ()
+        },
+        lbt.OutOfMemory { .. } => {
+            let _ = sr_http_raw_rid(raw, 500u64, "application/json", sr_err_body("out of memory"), req.origin, rid)
+            m_close_raw(raw)
+            return ()
+        },
+    }
+    let tb = "{\"tokens\":["
+    let ti: u64 = 0
+    while ti < ids.len() {
+        if ti > 0u64 { tb.push(",") }
+        tb.push_u64(ids[ti].to_u64())
+        ti += 1
+    }
+    tb.push("]}")
+    let _ = sr_http_raw_rid(raw, 200u64, "application/json", tb, req.origin, rid)
+    m_close_raw(raw)
+}
+
+/// Handle loopback/CORS checks and the model-independent routes shared by the
+/// loaded and unloaded server loops. Returns true when it answered and closed
+/// `raw`; inference routes, `/slots/unpin`, and `/models/unload` return false.
+priv fn m_serve_common(
+    req: vein.api_core.ServeRequest, raw: i32, tok: u64, model_id: str,
+    chat_tmpl: str, webui_path: str, loaded: bool, slots: Vec<MSlot>
+) -> bool needs { std.sys.Net, lbt.CAlloc, std.Unsafe } {
     let is_count = req.path == "/v1/messages/count_tokens"
     let is_anthropic = is_count || req.path == "/v1/messages"
     let rid = req.request_id.clone()
     if vein.api_core.sr_access_refusal(req.method, req.host, req.origin, req.content_type) is .Some(refused) {
         let _ = sr_http_raw_rid(raw, refused.status, "application/json", sr_err_for(is_anthropic, refused.status, refused.message), "", rid)
         m_close_raw(raw)
-        return false
+        return true
     }
     if req.method == "OPTIONS" && vein.api_core.sr_preflight_path(req.path) {
         let _ = sr_preflight_raw_rid(raw, req.origin, req.acrh, rid)
         m_close_raw(raw)
-        return false
+        return true
     }
     let allow = m_allow_for(req.path, webui_path.len() > 0u64)
     if allow.len() > 0u64 && !m_method_ok(req.method, req.path, webui_path.len() > 0u64) {
@@ -1605,7 +1866,7 @@ priv fn m_handle_request(
             sr_http_raw_allow_rid(raw, 405u64, "application/json", msg, req.origin, rid, allow)
         }
         m_close_raw(raw)
-        return false
+        return true
     }
     if (req.method == "GET" || req.method == "HEAD") && req.path == "/health" {
         let body = "{\"status\":\"ok\"}"
@@ -1615,7 +1876,7 @@ priv fn m_handle_request(
             sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
         }
         m_close_raw(raw)
-        return false
+        return true
     }
     if (req.method == "GET" || req.method == "HEAD") && req.path == "/v1/models" {
         let body = "{\"object\":\"list\",\"data\":[{\"id\":"
@@ -1627,7 +1888,7 @@ priv fn m_handle_request(
             sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
         }
         m_close_raw(raw)
-        return false
+        return true
     }
     if (req.method == "GET" || req.method == "HEAD") && req.path == "/props" {
         let body = sr_props(model_id, chat_tmpl, MSLOTS)
@@ -1637,76 +1898,96 @@ priv fn m_handle_request(
             sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
         }
         m_close_raw(raw)
-        return false
+        return true
     }
     if (req.method == "GET" || req.method == "HEAD") && req.path == "/slots" {
-        let body = m_slots_body(slots)
+        let body = if loaded { m_slots_body(slots) } else { "[]" }
         let _ = if req.method == "HEAD" {
             sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid)
         } else {
             sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
         }
         m_close_raw(raw)
-        return false
+        return true
+    }
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/models/status" {
+        let body = m_models_status_body(model_id, loaded, slots)
+        let _ = if req.method == "HEAD" {
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid)
+        } else {
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
+        }
+        m_close_raw(raw)
+        return true
     }
     if req.method == "POST" && req.path == "/tokenize" {
-        let parsed = try {
-            std.json.Value.parse_bytes(req.body[..])?
-        } catch {
-            std.json.Bad { .. } => {
-                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: malformed JSON body"), req.origin, rid)
-                m_close_raw(raw)
-                return false
-            },
-        }
-        let content = ""
-        let have_content = false
-        match vein.chat_template.jget(parsed, "content") {
-            .Some(v) => match v {
-                .Str { value } => {
-                    content = value
-                    have_content = true
-                },
-                _ => {
-                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: content must be a string"), req.origin, rid)
+        m_serve_tokenize(req, raw, tok, rid, is_anthropic)
+        return true
+    }
+    false
+}
+
+/// Answer requests while the model is unloaded. Inference routes are handled by
+/// the caller (which reloads the model first); everything else stays available.
+priv fn m_handle_unloaded_request(
+    req: vein.api_core.ServeRequest, raw: i32, tok: u64, model_id: str,
+    chat_tmpl: str, webui_path: str
+) needs { std.sys.Net, std.sys.Fs, lbt.CAlloc, std.Unsafe } {
+    let is_anthropic = req.path == "/v1/messages/count_tokens" || req.path == "/v1/messages"
+    let rid = req.request_id.clone()
+    let empty_slots: Vec<MSlot> = Vec.new()
+    if m_serve_common(req, raw, tok, model_id, chat_tmpl, webui_path, false, empty_slots) {
+        return ()
+    }
+    if req.method == "POST" && req.path == "/slots/unpin" {
+        let id: i64 = -1i64
+        if req.body.len() > 0u64 {
+            let parsed = try {
+                std.json.Value.parse_bytes(req.body[..])?
+            } catch {
+                std.json.Bad { .. } => {
+                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid request"), req.origin, rid)
                     m_close_raw(raw)
-                    return false
+                    return ()
                 },
-            },
-            .None => (),
+            }
+            id = sr_get_i64(parsed, "id", -1i64)
         }
-        if !have_content {
-            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: missing content"), req.origin, rid)
+        if id < -1i64 || id >= MSLOTS.to_i64() {
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "slot id out of range"), req.origin, rid)
             m_close_raw(raw)
-            return false
+            return ()
         }
-        let add_special = sr_get_bool(parsed, "add_special", true)
-        let parse_special = sr_get_bool(parsed, "parse_special", true)
-        let cb = std.bytes.of_str(content)
-        let ids = try {
-            lbt.tokenize_text(tok, cb[..], add_special, parse_special)?
-        } catch {
-            std.Malformed { .. } => {
-                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid)
-                m_close_raw(raw)
-                return false
-            },
-            lbt.OutOfMemory { .. } => {
-                let _ = sr_http_raw_rid(raw, 500u64, "application/json", sr_err_body("out of memory"), req.origin, rid)
-                m_close_raw(raw)
-                return false
-            },
-        }
-        let tb = "{\"tokens\":["
-        let ti: u64 = 0
-        while ti < ids.len() {
-            if ti > 0u64 { tb.push(",") }
-            tb.push_u64(ids[ti].to_u64())
-            ti += 1
-        }
-        tb.push("]}")
-        let _ = sr_http_raw_rid(raw, 200u64, "application/json", tb, req.origin, rid)
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", "{\"unpinned\":0}", req.origin, rid)
         m_close_raw(raw)
+        return ()
+    }
+    if req.method == "POST" && req.path == "/models/unload" {
+        let body = m_unload_body(model_id)
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
+        m_close_raw(raw)
+        return ()
+    }
+    if req.method == "GET" && webui_path.len() > 0u64 {
+        let rp = if req.path == "/" { "/index.html" } else { req.path.clone() }
+        m_serve_webui(raw, webui_path, rp, req.origin, rid, is_anthropic)
+    } else {
+        let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin, rid)
+    }
+    m_close_raw(raw)
+}
+
+priv fn m_handle_request(
+    req: vein.api_core.ServeRequest, raw: i32, tok: u64, eos: u64, think_end_id: u64, model_id: str,
+    chat_tmpl: str, webui_path: str, cache_dir: str, cache_max: u64, ws: [Blk], sts_all: Vec<LState>, h: Head,
+    src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
+    mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
+    mut sw: lbs.Work, mut vcache: MVocabCsr, mut unload_requested: bool
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+    let is_count = req.path == "/v1/messages/count_tokens"
+    let is_anthropic = is_count || req.path == "/v1/messages"
+    let rid = req.request_id.clone()
+    if m_serve_common(req, raw, tok, model_id, chat_tmpl, webui_path, true, slots) {
         return false
     }
     if req.method == "POST" && req.path == "/slots/unpin" {
@@ -1733,6 +2014,18 @@ priv fn m_handle_request(
         body.push_u64(n)
         body.push("}")
         let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
+        m_close_raw(raw)
+        return false
+    }
+    if req.method == "POST" && req.path == "/models/unload" {
+        let c = m_slot_counts(slots)
+        if c.active > 0u64 || c.prefilling > 0u64 || c.pending > 0u64 {
+            let _ = sr_http_raw_rid(raw, 503u64, "application/json", sr_err_for(false, 503u64, "busy: cannot unload while requests are active"), req.origin, rid)
+        } else {
+            unload_requested = true
+            let body = m_unload_body(model_id)
+            let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
+        }
         m_close_raw(raw)
         return false
     }
@@ -2344,7 +2637,7 @@ priv fn m_slot_counts(slots: Vec<MSlot>) -> MSlotCounts {
     let prefilling: u64 = 0
     let pending: u64 = 0
     let i: u64 = 0
-    while i < MSLOTS {
+    while i < MSLOTS && i < slots.len() {
         if slots[i].active {
             active += 1u64
         }
@@ -2575,6 +2868,114 @@ priv fn m_admit_pending(
     }
 }
 
+/// Accept and advance connections while the model is unloaded. Static routes
+/// answer immediately; the first inference request is left open and reported
+/// back so the caller can load the model and hand it to `m_handle_request`.
+priv fn m_step_unloaded_conns(
+    listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<SrConn>,
+    tok: u64, model_id: str, chat_tmpl: str, webui_path: str,
+    mut pending_req: Option<vein.api_core.ServeRequest>, mut pending_raw: i32
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, std.Unsafe, Sock } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+    let accepting = true
+    while accepting {
+        let conn = try {
+            std.sys.Net.accept_nonblocking(listener)?
+        } catch {
+            std.sys.IoError { .. } => {
+                accepting = false
+                continue
+            },
+        }
+        let raw = sr_raw_fd(conn)
+        let _ = std.os.into_raw(move conn)
+        if conns.len() >= SR_MAX_CONNS || !sr_set_nonblocking_raw(raw, true) {
+            m_close_raw(raw)
+            continue
+        }
+        let registered = try {
+            std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: raw.to_u64() + 2u64 }, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !registered {
+            m_close_raw(raw)
+            continue
+        }
+        conns.push(SrConn { raw: raw, rx: std.bytes.Bytes.new(), last_scan: 0u64, deadline: std.sys.Clock.now() + SR_READ_TIMEOUT_NS })
+    }
+    let need_load = false
+    let take = conns.len()
+    let kept: Vec<SrConn> = Vec.new()
+    let i: u64 = 0
+    while i < take {
+        if need_load { break }
+        let c = try {
+            conns.swap_remove(0u64)?
+        } catch {
+            std.NotFound { .. } => {
+                break
+            },
+        }
+        let last0 = c.last_scan
+        let step_res = sr_conn_step(c.raw, mut c.rx, last0)
+        c.last_scan = step_res.0
+        match step_res.1 {
+            .More => {
+                if std.sys.Clock.now() >= c.deadline {
+                    let _ = try {
+                        std.sys.Poll.deregister(mut poller, c.raw)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    m_close_raw(c.raw)
+                } else {
+                    kept.push(c)
+                }
+            },
+            .Whole { req } => {
+                let _ = try {
+                    std.sys.Poll.deregister(mut poller, c.raw)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                sr_prepare_write(c.raw)
+                if req.method == "POST" && m_is_inference_path(req.path) {
+                    if vein.api_core.sr_access_refusal(req.method, req.host, req.origin, req.content_type) is .Some(refused) {
+                        let is_anth = req.path == "/v1/messages/count_tokens" || req.path == "/v1/messages"
+                        let _ = sr_http_raw_rid(c.raw, refused.status, "application/json", sr_err_for(is_anth, refused.status, refused.message), "", req.request_id)
+                        m_close_raw(c.raw)
+                    } else {
+                        pending_req = .Some(req)
+                        pending_raw = c.raw
+                        need_load = true
+                    }
+                } else {
+                    m_handle_unloaded_request(req, c.raw, tok, model_id, chat_tmpl, webui_path)
+                }
+            },
+            .Bad => {
+                let _ = try {
+                    std.sys.Poll.deregister(mut poller, c.raw)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                sr_prepare_write(c.raw)
+                let _ = sr_http_raw(c.raw, 400u64, "application/json", vein.api_core.sr_json_error_body("malformed request"), "")
+                m_close_raw(c.raw)
+            },
+        }
+        i += 1u64
+    }
+    for c in move kept {
+        conns.push(c)
+    }
+    need_load
+}
+
 /// Accept ready connections and advance every partial request without
 /// blocking; a whole request is handed to the synchronous request handler
 /// with its socket switched back to blocked writes under a send timeout.
@@ -2584,7 +2985,7 @@ priv fn m_step_conns(
     chat_tmpl: str, webui_path: str, cache_dir: str, cache_max: u64, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
-    mut sw: lbs.Work, mut vcache: MVocabCsr
+    mut sw: lbs.Work, mut vcache: MVocabCsr, mut unload_requested: bool
 ) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, Sock } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let did = false
     let accepting = true
@@ -2622,6 +3023,7 @@ priv fn m_step_conns(
     let kept: Vec<SrConn> = Vec.new()
     let i: u64 = 0
     while i < take {
+        if unload_requested { break }
         let c = try {
             conns.swap_remove(0u64)?
         } catch {
@@ -2656,7 +3058,7 @@ priv fn m_step_conns(
                 }
                 sr_prepare_write(c.raw)
                 let close_needed = try {
-                    let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, cache_dir, cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw, mut vcache)?
+                    let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, cache_dir, cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw, mut vcache, mut unload_requested)?
                     false
                 } catch {
                     std.Malformed { .. } => {
@@ -2910,7 +3312,7 @@ priv fn m_prefill_step(
     (next_rr, true)
 }
 
-pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let prompt_cache_root = std.sys.Env.var("VEIN_PROMPT_CACHE_DIR") ?? ""
     let prompt_cache_dir = if prompt_cache_root.len() > 0u64 {
         let d = prompt_cache_root.clone()
@@ -2931,6 +3333,46 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     }
     let sw = lbs.work_new()
     defer lbs.work_free(move sw)
+    let chat_tmpl = tokenizer_chat_template_file(path0) ?? ""
+    let tok = tokenizer_open_file(path0)?
+    if tok == 0u64 {
+        fail std.Malformed { at: 520u64 }
+    }
+    defer lbt.destroy(tok)
+    let sp = lbt.special_ids(tok)
+    let eos = sp.1
+    let te_ids = lbt.tokenize_text(tok, std.bytes.of_str("</think>")[..], false, true)?
+    let think_end_id: u64 = if te_ids.len() == 1u64 { te_ids[0].to_u64() } else { 0u64 }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poller, sr_raw_fd(listener), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer {
+        let _ = try {
+            std.sys.Signals.close(move signals)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let sig_fd: Option<std.os.BorrowedFd> = std.sys.Signals.poll_fd(signals)
+    let have_sig_fd = false
+    if sig_fd is .Some(sfd) {
+        std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+        have_sig_fd = true
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.new()
+    let conns: Vec<SrConn> = Vec.new()
+    let vcache = m_vocab_csr_init()
+    let pending_req: Option<vein.api_core.ServeRequest> = .None
+    let pending_raw: i32 = -1i32
+    let exit_server = false
+    let loaded = true
+    std.sys.Stdio.write_out("vein serve: listening on 127.0.0.1:$port ($MSLOTS slots)\n")?
+    while !exit_server {
+        if loaded {
     let bm = load_batch_model(path0, path1)?
     let cat = bm.cat
     let src = bm.src
@@ -3033,16 +3475,6 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     let pack_pos_dev = dev(MSLOTS * 8)?
     let pbuf_rows: u64 = 128
     let pbuf = alloc_bufs(128)?
-    let chat_tmpl = tokenizer_chat_template_file(path0) ?? ""
-    let tok = tokenizer_open_file(path0)?
-    if tok == 0u64 {
-        fail std.Malformed { at: 520u64 }
-    }
-    defer lbt.destroy(tok)
-    let sp = lbt.special_ids(tok)
-    let eos = sp.1
-    let te_ids = lbt.tokenize_text(tok, std.bytes.of_str("</think>")[..], false, true)?
-    let think_end_id: u64 = if te_ids.len() == 1u64 { te_ids[0].to_u64() } else { 0u64 }
     let gslot: u64 = host_mem(8)?
     hip_ok(Graph.hipStreamCreate(gslot), 92)?
     let gst: u64 = std.ffi.Ptr<u64>.from_raw(gslot).read()
@@ -3142,20 +3574,89 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     let df_si = MSLOTS
     let df_copy_w = 16u64
     let df_resume = NO_RESUME
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
-    defer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.set_nonblocking(listener, true)?
-    let poller = std.sys.Poll.open()?
-    std.sys.Poll.register(mut poller, sr_raw_fd(listener), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-    let evs: Vec<std.sys.PollEvent> = Vec.new()
-    let conns: Vec<SrConn> = Vec.new()
-    let pack = m_pack_new()
-    let vcache = m_vocab_csr_init()
-    std.sys.Stdio.write_out("vein serve: listening on 127.0.0.1:$port ($MSLOTS slots)\n")?
-    while true {
+            let pack = m_pack_new()
+            let unload_requested = false
+            let shutting_down = false
+            let shutdown_forced = false
+            let drain_deadline = 0u64
+            let listener_registered = true
+            if m_drain_signals(signals)? {
+                shutting_down = true
+                drain_deadline = std.sys.Clock.now() + SHUTDOWN_GRACE_NS
+                let _ = try {
+                    std.sys.Poll.deregister(mut poller, sr_raw_fd(listener))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                listener_registered = false
+                m_close_conns(mut poller, mut conns)
+                m_shutdown_reject_pending(mut slots, mut pack)
+            }
+            let pending = std.mem.replace(mut pending_req, .None)
+            let start_woke = false
+            match pending {
+                .Some { value: req } => {
+                    let raw_p = pending_raw
+                    pending_raw = -1i32
+                    if shutting_down {
+                        let is_anth = req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens"
+                        let _ = sr_http_raw_rid(raw_p, 503u64, "application/json", sr_err_for(is_anth, 503u64, "server shutting down"), req.origin, req.request_id)
+                        m_close_raw(raw_p)
+                    } else {
+                        start_woke = true
+                        let close_needed = try {
+                            let _ = m_handle_request(req, raw_p, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw, mut vcache, mut unload_requested)?
+                            false
+                        } catch {
+                            std.Malformed { .. } => {
+                                let _ = sr_http_raw(raw_p, 500u64, "application/json", vein.api_core.sr_json_error_body("internal error"), "")
+                                true
+                            },
+                            std.sys.IoError { .. } => true,
+                            lbt.OutOfMemory { .. } => true,
+                        }
+                        if close_needed { m_close_raw(raw_p) }
+                    }
+                },
+                .None => (),
+            }
+            while !exit_server && !unload_requested {
+        if m_drain_signals(signals)? {
+            if shutting_down {
+                shutdown_forced = true
+            } else {
+                shutting_down = true
+                drain_deadline = std.sys.Clock.now() + SHUTDOWN_GRACE_NS
+                if listener_registered {
+                    let _ = try {
+                        std.sys.Poll.deregister(mut poller, sr_raw_fd(listener))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    listener_registered = false
+                }
+                m_close_conns(mut poller, mut conns)
+                m_shutdown_reject_pending(mut slots, mut pack)
+            }
+        }
         let counts0 = m_slot_counts(slots)
         let b_act = counts0.active
-        let timeout: Option<u64> = if counts0.active == 0u64 && counts0.prefilling == 0u64 && counts0.pending == 0u64 && !pack.active {
+        let work_left = counts0.active > 0u64 || counts0.prefilling > 0u64 || counts0.pending > 0u64 || pack.active
+        if shutting_down {
+            let now_s = std.sys.Clock.now()
+            if !work_left || shutdown_forced || now_s >= drain_deadline {
+                if work_left {
+                    m_abort_all_slots(mut slots, model_id, mut pack)
+                }
+                exit_server = true
+                break
+            }
+        }
+        let timeout: Option<u64> = if shutting_down {
+            .Some(0u64)
+        } else if counts0.active == 0u64 && counts0.prefilling == 0u64 && counts0.pending == 0u64 && !pack.active {
             if conns.len() > 0u64 {
                 let now0 = std.sys.Clock.now()
                 let wait0 = SR_READ_TIMEOUT_NS
@@ -3168,6 +3669,8 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                     ci0 += 1u64
                 }
                 .Some(wait0)
+            } else if !have_sig_fd {
+                .Some(100_000_000u64)
             } else {
                 .None
             }
@@ -3175,12 +3678,38 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             .Some(0u64)
         }
         let ne = std.sys.Poll.wait(mut poller, mut evs, timeout)?
-        let did_conn = if ne > 0u64 || conns.len() > 0u64 {
-            m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw, mut vcache)?
+        if m_drain_signals(signals)? {
+            if shutting_down {
+                shutdown_forced = true
+            } else {
+                shutting_down = true
+                drain_deadline = std.sys.Clock.now() + SHUTDOWN_GRACE_NS
+                if listener_registered {
+                    let _ = try {
+                        std.sys.Poll.deregister(mut poller, sr_raw_fd(listener))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    listener_registered = false
+                }
+                m_close_conns(mut poller, mut conns)
+                m_shutdown_reject_pending(mut slots, mut pack)
+            }
+        }
+        if shutting_down && shutdown_forced {
+            m_abort_all_slots(mut slots, model_id, mut pack)
+            exit_server = true
+            break
+        }
+        let did_conn = if !shutting_down && (ne > 0u64 || conns.len() > 0u64) {
+            m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw, mut vcache, mut unload_requested)?
         } else {
             false
         }
-        let woke = did_conn
+        if unload_requested { break }
+        let woke = did_conn || start_woke
+        start_woke = false
         let pack_layer = false
         if pack.active {
             let pack_done = m_pack_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, hq, logits_host, mut pbuf, pack_logits_dev, pack_res_dev, pack_pos_dev, mut slots, d2_slots[..], mut pen_counts, mut pen_touched, mut sw, mut pack)?
@@ -3194,7 +3723,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                 woke = true
             }
         }
-        if !pack.active && (ne > 0u64 || woke) {
+        if !shutting_down && !pack.active && (ne > 0u64 || woke) {
             let after_accept = m_slot_counts(slots)
             if after_accept.pending > 0u64 && after_accept.active == 0u64 && after_accept.prefilling == 0u64 {
                 let deadline = std.sys.Clock.now() + 10_000_000u64
@@ -3207,7 +3736,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                         let rem = deadline - now
                         let ne2 = std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?
                         if ne2 > 0u64 || conns.len() > 0u64 {
-                            let _ = m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw, mut vcache)?
+                            let _ = m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw, mut vcache, mut unload_requested)?
                         }
                     }
                 }
@@ -3833,7 +4362,91 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             }
             jj2 += 1u64
         }
+            }
+            // Release all GPU and host resources owned by the loaded model.
+            let _ = Hip.hipDeviceSynchronize()
+            let _ = Hip.hipGetLastError()
+            let _ = try {
+                destroy_verify_graphs(execs[..], gst, 0u64)?
+                true
+            } catch {
+                std.Malformed { .. } => false,
+            }
+            let d2i: u64 = 0u64
+            while d2i < d2_slots.len() {
+                if d2_slots[d2i] != 0u64 { D2.close(d2_slots[d2i]) }
+                d2i += 1u64
+            }
+            Model.shim_release()
+            if pack.feats != 0u64 {
+                let _r = Hip.hipFree(pack.feats)
+                pack.feats = 0u64
+            }
+            m_free_slots_gpu(slots)
+            free_bufs(pbuf)
+            free_dec(d)
+            free_head(h)
+            m_free_wide(wide[..])
+            free_states(sts_all[..])
+            free_spec_src(src)
+            free_blocks(ws[..])
+            if cat.ffn_ctx != 0u64 { Gufo.ffn_ctx_free(cat.ffn_ctx) }
+            for p in [attn_rows_dev, attn_sess_dev, hq, plogits_dev, pos_dev, pack_logits_dev, pack_res_dev, pack_pos_dev, gdn_items, gbfs] {
+                if p != 0u64 { let _r = Hip.hipFree(p) }
+            }
+            for p in [tok_host, b_handles_df, b_anchors_df, b_pos_df, out_toks_df, out_confs_df, attn_rows_host, attn_sess_host, logits_host, screen_masks_host, ghost, df_out_toks, df_out_confs, df_hids, gslot] {
+                if p != 0u64 { CMem.free(std.ffi.Ptr<u8>.from_raw(p)) }
+            }
+            if exit_server { break }
+            if unload_requested {
+                loaded = false
+                continue
+            }
+        } else {
+            let need_load = false
+            while !exit_server && !need_load {
+                if m_drain_signals(signals)? {
+                    exit_server = true
+                    break
+                }
+                let timeout: Option<u64> = if conns.len() > 0u64 {
+                    let now0 = std.sys.Clock.now()
+                    let wait0 = SR_READ_TIMEOUT_NS
+                    let ci0: u64 = 0
+                    while ci0 < conns.len() {
+                        let rem0 = if conns[ci0].deadline > now0 { conns[ci0].deadline - now0 } else { 0u64 }
+                        if rem0 < wait0 { wait0 = rem0 }
+                        ci0 += 1u64
+                    }
+                    .Some(wait0)
+                } else if !have_sig_fd {
+                    .Some(100_000_000u64)
+                } else {
+                    .None
+                }
+                let ne = std.sys.Poll.wait(mut poller, mut evs, timeout)?
+                if m_drain_signals(signals)? {
+                    exit_server = true
+                    break
+                }
+                if ne > 0u64 || conns.len() > 0u64 {
+                    let need = m_step_unloaded_conns(listener, mut poller, mut conns, tok, model_id, chat_tmpl, webui_path, mut pending_req, mut pending_raw)?
+                    if need { need_load = true }
+                }
+            }
+            if exit_server { break }
+            if need_load { loaded = true }
+        }
     }
+    m_close_conns(mut poller, mut conns)
+    m_disk_clean_tmp(prompt_cache_dir)
+    let _ = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
 }
 
 test "m_pack_policy requires a pair when idle and allows one busy prompt" {
@@ -3988,17 +4601,69 @@ test "m_disk checksum uses standard fnv1a" {
 
 test "m_allow_for and m_method_ok cover known Linux routes" {
     assert m_allow_for("/health", false) == "GET, HEAD, OPTIONS"
+    assert m_allow_for("/models/status", false) == "GET, HEAD, OPTIONS"
+    assert m_allow_for("/models/unload", false) == "POST, OPTIONS"
     assert m_allow_for("/tokenize", false) == "POST, OPTIONS"
     assert m_allow_for("/", true) == "GET, OPTIONS"
     assert m_allow_for("/", false) == ""
     assert m_allow_for("/unknown", false) == ""
     assert m_method_ok("GET", "/health", false)
     assert m_method_ok("HEAD", "/props", false)
+    assert m_method_ok("GET", "/models/status", false)
+    assert m_method_ok("HEAD", "/models/status", false)
+    assert m_method_ok("POST", "/models/unload", false)
+    assert !m_method_ok("GET", "/models/unload", false)
     assert !m_method_ok("POST", "/health", false)
     assert m_method_ok("POST", "/completion", false)
     assert !m_method_ok("GET", "/completion", false)
     assert m_method_ok("GET", "/", true)
     assert !m_method_ok("HEAD", "/", true)
+    assert m_is_inference_path("/v1/completions")
+    assert m_is_inference_path("/v1/chat/completions")
+    assert m_is_inference_path("/v1/messages")
+    assert m_is_inference_path("/v1/messages/count_tokens")
+    assert !m_is_inference_path("/models/status")
+    assert !m_is_inference_path("/models/unload")
+    assert !m_is_inference_path("/tokenize")
+    assert !m_is_inference_path("/health")
+}
+
+test "m_models_status_body reports loaded busy and pinned state" {
+    let slots: Vec<MSlot> = Vec.new()
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        slots.push(m_slot_new())
+        i += 1u64
+    }
+    let idle = m_models_status_body("qwen4", true, slots)
+    assert idle.contains("\"model\":\"qwen4\"")
+    assert idle.contains("\"loaded\":true")
+    assert idle.contains("\"busy\":false")
+    assert idle.contains("\"active\":0")
+    assert idle.contains("\"slots\":8")
+    slots[0].active = true
+    slots[1].prefilling = true
+    slots[2].pending = true
+    slots[3].pinned_prefix = true
+    let busy = m_models_status_body("qwen4", true, slots)
+    assert busy.contains("\"loaded\":true")
+    assert busy.contains("\"busy\":true")
+    assert busy.contains("\"active\":1")
+    assert busy.contains("\"prefilling\":1")
+    assert busy.contains("\"pending\":1")
+    assert busy.contains("\"pinned\":1")
+    let unloaded = m_models_status_body("qwen4", false, slots)
+    assert unloaded.contains("\"loaded\":false")
+    assert unloaded.contains("\"busy\":false")
+    let empty: Vec<MSlot> = Vec.new()
+    let empty_status = m_models_status_body("qwen4", false, empty)
+    assert empty_status.contains("\"loaded\":false")
+    assert empty_status.contains("\"busy\":false")
+    assert empty_status.contains("\"active\":0")
+    let ub = m_unload_body("qwen4")
+    assert ub.contains("\"unloaded\":true")
+    assert ub.contains("\"loaded\":false")
+    assert ub.contains("\"model\":\"qwen4\"")
 }
 
 

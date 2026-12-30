@@ -8,9 +8,11 @@ VEIN_TEST_SHARD1, VEIN_TEST_SHARD2, and VEIN_TEST_DFLASH.
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -104,7 +106,9 @@ class ServerProtocolTest(unittest.TestCase):
         if missing:
             raise unittest.SkipTest('missing model files: ' + ', '.join(missing))
         cls.port = free_port()
+        cls.cache_dir = tempfile.mkdtemp(prefix='vein-server-cache-')
         env = dict(os.environ)
+        env['VEIN_PROMPT_CACHE_DIR'] = cls.cache_dir
         if os.environ.get('VEIN_TEST_LD_LIBRARY_PATH'):
             env['LD_LIBRARY_PATH'] = os.environ['VEIN_TEST_LD_LIBRARY_PATH']
         cls.proc = subprocess.Popen(
@@ -126,6 +130,9 @@ class ServerProtocolTest(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.communicate()
+        cache_dir = getattr(cls, 'cache_dir', None)
+        if cache_dir:
+            shutil.rmtree(cache_dir, ignore_errors=True)
 
     def request(self, method, path, body=None, headers=None, timeout=120):
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
@@ -1437,6 +1444,140 @@ class ServerProtocolTest(unittest.TestCase):
         bad_gram = dict(base, grammar='root ::= (')
         st, _, body = self.post_json('/v1/chat/completions', bad_gram)
         self.assertEqual(st, 400, body[:200])
+
+    def test_models_status_and_unload(self):
+        st, _, body = self.request('GET', '/models/status')
+        self.assertEqual(st, 200)
+        status = json.loads(body)
+        self.assertEqual(status['model'], 'qwen4')
+        self.assertTrue(status['loaded'])
+        self.assertFalse(status['busy'])
+        self.assertEqual(status['slots'], 8)
+
+        st, _, _ = self.request('HEAD', '/models/status')
+        self.assertEqual(st, 200)
+
+        # A busy server reports busy and refuses unload without disrupting work.
+        req = json.dumps({'prompt': 'Write a long paragraph.',
+                          'max_tokens': 256, 'temperature': 0,
+                          'stream': True}).encode()
+        with socket.create_connection(('127.0.0.1', self.port), timeout=30) as s:
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: ' +
+                      self.host_header() +
+                      b'\r\nContent-Type: application/json\r\n'
+                      b'Content-Length: ' + str(len(req)).encode() +
+                      b'\r\n\r\n' + req)
+            s.settimeout(30)
+            first = b''
+            while b'data: ' not in first:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                first += chunk
+            self.assertTrue(first.startswith(b'HTTP/1.1 200'), first[:80])
+            st, _, body = self.request('GET', '/models/status', timeout=10)
+            self.assertEqual(st, 200)
+            busy = json.loads(body)
+            self.assertTrue(busy['busy'])
+            self.assertGreaterEqual(busy['active'], 1)
+            st, _, body = self.post_json('/models/unload', {}, timeout=10)
+            self.assertEqual(st, 503)
+            self.assertIn('busy', json.loads(body)['error']['message'])
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            st, _, body = self.request('GET', '/slots', timeout=5)
+            if st == 200 and json.loads(body) == []:
+                break
+            time.sleep(0.1)
+        self.assertEqual(json.loads(body), [])
+
+        st, _, body = self.post_json('/models/unload', {})
+        self.assertEqual(st, 200)
+        obj = json.loads(body)
+        self.assertEqual(obj['model'], 'qwen4')
+        self.assertTrue(obj['unloaded'])
+        self.assertFalse(obj['loaded'])
+
+        st, _, body = self.request('GET', '/models/status')
+        self.assertEqual(st, 200)
+        status = json.loads(body)
+        self.assertFalse(status['loaded'])
+        self.assertFalse(status['busy'])
+        self.assertEqual(json.loads(self.request('GET', '/health')[2]),
+                         {'status': 'ok'})
+        self.assertEqual(json.loads(self.request('GET', '/slots')[2]), [])
+        self.assertEqual(self.request('GET', '/props')[0], 200)
+        st, _, body = self.post_json('/tokenize', {'content': 'hello'})
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body)['tokens'])
+        # Idempotent unload while already unloaded.
+        st, _, body = self.post_json('/models/unload', {})
+        self.assertEqual(st, 200)
+        self.assertFalse(json.loads(body)['loaded'])
+
+        # The next inference request reloads the model with a cold slot state.
+        prompt = ('reload-normal-prefill-' + str(time.time_ns()) +
+                  ' The quick brown fox jumps over the lazy dog.')
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': prompt, 'max_tokens': 2, 'temperature': 0}, timeout=180)
+        self.assertEqual(st, 200, body[:300])
+        done = json.loads(body)
+        self.assertGreater(done['usage']['completion_tokens'], 0)
+        self.assertEqual(done['timings']['cache_n'], 0)
+        self.assertEqual(done['timings']['prompt_n'],
+                         done['usage']['prompt_tokens'])
+        st, _, body = self.request('GET', '/models/status')
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body)['loaded'])
+
+    def test_zz_graceful_shutdown_drains_and_cleans_tmp(self):
+        # Must run last: it terminates the shared test server.
+        cache_dirs = [os.path.join(self.cache_dir, name)
+                      for name in os.listdir(self.cache_dir)
+                      if os.path.isdir(os.path.join(self.cache_dir, name))]
+        self.assertTrue(cache_dirs, self.cache_dir)
+        stale = os.path.join(cache_dirs[0], 'pstale.bin.tmp999')
+        with open(stale, 'w') as f:
+            f.write('stale')
+        req = json.dumps({'prompt': 'Write a long paragraph.',
+                          'max_tokens': 1024, 'temperature': 0,
+                          'stream': True}).encode()
+        body = b''
+        with socket.create_connection(('127.0.0.1', self.port), timeout=30) as s:
+            s.sendall(b'POST /v1/completions HTTP/1.1\r\nHost: ' +
+                      self.host_header() +
+                      b'\r\nContent-Type: application/json\r\n'
+                      b'Content-Length: ' + str(len(req)).encode() +
+                      b'\r\n\r\n' + req)
+            s.settimeout(30)
+            first = b''
+            while b'data: ' not in first:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                first += chunk
+            self.assertTrue(first.startswith(b'HTTP/1.1 200'), first[:80])
+            self.proc.terminate()
+            s.settimeout(20)
+            chunks = [first]
+            while True:
+                try:
+                    chunk = s.recv(4096)
+                except (socket.timeout, ConnectionResetError):
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            body = b''.join(chunks)
+        try:
+            rc = self.proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            self.fail('server did not exit after SIGTERM')
+        self.assertEqual(rc, 0, self.proc.stderr.read() if self.proc.stderr else '')
+        self.assertIn(b'data: [DONE]', body)
+        self.assertFalse(os.path.exists(stale), stale)
 
     def test_aborted_nonstream_cleans_up(self):
         req = json.dumps({'prompt': 'Write a long paragraph.',

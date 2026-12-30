@@ -21,6 +21,8 @@ Every server binds loopback only and enforces the policy in
 | `/props` | `GET`, `HEAD`; `total_slots: 8`, `n_ctx: 32768`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template |
 | `/slots` | `GET`, `HEAD` → active/queued and pinned slot objects (`[]` when idle) | `GET`, `HEAD` → `[]` | `GET`, `HEAD` → `[]` |
 | `/slots/unpin` | `POST` `{}` or `{"id":N}` → `{"unpinned":N}`; clears pinned prefix slots | — | — |
+| `/models/status` | `GET`, `HEAD` → `{"model":...,"loaded":bool,"busy":bool,"active":N,"prefilling":N,"pending":N,"pinned":N,"slots":8}` | — | — |
+| `/models/unload` | `POST` `{}` → `{"model":...,"unloaded":true,"loaded":false}`; frees GPU state when idle; `503` while requests are active | — | — |
 | `/tokenize` | `POST` `{"content":...,"add_special":true,"parse_special":true}` → `{"tokens":[...]}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` |
 | `/v1/completions` | `POST` raw `prompt`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
 | `/completion` | `POST` alias for `/v1/completions`, JSON or SSE | `POST`; JSON or OpenAI text-completion SSE | `POST`; JSON or OpenAI text-completion SSE |
@@ -46,7 +48,9 @@ Wrong methods on known routes return `405` with `Allow`; unknown paths return
 | Stop sequences | `stop` and `stop_sequences` | `stop` and `stop_sequences` | `stop` and `stop_sequences` |
 | Constrained decoding | `response_format` `json_object`/`json_schema` and `grammar` GBNF; Anthropic `output_config.format`; grammar-masked screened head for greedy and full-head masking for sampled/penalized requests, after optional `</think>`; forced-token head bypass; supported schema keywords `type/properties/required/additionalProperties/items/minItems/maxItems/enum` (unsupported keywords return 400); GBNF requires a `root` rule and supports rules, literals, classes, repetition, alternation, references, and comments | `response_format` `json_object`/`json_schema`, `grammar` GBNF, and Anthropic `output_config.format`; masks shared-storage logits before greedy/sampled selection; plain AR (no MTP) for constrained requests; Qwen thinking defers until `</think>`; unsupported keywords/GBNF return 400 | `response_format` `json_object`/`json_schema`, `grammar` GBNF, and Anthropic `output_config.format`; masks shared-storage logits before greedy/sampled selection; plain AR (no DFlash speculation) for constrained requests; Gemma4 thinking defers until `<channel|>`; unsupported keywords/GBNF return 400 |
 | Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt; host-memory snapshots of the leading system prefix and first user message let prompts branch from a shared system prompt or shared first user turn; `pin_prefix` warmup keeps a shared prefix slot; `cache_prompt: false` forces a cold request | last-prompt prefix reuse (up to 4,096 tokens) | last-prompt prefix reuse on normal server (up to 4,096 tokens); speculative server resets per request |
-| `HEAD` for health/models/props/slots | health/models/props/slots | health/models/props/slots | health/models/props/slots |
+| `HEAD` for health/models/props/slots | health/models/props/slots/models status | health/models/props/slots | health/models/props/slots |
+| Graceful shutdown | `SIGINT`/`SIGTERM`: drains active streams up to 5 s, then aborts cleanly; frees GPU/host resources and removes prompt-cache `.tmp` files | — | — |
+| Model unload | `POST /models/unload` when idle frees GPU state; next inference request reloads and resumes with normal prefill; `/models/status` reports loaded/busy state | — | — |
 | `Cache-Control: no-store` | JSON and SSE responses; static files remain `no-cache` | JSON and SSE responses | JSON and SSE responses |
 | `X-Request-Id` echo | JSON, SSE, preflight headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes |
 
@@ -109,6 +113,59 @@ requires `cache_prompt` and cannot be combined with `cache_prefix_messages`;
 invalid values return `400`. Each request captures one selected boundary;
 multiple distinct boundaries need separate requests or slots. Prefixes that
 were never captured still need a normal prefill.
+
+### Graceful shutdown and model unload (Linux ROCm)
+
+`SIGINT` and `SIGTERM` start a graceful shutdown instead of terminating the
+process immediately. The server stops accepting connections and rejects queued
+requests with `503` (or an SSE error for requests whose headers were already
+sent). Active streams and prefills keep draining for up to 5 seconds; a second
+signal or the deadline aborts them cleanly with a final response/SSE `[DONE]`.
+The server then frees its model, slot, graph, and scratch GPU allocations,
+closes connections, removes stale prompt-cache `.tmp` files from
+`VEIN_PROMPT_CACHE_DIR`, and exits with status 0.
+
+`GET /models/status` reports `loaded`, `busy`, active/prefilling/pending/pinned
+counts, and the configured slot count. `POST /models/unload` is accepted only
+when no request is active or queued; while busy it returns `503`. On success it
+frees the loaded model's GPU and host state and keeps the listener, tokenizer,
+and static endpoints (`/health`, `/v1/models`, `/props`, `/slots`, `/tokenize`,
+`/models/status`) available. The next inference request (including
+`/v1/messages/count_tokens`) reloads the model on demand and resumes with a
+cold slot state, so it performs a normal prefill (`cache_n: 0`) unless a
+persisted `VEIN_PROMPT_CACHE_DIR` snapshot applies. Calling `/models/unload`
+again while unloaded is idempotent.
+
+### Client setup (verified)
+
+Only the `curl`/raw-HTTP client paths below are documented here; they use the
+same endpoints exercised by the live protocol tests and the earlier verified
+curl examples in [`gufo_host/README.md`](../gufo_host/README.md). OpenAI-compatible
+clients generally accept `http://127.0.0.1:8000/v1` as their base URL and any
+non-empty API key (the server does not require authentication); point
+Anthropic-compatible clients at `http://127.0.0.1:8000` with `x-api-key` set
+to any value. Client-specific setup snippets for tools such as OpenCode or
+Hermes are intentionally omitted until those clients are verified against this
+server.
+
+```sh
+# OpenAI-compatible chat (streaming)
+curl -N -s http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","stream":true,"max_tokens":32,
+       "messages":[{"role":"user","content":"Say hello"}]}'
+
+# Anthropic Messages API
+curl -s http://127.0.0.1:8000/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","max_tokens":32,
+       "messages":[{"role":"user","content":"Say hello"}]}'
+
+# Lifecycle
+curl -s http://127.0.0.1:8000/models/status
+curl -s -X POST http://127.0.0.1:8000/models/unload \
+  -H 'Content-Type: application/json' -d '{}'
+```
 
 ## Error shapes
 

@@ -486,6 +486,10 @@ an explicit HIP stream with prefetch disabled during capture:
 - `GET /props` (llama.cpp-compatible Web UI props: context size, default
   sampling params, chat template, modalities, role/model)
 - `GET /slots` (active/queued slots and pinned-prefix slots; `[]` when idle),
+  `GET /models/status` (`loaded`, `busy`, active/prefilling/pending/pinned
+  counts, slot count), `POST /models/unload` (frees loaded GPU state when idle;
+  `503` while busy; the next inference request reloads on demand with a cold
+  slot state and normal prefill),
   `POST /tokenize` (`{"content":...,"add_special":true,"parse_special":true}`
   → `{"tokens":[...]}`; missing/non-string content and malformed JSON return 400)
 - static llama.cpp Web UI when `WEBUI_DIR` is passed (e.g. `gufo_host/webui`,
@@ -537,6 +541,11 @@ an explicit HIP stream with prefetch disabled during capture:
   `Origin`, exact `Content-Type: application/json` on POSTs, loopback CORS
   reflection, and `OPTIONS` preflight. The exact rules are canonical in
   [`docs/server-api.md`](../docs/server-api.md#loopback-and-cors-policy)
+- graceful shutdown: `SIGINT`/`SIGTERM` stops accepting, rejects queued
+  requests with 503/SSE error, drains active streams for up to 5 s then aborts
+  them with a clean final response, frees GPU/host resources, removes stale
+  prompt-cache `.tmp` files, and exits 0; see
+  [`docs/server-api.md`](../docs/server-api.md#graceful-shutdown-and-model-unload-linux-rocm)
 - request fields: `max_tokens`/`n_predict`, `temperature`, `top_k`, `top_p`,
   `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`,
   `repeat_last_n`/`penalty_last_n`, `seed`, `stop` (string or list), `ignore_eos`, `cache_prompt` (default `true`; `false` bypasses prompt-cache reuse and skips snapshot capture for the request), `stream` (SSE:
