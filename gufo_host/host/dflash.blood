@@ -387,13 +387,8 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     CMem.free(std.ffi.Ptr<u8>.from_raw(out_confs))
 
     let made = seq.len() / 4 - n - 1
-    let o = "dflash-gen N=$n K=$k\ngenerated:"
-    let i: u64 = 0
-    while i < k {
-        let id = std.bytes.load_u32_le(seq, (n + i) * 4)
-        o.push(" $id")
-        i += 1
-    }
+    let o = "dflash-gen N=$n K=$k\n"
+    push_generated(mut o, seq[..], n, k)
     let ms = total.to_f64() / made.to_f64() / 1.0e6
     let tps = 1000.0 / ms
     let per = made.to_f64() / passes.to_f64()
@@ -402,7 +397,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     let im = input_ns.to_f64() / f
     let sm = step_ns.to_f64() / f
     let am = after_ns.to_f64() / f
-    o.push("\ntrim=$trim prefix=$prefix fixed_w=$fixed_w pol=$policy_cal\ndflash: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted, copied $copy_ok/$copies; mean $ms ms = $tps tokens/s (depth $depth)\n")
+    o.push("trim=$trim prefix=$prefix fixed_w=$fixed_w pol=$policy_cal\ndflash: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted, copied $copy_ok/$copies; mean $ms ms = $tps tokens/s (depth $depth)\n")
     o.push("per pass ms: draft $dm input $im verify $sm rollback+inject $am; prompt $prompt_ms ms (passes $dev_ms ms), its inject $inj_ms ms; kept rows")
     let hk: u64 = 0
     while hk < ROWS {
