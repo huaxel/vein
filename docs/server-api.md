@@ -91,6 +91,15 @@ prefix KV rows and host state, then prefills only its own suffix. Requests that
 extend a full cached prompt still prefer the longer full snapshot, and `pin_prefix`
 warmups can be branched from the same way.
 
+For a shared prefix that ends after another leading message (for example a
+multi-turn history), set `"cache_prefix_messages": N` on the request that
+should capture it. The server captures the snapshot after the first `N`
+rendered messages instead of the automatic first-user boundary; `N` must be a
+positive integer no larger than the message count, and `cache_prompt` must stay
+enabled. Invalid values return `400`. If the requested boundary is shorter than
+the automatic system boundary, it replaces the system snapshot for that
+request. Prefixes that end inside a message still need per-block snapshots.
+
 ## Error shapes
 
 - Linux OpenAI/completion routes:

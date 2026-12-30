@@ -841,8 +841,14 @@ DFlash: a 465-token system+first-user request reported `cache_n=0`,
 `prompt_n=14`; the exact system+first-user prompt with
 `add_generation_prompt: false` reported `cache_n=460`, `prompt_n=1`; and a
 different first user message sharing the system prompt reported `cache_n=220`,
-`prompt_n=15`. Arbitrary prefixes that do not end on one of these message
-boundaries still need per-block snapshots.
+`prompt_n=15`. Set `"cache_prefix_messages": N` to capture a snapshot after
+another leading message boundary (for example a shared multi-turn history)
+instead of the automatic first-user boundary; `N` must be positive and no
+larger than the message count, and requires `cache_prompt`. Verified live on
+a 1-slot Qwen4-35B-A3B server: a 365-token four-message conversation with
+`cache_prefix_messages: 3` captured a boundary used by an extension request
+(`cache_n=348`, `prompt_n=26`); invalid values returned `400`. Prefixes that
+end inside a message still need per-block snapshots.
 
 Shared-prefix benchmark (2026-12-29): `tools/shared_prefix_bench.py` has a
 `cold` baseline mode using the same prompts with `cache_prompt: false` and no

@@ -1254,6 +1254,47 @@ class ServerProtocolTest(unittest.TestCase):
                          sysbranch['usage']['prompt_tokens'] -
                          sysbranch['timings']['prompt_n'])
 
+    def test_cache_prefix_messages_boundary(self):
+        system = ('shared-msg-system-' + str(time.time_ns()) + ' ' +
+                  'Keep answers short and factual. ' * 20)
+        u1 = ('first-turn-' + str(time.time_ns()) + ' ' +
+              'Read the shared instructions carefully. ' * 25)
+        a1 = 'Acknowledged.'
+        u2 = 'Now name a color.'
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': u1},
+                         {'role': 'assistant', 'content': a1},
+                         {'role': 'user', 'content': u2}],
+            'cache_prefix_messages': 3,
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        first = json.loads(body)
+        self.assertGreater(first['usage']['prompt_tokens'], 200)
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': u1},
+                         {'role': 'assistant', 'content': a1},
+                         {'role': 'user', 'content': u2},
+                         {'role': 'user', 'content': 'And a fruit.'}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        branch = json.loads(body)
+        self.assertGreater(branch['timings']['cache_n'], 100)
+        self.assertLess(branch['timings']['prompt_n'],
+                        branch['usage']['prompt_tokens'])
+        self.assertEqual(branch['timings']['cache_n'],
+                         branch['usage']['prompt_tokens'] -
+                         branch['timings']['prompt_n'])
+        for bad in ({'cache_prefix_messages': 0},
+                    {'cache_prefix_messages': 99},
+                    {'cache_prefix_messages': 1, 'cache_prompt': False}):
+            payload = {'messages': [{'role': 'user', 'content': 'Hi.'}],
+                       'max_tokens': 1}
+            payload.update(bad)
+            st, _, body = self.post_json('/v1/chat/completions', payload)
+            self.assertEqual(st, 400, (bad, body[:200]))
+
     def test_aborted_nonstream_cleans_up(self):
         req = json.dumps({'prompt': 'Write a long paragraph.',
                           'max_tokens': 256, 'temperature': 0}).encode()

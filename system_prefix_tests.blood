@@ -54,3 +54,19 @@ test "qwen4 user prefix handles developer messages tools and missing user" {
     let sys_only = chat_qwen4_system_prefix(sysonly)?
     assert usr_only == sys_only
 }
+
+test "qwen4 messages prefix supports multi-turn conversation boundaries" {
+    let req = std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Rules.\"},{\"role\":\"user\",\"content\":\"First question?\"},{\"role\":\"assistant\",\"content\":\"First answer.\"},{\"role\":\"user\",\"content\":\"Follow-up?\"}],\"enable_thinking\":false,\"reasoning_effort\":\"off\",\"add_generation_prompt\":true}"))?
+    let full = chat_qwen4_root(req.clone())?
+    let p2 = chat_qwen4_messages_prefix(req.clone(), 2u64)?
+    let p3 = chat_qwen4_messages_prefix(req.clone(), 3u64)?
+    let p4 = chat_qwen4_messages_prefix(req.clone(), 4u64)?
+    assert full.starts_with(p2)
+    assert full.starts_with(p3)
+    assert full.starts_with(p4)
+    assert p2.len() < p3.len()
+    assert p3.len() < p4.len()
+    assert p4.len() < full.len()
+    assert p3.contains("First answer.")
+    assert !p3.contains("Follow-up?")
+}

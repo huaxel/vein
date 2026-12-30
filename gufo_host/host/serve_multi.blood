@@ -406,16 +406,11 @@ priv fn m_capture_boundary(cap: u64, base: u64, n_prompt: u64) -> u64 {
     out
 }
 
-/// Tokenize a leading chat-template prefix and align it down to a four-token
+/// Tokenize a rendered chat-template prefix and align it down to a four-token
 /// query group. Returns 0 unless it is a real prefix of the full prompt.
-priv fn m_chat_prefix_n(
-    root: std.json.Value, tok: u64, pids: [u32], n_prompt: u64, include_user: bool
+priv fn m_prefix_tokens_n(
+    sp: str, tok: u64, pids: [u32], n_prompt: u64
 ) -> u64 needs { lbt.CAlloc, std.Unsafe } fails { std.Malformed } {
-    let sp = if include_user {
-        chat_qwen4_user_prefix(root)?
-    } else {
-        chat_qwen4_system_prefix(root)?
-    }
     if sp.len() == 0u64 { return 0u64 }
     let spids = lbt.tokenize_text(tok, std.bytes.of_str(sp)[..], true, true)?
     let k = spids.len()
@@ -428,6 +423,24 @@ priv fn m_chat_prefix_n(
         sj += 1u64
     }
     if sr_cache_prefix(spbytes[..], pids) == ka { ka } else { 0u64 }
+}
+
+priv fn m_chat_prefix_n(
+    root: std.json.Value, tok: u64, pids: [u32], n_prompt: u64, include_user: bool
+) -> u64 needs { lbt.CAlloc, std.Unsafe } fails { std.Malformed } {
+    let sp = if include_user {
+        chat_qwen4_user_prefix(root)?
+    } else {
+        chat_qwen4_system_prefix(root)?
+    }
+    m_prefix_tokens_n(sp, tok, pids, n_prompt)?
+}
+
+priv fn m_chat_messages_prefix_n(
+    root: std.json.Value, tok: u64, pids: [u32], n_prompt: u64, nmsgs: u64
+) -> u64 needs { lbt.CAlloc, std.Unsafe } fails { std.Malformed } {
+    let sp = chat_qwen4_messages_prefix(root, nmsgs)?
+    m_prefix_tokens_n(sp, tok, pids, n_prompt)?
 }
 
 priv fn m_slots_body(slots: Vec<MSlot>) -> str {
@@ -1635,15 +1648,53 @@ priv fn m_handle_request(
         m_close_raw(raw)
         return false
     }
+    let cache_prefix_messages = sr_get_i64(req_root.clone(), "cache_prefix_messages", -1i64)
+    if cache_prefix_messages == 0i64 || cache_prefix_messages < -1i64 {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages must be a positive integer"), req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
+    if cache_prefix_messages > 0i64 && !cache_prompt {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages requires cache_prompt"), req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
+    if cache_prefix_messages > 0i64 {
+        let msg_count = match jget(req_root.clone(), "messages") {
+            .Some(v) => match v {
+                .List { items } => std.buf.len(items),
+                _ => 0u64,
+            },
+            .None => 0u64,
+        }
+        if cache_prefix_messages.to_u64() > msg_count {
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages exceeds message count"), req.origin, rid.clone())
+            m_close_raw(raw)
+            return false
+        }
+    }
     let sys_prefix_n: u64 = if is_chat && cache_prompt {
         m_chat_prefix_n(req_root.clone(), tok, pids[..], n_prompt, false)?
     } else {
         0u64
     }
-    let usr_prefix_n: u64 = if is_chat && cache_prompt {
-        m_chat_prefix_n(req_root.clone(), tok, pids[..], n_prompt, true)?
-    } else {
-        0u64
+    let usr_prefix_n: u64 = 0u64
+    if is_chat && cache_prompt {
+        if cache_prefix_messages > 0i64 {
+            let custom = m_chat_messages_prefix_n(req_root.clone(), tok, pids[..], n_prompt, cache_prefix_messages.to_u64())?
+            if custom == 0u64 {
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages cannot be captured"), req.origin, rid.clone())
+                m_close_raw(raw)
+                return false
+            }
+            if custom > sys_prefix_n {
+                usr_prefix_n = custom
+            } else {
+                sys_prefix_n = custom
+            }
+        } else {
+            usr_prefix_n = m_chat_prefix_n(req_root.clone(), tok, pids[..], n_prompt, true)?
+        }
     }
     if mt == 0u64 {
         let empty: Vec<u8> = Vec.new()

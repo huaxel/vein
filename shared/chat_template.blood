@@ -446,6 +446,40 @@ priv fn chat_qwen4_leading_prefix(root: std.json.Value, include_user: bool) -> s
     prompt
 }
 
+/// Render the first `nmsgs` messages with the template header and tools, and
+/// without the assistant generation prompt. This is an exact prefix of the
+/// full prompt for ordinary leading message histories.
+pub fn chat_qwen4_messages_prefix(root: std.json.Value, nmsgs: u64) -> str fails { std.Malformed } {
+    if !j_is_object(root) { fail std.Malformed { at: 407u64 } }
+    let messages = match jget(root, "messages") {
+        .Some(v) => v,
+        .None => fail std.Malformed { at: 408u64 },
+    }
+    let items = match messages {
+        .List { items } => items,
+        _ => fail std.Malformed { at: 403u64 },
+    }
+    let total = std.buf.len(items)
+    if nmsgs == 0u64 || nmsgs > total { fail std.Malformed { at: 409u64 } }
+    let keep = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < nmsgs {
+        std.buf.push(mut keep, items[i].clone())
+        i += 1u64
+    }
+    let b = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    b.push("messages", .List { items: keep })
+    if jget(root.clone(), "tools") is .Some(v) { b.push("tools", v) }
+    if jget(root.clone(), "enable_thinking") is .Some(v) { b.push("enable_thinking", v) }
+    if jget(root.clone(), "reasoning_effort") is .Some(v) { b.push("reasoning_effort", v) }
+    if jget(root.clone(), "preserve_thinking") is .Some(v) { b.push("preserve_thinking", v) }
+    if jget(root.clone(), "chat_template_kwargs") is .Some(v) { b.push("chat_template_kwargs", v) }
+    if jget(root.clone(), "tool_choice") is .Some(v) { b.push("tool_choice", v) }
+    b.push("add_generation_prompt", .Bool { value: false })
+    let (prompt, _) = chat_qwen4_request((move b).finish())?
+    prompt
+}
+
 /// Render the leading template header, tools, and system/developer messages.
 pub fn chat_qwen4_system_prefix(root: std.json.Value) -> str fails { std.Malformed } {
     chat_qwen4_leading_prefix(root, false)?

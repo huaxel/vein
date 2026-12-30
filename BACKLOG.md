@@ -136,8 +136,12 @@ wrapper count keeps growing.
   a second-user-turn extension reported `cache_n=460`, `prompt_n=14`, the exact
   system+first-user prompt reported `cache_n=460`, `prompt_n=1`, and a
   different first user sharing the 220-token system prefix reported
-  `cache_n=220`, `prompt_n=15`. Arbitrary prefixes that do not end on these
-  message boundaries still need per-block snapshots.
+  `cache_n=220`, `prompt_n=15`. Requests can also pass
+  `"cache_prefix_messages": N` to capture after another leading message
+  boundary (for example a shared multi-turn history); verified live on a
+  365-token four-message conversation with `N=3` (extension `cache_n=348`,
+  `prompt_n=26`). Prefixes that end inside a message still need per-block
+  snapshots.
 ### 13. macOS Metal engine follow-ups
 
 Open items from the Mac engine work; measurements and architecture are in
