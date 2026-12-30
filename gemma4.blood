@@ -6,6 +6,8 @@
 /// quantized layout (Q4_0 for projections/experts, Q8_0 for the tied head).
 namespace phase0
 
+const G4_CACHE_MAX: u64 = 4096
+
 pub struct G4Config {
     pub n_layer: u64,
     pub n_embd: u64,
@@ -198,6 +200,12 @@ pub struct G4Engine {
     pub router_w_h: MetalBuf,
     pub kv_k: Vec<MetalBuf>,
     pub kv_v: Vec<MetalBuf>,
+    pub cache_valid: bool,
+    pub cache_reused: u64,
+    pub cache_ids: Vec<u32>,
+    pub cache_k: Vec<MetalBuf>,
+    pub cache_v: Vec<MetalBuf>,
+    pub cache_logits: MetalBuf,
     pub max_ctx: u64,
     pub profile: bool,
     pub prof: Map<u64, f64>,
@@ -631,7 +639,11 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
         batch,
         x, xn, xn2, q, k, v, attn_out, proj, act, ffn, moe_gu, moe_act, moe_part, moe_out, router_ids, router_wts, logits,
         am_vals, am_idxs, am_out, router_tmp, router_logits, router_w_h,
-        kv_k, kv_v, max_ctx, profile: false, prof: Map.new(),
+        kv_k, kv_v,
+        cache_valid: false, cache_reused: 0u64, cache_ids: Vec.new(),
+        cache_k: Vec.new(), cache_v: Vec.new(),
+        cache_logits: MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 },
+        max_ctx, profile: false, prof: Map.new(),
     }
     // convert the tied Q8_0 embedding/head to Q4_0 once at load
     let qp = g4_params([head_q4_nblocks.to_u32()])
@@ -708,6 +720,103 @@ priv fn g4_gemv_q4(mut e: G4Engine, w: u64, x: MetalBuf, x_off: u64, y: MetalBuf
 
 /// Encode the GPU argmax over the logits buffer; read `e.am_out` after the
 /// command buffer completes.
+pub fn g4_cache_match(cached: [u32], ids: [u32]) -> u64 {
+    if cached.len() == 0u64 || cached.len() > ids.len() { return 0u64 }
+    let i: u64 = 0
+    while i < cached.len() {
+        if cached[i] != ids[i] { return 0u64 }
+        i += 1u64
+    }
+    cached.len()
+}
+
+priv fn g4_cache_alloc(mut e: G4Engine) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    if e.cache_k.len() > 0u64 { return () }
+    let il: u64 = 0
+    while il < e.cfg.n_layer {
+        let L = e.layers[il]
+        let bytes = L.n_head_kv * G4_CACHE_MAX * L.head_dim * 2u64
+        e.cache_k.push(metal_buf_new(e.ctx, bytes)?)
+        e.cache_v.push(metal_buf_new(e.ctx, bytes)?)
+        il += 1u64
+    }
+    e.cache_logits = metal_buf_new(e.ctx, e.logits.len)?
+}
+
+priv fn g4_cache_save(mut e: G4Engine, ids: [u32]) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let n = ids.len()
+    if n == 0u64 || n > G4_CACHE_MAX {
+        e.cache_valid = false
+        e.cache_ids.clear()
+        return ()
+    }
+    g4_cache_alloc(mut e)?
+    MetalSys.vm_copy_bytes(e.cache_logits.ptr, e.logits.ptr, e.logits.len)
+    let maxc = e.max_ctx
+    let il: u64 = 0
+    while il < e.cfg.n_layer {
+        let L = e.layers[il]
+        let hd = L.head_dim
+        let h: u64 = 0
+        while h < L.n_head_kv {
+            let src_off = h * maxc * hd * 2u64
+            let dst_off = h * G4_CACHE_MAX * hd * 2u64
+            let bytes = n * hd * 2u64
+            MetalSys.vm_copy_bytes(e.cache_k[il].ptr + dst_off, e.kv_k[il].ptr + src_off, bytes)
+            MetalSys.vm_copy_bytes(e.cache_v[il].ptr + dst_off, e.kv_v[il].ptr + src_off, bytes)
+            h += 1u64
+        }
+        il += 1u64
+    }
+    e.cache_ids.clear()
+    let i: u64 = 0
+    while i < n {
+        e.cache_ids.push(ids[i])
+        i += 1u64
+    }
+    e.cache_valid = true
+}
+
+priv fn g4_cache_restore(mut e: G4Engine, ids: [u32]) -> u64 needs { MetalSys } {
+    if !e.cache_valid { return 0u64 }
+    let n = g4_cache_match(e.cache_ids[..], ids[..])
+    if n == 0u64 { return 0u64 }
+    MetalSys.vm_copy_bytes(e.logits.ptr, e.cache_logits.ptr, e.logits.len)
+    let maxc = e.max_ctx
+    let il: u64 = 0
+    while il < e.cfg.n_layer {
+        let L = e.layers[il]
+        let hd = L.head_dim
+        let h: u64 = 0
+        while h < L.n_head_kv {
+            let src_off = h * G4_CACHE_MAX * hd * 2u64
+            let dst_off = h * maxc * hd * 2u64
+            let bytes = n * hd * 2u64
+            MetalSys.vm_copy_bytes(e.kv_k[il].ptr + dst_off, e.cache_k[il].ptr + src_off, bytes)
+            MetalSys.vm_copy_bytes(e.kv_v[il].ptr + dst_off, e.cache_v[il].ptr + src_off, bytes)
+            h += 1u64
+        }
+        il += 1u64
+    }
+    n
+}
+
+priv fn g4_prepare_prompt(mut e: G4Engine, ids: [u32], N: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
+    let reused = g4_cache_restore(mut e, ids[..])
+    e.cache_reused = reused
+    if reused == N && reused > 0u64 { return () }
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    if reused > 0u64 {
+        g4_prefill(mut e, ids[reused..], N - reused, reused, 0u64, "")?
+    } else {
+        g4_prefill(mut e, ids[..], N, 0u64, 0u64, "")?
+    }
+    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+    let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+    if rc != 0i32 { fail EngineFail { at: 40_016u64 } }
+    g4_cache_save(mut e, ids[..])?
+}
+
 pub fn g4_argmax(mut e: G4Engine) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let n = e.cfg.n_vocab
     let chunk = (n + 255u64) / 256u64
@@ -898,6 +1007,13 @@ pub fn g4_free(mut e: G4Engine) needs { MetalSys } {
     for b in e.kv_v {
         metal_buf_free(b)
     }
+    for b in e.cache_k {
+        if b.h != 0u64 { metal_buf_free(b) }
+    }
+    for b in e.cache_v {
+        if b.h != 0u64 { metal_buf_free(b) }
+    }
+    if e.cache_logits.h != 0u64 { metal_buf_free(e.cache_logits) }
     metal_lib_free(e.lib)
     metal_buf_free(e.wbuf)
     metal_unmap_file(e.wbuf.ptr, e.mapped)
@@ -2311,8 +2427,8 @@ pub fn gemma4_generate_text(mut e: G4Engine, st: u64, text: str, n_gen: u64, add
     if ids.len() == 0u64 { fail std.Malformed { at: 40_001u64 } }
     let N = ids.len()
     if N >= e.max_ctx { fail std.Malformed { at: 40_002u64 } }
+    g4_prepare_prompt(mut e, ids[..], N)?
     MetalSys.vm_cmd_begin(e.ctx.h)
-    g4_prefill(mut e, ids[..], N, 0u64, 0u64, "")?
     g4_argmax(mut e)?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
@@ -2390,11 +2506,7 @@ pub fn gemma4_generate_text_sampled(mut e: G4Engine, st: u64, text: str, n_gen: 
     if ids.len() == 0u64 { fail std.Malformed { at: 40_400u64 } }
     let N = ids.len()
     if N >= e.max_ctx { fail std.Malformed { at: 40_401u64 } }
-    MetalSys.vm_cmd_begin(e.ctx.h)
-    g4_prefill(mut e, ids[..], N, 0u64, 0u64, "")?
-    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
-    let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail EngineFail { at: 40_402u64 } }
+    g4_prepare_prompt(mut e, ids[..], N)?
     let mut_work = lbs.work_new()
     defer lbs.work_free(move mut_work)
     let rng = lbs.rng_new(sp.seed)?
@@ -2434,14 +2546,14 @@ pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, a
     if ids.len() == 0u64 { fail std.Malformed { at: 40_300u64 } }
     let N = ids.len()
     if N >= e.max_ctx { fail std.Malformed { at: 40_301u64 } }
-    MetalSys.vm_cmd_begin(e.ctx.h)
-    g4_prefill(mut e, ids[..], N, 0u64, 0u64, "")?
+    g4_prepare_prompt(mut e, ids[..], N)?
     if sp.temperature <= 0.0f32 {
+        MetalSys.vm_cmd_begin(e.ctx.h)
         g4_argmax(mut e)?
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rc != 0i32 { fail EngineFail { at: 40_302u64 } }
     }
-    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
-    let rc = MetalSys.vm_cmd_wait(e.ctx.h)
-    if rc != 0i32 { fail EngineFail { at: 40_302u64 } }
     let sink = g4_stream_new(stops, opts)
     sink.n_gen = n_gen
     if sp.temperature > 0.0f32 {
@@ -2776,6 +2888,10 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         resp.push_u64(r.generated_tokens)
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
+        resp.push("},\"timings\":{\"cache_n\":")
+        resp.push_u64(e.cache_reused)
+        resp.push(",\"prompt_n\":")
+        resp.push_u64(r.prompt_tokens - e.cache_reused)
         resp.push("}}")
         q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
@@ -2809,6 +2925,10 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         resp.push_u64(r.generated_tokens)
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
+        resp.push("},\"timings\":{\"cache_n\":")
+        resp.push_u64(e.cache_reused)
+        resp.push(",\"prompt_n\":")
+        resp.push_u64(r.prompt_tokens - e.cache_reused)
         resp.push("}}")
         q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
@@ -3125,4 +3245,20 @@ test "Gemma4 stop helpers ignore empty stops and keep earliest match" {
     assert es.len() == 0u64
     let (out3, m3) = q_apply_stops("keep me", es[..])
     assert out3 == "keep me" && m3 == ""
+}
+
+
+test "g4_cache_match requires the whole cached prompt prefix" {
+    let cached: Vec<u32> = Vec.new()
+    cached.push(1u32); cached.push(2u32); cached.push(3u32)
+    let ids: Vec<u32> = Vec.new()
+    ids.push(1u32); ids.push(2u32); ids.push(3u32); ids.push(4u32)
+    assert g4_cache_match(cached[..], ids[..]) == 3u64
+    assert g4_cache_match(cached[..], cached[..]) == 3u64
+    let shorter: Vec<u32> = Vec.new()
+    shorter.push(1u32); shorter.push(2u32)
+    assert g4_cache_match(cached[..], shorter[..]) == 0u64
+    let diverged: Vec<u32> = Vec.new()
+    diverged.push(1u32); diverged.push(9u32); diverged.push(3u32); diverged.push(4u32)
+    assert g4_cache_match(cached[..], diverged[..]) == 0u64
 }
