@@ -1,6 +1,6 @@
 # Upstream-ready library drafts from vein
 
-Blood is pre-1.0 (`v0.0.26` pinned here) and `.github/PULL_REQUEST_TEMPLATE.md` says it is not taking outside pull requests ("please open an issue instead"). Each pure library under `libs/` is therefore built in-repo first and paired with an issue draft below, following the same code-first-then-issue pattern as [`upstream/issues/`](../README.md).
+Blood is pre-1.0 (`v0.0.28` pinned here) and `.github/PULL_REQUEST_TEMPLATE.md` says it is not taking outside pull requests ("please open an issue instead"). Each pure library under `libs/` is therefore built in-repo first and paired with an issue draft below, following the same code-first-then-issue pattern as [`upstream/issues/`](../README.md).
 
 Every library here is `caps: []`, zero `unsafe`, zero FFI, uses plain-data APIs and `namespace vein.<lib>`, and carries colocated `*_tests.blood`. Purity is compiler-enforced by each `package.blood`'s `caps: []`, and `justfile` runs `blood lint libs` on every GPU-free `just check`. Total: **82 colocated VM+native tests** across 7 libraries, including 1,536 seeded mutation/parser cases (`@trials(512)` × 2, `@trials(256)` × 2) verifying no traps on untrusted input (`blood test --engine vm libs` / `--engine native libs`).
 
@@ -18,7 +18,7 @@ Every library here is `caps: []`, zero `unsafe`, zero FFI, uses plain-data APIs 
 
 ## How to upstream when Blood stabilizes
 
-1. Wait for at least one Blood release upgrade (`v0.0.26` → next): run `blood rewrite --to X.Y.Z`, `blood check`, `blood lint libs`, `blood test --engine vm libs`, and record the diff as evidence the API isn't leaning on transient compiler behavior.
+1. The first Blood release upgrade (`v0.0.26` → `v0.0.28`) is pinned in `package.lock`: run `blood check`, `blood lint libs`, `blood test --engine vm libs`, and record any `blood rewrite --to 0.0.28` diff as evidence the API isn't leaning on transient compiler behavior.
 2. Open each issue with the draft text plus the in-repo `libs/<name>/` path, test counts, and any `api-diff.txt` / `.Note` migration entry needed. Do not open PRs while the no-outside-PRs policy stands; use the fork pattern from [`upstream/README.md`](../README.md) for review.
 3. Promote a library by moving its directory into the owner package, renaming `namespace vein.<lib>` → target namespace, and flipping `Dep { source: .Path }` in `shared/package.blood` and root manifests. No API rewrite is needed if the seam stays plain-data and `caps: []`.
 

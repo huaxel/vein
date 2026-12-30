@@ -4,7 +4,7 @@
 #   OUT/<name>.hsaco   gfx1151 code object (amdgcn-amd-amdhsa, --cpu gfx1151)
 #   OUT/<name>.spv     Vulkan SPIR-V for the cooperative kernels (kernels.manifest kind coop)
 # usage: blood_gpu/build_pure.sh OUT_DIR
-# env: BLOOD_PURE (compiler path; default: blood-pr, ~/.blood/pr-gpu/bin/blood, or blood)
+# env: BLOOD_PURE (compiler path; default: blood-pr, ~/.blood/bin/blood-pr, ~/.blood/pr-gpu/bin/blood, or blood)
 set -euo pipefail
 if [ "$#" -ne 1 ]; then
   echo "usage: blood_gpu/build_pure.sh OUT_DIR" >&2
@@ -16,6 +16,7 @@ out=$(realpath -m "$1"); mkdir -p "$out"
 BLOOD=${BLOOD_PURE:-}
 if [[ -z "$BLOOD" ]]; then
   if command -v blood-pr >/dev/null 2>&1; then BLOOD=$(command -v blood-pr)
+  elif [[ -x "$HOME/.blood/bin/blood-pr" ]]; then BLOOD="$HOME/.blood/bin/blood-pr"
   elif [[ -x "$HOME/.blood/pr-gpu/bin/blood" ]]; then BLOOD="$HOME/.blood/pr-gpu/bin/blood"
   elif command -v blood >/dev/null 2>&1; then BLOOD=$(command -v blood)
   else echo "error: no Blood compiler found (set BLOOD_PURE)" >&2; exit 1

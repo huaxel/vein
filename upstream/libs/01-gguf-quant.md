@@ -2,7 +2,7 @@
 
 **Problem**
 
-First-party `pkg/gguf` is a zero-allocation wire validator/reader: `inspect`, `KvIter`, `TensorIter`, `tensor_data_span`. Inference and benchmarking code still has to write its own active-weight/roofline geometry, typed metadata getters with array bounds, split-shard geometry merging, f16/Q4_K/Q8_0 dequantization, and deterministic routing/tile math. Vein reimplemented all of this on top of `pkg/gguf` at `v0.0.26`.
+First-party `pkg/gguf` is a zero-allocation wire validator/reader: `inspect`, `KvIter`, `TensorIter`, `tensor_data_span`. Inference and benchmarking code still has to write its own active-weight/roofline geometry, typed metadata getters with array bounds, split-shard geometry merging, f16/Q4_K/Q8_0 dequantization, and deterministic routing/tile math. Vein reimplemented all of this on top of `pkg/gguf` at `v0.0.28`.
 
 **Proposed behavior**
 
@@ -25,4 +25,4 @@ Keep host I/O out of the package: callers pass a `[u8]` prefix or full file and 
 
 `pkg/gguf/{geometry,quant,meta}.blood` (or `pkg/gguf/quant/`), `pkg/gguf/README.md`, `pkg/gguf/*_tests.blood`, `releases/migrations/to-<next>.blood` if names change.
 
-**Status (2026-12-30):** implemented locally in `libs/gguf_quant/` (`namespace vein.gguf_quant`), pinned to Blood `v0.0.26` + `pkg/gguf`. `blood check` + `blood lint libs` clean; **32/32 colocated VM tests** (geometry, metadata, f16, Q4_K/Q8_0 dequant, routing, bounds and malformed headers) plus a `@trials(512) @seed(11400714819323198485)` `prop` over mutated GGUF prefixes proving no traps on untrusted headers; complete full-suite verification in Vein. Host `std.sys.Fs` wrappers stay in `shared/gguf.blood`.
+**Status (2026-12-30):** implemented locally in `libs/gguf_quant/` (`namespace vein.gguf_quant`), pinned to Blood `v0.0.28` + `pkg/gguf`. `blood check` + `blood lint libs` clean; **33/33 colocated VM tests** (geometry, metadata, f16, Q4_K/Q8_0 dequant, routing, bounds and malformed headers) plus a `@trials(512) @seed(11400714819323198485)` `prop` over mutated GGUF prefixes proving no traps on untrusted headers; complete full-suite verification in Vein. Host `std.sys.Fs` wrappers stay in `shared/gguf.blood`.
