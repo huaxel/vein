@@ -1,0 +1,202 @@
+namespace app;
+
+@inline(always) @overflow(wrap) @device priv fn q6k_d(w: u32) -> f32 {
+    std.f16.from_bits(w.to_u16()).to_f32()
+}
+
+@inline(always) @overflow(wrap) @device priv fn q6k_d8(odd: i32, rh: i32) -> simd<f32, 8> {
+    let base = odd + rh * 16 + 128
+    let d0 = q6k_d(std.gpu.smem_ld_u32(base))
+    let d1 = q6k_d(std.gpu.smem_ld_u32(base + 2))
+    let d2 = q6k_d(std.gpu.smem_ld_u32(base + 4))
+    let d3 = q6k_d(std.gpu.smem_ld_u32(base + 6))
+    let d4 = q6k_d(std.gpu.smem_ld_u32(base + 8))
+    let d5 = q6k_d(std.gpu.smem_ld_u32(base + 10))
+    let d6 = q6k_d(std.gpu.smem_ld_u32(base + 12))
+    let d7 = q6k_d(std.gpu.smem_ld_u32(base + 14))
+    std.simd.f32x8.from_array([d0, d1, d2, d3, d4, d5, d6, d7])
+}
+
+@inline(always) @overflow(wrap) @device priv fn q6k_scale(df: f32, sww: u32, gsh: i32) -> f32 {
+    let swsh = sww >> gsh.to_u32()
+    let sbe = swsh.to_i8().to_i32()
+    df * sbe.to_f32()
+}
+
+@inline(always) @overflow(wrap) @device priv fn q6k_wv(dfv: simd<f32, 8>, swbase: i32, rh: i32, gsh: i32) -> simd<f32, 8> {
+    let base = swbase + rh * 64
+    let s0 = q6k_scale(dfv.lane(0u64), std.gpu.smem_ld_u32(base), gsh)
+    let s1 = q6k_scale(dfv.lane(1u64), std.gpu.smem_ld_u32(base + 8), gsh)
+    let s2 = q6k_scale(dfv.lane(2u64), std.gpu.smem_ld_u32(base + 16), gsh)
+    let s3 = q6k_scale(dfv.lane(3u64), std.gpu.smem_ld_u32(base + 24), gsh)
+    let s4 = q6k_scale(dfv.lane(4u64), std.gpu.smem_ld_u32(base + 32), gsh)
+    let s5 = q6k_scale(dfv.lane(5u64), std.gpu.smem_ld_u32(base + 40), gsh)
+    let s6 = q6k_scale(dfv.lane(6u64), std.gpu.smem_ld_u32(base + 48), gsh)
+    let s7 = q6k_scale(dfv.lane(7u64), std.gpu.smem_ld_u32(base + 56), gsh)
+    std.simd.f32x8.from_array([s0, s1, s2, s3, s4, s5, s6, s7])
+}
+
+@inline(always) @overflow(wrap) @device priv fn q6k_unpack(ql: simd<i32, 4>, qh: simd<i32, 4>, nibhi: bool, qshift: i32) -> simd<i32, 4> {
+    let mask0f = std.simd.i32x4.splat(0x0F0F0F0F)
+    let mask20 = std.simd.i32x4.splat(0x20202020)
+    let mask03 = std.simd.i32x4.splat(0x03030303)
+    let qll = ql & mask0f
+    let qlh = (ql >> 4) & mask0f
+    let qlnib = if nibhi { qlh } else { qll }
+    let qhsh = qh >> qshift
+    let qh2 = qhsh & mask03
+    let qh4 = qh2 << 4
+    let qcode = qlnib | qh4
+    let qxor = qcode ^ mask20
+    let qb5 = (qxor & mask20) >> 5
+    let qsm = qb5 * std.simd.i32x4.splat(192)
+    qxor | qsm
+}
+
+@inline(always) @overflow(wrap) @device priv fn q6k_acc(acc: simd<f32, 8>, af: simd<i32, 4>, bf: simd<i32, 4>, sv: simd<f32, 8>) -> simd<f32, 8> {
+    let z = std.simd.i32x8.splat(0)
+    let d = std.gpu.wmma_i8_i32(af, bf, z)
+    let df = d.to_f32()
+    df * sv + acc
+}
+
+@inline(always) @overflow(wrap) @device priv fn q6k_store(acc: simd<f32, 8>, y: u64, m: i32, n: i32, row_base: i32, col: i32, odd: i32) {
+    let n64 = n.to_u64()
+    let col64 = col.to_u64()
+    let r0 = row_base + odd
+    if r0 < m && col < n { std.gpu.st_f32(y, r0.to_u64() * n64 + col64, acc.lane(0u64)) }
+    let r1 = r0 + 2
+    if r1 < m && col < n { std.gpu.st_f32(y, r1.to_u64() * n64 + col64, acc.lane(1u64)) }
+    let r2 = r0 + 4
+    if r2 < m && col < n { std.gpu.st_f32(y, r2.to_u64() * n64 + col64, acc.lane(2u64)) }
+    let r3 = r0 + 6
+    if r3 < m && col < n { std.gpu.st_f32(y, r3.to_u64() * n64 + col64, acc.lane(3u64)) }
+    let r4 = r0 + 8
+    if r4 < m && col < n { std.gpu.st_f32(y, r4.to_u64() * n64 + col64, acc.lane(4u64)) }
+    let r5 = r0 + 10
+    if r5 < m && col < n { std.gpu.st_f32(y, r5.to_u64() * n64 + col64, acc.lane(5u64)) }
+    let r6 = r0 + 12
+    if r6 < m && col < n { std.gpu.st_f32(y, r6.to_u64() * n64 + col64, acc.lane(6u64)) }
+    let r7 = r0 + 14
+    if r7 < m && col < n { std.gpu.st_f32(y, r7.to_u64() * n64 + col64, acc.lane(7u64)) }
+}
+
+@overflow(wrap)
+@kernel("k_q6kgemm_wmma_kernel")
+pub fn k_q6kgemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
+    std.gpu.launch_bounds(32, 1)
+    let lane = std.gpu.tid()
+    let slot = lane & 15
+    let odd = lane >> 4
+    let odd4 = odd << 2
+    let row0 = std.gpu.bid_x().to_i32() * 32
+    let col0 = std.gpu.bid_y().to_i32() * 32
+    let nq = k >> 8
+    let nb32 = k >> 5
+    let nq64 = nq.to_u64()
+    let nb3264 = nb32.to_u64()
+    let q6row = nq64 * 210u64
+    let q8row = nb3264 * 34u64
+    let arow0 = row0 + slot
+    let aok0 = arow0 < m
+    let as0 = if aok0 { arow0 } else { 0 }
+    let abase0 = as0.to_u64() * q6row
+    let arow1 = row0 + 16 + slot
+    let aok1 = arow1 < m
+    let as1 = if aok1 { arow1 } else { 0 }
+    let abase1 = as1.to_u64() * q6row
+    let bcol0 = col0 + slot
+    let bok0 = bcol0 < n
+    let bs0 = if bok0 { bcol0 } else { 0 }
+    let bbase0 = bs0.to_u64() * q8row
+    let bcol1 = col0 + 16 + slot
+    let bok1 = bcol1 < n
+    let bs1 = if bok1 { bcol1 } else { 0 }
+    let bbase1 = bs1.to_u64() * q8row
+    let zero4 = std.simd.i32x4.splat(0)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let acc00 = zero8
+    let acc01 = zero8
+    let acc10 = zero8
+    let acc11 = zero8
+    let qb = 0i32
+    while qb < nq {
+        let qb64 = qb.to_u64()
+        let qboff = qb64 * 210u64
+        let bqboff = qb64 * 272u64
+        let rld = row0 + lane
+        let rldv = rld < m
+        let rlds = if rldv { rld } else { 0 }
+        let rldblk = rlds.to_u64() * q6row + qboff
+        let scw = std.gpu.ld_u32x4_at2(a, rldblk + 192u64)
+        let scv = if rldv { scw } else { zero4 }
+        std.gpu.smem_st_u32x4(lane * 4, scv)
+        let dgw = std.gpu.ld_u16_at(a, rldblk + 208u64)
+        let dgwv = if rldv { dgw } else { 0u32 }
+        std.gpu.smem_st_u32(lane + 128, dgwv)
+        std.gpu.sync()
+        let df0 = q6k_d8(odd, 0)
+        let df1 = q6k_d8(odd, 1)
+        let j = 0i32
+        while j < 8 {
+            let j64 = j.to_u64()
+            let joff = j64 * 34u64
+            let hb = j >> 2
+            let jl = j & 3
+            let jjbase = jl << 1
+            let da0raw = std.gpu.ld_u16_at(b, bbase0 + bqboff + joff)
+            let da0 = if bok0 { q6k_d(da0raw) } else { 0.0f32 }
+            let da1raw = std.gpu.ld_u16_at(b, bbase1 + bqboff + joff)
+            let da1 = if bok1 { q6k_d(da1raw) } else { 0.0f32 }
+            let h = 0i32
+            while h < 2 {
+                let jj = jjbase + h
+                let qlo = (hb << 6) + ((jj & 3) << 4)
+                let qho = (hb << 5) + 128 + ((jj & 1) << 4)
+                let nibhi = (jj & 4) != 0
+                let qshift = (jj & 2) + (jj & 4)
+                let gidx = jj + (hb << 3)
+                let gword = gidx >> 2
+                let gbit = gidx & 3
+                let gsh = gbit << 3
+                let swbase = gword + odd4
+                let bf0raw = std.gpu.ld_u32x4_at2(b, bbase0 + bqboff + joff + 2u64 + h.to_u64() * 16u64)
+                let bf0 = if bok0 { bf0raw } else { zero4 }
+                let bf1raw = std.gpu.ld_u32x4_at2(b, bbase1 + bqboff + joff + 2u64 + h.to_u64() * 16u64)
+                let bf1 = if bok1 { bf1raw } else { zero4 }
+                let rh = 0i32
+                while rh < 2 {
+                    let abase = if rh == 0 { abase0 } else { abase1 }
+                    let aok = if rh == 0 { aok0 } else { aok1 }
+                    let qlraw = std.gpu.ld_u32x4_at2(a, abase + qboff + qlo.to_u64())
+                    let ql = if aok { qlraw } else { zero4 }
+                    let qhraw = std.gpu.ld_u32x4_at2(a, abase + qboff + qho.to_u64())
+                    let qh = if aok { qhraw } else { zero4 }
+                    let af = q6k_unpack(ql, qh, nibhi, qshift)
+                    let dfv = if rh == 0 { df0 } else { df1 }
+                    let wv = q6k_wv(dfv, swbase, rh, gsh)
+                    let sv0 = wv * std.simd.f32x8.splat(da0)
+                    let sv1 = wv * std.simd.f32x8.splat(da1)
+                    if rh == 0 {
+                        acc00 = q6k_acc(acc00, af, bf0, sv0)
+                        acc01 = q6k_acc(acc01, af, bf1, sv1)
+                    } else {
+                        acc10 = q6k_acc(acc10, af, bf0, sv0)
+                        acc11 = q6k_acc(acc11, af, bf1, sv1)
+                    }
+                    rh += 1
+                }
+                h += 1
+            }
+            j += 1
+        }
+        std.gpu.sync()
+        qb += 1
+    }
+    q6k_store(acc00, y, m, n, row0, col0 + slot, odd)
+    q6k_store(acc01, y, m, n, row0, col0 + 16 + slot, odd)
+    q6k_store(acc10, y, m, n, row0 + 16, col0 + slot, odd)
+    q6k_store(acc11, y, m, n, row0 + 16, col0 + 16 + slot, odd)
+}
+
+pub fn main() {}

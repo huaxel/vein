@@ -336,15 +336,22 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   [max_ctx=1024] [shader]` loads the tokenizer and engine once and serves
   loopback HTTP: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`
   (and `/chat/completions`), and `POST /completion` / `/v1/completions` /
-  `/v1/completion`. Chat requests render the Qwen4 template (OpenAI `messages`
+  `/v1/completion`. Completion routes return JSON by default and, with
+  `"stream": true`, SSE chunks with `choices[0].text` followed by a final
+  `finish_reason: "stop"` chunk and `[DONE]`; stop sequences use the same
+  holdback/trimming as chat streaming. Chat requests render the Qwen4 template (OpenAI `messages`
   with `add_generation_prompt` defaulting to true), use `n_predict`,
   `max_tokens`, or `max_completion_tokens` capped at 512, honor `stop`
-  sequences, report `finish_reason` (`stop` or `length`), run greedy
-  MTP/decode, and return JSON with usage
+  sequences, report `finish_reason` (`stop` or `length`), run greedy MTP/decode, and return JSON with usage
   token counts. `stream: true` switches chat completions to SSE
   (`text/event-stream`, role delta, per-token content deltas, finish chunk,
   `[DONE]`); delta bytes are buffered until valid UTF-8, and concatenated
-  deltas match the non-streaming content exactly.
+  deltas match the non-streaming content exactly. `stop` (string or list) trims
+  output at the earliest match in both streaming and non-streaming routes.
+  Requests with `tools` parse
+  `<tool_call>` blocks into OpenAI `tool_calls` with
+  `finish_reason: "tool_calls"`; streaming holds back `<tool_call>` markers
+  and emits complete `tool_calls` deltas plus a usage-bearing final chunk.
   **Sampling**: requests with `temperature > 0` use the existing llama.cpp-
   compatible CPU sampler chain (top-k default 40, top-p default 0.95, min-p
   default 0, temperature, MT19937 dist; override with `top_k`, `top_p`,
@@ -355,12 +362,83 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   prompt prefill; KV entries are overwritten by the new prompt. Handles one
   connection at a time. Malformed HTTP/JSON, empty prompts, and prompts over
   `max_ctx` return HTTP 400 with `{"error": ...}`; engine/GPU failures return
-  500 with the failing step logged; unknown paths return 404. Oversized or
-  malformed requests are rejected by the shared `http` parser before reaching
+  500 with the failing step logged; unknown paths return 404, and known paths
+  called with the wrong method return 405 with an `Allow` header. Oversized or
+  malformed requests are rejected by the bounded HTTP parser before reaching
   the model. Streaming requests are validated before SSE
   headers are sent, and a failure after headers emits an SSE error event
-  followed by `[DONE]`. The Gemma4 `serve` server (with or without a DFlash
-  draft) follows the same error contract.
+  followed by `[DONE]`. Gemma4 chat SSE also holds back stop-sequence bytes and
+  trims at the earliest match on both the normal and DFlash servers. The Gemma4
+  `serve` server (with or without a DFlash draft) follows the same error
+  contract. Both servers enforce loopback
+  `Host` (`127.0.0.1`/`localhost`/`[::1]`), reject non-loopback browser
+  `Origin`s, require an exact `Content-Type: application/json` media type on
+  POSTs, and answer loopback CORS/preflight requests. The exact rules are
+  canonical in
+  [`docs/server-api.md`](server-api.md#loopback-and-cors-policy); the matrix
+  there also covers Linux ROCm and Gemma4.
+  JSON and SSE API responses include `Cache-Control: no-store`, and a printable
+  `X-Request-Id` request header up to 128 bytes is echoed as `X-Request-Id`
+  on JSON and SSE headers (invalid/control values are omitted). `GET /health`, `GET /v1/models`, and
+  `GET /props` also support `HEAD` with headers only and matching
+  `Content-Length`. `/v1/models` entries include stable `created` and
+  `owned_by` fields. Both Mac servers expose llama.cpp-compatible `GET /props`
+  (runtime `n_ctx`, `total_slots: 1`, and the model chat template verbatim),
+  `GET /slots` (`[]`), and `POST /tokenize`
+  (`{"content":"...","add_special":true,"parse_special":true}` ->
+  `{"tokens":[...]}`); the two booleans default to true, empty content returns
+  `{"tokens":[]}`, and missing/non-string content or malformed JSON returns a
+  structured 400 error.
+- **Anthropic Messages API on `qwen serve` and `gemma4 serve`**: `POST /v1/messages` translates
+  Anthropic `system`, `messages`, text/thinking/tool_use/tool_result blocks,
+  `tools` with `input_schema`, `thinking`/`output_config.effort`, sampling
+  fields, and `stream` into the same Qwen4 request path, then returns
+  Anthropic `message` content blocks (`thinking`, `text`, `tool_use`) with
+  `stop_reason` (`end_turn`, `max_tokens`, `tool_use`, `stop_sequence` from
+  `stop_sequences`). On `qwen serve`, `stream: true` emits the Anthropic SSE
+  event sequence incrementally as tokens arrive, holding back `<tool_call>`
+  blocks until they parse into `tool_use` blocks; `gemma4 serve` (normal and
+  DFlash speculative) also streams incrementally, splits
+  `<|channel>thought` reasoning into `thinking` blocks, and parses Gemma4
+  `<|tool_call>call:name{...}<tool_call|>` blocks into `tool_use`. `POST /v1/messages/count_tokens` returns `{"input_tokens":N}` on
+  both servers. Requests validate `tool_choice` shapes (`auto`, `any`, `tool`
+  with a name, `none`) and required `tool_use`/`tool_result` fields. Errors on
+  `/v1/messages*` use the Anthropic error envelope.
+- **Anthropic `/v1/messages` examples** (both `qwen serve` and `gemma4 serve`):
+
+```sh
+# Text response
+curl -s -X POST http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.6-35b-a3b","max_tokens":32,"messages":[{"role":"user","content":"Say hello"}]}'
+
+# Tool use
+curl -s -X POST http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.6-35b-a3b","max_tokens":64,"messages":[{"role":"user","content":"Weather in Paris?"}],"tools":[{"name":"weather","description":"Get weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}'
+
+# Streaming SSE (message_start, content_block_start/delta/stop,
+# message_delta, message_stop)
+curl -N -s -X POST http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.6-35b-a3b","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"Count to three"}]}'
+
+# Token counting
+curl -s -X POST http://127.0.0.1:8080/v1/messages/count_tokens \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.6-35b-a3b","messages":[{"role":"user","content":"Hello"}]}'
+# {"input_tokens":...}
+```
+
+  Qwen and Gemma4 streaming are both incremental; Gemma4 splits its thought
+  channel into `thinking` blocks and holds back tool-call blocks until finish.
+  Non-streaming responses use content blocks
+  (`thinking`, `text`, `tool_use`), `stop_reason` (`end_turn`, `max_tokens`,
+  `tool_use`, `stop_sequence`), and the matched `stop_sequence` when stopped.
+  Errors use `{"type":"error","error":{"type":"...","message":"..."}}`; Mac
+  OpenAI/completion errors use `{"error":"..."}`. See
+  [`docs/server-api.md`](server-api.md) for the full endpoint matrix and status
+  codes.
 - **CLI**: `vein qwen logits MODEL IDS OUT`, `gen MODEL IDS N`,
   `text MODEL PROMPT_FILE N`, `chat MODEL REQUEST.json N`, `bench MODEL
   [reps]`, `profile MODEL`, `debug MODEL IDS OUTDIR LAYER`,

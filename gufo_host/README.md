@@ -3,6 +3,9 @@
 Tests Blood as an engine host with the GPU code held constant: a Blood host and
 a C++ control make the same calls into the same shared library.
 
+The complete CLI command table, defaults, numeric ranges, and error rules are
+in [`docs/cli.md`](../docs/cli.md). `blood-host --help` prints a summary.
+
 - `build.sh OUT` compiles Gufo's qwen kernel sources (pinned at `b2825c1c`,
   using a temporary detached worktree at that commit when the local checkout
   has moved on), plus `shim.cpp`, `blood_ffn.hip.cpp` and `dflash2_shim.cpp`,
@@ -26,7 +29,11 @@ LD_LIBRARY_PATH=... /tmp/gh/blood-host MOE_SHARD DENSE_SHARD 2048 300
 ```
 
 Checks (4,096 samples per kernel, on real Qwen4 weights): MoE gate+up+SwiGLU
-against the Q4_K reference; dense Q8_0 against the exact int8 codes Gufo wrote,
+against the Q4_K reference (this standalone check uses a Gufo-only FFN context;
+when `VEIN_BLOOD_FFN_DIR` and `VEIN_BLOOD_DENSE_DIR` are set, the Blood FFN
+panel and dense paths are verified by `blood_gpu/native/moe_group_bench.cpp`
+and the model/server suites); dense Q8_0
+against the exact int8 codes Gufo wrote,
 within 1e-5 of sum|wx|, with each code at most half a step from its input. A
 wrong-row reference must be rejected. Output hashes must match the control.
 
@@ -474,21 +481,43 @@ an explicit HIP stream with prefetch disabled during capture:
 - `GET /v1/models`
 - `GET /props` (llama.cpp-compatible Web UI props: context size, default
   sampling params, chat template, modalities, role/model)
-- `GET /slots` (empty list), `POST /tokenize` (`{"content":...}` →
-  `{"tokens":[...]}`)
+- `GET /slots` (empty list), `POST /tokenize` (`{"content":...,"add_special":true,"parse_special":true}`
+  → `{"tokens":[...]}`; missing/non-string content and malformed JSON return 400)
 - static llama.cpp Web UI when `WEBUI_DIR` is passed (e.g. `gufo_host/webui`,
   a copied llama.cpp UI build, MIT): `/` serves its `index.html` and assets
-- `POST /v1/completions` (raw `prompt` text)
-- `POST /v1/chat/completions` (Qwen4 chat template rendered in Blood by
+- `POST /v1/completions` (raw `prompt` text; `/completion` and
+  `/v1/completion` are aliases)
+- `POST /v1/chat/completions` (alias `/chat/completions`; Qwen4 chat template rendered in Blood by
   `chat_template.blood`, then tokenized with `tokenizer.blood`; supports
   `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `tools`; with
   `tools`, generated `<tool_call>` blocks become OpenAI `tool_calls` with
   `finish_reason: "tool_calls"`, in JSON responses and as SSE deltas with
-  `stream: true` — tool-enabled requests are buffered rather than streamed
-  token-by-token so the whole block is parsed before sending)
+  `stream: true`. Streaming tool requests stay real-time: reasoning/content
+  deltas stream as produced while a `<tool_call>` marker is held back and
+  parsed into a complete `tool_calls` delta at finish)
+- `POST /v1/messages` (Anthropic Messages API compatibility: translates
+  `system`, `messages`, text/tool_use/tool_result/thinking blocks, `tools`
+  with `input_schema`, `thinking`/`output_config.effort`, and
+  `stop_sequences` into the same Qwen4 request path; responds with Anthropic
+  `message` content blocks (`thinking` with an empty `signature`, `text`,
+  `tool_use`) and `stop_reason` (`end_turn`, `max_tokens`, `tool_use`, or
+  `stop_sequence` with the matched `stop_sequence`). `stream: true` emits the
+  Anthropic SSE event sequence `message_start`, `content_block_start/delta/stop`,
+  `message_delta`, `message_stop` as tokens are produced (thinking and text
+  deltas stream incrementally with stop-sequence/UTF-8 holdback; `<tool_call>`
+  markers are held back and parsed into `tool_use` blocks at finish, so tool
+  calls stream as complete blocks like the OpenAI tool path).
+  Errors on `/v1/messages*` use the Anthropic envelope
+  `{"type":"error","error":{"type":"invalid_request_error|permission_error|overloaded_error|api_error|not_found_error","message":...}}`)
+- `POST /v1/messages/count_tokens` (`{"messages":...}` →
+  `{"input_tokens":N}`, using the same rendered prompt and tokenizer)
+- access and CORS checks (before every endpoint): loopback `Host`, loopback
+  `Origin`, exact `Content-Type: application/json` on POSTs, loopback CORS
+  reflection, and `OPTIONS` preflight. The exact rules are canonical in
+  [`docs/server-api.md`](../docs/server-api.md#loopback-and-cors-policy)
 - request fields: `max_tokens`/`n_predict`, `temperature`, `top_k`, `top_p`,
   `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`,
-  `repeat_last_n`/`penalty_last_n`, `seed`, `stop` (string or list), `ignore_eos`, `stream` (SSE:
+  `repeat_last_n`/`penalty_last_n`, `seed`, `stop` (string or list), `ignore_eos`, `cache_prompt` (default `true`; `false` bypasses prompt-cache reuse and skips snapshot capture for the request), `stream` (SSE:
   chunks are sent as tokens are produced, with a small holdback so stop
   sequences and split UTF-8 codepoints are never streamed ahead of the
   final decision)
@@ -511,6 +540,80 @@ an explicit HIP stream with prefetch disabled during capture:
   `reasoning_content` and `content` (streaming and non-streaming), treats
   negative `max_tokens`/`n_predict` as context-bounded unlimited generation,
   and aborts active SSE streams on client disconnect.
+
+### `/props`, `/slots`, and `/tokenize` examples
+
+```sh
+curl -s http://127.0.0.1:8000/props
+# {"default_generation_settings":{"n_ctx":32768,...},"total_slots":8,
+#  "model_path":"qwen4","role":"model","modalities":{"vision":false,...},
+#  "chat_template":"...","chat_template_caps":{"reasoning_effort_levels":["low","high","xhigh"]},...}
+
+curl -s http://127.0.0.1:8000/slots
+# [] when idle; active slots report id, state (processing/queued),
+# is_processing, n_ctx, n_past, n_prompt_tokens, n_decoded, cache_n, stream,
+# anthropic, and request_id when supplied
+
+curl -s -X POST http://127.0.0.1:8000/tokenize \
+  -H 'Content-Type: application/json' \
+  -d '{"content":"Hello world"}'
+# {"tokens":[...]}
+```
+
+Linux `/tokenize` accepts `{"content":...}` and returns `{"tokens":[...]}`.
+Missing, non-string, or malformed content is treated as empty text and returns
+`{"tokens":[]}`; a tokenizer failure returns `400` with the standard error
+envelope. Mac `/tokenize` additionally accepts `add_special` and
+`parse_special` booleans (both default `true`) and returns structured `400`
+errors for malformed JSON, missing content, or non-string content.
+
+### Error shapes
+
+OpenAI/completion errors use
+`{"error":{"message":"...","type":"invalid_request_error"}}`:
+
+```json
+{"error":{"message":"Content-Type must be application/json","type":"invalid_request_error"}}
+```
+
+Common statuses are `400` (malformed JSON/request or tokenization), `403`
+(non-loopback `Host` or `Origin`), `404` (unknown path), `405` (wrong method with `Allow`), `415` (wrong media type), `500` (prefill
+mismatch), and `503` (all slots busy or out of memory). Errors on `/v1/messages*` use the Anthropic envelope:
+
+```json
+{"type":"error","error":{"type":"invalid_request_error","message":"invalid Anthropic request"}}
+```
+
+### Anthropic `/v1/messages` examples
+
+```sh
+# Text response
+curl -s -X POST http://127.0.0.1:8000/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","max_tokens":32,"messages":[{"role":"user","content":"Say hello"}]}'
+# {"id":"msg_1","type":"message","role":"assistant","model":"qwen4",
+#  "content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn",
+#  "stop_sequence":null,"usage":{"input_tokens":...,"output_tokens":...}}
+
+# Tool use
+curl -s -X POST http://127.0.0.1:8000/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","max_tokens":64,"messages":[{"role":"user","content":"Weather in Paris?"}],"tools":[{"name":"weather","description":"Get weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}'
+# content includes {"type":"tool_use","id":"toolu_0","name":"weather","input":{"city":"Paris"}}
+# stop_reason is "tool_use"
+
+# Streaming (SSE events: message_start, content_block_start/delta/stop,
+# message_delta, message_stop)
+curl -N -s -X POST http://127.0.0.1:8000/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"Count to three"}]}'
+
+# Token counting
+curl -s -X POST http://127.0.0.1:8000/v1/messages/count_tokens \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"Hello"}]}'
+# {"input_tokens":...}
+```
 
 Verified 2026-12-26 on Qwen4-35B-A3B UD-Q4_K_XL: `GET /health`,
 `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions`
@@ -690,10 +793,71 @@ between slots. Verified with two concurrent chat conversations: follow-up turn
 reused 31 cached tokens (`prompt_n=19`) and matched the fresh uncached output
 hash `81748c389a` (`cache_n=0`, `prompt_n=50`).
 
+Cross-slot donor prompt reuse (2026-12-29): when a new prompt extends the
+cached prompt of another slot (the donor may still be decoding), the server
+copies the donor's prompt snapshot — recurrent state, full-attention
+KV/ring/block buffers, and the saved prompt logits for exact matches — into
+the free slot and prefills only the suffix. Only the cached prefix rows and
+complete indexer blocks are copied (`m_prefix_copy_bytes`), not the full 32K
+KV/ring buffers. This avoids re-prefilling a shared prompt when a second
+request arrives while the first slot is active. Verified live on
+Qwen4-35B-A3B (`test_shared_prefix_donor_reuse`): the extending prompt
+reported `cache_n > 100` with `prompt_n < prompt_tokens`, an exact prompt
+match reported `prompt_n: 0` with `cache_n == prompt_tokens`, and the server
+remained healthy afterward. A same-prompt cold-vs-warm check on a 290-token
+prompt matched greedy text for 8 generated tokens (`cache_prompt: false`
+cold: `cache_n=0`, `prompt_n=290`; donor warm: `cache_n=289`, `prompt_n=1`).
+Longer generations can differ in token count because the suffix decode path
+and full-prefill path differ by kernel rounding, so reuse is not guaranteed
+bitwise identical for near-tie greedy choices.
+
+To persist pinned prefixes across restarts, set
+`VEIN_PROMPT_CACHE_DIR=<dir>` when starting the Linux server. Snapshots live
+under a per-model subdirectory (`<dir>/m<hash>` keyed by model id, shard paths,
+and shard sizes) so one cache directory can serve several models safely. A
+successful `pin_prefix` warmup writes the prompt snapshot, KV/ring prefix rows,
+and logits to a file keyed by the prompt-token hash; later requests scan that directory and
+load the longest matching prefix instead of re-prefilling it. Saves write a
+`.tmp` file and rename it into place, then prune oldest `.bin` snapshots so the
+directory stays under `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk
+saves); successful loads touch the file so pruning keeps recently used
+snapshots. Each file ends with an FNV-1a checksum trailer; corrupt or mismatched
+files are removed and the request falls back to normal prefill. Verified live on
+Qwen4-35B-A3B Q4_K_XL + DFlash2 (4-slot build): a 286-token pinned prompt wrote
+a 74.7 MB cache file, a fresh server loaded it for a 287-token extension
+(`cache_n=286`, `prompt_n=1`, 30.7 ms prefill vs 250.6 ms cold), and exact-prompt
+reuse skipped prefill (`prompt_n=0`, 12.1 ms). Overwriting the file with garbage
+fell back to cold prefill without failing the request.
+
+To keep a shared prefix available across many requests, warm it with
+`"pin_prefix": true` and `max_tokens: 1`. The serving slot keeps its prompt
+snapshot and is excluded from request assignment; prompts that extend it copy
+the pinned state and prefill only their suffix. For a chat system prompt, send
+a system-only warmup with `add_generation_prompt: false`; agent requests with
+the same system message and thinking settings then share it. Unpin with
+`POST /slots/unpin` (`{}` or `{"id": N}`). See `docs/server-api.md` for the
+ring-size and busy-slot limits. Branching at an arbitrary shorter prefix that
+was not pinned still needs per-block prefix snapshots.
+
+Shared-prefix benchmark (2026-12-29): `tools/shared_prefix_bench.py` has a
+`cold` baseline mode using the same prompts with `cache_prompt: false` and no
+warmup, plus `seq` and `conc` modes that warm a pinned system prompt. It
+rejects a run unless `cold` requests report `cache_n=0` and
+`prompt_n == prompt_tokens`, and `seq`/`conc` requests report
+`cache_n == prefix_n` with a strictly smaller `prompt_n`. On Qwen4-35B-A3B
+Q4_K_XL + DFlash2 (Strix Halo gfx1151, 4-slot build, guard paused) with a
+583-token pinned prefix and three agents, `cold` evaluated 603-605 prompt
+tokens while `seq` and `conc` evaluated 20-22 suffix tokens with `cache_n=583`
+every time. In one same-marker run aggregate decode was 35 tok/s cold
+(the first cold request includes warm-up), 84 tok/s sequential, and 105 tok/s
+concurrent; wall time was 2.41 s cold vs 1.09 s sequential and 0.86 s
+concurrent. Run-to-run variance is still significant, so use the JSON fields
+as measurements, not a fixed claim.
+
 Blood GPU MoE FFN prefill (2026-12-27): setting `VEIN_BLOOD_FFN_DIR=<dir>`
 routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written
 gfx1151 WMMA `.hsaco` kernels instead of Gufo's `RoutedGatedF16Gemm` /
-`RoutedF16Gemm` (built by `blood_gpu/build.sh`):
+`RoutedF16Gemm` (built by `blood_gpu/build_pure.sh`):
 - `q4kf16_moe_gate_up_swiglu_h.hsaco` — Q4_K gate+up+SwiGLU, inline
   `rows_token` gather and `rows_slot` scatter;
 - `q5kf16_moe_gate_up_swiglu_h.hsaco` — Q5_K gate+up+SwiGLU (optional; Q5_K
@@ -712,9 +876,10 @@ In-place expert-order panel variant (2026-12-27): when `q4kf16_moe_gate_up_panel
 arithmetic in Gufo's in-place panel layout: paired gate + up + SwiGLU writes
 64-column panels into compact bucket rows, and Q5_K/Q6_K down reads those
 panels directly (no `rows_in` map) before scattering F16 output to slots.
-Outputs are bit-identical to the slot-mapped path (`model resident N=4096`
-logits hash `12908493355752779822`; `moe_group_bench OLD panelab SHARD 4096 20
-NEW` reports `bad=0` over 67M outputs for every gate/down weight combination,
+Outputs are bit-identical to the slot-mapped path (pre-lane-remap `model
+resident N=4096` logits hash `12908493355752779822`, now
+`15196733038750128831`; `moe_group_bench OLD panelab SHARD 4096 20 NEW`
+reports `bad=0` over 67M outputs for every gate/down weight combination,
 uniform and skewed routing). Interleaved kernel A/B (`panelab`) shows the
 panel gate ~1-2% faster and panel down ~0.5-1% faster at uniform 4096-token
 routing (larger apparent gains under skew were within contention noise), with
@@ -734,9 +899,18 @@ faster); N=4096 1094-1147 ms vs Gufo 1089-1135 ms (parity within noise).
 A warmed 6-round interleaved N=4096 re-measurement (reps=5) had baseline
 median 1164.1 ms vs Blood median 1105.4 ms (~5.3% faster), top1 321 in both;
 last-sample hashes were `1048292927492939066` and
-`12908493355752779822`. Per-stage profile at N=4096: gate 4.32 ms/call vs
-Gufo 4.51 (faster), Q5_K down 3.17 vs 2.62 (slower), Q6_K down 3.37 vs 3.40
-(parity).
+`12908493355752779822` (pre-lane-remap). Per-stage profile at N=4096
+(2026-12-27, pre-lane-remap): gate 4.32 ms/call vs Gufo 4.51 (faster), Q5_K
+down 3.17 vs 2.62 (slower), Q6_K down 3.37 vs 3.40 (parity).
+
+MoE down lane remap (2026-12-28): Q5_K/Q6_K down now uses Gufo's
+`f_c = half_id ^ (sub_lane & 1)` mapping and Q6_K zero-bias FMA, matching Gufo
+`RoutedDownF16Kernel` bit-for-bit on real weights/routing at 4096 tokens
+(67,108,864 outputs each, uniform+skew). Full-model checks on `long.i32`:
+top1 matched Gufo baseline at N=1024 (748) and N=4096 (321);
+`decode-gen N=1024 K=16` produced identical 16 token IDs (Blood 16/16
+teacher-forced agreement, baseline 15/16). Current N=4096 last-sample hash is
+`17511036006614925126` (full logits `15196733038750128831`).
 
 Interleaved chunked prefill (2026-12-27): `/v1/chat/completions` requests are
 now queued into a per-slot prefill state instead of holding the accept loop
@@ -767,7 +941,7 @@ fresh, output identical).
 
 Packed concurrent prompt prefill (2026-12-27): `/v1/completions` and
 `/v1/chat/completions` requests are parsed into pending slots instead of
-prefilling inside `m_handle_conn`. When completion requests arrive together
+prefilling inline in the connection handler. When completion requests arrive together
 on an idle server, `run_serve_multi` waits up to 10 ms to collect the burst,
 then packs fresh prompts of 96..4096 tokens into shared `prefill_packed`
 passes (up to 4096 total tokens per pass) so weight-heavy projections run
@@ -793,12 +967,14 @@ between engines are the existing near-tie splits; see DECODE_PLAN.md for
 details and the dense/loop-unroll kernel experiments that were measured and
 not kept.
 
-Blood dense prefill path (`VEIN_BLOOD_DENSE_DIR`, 2026-12-27): optional
+Blood dense prefill path (`VEIN_BLOOD_DENSE_DIR`): optional
 `gufo_host/blood_dense.hip.cpp` launcher loads `q8f16reg_wmma.hsaco`
-(`k_q8f16reg_wmma_kernel`, kernarg ABI 36 B) from the directory and routes
-`gk_dense_f16` calls with `stride == 0` and `k % 64 == 0` through it, falling
-back to Gufo's `DenseF16Gemm` otherwise (and validating the kernarg size before
-launch). Full-model checks with Qwen4-35B-A3B UD-Q4_K_XL: `decode-check N=1024`
+(`k_q8f16reg_wmma_kernel`, kernarg ABI 36 B contiguous or 40 B with row
+stride) from the directory and routes `gk_dense_f16` calls with `k % 64 == 0`
+and either contiguous or padded F16 rows through it, falling back to Gufo's
+`DenseF16Gemm` otherwise (and validating the kernarg size before launch). The
+40-byte ABI supports the padded `ssm_out` stride (`k + 32` for batch >= 1024)
+so the dominant Qwen4 dense projection also runs in pure Blood. Full-model checks with Qwen4-35B-A3B UD-Q4_K_XL: `decode-check N=1024`
 identical top1 43771 and mean KL 0.001842; `decode-gen N=1024 K=16` identical
 generated tokens; `model resident N=1024` identical logits hash
 `15180568559663681135` and 322.2/327.5 -> 319.1/321.5 ms (~1-2% faster);
@@ -813,7 +989,7 @@ most Qwen4 shapes; see `blood_gpu/README.md` and `native/dense_regw_bench.cpp`.
 ### W8A8 prefill kernel (`w8a8gemm_wmma`)
 
 `VEIN_BLOOD_DENSE_DIR` can also contain `w8a8gemm_wmma.hsaco` (built by
-`blood_gpu/build.sh`). The launcher validates the 36-byte kernarg ABI and
+`blood_gpu/build_pure.sh`). The launcher validates the 36-byte kernarg ABI and
 routes `gk_dense_q8` to the Blood W8A8 kernel when:
 `m >= 512`, `batch >= 96`, `k >= 64`, and `k % 32 == 0` — the wider
 projections and the shared-expert `m=512` gate/up shape, where it matches

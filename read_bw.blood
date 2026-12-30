@@ -17,6 +17,9 @@ pub struct ReadBwPoint {
 /// Times `passes_lo` and `passes_hi` re-reads of a `mib` MiB buffer (median
 /// of `reps` each) and verifies the device sum on the long run.
 pub fn read_bw_point(ctx: VkCtx, pipe: VkPipe, mib: u64, passes_lo: u64, passes_hi: u64, reps: u64) -> ReadBwPoint needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock } fails { std.Malformed } {
+    if mib == 0u64 || passes_lo == 0u64 || passes_hi <= passes_lo || reps == 0u64 {
+        fail std.Malformed { at: 30_000u64 }
+    }
     let bytes = mib * 1_048_576
     let n_vec4 = bytes / 16
     let groups = if (n_vec4 + 255) / 256 < 2048 { (n_vec4 + 255) / 256 } else { 2048u64 }

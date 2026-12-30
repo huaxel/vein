@@ -897,7 +897,8 @@ priv fn bpe_word(st: u64, wlen: u64, out: u64, n: u64, cap: u64) -> u64 needs { 
     let o: u64 = 0
     let i: u64 = 0
     while o < wlen {
-        let l = utf8_len(byte_at(word, o))
+        let l0 = utf8_len(byte_at(word, o))
+        let l = if o + l0 > wlen { wlen - o } else { l0 }
         set_arr_u64(so, i, o)
         set_arr_u64(sl, i, l)
         set_i32(sn, i, if o + l >= wlen { -1i32 } else { (i + 1).to_i32() })
@@ -1206,24 +1207,24 @@ pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, b
         set_arr_u64(starts, smi, 0u64)
         smi += 1u64
     }
-    let all_bytes = false
     let tlen = get_u64(st, S_TOK_LEN)
     let j: u64 = 0
     i = 0
     while i < n_tok && i < n_types {
         let ty = types[i]
         if ty == 2i64 || ty == 3i64 || ty == 4i64 {
-            // insertion sort: longer token texts first
+            // insertion sort: longer token texts first; empty specials would
+            // match at every position and make tokenize_text advance by zero
             let cur = i.to_u32()
             let clen = u32_at(tlen, i)
             if clen == 0u32 {
-                all_bytes = true
-            } else {
-                let off = u64_at(get_u64(st, S_TOK_OFF), i)
-                let b = byte_at(get_u64(st, S_KEYBUF), off).to_u64()
-                let wi = b >> 6
-                set_arr_u64(starts, wi, u64_at(starts, wi) | (1u64 << (b & 63)))
+                i += 1
+                continue
             }
+            let off = u64_at(get_u64(st, S_TOK_OFF), i)
+            let b = byte_at(get_u64(st, S_KEYBUF), off).to_u64()
+            let wi = b >> 6
+            set_arr_u64(starts, wi, u64_at(starts, wi) | (1u64 << (b & 63)))
             let k = j
             while k > 0 && u32_at(tlen, u32_at(ids, k - 1).to_u64()) < clen {
                 set_u32(ids, k, u32_at(ids, k - 1))
@@ -1234,14 +1235,7 @@ pub fn create(tokens: [str], merges: [str], types: [i64], ignore_merges: bool, b
         }
         i += 1
     }
-    if all_bytes {
-        smi = 0
-        while smi < 4u64 {
-            set_arr_u64(starts, smi, 0xFFFF_FFFF_FFFF_FFFFu64)
-            smi += 1u64
-        }
-    }
-    set_u64(st, S_SPEC_N, ns)
+    set_u64(st, S_SPEC_N, j)
     ok = true
     st
 }
@@ -1290,6 +1284,10 @@ priv fn special_at(st: u64, tbuf: u64, pos: u64, len: u64) -> u32 needs { std.Un
     while k < ns {
         let id = u32_at(ids, k).to_u64()
         let l = u32_at(tlen, id).to_u64()
+        if l == 0u64 {
+            k += 1
+            continue
+        }
         if pos + l <= len {
             let off = u64_at(toff, id)
             let m: u64 = 0
@@ -1335,29 +1333,46 @@ pub fn tokenize_text(st: u64, text: [u8], add_special: bool, parse_special: bool
             n = nn
         }
     }
+    let spec_n = get_u64(st, S_SPEC_N)
+    let spec_starts = get_u64(st, S_SPEC_START)
+    let spec_set = std.bytes.ByteSet.from_bitmap([
+        u64_at(spec_starts, 0u64), u64_at(spec_starts, 1u64),
+        u64_at(spec_starts, 2u64), u64_at(spec_starts, 3u64)])
     let pos: u64 = 0
     while pos < len {
-        if parse_special {
-            let sid = special_at(st, tbuf, pos, len)
-            if sid != 0xFFFF_FFFFu32 {
-                let (p, c, nn) = push_id(out, cap, n, sid)?
-                out = p
-                cap = c
-                n = nn
-                let sl = u32_at(get_u64(st, S_TOK_LEN), sid.to_u64()).to_u64()
-                pos += sl
-                continue
+        if parse_special && spec_n > 0u64 {
+            if std.bytes.ByteSet.contains(spec_set, text[pos]) {
+                let sid = special_at(st, tbuf, pos, len)
+                if sid != 0xFFFF_FFFFu32 {
+                    let (p, c, nn) = push_id(out, cap, n, sid)?
+                    out = p
+                    cap = c
+                    n = nn
+                    let sl = u32_at(get_u64(st, S_TOK_LEN), sid.to_u64()).to_u64()
+                    pos += sl
+                    continue
+                }
             }
         }
         // Raw fragment up to the next special token (or the end).
         let q = pos + 1u64
-        if parse_special {
+        if parse_special && spec_n > 0u64 {
             let hit = false
-            while q < len && !hit {
-                if special_at(st, tbuf, q, len) != 0xFFFF_FFFFu32 {
-                    hit = true
-                } else {
-                    q += 1
+            let scan = q
+            while !hit {
+                match std.bytes.ByteSet.find_first(spec_set, text, scan) {
+                    .Some(h) => {
+                        if special_at(st, tbuf, h, len) != 0xFFFF_FFFFu32 {
+                            q = h
+                            hit = true
+                        } else {
+                            scan = h + 1u64
+                        }
+                    },
+                    .None => {
+                        q = len
+                        hit = true
+                    },
                 }
             }
         } else {
@@ -1522,6 +1537,9 @@ pub fn token_piece(st: u64, id: u32, mut out: Vec<u8>, skip_special: bool) needs
 /// `skip_special=true`, but keeps the special `<tool_call>` / `</tool_call>`
 /// boundary tokens so clients see the full tool-call block.
 pub fn token_piece_chat(st: u64, id: u32, mut out: Vec<u8>, skip_special: bool) needs { std.Unsafe } {
+    if id.to_u64() >= get_u64(st, S_NTOK) {
+        return ()
+    }
     if skip_special && is_special_id(st, id) {
         let off = u64_at(get_u64(st, S_TOK_OFF), id.to_u64())
         let len = u32_at(get_u64(st, S_TOK_LEN), id.to_u64()).to_u64()

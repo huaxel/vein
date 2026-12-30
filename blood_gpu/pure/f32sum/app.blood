@@ -1,0 +1,26 @@
+namespace app;
+
+@overflow(wrap)
+@kernel("k_f32sum_kernel")
+pub fn k_f32sum(x: u64, out: u64, n: i32) {
+    std.gpu.launch_bounds(256, 1)
+    let t = std.gpu.tid()
+    let gid = std.gpu.bid_x().to_i32() * 256 + t
+    let v: f32 = if gid < n { std.gpu.ld_f32(x, gid.to_u64()) } else { 0.0f32 }
+    std.gpu.smem_st_f32(t, v)
+    std.gpu.sync()
+    let stride = 128i32
+    while stride > 0 {
+        if t < stride {
+            let s = std.gpu.smem_ld_f32(t) + std.gpu.smem_ld_f32(t + stride)
+            std.gpu.smem_st_f32(t, s)
+        }
+        std.gpu.sync()
+        stride = stride / 2
+    }
+    if t == 0 {
+        std.gpu.st_f32(out, std.gpu.bid_x().to_u64(), std.gpu.smem_ld_f32(0))
+    }
+}
+
+pub fn main() {}

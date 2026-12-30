@@ -1,0 +1,280 @@
+namespace app;
+
+const S_ACT_C: i32 = 544
+const S_SCALE_H: i32 = 4096
+
+@inline(always) @overflow(wrap) @device priv fn q8f16_ld4(idx: i32) -> simd<i32, 4> {
+    std.gpu.smem16_ld_u32x4(idx * 4)
+}
+
+@inline(always) @overflow(wrap) @device priv fn q8f16_st4(idx: i32, v: simd<i32, 4>) {
+    std.gpu.smem16_st_u32x4(idx * 4, v)
+}
+
+@inline(always) @overflow(wrap) @device priv fn q8f16_ld_half(idx: i32) -> f32 {
+    std.gpu.smem16_ld_half_f32(idx)
+}
+
+@inline(always) @overflow(wrap) @device priv fn q8f16_st_half(idx: i32, v: f32) {
+    std.gpu.smem16_st_half_f32(idx, v)
+}
+
+@inline(always) @overflow(wrap) @device priv fn q8f16_dequant_word(
+    rw: i32, scale2: simd<f16, 2>, magic2: simd<f16, 2>,
+) -> (u32, u32) {
+    let p0 = std.gpu.wave_perm_u32(rw.to_u32(), 1684300900u32, 17104900u32)
+    let p1 = std.gpu.wave_perm_u32(rw.to_u32(), 1684300900u32, 50790918u32)
+    let p0h = std.gpu.f16x2_from_bits_u32(p0)
+    let p1h = std.gpu.f16x2_from_bits_u32(p1)
+    let q0 = p0h + magic2
+    let q1 = p1h + magic2
+    let h0 = q0 * scale2
+    let h1 = q1 * scale2
+    (std.gpu.f16x2_to_bits_u32(h0), std.gpu.f16x2_to_bits_u32(h1))
+}
+
+@inline(always) @overflow(wrap) @device priv fn q8f16_store_u(
+    y: u64, acc: simd<f32, 8>, erow_h: i32, erow_base: i32, u: i32,
+    m: i32, n64: u64, n2_64: u64, ecol: i32,
+) {
+    let er_end = erow_base + u * 128 + 15
+    if er_end < m {
+        let er0 = erow_h + u * 128
+        let efidx = er0.to_u64() * n64 + ecol.to_u64()
+        let i: u64 = 0u64
+        while i < 8u64 {
+            std.gpu.st_f32(y, efidx + i * n2_64, acc.lane(i))
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < 8u64 {
+            let er = erow_h + u * 128 + i.to_i32() * 2
+            if er < m {
+                std.gpu.st_f32(y, er.to_u64() * n64 + ecol.to_u64(), acc.lane(i))
+            }
+            i += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+@kernel("k_q8f16gemm_wmma_kernel")
+pub fn k_q8f16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
+    std.gpu.launch_bounds(256, 1)
+    let tid = std.gpu.tid()
+    let row0 = std.gpu.bid_x().to_i32() * 256
+    let col0 = std.gpu.bid_y().to_i32() * 64
+    if m <= 0 || n <= 0 { return }
+    let wave_id = tid >> 5
+    let lane = tid & 31
+    let sub_lane = tid & 15
+    let half_id = lane >> 4
+    let nq = k >> 5
+    let zero4 = std.simd.i32x4.splat(0)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let acc00 = zero8
+    let acc01 = zero8
+    let acc02 = zero8
+    let acc03 = zero8
+    let acc10 = zero8
+    let acc11 = zero8
+    let acc12 = zero8
+    let acc13 = zero8
+    if nq > 0 {
+        let nq64 = nq.to_u64()
+        let q8row = nq64 * 34u64
+        let brow = k.to_u64() * 2u64
+        let fr = row0 + tid
+        let f_live = fr < m
+        let fr_safe = if f_live { fr } else { 0 }
+        let f_base = fr_safe.to_u64() * q8row
+        let f_sw0 = (tid >> 2) & 1
+        let f_sw1 = f_sw0 ^ 1
+        let f_row2 = tid << 1
+        let f_idx0 = f_row2 | f_sw0
+        let f_idx1 = f_row2 | f_sw1
+        let at = tid >> 2
+        let ak = tid & 3
+        let ac = col0 + at
+        let alive = ac < n
+        let ac_safe = if alive { ac } else { 0 }
+        let arow_off = ac_safe.to_u64() * brow
+        let ak_b = ak.to_u64() * 16u64
+        let abase = arow_off + ak_b
+        let act_idx = ak * 65 + at
+        let w16 = wave_id << 4
+        let c_row_base = w16 + sub_lane
+        let c_row_u0 = c_row_base
+        let c_sw_b_u0 = (c_row_u0 >> 2) & 1
+        let c_sw_c_u0 = half_id ^ c_sw_b_u0
+        let c_row2_u0 = c_row_u0 << 1
+        let c_idx_u0 = c_row2_u0 | c_sw_c_u0
+        let c_row_u1 = c_row_base + 128
+        let c_sw_b_u1 = (c_row_u1 >> 2) & 1
+        let c_sw_c_u1 = half_id ^ c_sw_b_u1
+        let c_row2_u1 = c_row_u1 << 1
+        let c_idx_u1 = c_row2_u1 | c_sw_c_u1
+        let other_half = half_id ^ 1
+        let b_first_idx = half_id * 130 + sub_lane
+        let b_second_idx = other_half * 130 + sub_lane
+        let magic2 = std.gpu.f16x2_from_bits_u32(0xe480e480u32)
+        let cur_d = std.gpu.ld_half_f32(a, f_base / 2u64)
+        let cur_qs0 = std.gpu.ld_u32x4_at2(a, f_base + 2u64)
+        let cur_qs1 = std.gpu.ld_u32x4_at2(a, f_base + 18u64)
+        let cur_ad = std.gpu.ld_u32x4_at(b, abase)
+        let stage: i32 = 0
+        while stage < nq {
+            let uqs0 = cur_qs0 ^ std.simd.i32x4.splat(-2139062144)
+            let uqs1 = cur_qs1 ^ std.simd.i32x4.splat(-2139062144)
+            q8f16_st4(f_idx0, uqs0)
+            q8f16_st4(f_idx1, uqs1)
+            q8f16_st_half(S_SCALE_H + tid, if f_live { cur_d } else { 0.0f32 })
+            q8f16_st4(S_ACT_C + act_idx, if alive { cur_ad } else { zero4 })
+            std.gpu.sync()
+            let next_stage = stage + 1
+            let has_next = next_stage < nq
+            let next_d = cur_d
+            let next_qs0 = cur_qs0
+            let next_qs1 = cur_qs1
+            let next_ad = cur_ad
+            if has_next {
+                let nblk_off = next_stage.to_u64() * 34u64
+                next_d = std.gpu.ld_half_f32(a, (f_base + nblk_off) / 2u64)
+                next_qs0 = std.gpu.ld_u32x4_at2(a, f_base + nblk_off + 2u64)
+                next_qs1 = std.gpu.ld_u32x4_at2(a, f_base + nblk_off + 18u64)
+                let nact_off = next_stage.to_u64() * 64u64
+                next_ad = std.gpu.ld_u32x4_at(b, abase + nact_off)
+            }
+            let raw_u0 = q8f16_ld4(c_idx_u0)
+            let sch_u0 = q8f16_ld_half(S_SCALE_H + c_row_u0).to_f16()
+            let scale2_u0 = std.simd.f16x2.splat(sch_u0)
+            let (u0_0, u1_0) = q8f16_dequant_word(raw_u0.lane(0u64), scale2_u0, magic2)
+            let (u0_1, u1_1) = q8f16_dequant_word(raw_u0.lane(1u64), scale2_u0, magic2)
+            let (u0_2, u1_2) = q8f16_dequant_word(raw_u0.lane(2u64), scale2_u0, magic2)
+            let (u0_3, u1_3) = q8f16_dequant_word(raw_u0.lane(3u64), scale2_u0, magic2)
+            let pu0_0 = std.gpu.wave_permlanex16_u32(u0_0)
+            let pu1_0 = std.gpu.wave_permlanex16_u32(u1_0)
+            let pu0_1 = std.gpu.wave_permlanex16_u32(u0_1)
+            let pu1_1 = std.gpu.wave_permlanex16_u32(u1_1)
+            let pu0_2 = std.gpu.wave_permlanex16_u32(u0_2)
+            let pu1_2 = std.gpu.wave_permlanex16_u32(u1_2)
+            let pu0_3 = std.gpu.wave_permlanex16_u32(u0_3)
+            let pu1_3 = std.gpu.wave_permlanex16_u32(u1_3)
+            let aown_u0 = std.simd.i32x8.from_array([
+                u0_0.to_i32(), u1_0.to_i32(), u0_1.to_i32(), u1_1.to_i32(),
+                u0_2.to_i32(), u1_2.to_i32(), u0_3.to_i32(), u1_3.to_i32(),
+            ])
+            let apeer_u0 = std.simd.i32x8.from_array([
+                pu0_0.to_i32(), pu1_0.to_i32(), pu0_1.to_i32(), pu1_1.to_i32(),
+                pu0_2.to_i32(), pu1_2.to_i32(), pu0_3.to_i32(), pu1_3.to_i32(),
+            ])
+            let a_lo_u0 = std.simd.i32x8.bitcast_f16x16(aown_u0)
+            let a_hi_u0 = std.simd.i32x8.bitcast_f16x16(apeer_u0)
+            let raw_u1 = q8f16_ld4(c_idx_u1)
+            let sch_u1 = q8f16_ld_half(S_SCALE_H + c_row_u1).to_f16()
+            let scale2_u1 = std.simd.f16x2.splat(sch_u1)
+            let (v0_0, v1_0) = q8f16_dequant_word(raw_u1.lane(0u64), scale2_u1, magic2)
+            let (v0_1, v1_1) = q8f16_dequant_word(raw_u1.lane(1u64), scale2_u1, magic2)
+            let (v0_2, v1_2) = q8f16_dequant_word(raw_u1.lane(2u64), scale2_u1, magic2)
+            let (v0_3, v1_3) = q8f16_dequant_word(raw_u1.lane(3u64), scale2_u1, magic2)
+            let pv0_0 = std.gpu.wave_permlanex16_u32(v0_0)
+            let pv1_0 = std.gpu.wave_permlanex16_u32(v1_0)
+            let pv0_1 = std.gpu.wave_permlanex16_u32(v0_1)
+            let pv1_1 = std.gpu.wave_permlanex16_u32(v1_1)
+            let pv0_2 = std.gpu.wave_permlanex16_u32(v0_2)
+            let pv1_2 = std.gpu.wave_permlanex16_u32(v1_2)
+            let pv0_3 = std.gpu.wave_permlanex16_u32(v0_3)
+            let pv1_3 = std.gpu.wave_permlanex16_u32(v1_3)
+            let aown_u1 = std.simd.i32x8.from_array([
+                v0_0.to_i32(), v1_0.to_i32(), v0_1.to_i32(), v1_1.to_i32(),
+                v0_2.to_i32(), v1_2.to_i32(), v0_3.to_i32(), v1_3.to_i32(),
+            ])
+            let apeer_u1 = std.simd.i32x8.from_array([
+                pv0_0.to_i32(), pv1_0.to_i32(), pv0_1.to_i32(), pv1_1.to_i32(),
+                pv0_2.to_i32(), pv1_2.to_i32(), pv0_3.to_i32(), pv1_3.to_i32(),
+            ])
+            let a_lo_u1 = std.simd.i32x8.bitcast_f16x16(aown_u1)
+            let a_hi_u1 = std.simd.i32x8.bitcast_f16x16(apeer_u1)
+            let j: i32 = 0
+            while j < 4 {
+                let base_c = S_ACT_C + j * 16
+                let bv0 = q8f16_ld4(base_c + b_first_idx)
+                let bv1 = q8f16_ld4(base_c + b_first_idx + 65)
+                let bv2 = q8f16_ld4(base_c + b_second_idx)
+                let bv3 = q8f16_ld4(base_c + b_second_idx + 65)
+                let blo_u = std.simd.i32x8.from_array([
+                    bv0.lane(0u64), bv0.lane(1u64), bv0.lane(2u64), bv0.lane(3u64),
+                    bv1.lane(0u64), bv1.lane(1u64), bv1.lane(2u64), bv1.lane(3u64),
+                ])
+                let bhi_u = std.simd.i32x8.from_array([
+                    bv2.lane(0u64), bv2.lane(1u64), bv2.lane(2u64), bv2.lane(3u64),
+                    bv3.lane(0u64), bv3.lane(1u64), bv3.lane(2u64), bv3.lane(3u64),
+                ])
+                let b_lo = std.simd.i32x8.bitcast_f16x16(blo_u)
+                let b_hi = std.simd.i32x8.bitcast_f16x16(bhi_u)
+                if j == 0 {
+                    let m0 = std.gpu.wmma_f16_f32(a_lo_u0, b_lo, acc00)
+                    acc00 = std.gpu.wmma_f16_f32(a_hi_u0, b_hi, m0)
+                    let m1 = std.gpu.wmma_f16_f32(a_lo_u1, b_lo, acc10)
+                    acc10 = std.gpu.wmma_f16_f32(a_hi_u1, b_hi, m1)
+                }
+                if j == 1 {
+                    let m0 = std.gpu.wmma_f16_f32(a_lo_u0, b_lo, acc01)
+                    acc01 = std.gpu.wmma_f16_f32(a_hi_u0, b_hi, m0)
+                    let m1 = std.gpu.wmma_f16_f32(a_lo_u1, b_lo, acc11)
+                    acc11 = std.gpu.wmma_f16_f32(a_hi_u1, b_hi, m1)
+                }
+                if j == 2 {
+                    let m0 = std.gpu.wmma_f16_f32(a_lo_u0, b_lo, acc02)
+                    acc02 = std.gpu.wmma_f16_f32(a_hi_u0, b_hi, m0)
+                    let m1 = std.gpu.wmma_f16_f32(a_lo_u1, b_lo, acc12)
+                    acc12 = std.gpu.wmma_f16_f32(a_hi_u1, b_hi, m1)
+                }
+                if j == 3 {
+                    let m0 = std.gpu.wmma_f16_f32(a_lo_u0, b_lo, acc03)
+                    acc03 = std.gpu.wmma_f16_f32(a_hi_u0, b_hi, m0)
+                    let m1 = std.gpu.wmma_f16_f32(a_lo_u1, b_lo, acc13)
+                    acc13 = std.gpu.wmma_f16_f32(a_hi_u1, b_hi, m1)
+                }
+                j += 1
+            }
+            std.gpu.sync()
+            cur_d = next_d
+            cur_qs0 = next_qs0
+            cur_qs1 = next_qs1
+            cur_ad = next_ad
+            stage = next_stage
+        }
+    }
+    let ew16 = wave_id << 4
+    let erow_base = row0 + ew16
+    let erow_h = erow_base + half_id
+    let n64 = n.to_u64()
+    let n2_64 = n64 << 1
+    let j: i32 = 0
+    while j < 4 {
+        let ecol = col0 + j * 16 + sub_lane
+        if ecol < n {
+            if j == 0 {
+                q8f16_store_u(y, acc00, erow_h, erow_base, 0, m, n64, n2_64, ecol)
+                q8f16_store_u(y, acc10, erow_h, erow_base, 1, m, n64, n2_64, ecol)
+            }
+            if j == 1 {
+                q8f16_store_u(y, acc01, erow_h, erow_base, 0, m, n64, n2_64, ecol)
+                q8f16_store_u(y, acc11, erow_h, erow_base, 1, m, n64, n2_64, ecol)
+            }
+            if j == 2 {
+                q8f16_store_u(y, acc02, erow_h, erow_base, 0, m, n64, n2_64, ecol)
+                q8f16_store_u(y, acc12, erow_h, erow_base, 1, m, n64, n2_64, ecol)
+            }
+            if j == 3 {
+                q8f16_store_u(y, acc03, erow_h, erow_base, 0, m, n64, n2_64, ecol)
+                q8f16_store_u(y, acc13, erow_h, erow_base, 1, m, n64, n2_64, ecol)
+            }
+        }
+        j += 1
+    }
+}
+
+pub fn main() {}

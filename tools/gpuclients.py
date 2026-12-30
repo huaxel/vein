@@ -3,6 +3,7 @@ import glob, re, time
 
 
 def snap():
+    """Return {client_id: (pid, engine_ns, gtt_mib)} from amdgpu fdinfo."""
     seen = {}
     for f in glob.glob('/proc/[0-9]*/fdinfo/*'):
         try:
@@ -10,9 +11,10 @@ def snap():
                 t = fh.read()
         except OSError:
             continue
-        if 'drm-client-id' not in t:
+        m = re.search(r'drm-client-id:\s*(\d+)', t)
+        if m is None:
             continue
-        cid = re.search(r'drm-client-id:\s*(\d+)', t)[1]
+        cid = m[1]
         pid = f.split('/')[2]
         ns = sum(int(x) for x in re.findall(r'drm-engine-(?:gfx|compute):\s*(\d+)', t))
         g = re.search(r'drm-(?:memory|resident)-gtt:\s*(\d+)', t)
@@ -22,6 +24,8 @@ def snap():
 
 def sample(interval=1.0):
     """Return one line per process currently using the GPU."""
+    if interval < 0:
+        raise ValueError('interval must be non-negative')
     a = snap()
     time.sleep(interval)
     b = snap()

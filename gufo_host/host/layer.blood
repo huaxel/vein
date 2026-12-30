@@ -43,6 +43,9 @@ priv fn iq4nl_book() -> Vec<f64> {
 /// Decodes `row` (IQ4_NL blocks of 32: F16 scale, then nibble pairs holding
 /// values j and j + 16) as f32 to `out` from element `at`.
 priv fn iq4nl_row(row: [u8], book: [f64], out: std.ffi.MutPtr<f32>, at: u64) needs { std.Unsafe } fails { std.Malformed } {
+    if row.len == 0u64 || row.len % 18u64 != 0u64 || book.len() < 16u64 {
+        fail std.Malformed { at: 17u64 }
+    }
     let b: u64 = 0
     while b * 18 < row.len {
         let d = f16_value(row[b * 18].to_u32() | (row[b * 18 + 1].to_u32() << 8))?

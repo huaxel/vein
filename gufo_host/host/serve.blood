@@ -4,11 +4,6 @@
 /// requests; the single-slot server was removed (git history keeps it).
 namespace phase0
 
-pub struct ServeRequest {
-    pub method: str,
-    pub path: str,
-    pub body: Vec<u8>,
-}
 
 /// Reset every recurrent/PLE/indexer state before a new request.
 priv fn sr_reset_states(sts: [LState]) needs { Layer, Hip } fails { std.Malformed } {
@@ -35,111 +30,49 @@ priv fn sr_reset_states(sts: [LState]) needs { Layer, Hip } fails { std.Malforme
     sync()?
 }
 
-/// Index of `needle` in `hay`, or -1.
-priv fn sr_find(hay: [u8], needle: [u8]) -> i64 {
-    let hn = hay.len
-    let nn = needle.len
-    if nn == 0 {
-        return 0
-    }
-    if nn > hn {
-        return -1
-    }
-    let i: u64 = 0
-    while i + nn <= hn {
-        let k: u64 = 0
-        let ok = true
-        while k < nn && ok {
-            if hay[i + k] != needle[k] {
-                ok = false
-            }
-            k += 1
-        }
-        if ok {
-            return i.to_i64()
-        }
-        i += 1
-    }
-    -1
-}
 
 const SR_MAX_HEAD: u64 = 65536u64
-const SR_MAX_BODY: u64 = 16777216u64
+const SR_MAX_BODY: u64 = 4_194_304u64
+/// Prompt text above this is rejected before inline tokenization can stall the event loop.
+const SR_MAX_PROMPT_BYTES: u64 = 2_097_152u64
 const SR_READ_TIMEOUT_NS: u64 = 5000000000u64
+const SR_MAX_CONNS: u64 = 64u64
+const SR_SEND_TIMEOUT_MS: u32 = 250u32
 
-priv fn sr_close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } {
-    let _ = try {
-        std.sys.Poll.close(mut p)?
+/// One client connection whose request is still being read on the event loop.
+pub struct SrConn {
+    pub raw: i32,
+    pub rx: std.bytes.Bytes,
+    pub last_scan: u64,
+    pub deadline: u64,
+}
+
+pub enum SrConnStep {
+    More,
+    Whole { req: ServeRequest },
+    Bad,
+}
+
+/// Set or clear nonblocking mode on a raw socket number without taking ownership.
+pub fn sr_set_nonblocking_raw(raw: i32, on: bool) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let ok = try {
+        std.sys.Net.set_nonblocking(fd, on)?
         true
     } catch {
         std.sys.IoError { .. } => false,
     }
+    let _ = std.os.into_raw(move fd)
+    ok
 }
 
-priv fn sr_set_blocking(fd: std.os.Fd) needs { std.sys.Net } {
-    let _ = try {
-        std.sys.Net.set_nonblocking(fd, false)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+/// Switch a parsed connection to blocking writes with a bounded send timeout.
+pub fn sr_prepare_write(raw: i32) needs { std.sys.Net, Sock } {
+    let _ = sr_set_nonblocking_raw(raw, false)
+    let _ = Sock.set_send_timeout(raw, SR_SEND_TIMEOUT_MS)
 }
 
-priv fn sr_read_request(fd: std.os.Fd) -> ServeRequest needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    std.sys.Net.set_nonblocking(fd, true)?
-    defer sr_set_blocking(fd)
-    let poller = std.sys.Poll.open()?
-    defer sr_close_poller(mut poller)
-    std.sys.Poll.register(mut poller, sr_raw_fd(fd), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-    let evs: Vec<std.sys.PollEvent> = Vec.new()
-    let deadline = std.sys.Clock.now() + SR_READ_TIMEOUT_NS
-    let rx = std.bytes.Bytes.new()
-    let last_scan: u64 = 0u64
-    let limits = http.ConnLimits { max_head: SR_MAX_HEAD, max_headers: 256u64, max_body: SR_MAX_BODY }
-    let parsed: http.Parsed = .More
-    loop {
-        let v = rx.view_of()
-        parsed = http.next_request_with_limits(v, mut last_scan, limits)
-        match parsed {
-            .Whole { .. } => break,
-            .Refused { status, at } => fail std.Malformed { at: status.to_u64() * 1000u64 + at },
-            .More => (),
-        }
-        let now = std.sys.Clock.now()
-        if now >= deadline {
-            fail std.Malformed { at: 507u64 }
-        }
-        let rem = deadline - now
-        let n_ev = std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?
-        if n_ev == 0u64 {
-            fail std.Malformed { at: 507u64 }
-        }
-        let eof = false
-        let rerr = try {
-            let n = std.sys.Net.recv(fd, mut rx)?
-            if n == 0u64 {
-                eof = true
-            }
-            0i32
-        } catch {
-            std.sys.IoError { kind, path } => match kind {
-                .WouldBlock => 1i32,
-                _ => fail std.sys.IoError { kind, path },
-            },
-        }
-        if rerr == 1i32 {
-            continue
-        }
-        if eof {
-            break
-        }
-    }
-    let v = rx.view_of()
-    let req = match parsed {
-        .Whole { req } => req,
-        .Refused { status, at } => fail std.Malformed { at: status.to_u64() * 1000u64 + at },
-        .More => fail std.Malformed { at: 501u64 },
-    }
+priv fn sr_serve_request(v: [u8], req: http.WireRequest) -> ServeRequest {
     let method = http.method_name(req.head.method)
     let path = http.path(v, req.head)
     let body: Vec<u8> = Vec.with_capacity(req.body.len.to_u64())
@@ -148,32 +81,58 @@ priv fn sr_read_request(fd: std.os.Fd) -> ServeRequest needs { std.sys.Net, std.
     if bend > bstart {
         body.push_bytes(v[bstart..bend])
     }
-    ServeRequest { method, path, body }
+    let host = http.request_header(req, v, "host") ?? ""
+    let origin = http.request_header(req, v, "origin") ?? ""
+    let content_type = http.request_header(req, v, "content-type") ?? ""
+    let acrh = http.request_header(req, v, "access-control-request-headers") ?? ""
+    let request_id = sr_request_id(http.request_header(req, v, "x-request-id") ?? "")
+    ServeRequest { method, path, body, host, origin, content_type, acrh, request_id }
 }
 
-priv fn sr_status_text(code: u64) -> str {
-    if code == 200u64 { "OK" } else if code == 400u64 { "Bad Request" } else if code == 404u64 { "Not Found" } else if code == 500u64 { "Internal Server Error" } else if code == 503u64 { "Service Unavailable" } else { "OK" }
+/// Advance one nonblocking connection read by one recv; returns the updated
+/// parser scan cursor and the request once the whole HTTP message arrived.
+pub fn sr_conn_step(raw: i32, mut rx: std.bytes.Bytes, last_scan_in: u64) -> (u64, SrConnStep) needs { std.sys.Net } {
+    let last_scan = last_scan_in
+    let limits = http.ConnLimits { max_head: SR_MAX_HEAD, max_headers: 256u64, max_body: SR_MAX_BODY }
+    let parsed0 = http.next_request_with_limits(rx.view_of(), mut last_scan, limits)
+    match parsed0 {
+        .Whole { req } => return (last_scan, .Whole { req: sr_serve_request(rx.view_of(), req) }),
+        .Refused { .. } => return (last_scan, .Bad),
+        .More => (),
+    }
+    let fd = std.os.from_raw(raw)
+    let eof = false
+    let status = try {
+        let n = std.sys.Net.recv(fd, mut rx)?
+        if n == 0u64 {
+            eof = true
+        }
+        0i32
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .WouldBlock => 1i32,
+            .TimedOut => 1i32,
+            _ => 2i32,
+        },
+    }
+    let _ = std.os.into_raw(move fd)
+    if status == 1i32 {
+        return (last_scan, .More)
+    }
+    if status != 0i32 || eof {
+        return (last_scan, .Bad)
+    }
+    let parsed1 = http.next_request_with_limits(rx.view_of(), mut last_scan, limits)
+    match parsed1 {
+        .Whole { req } => (last_scan, .Whole { req: sr_serve_request(rx.view_of(), req) }),
+        .Refused { .. } => (last_scan, .Bad),
+        .More => (last_scan, .More),
+    }
 }
 
-priv fn sr_http_head(code: u64, ctype: str, body_len: u64) -> str {
-    let head = "HTTP/1.1 "
-    head.push_u64(code)
-    head.push(" ")
-    head.push(sr_status_text(code))
-    head.push("\r\nContent-Type: ")
-    head.push(ctype)
-    head.push("\r\nContent-Length: ")
-    head.push_u64(body_len)
-    head.push("\r\nConnection: close\r\n\r\n")
-    head
-}
 
-priv fn sr_sse_head() -> str {
-    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-}
-
-priv fn sr_send(fd: std.os.Fd, code: u64, ctype: str, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
-    let head = sr_http_head(code, ctype, body.len())
+priv fn sr_send(fd: std.os.Fd, code: u64, ctype: str, body: str, origin: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = sr_http_head(code, ctype, body.len(), origin)
     std.sys.Net.send(fd, head)?
     std.sys.Net.send(fd, body)?
 }
@@ -184,17 +143,50 @@ priv fn sr_raw_fd(fd: std.os.Fd) -> i32 {
 }
 
 /// Send a complete response with headers to a borrowed socket number.
-priv fn sr_http_raw(raw: i32, code: u64, ctype: str, body: str) -> bool needs { std.sys.Net } {
-    let head = sr_http_head(code, ctype, body.len())
+priv fn sr_http_raw(raw: i32, code: u64, ctype: str, body: str, origin: str) -> bool needs { std.sys.Net } {
+    sr_http_raw_rid(raw, code, ctype, body, origin, "")
+}
+
+priv fn sr_http_raw_rid(raw: i32, code: u64, ctype: str, body: str, origin: str, request_id: str) -> bool needs { std.sys.Net } {
+    let head = sr_http_head_rid(code, ctype, body.len(), origin, request_id)
     if !sr_send_raw(raw, head) {
         return false
     }
     sr_send_raw(raw, body)
 }
 
+priv fn sr_http_raw_allow_rid(raw: i32, code: u64, ctype: str, body: str, origin: str, request_id: str, allow: str) -> bool needs { std.sys.Net } {
+    let head = sr_http_head_allow_rid(code, ctype, body.len(), origin, request_id, allow)
+    if !sr_send_raw(raw, head) {
+        return false
+    }
+    sr_send_raw(raw, body)
+}
+
+priv fn sr_http_raw_head_allow(raw: i32, code: u64, ctype: str, body_len: u64, origin: str, request_id: str, allow: str) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_http_head_allow_rid(code, ctype, body_len, origin, request_id, allow))
+}
+
+priv fn sr_http_raw_head(raw: i32, code: u64, ctype: str, body_len: u64, origin: str, request_id: str) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_http_head_rid(code, ctype, body_len, origin, request_id))
+}
+
 /// Start an SSE response on a borrowed socket number.
-priv fn sr_sse_headers_raw(raw: i32) -> bool needs { std.sys.Net } {
-    sr_send_raw(raw, sr_sse_head())
+priv fn sr_sse_headers_raw(raw: i32, origin: str) -> bool needs { std.sys.Net } {
+    sr_sse_headers_raw_rid(raw, origin, "")
+}
+
+priv fn sr_sse_headers_raw_rid(raw: i32, origin: str, request_id: str) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_sse_head_rid(origin, request_id))
+}
+
+/// Answer a CORS preflight request on a borrowed socket number.
+priv fn sr_preflight_raw(raw: i32, origin: str, acrh: str) -> bool needs { std.sys.Net } {
+    sr_preflight_raw_rid(raw, origin, acrh, "")
+}
+
+priv fn sr_preflight_raw_rid(raw: i32, origin: str, acrh: str, request_id: str) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_preflight_head_rid(origin, acrh, request_id))
 }
 
 /// Send one raw byte buffer to a borrowed socket number without taking ownership.
@@ -211,15 +203,7 @@ priv fn sr_send_raw(raw: i32, body: str) -> bool needs { std.sys.Net } {
     ok
 }
 
-priv fn sr_sse_delta_frame(chat: bool, model_id: str, text: str, reasoning: bool) -> str {
-    if chat {
-        let field = if reasoning { "reasoning_content" } else { "content" }
-        let payload = oa_chat_chunk("chatcmpl-1", model_id, oa_delta_text(field, text), "null", .Some(0u64), "")
-        oa_sse_frame(payload)
-    } else {
-        oa_sse_frame(oa_text_chunk("cmpl-1", model_id, text, "null", .Some(0u64), ""))
-    }
-}
+
 
 priv fn sr_sse_delta(raw: i32, chat: bool, model_id: str, text: str, reasoning: bool) -> bool needs { std.sys.Net } {
     if text.len() == 0u64 {
@@ -228,140 +212,63 @@ priv fn sr_sse_delta(raw: i32, chat: bool, model_id: str, text: str, reasoning: 
     sr_send_raw(raw, sr_sse_delta_frame(chat, model_id, text, reasoning))
 }
 
-priv fn sr_sse_final_frame(chat: bool, model_id: str, finish: str, prompt_n: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) -> str {
-    let eval_n = if prompt_n > cache_n { prompt_n - cache_n } else { 0u64 }
-    let tail = ",\"usage\":{\"prompt_tokens\":"
-    tail.push_u64(prompt_n)
-    tail.push(",\"completion_tokens\":")
-    tail.push_u64(pred_n)
-    tail.push(",\"total_tokens\":")
-    tail.push_u64(prompt_n + pred_n)
-    tail.push("},\"timings\":{\"cache_n\":")
-    tail.push_u64(cache_n)
-    tail.push(",\"prompt_n\":")
-    tail.push_u64(eval_n)
-    tail.push(",\"prompt_ms\":")
-    sr_push_ms(mut tail, prompt_ns)
-    tail.push(",\"predicted_n\":")
-    tail.push_u64(pred_n)
-    tail.push(",\"predicted_ms\":")
-    sr_push_ms(mut tail, decode_ns)
-    tail.push(",\"predicted_per_second\":")
-    sr_push_rate(mut tail, pred_n, decode_ns)
-    tail.push("}")
-    let finish_json = jstr(finish)
-    let payload = if chat {
-        oa_chat_chunk("chatcmpl-1", model_id, "{}", finish_json, .Some(0u64), tail)
-    } else {
-        oa_text_chunk("cmpl-1", model_id, "", finish_json, .Some(0u64), tail)
-    }
-    let out = oa_sse_frame(payload)
-    out.push("data: [DONE]\n\n")
-    out
-}
+
 
 priv fn sr_sse_final(raw: i32, chat: bool, model_id: str, finish: str, prompt_n: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) needs { std.sys.Net } {
     let _ = sr_send_raw(raw, sr_sse_final_frame(chat, model_id, finish, prompt_n, cache_n, pred_n, prompt_ns, decode_ns))
 }
 
-/// Earliest stop sequence in `text` starting at or after `from`, or -1.
-/// Callers search only from the previous length minus the longest stop
-/// (slot `hold`) so streaming stop checks stay linear in the output.
-priv fn sr_stop_at_from(text: [u8], stops_b: [Vec<u8>], from: u64) -> i64 {
-    let best: i64 = -1
-    let i: u64 = 0
-    while i < stops_b.len {
-        if stops_b[i].len() == 0 {
-            return 0
-        }
-        let p = sr_find(text[from..], stops_b[i][..])
-        if p >= 0 {
-            let at = from + p.to_u64()
-            if best < 0 || at.to_i64() < best {
-                best = at.to_i64()
-            }
-        }
-        i += 1
+
+priv fn sr_get_f64(root: std.json.Value, key: str, def: f64) -> f64 {
+    match jget(root, key) {
+        .Some(v) => std.json.Value.as_f64(v) ?? def,
+        .None => def,
     }
-    best
 }
+
+priv fn sr_get_i64(root: std.json.Value, key: str, def: i64) -> i64 {
+    match jget(root, key) {
+        .Some(v) => std.json.Value.as_i64(v) ?? def,
+        .None => def,
+    }
+}
+
+priv fn sr_get_bool(root: std.json.Value, key: str, def: bool) -> bool {
+    match jget(root, key) {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => def,
+        },
+        .None => def,
+    }
+}
+
 
 /// Sample one token from a host f32 logits row.
 priv fn sr_sample(mut sw: lbs.Work, logits_host: u64, temp: f32, top_k: i32, top_p: f32, min_p: f32, rng: u64) -> u32 needs { lbs.CAlloc, std.Unsafe, lbs.LibM } fails { std.Malformed, lbt.OutOfMemory } {
     lbs.sample_raw_ws(mut sw, logits_host, VOCAB, temp, top_k, top_p, min_p, rng)?
 }
 
-/// Bytes to hold back so a stop sequence or a partial UTF-8 codepoint is
-/// never streamed ahead of the final decision.
-priv fn sr_stream_hold(stops: [str]) -> u64 {
-    let max_len: u64 = 0
-    let i: u64 = 0
-    while i < stops.len {
-        let nb = std.bytes.of_str(stops[i])
-        if nb.len() > max_len {
-            max_len = nb.len()
-        }
-        i += 1
-    }
-    if max_len > 4u64 { max_len } else { 4u64 }
-}
-
-priv fn sr_safe_stream_len(bytes: [u8], hold: u64) -> u64 {
-    let len = bytes.len
-    if len <= hold {
-        return 0u64
-    }
-    let safe = len - hold
-    let p = safe
-    if p < len && (bytes[p] & 0xC0u8) == 0x80u8 {
-        while p > 0 && (bytes[p] & 0xC0u8) == 0x80u8 {
-            p -= 1
-        }
-        return p
-    }
-    safe
-}
 
 /// Stream safe bytes from `bytes[from..]`, splitting `<think>...</think>` into
 /// `reasoning_content` vs `content` for chat responses. Returns
 /// `(new_from, new_in_think, client_alive)`.
-priv fn sr_stream_push(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, hold: u64, in_think: bool) -> (u64, bool, bool) needs { std.sys.Net } {
-    if !chat || !in_think {
-        let safe = sr_safe_stream_len(bytes, hold)
-        if safe > from {
-            let ok = sr_sse_delta(raw, chat, model_id, std.text.from_utf8_lossy(bytes[from..safe]), false)
-            return (safe, false, ok)
-        }
-        return (from, false, true)
-    }
-    let rel = sr_find(bytes[from..], "</think>")
-    if rel >= 0 {
-        let end_r = from + rel.to_u64()
-        let ok = true
-        if end_r > from {
-            ok = sr_sse_delta(raw, chat, model_id, std.text.from_utf8_lossy(bytes[from..end_r]), true)
-        }
-        let next = end_r + 8u64
-        while next < bytes.len && bytes[next] == 10u8 {
-            next += 1
-        }
-        if !ok {
-            return (next, false, false)
-        }
-        let safe = sr_safe_stream_len(bytes, hold)
-        if safe > next {
-            let ok2 = sr_sse_delta(raw, chat, model_id, std.text.from_utf8_lossy(bytes[next..safe]), false)
-            return (safe, false, ok2)
-        }
-        return (next, false, true)
-    }
-    let thold = if hold > 8u64 { hold } else { 8u64 }
-    let safe = sr_safe_stream_len(bytes, thold)
-    if safe > from {
-        let ok = sr_sse_delta(raw, chat, model_id, std.text.from_utf8_lossy(bytes[from..safe]), true)
-        return (safe, true, ok)
-    }
-    (from, true, true)
+priv fn sr_stream_push(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, hold: u64, in_think: bool, has_tools: bool) -> (u64, bool, bool) needs { std.sys.Net } {
+    let (nfrom, nthink, out) = sr_openai_step(chat, model_id, bytes, from, hold, in_think, has_tools)
+    let ok = if out.len() > 0u64 { sr_send_raw(raw, out) } else { true }
+    (nfrom, nthink, ok)
+}
+
+
+pub fn sr_openai_finish_stream(
+    raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, in_think: bool,
+    thinking_open: bool, has_tools: bool, rest: str, calls: [ToolCall], finish: str,
+    prompt_n: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64
+) -> bool needs { std.sys.Net } {
+    let frames = sr_openai_finish_frames(
+        chat, model_id, bytes, from, in_think, thinking_open, has_tools,
+        rest, calls, finish, prompt_n, cache_n, pred_n, prompt_ns, decode_ns)
+    sr_send_raw(raw, frames)
 }
 
 priv fn sr_stream_flush(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, in_think: bool) -> bool needs { std.sys.Net } {
@@ -391,64 +298,6 @@ priv fn sr_stream_flush(raw: i32, chat: bool, model_id: str, bytes: [u8], from: 
     sr_sse_delta(raw, chat, model_id, std.text.from_utf8_lossy(bytes[from..]), true)
 }
 
-/// Split generated bytes into `(reasoning_content, content)` when the chat
-/// prompt left `<think>` open.
-pub fn sr_split_think(bytes: [u8], thinking_open: bool) -> (str, str) {
-    if !thinking_open {
-        return ("", std.text.from_utf8_lossy(bytes))
-    }
-    let pos = sr_find(bytes, "</think>")
-    if pos < 0 {
-        return (std.text.from_utf8_lossy(bytes), "")
-    }
-    let end_r = pos.to_u64()
-    let reasoning = std.text.from_utf8_lossy(bytes[..end_r])
-    let next = end_r + 8u64
-    while next < bytes.len && bytes[next] == 10u8 {
-        next += 1
-    }
-    let content = std.text.from_utf8_lossy(bytes[next..])
-    (reasoning, content)
-}
-
-test "sr_split_think keeps incomplete UTF-8 as replacement text" {
-    let b: Vec<u8> = Vec.new()
-    b.push(0xE2u8)
-    b.push(0x82u8)
-    let (r, c) = sr_split_think(b[..], false)
-    assert r.len() == 0
-    assert c.len() > 0
-}
-
-test "sr_cache_prefix matches only complete cached prefix" {
-    let c: Vec<u8> = Vec.new()
-    push_u32(mut c, 10u32)
-    push_u32(mut c, 20u32)
-    let p: Vec<u32> = [10u32, 20u32, 30u32]
-    assert sr_cache_prefix(c[..], p[..]) == 2u64
-    let q: Vec<u32> = [10u32, 30u32]
-    assert sr_cache_prefix(c[..], q[..]) == 0u64
-    let short: Vec<u32> = [10u32]
-    assert sr_cache_prefix(c[..], short[..]) == 0u64
-}
-
-priv fn sr_push_tenths(mut out: str, tenths: u64) {
-    out.push_u64(tenths / 10)
-    out.push(".")
-    out.push_u64(tenths % 10)
-}
-
-priv fn sr_push_ms(mut out: str, ns: u64) {
-    sr_push_tenths(mut out, ns / 100000u64)
-}
-
-priv fn sr_push_rate(mut out: str, n: u64, ns: u64) {
-    if ns == 0u64 {
-        out.push("0.0")
-    } else {
-        sr_push_tenths(mut out, n * 10_000_000_000u64 / ns)
-    }
-}
 
 priv fn sr_mime_for(path: str) -> str {
     if path.ends_with(".html") { "text/html; charset=utf-8" }
@@ -464,40 +313,21 @@ priv fn sr_mime_for(path: str) -> str {
 }
 
 /// Serve one static file from the Web UI directory, or 404.
-priv fn sr_serve_file(fd: std.os.Fd, path: str) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+priv fn sr_serve_file(fd: std.os.Fd, path: str, origin: str) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
     let data = try {
         std.sys.Fs.read_regular_bounded(path, 16_777_216u64)?
     } catch {
         std.sys.IoError { .. } => {
-            sr_send(fd, 404u64, "text/plain", "not found")?
+            sr_send(fd, 404u64, "text/plain", "not found", origin)?
             return ()
         },
     }
     let v = data.view_of()
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: "
-    head.push(sr_mime_for(path))
-    head.push("\r\nContent-Length: ")
-    head.push_u64(v.len)
-    head.push("\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
+    let head = sr_static_head(sr_mime_for(path), v.len, origin)
     std.sys.Net.send(fd, head)?
     std.sys.Net.send(fd, v)?
 }
 
-/// Longest cached token prefix present at the start of `prompt_ids`, 0 if none.
-pub fn sr_cache_prefix(cache: [u8], prompt: [u32]) -> u64 {
-    let clen = cache.len / 4
-    if clen == 0u64 || prompt.len < clen {
-        return 0u64
-    }
-    let i: u64 = 0
-    while i < clen {
-        if std.bytes.load_u32_le(cache, i * 4) != prompt[i] {
-            return 0u64
-        }
-        i += 1
-    }
-    clen
-}
 
 priv fn sr_append_piece(tok: u64, id: u32, think_end_id: u64, thinking_open: bool, mut out_bytes: Vec<u8>) needs { std.Unsafe } {
     let before = out_bytes.len()
@@ -512,303 +342,35 @@ priv fn sr_append_piece(tok: u64, id: u32, think_end_id: u64, thinking_open: boo
     }
 }
 
-pub struct ToolCall {
-    pub name: str,
-    pub arguments: str,
+
+pub fn sr_anthropic_stream_push(
+    raw: i32, model_id: str, bytes: [u8], from: u64, hold: u64, in_think: bool,
+    has_tools: bool, mut st: AnthStream
+) -> (u64, bool, bool, AnthStream) needs { std.sys.Net } {
+    let (nfrom, nthink, out, nst) = sr_anthropic_step(
+        bytes, from, hold, in_think, has_tools, mut st)
+    let ok = if out.len() > 0u64 { sr_send_raw(raw, out) } else { true }
+    (nfrom, nthink, ok, nst)
 }
 
-/// Parse Qwen4 tool-call blocks from generated chat text. Returns the text
-/// outside the blocks and the parsed calls; malformed or incomplete blocks are
-/// left as content. Parameter values that are valid JSON are encoded as that
-/// JSON value, otherwise as a JSON string (matching OpenAI arguments objects).
-pub fn sr_parse_tool_calls(text: str) -> (str, Vec<ToolCall>) {
-    let b = std.bytes.of_str(text)
-    let calls: Vec<ToolCall> = Vec.new()
-    let content: Vec<u8> = Vec.new()
-    let cur: u64 = 0
-    let scanning = true
-    while scanning {
-        if cur >= b.len() {
-            break
-        }
-        let p = sr_find(b[cur..], "<tool_call>")
-        if p < 0 {
-            break
-        }
-        let s = cur + p.to_u64()
-        let e = sr_find(b[s + 11u64..], "</tool_call>")
-        if e < 0 {
-            break
-        }
-        let call_end = s + 11u64 + e.to_u64()
-        let block_end = call_end + 12u64
-        let inner_s = s + 11u64
-        let ok = true
-        let name = ""
-        let args = "{"
-        let fpos = sr_find(b[inner_s..call_end], "<function=")
-        if fpos < 0 {
-            ok = false
-        } else {
-            let fs = inner_s + fpos.to_u64() + 10u64
-            let fgt = sr_find(b[fs..call_end], ">")
-            if fgt < 0 {
-                ok = false
-            } else {
-                let fe = fs + fgt.to_u64()
-                name = std.text.from_utf8_lossy(b[fs..fe]).trim().clone()
-                if name.len() == 0u64 {
-                    ok = false
-                } else {
-                    let pos = fe + 1u64
-                    let nargs: u64 = 0
-                    let more = true
-                    while more && ok {
-                        let pp = sr_find(b[pos..call_end], "<parameter=")
-                        if pp < 0 {
-                            break
-                        }
-                        let pstart = pos + pp.to_u64() + 11u64
-                        let kgt = sr_find(b[pstart..call_end], ">")
-                        if kgt < 0 {
-                            ok = false
-                            break
-                        }
-                        let kend = pstart + kgt.to_u64()
-                        let key = std.text.from_utf8_lossy(b[pstart..kend]).trim().clone()
-                        if key.len() == 0u64 {
-                            ok = false
-                            break
-                        }
-                        let vstart = kend + 1u64
-                        let pv = sr_find(b[vstart..call_end], "</parameter>")
-                        if pv < 0 {
-                            ok = false
-                            break
-                        }
-                        let vend = vstart + pv.to_u64()
-                        let vs = vstart
-                        let ve = vend
-                        if vs < ve && b[vs] == 10u8 {
-                            vs += 1u64
-                        }
-                        if ve > vs && b[ve - 1u64] == 13u8 {
-                            ve -= 1u64
-                        }
-                        if ve > vs && b[ve - 1u64] == 10u8 {
-                            ve -= 1u64
-                        }
-                        let raw = std.text.from_utf8_lossy(b[vs..ve]).clone()
-                        let enc = try {
-                            let pval = std.json.Value.parse_bytes(b[vs..ve])?
-                            std.json.Value.encode(pval)
-                        } catch {
-                            std.json.Bad { .. } => jstr(raw),
-                        }
-                        if nargs > 0u64 {
-                            args.push(",")
-                        }
-                        args.push(jstr(key))
-                        args.push(":")
-                        args.push(enc)
-                        nargs += 1u64
-                        pos = vend + 12u64
-                        if pos >= call_end {
-                            more = false
-                        }
-                    }
-                }
-            }
-        }
-        if ok {
-            args.push("}")
-            let ci = cur
-            while ci < s {
-                content.push(b[ci])
-                ci += 1u64
-            }
-            calls.push(ToolCall { name: name.clone(), arguments: args })
-            cur = block_end
-        } else {
-            let ci = cur
-            while ci < block_end {
-                content.push(b[ci])
-                ci += 1u64
-            }
-            cur = block_end
-        }
-        scanning = cur < b.len()
-    }
-    let ci = cur
-    while ci < b.len() {
-        content.push(b[ci])
-        ci += 1u64
-    }
-    (std.text.from_utf8_lossy(content[..]), calls)
+pub fn sr_anthropic_start(raw: i32, model_id: str, n_prompt: u64) -> bool needs { std.sys.Net } {
+    sr_send_raw(raw, sr_anth_start_frame(model_id, n_prompt))
 }
 
-/// OpenAI `tool_calls` array (with ids) for a non-streaming chat response.
-pub fn sr_tool_calls_json(calls: [ToolCall]) -> str {
-    let out = "["
-    let i: u64 = 0
-    while i < calls.len() {
-        if i > 0u64 {
-            out.push(",")
-        }
-        out.push("{\"id\":\"call_")
-        out.push_u64(i)
-        out.push("\",\"type\":\"function\",\"function\":{\"name\":")
-        out.push(jstr(calls[i].name))
-        out.push(",\"arguments\":")
-        out.push(jstr(calls[i].arguments))
-        out.push("}}")
-        i += 1u64
-    }
-    out.push("]")
-    out
+
+pub fn sr_anthropic_finish_stream(
+    raw: i32, model_id: str, bytes: [u8], from: u64, in_think: bool,
+    thinking_open: bool, has_tools: bool, rest: str, calls: [ToolCall],
+    stop_reason: str, stop_seq: str, n_comp: u64, mut st: AnthStream
+) -> AnthStream needs { std.sys.Net } {
+    let (out, nst) = sr_anthropic_finish_frames(
+        bytes, from, in_think, thinking_open, has_tools, rest, calls,
+        stop_reason, stop_seq, n_comp, mut st)
+    let _ = sr_send_raw(raw, out)
+    nst
 }
 
-/// OpenAI streaming delta `tool_calls` array (indexed, with ids).
-pub fn sr_tool_calls_delta_json(calls: [ToolCall]) -> str {
-    let out = "["
-    let i: u64 = 0
-    while i < calls.len() {
-        if i > 0u64 {
-            out.push(",")
-        }
-        out.push("{\"index\":")
-        out.push_u64(i)
-        out.push(",\"id\":\"call_")
-        out.push_u64(i)
-        out.push("\",\"type\":\"function\",\"function\":{\"name\":")
-        out.push(jstr(calls[i].name))
-        out.push(",\"arguments\":")
-        out.push(jstr(calls[i].arguments))
-        out.push("}}")
-        i += 1u64
-    }
-    out.push("]")
-    out
-}
 
-test "sr_parse_tool_calls extracts template blocks and keeps surrounding text" {
-    let body = "before <tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call> after"
-    let (rest, calls) = sr_parse_tool_calls(body)
-    assert calls.len() == 1u64
-    assert calls[0].name == "weather"
-    assert calls[0].arguments == "{\"city\":\"Paris\",\"days\":3}"
-    assert rest == "before  after"
-}
-
-test "sr_parse_tool_calls parses JSON parameter values and multiple calls" {
-    let body = "<tool_call>\n<function=f>\n<parameter=obj>\n{\"a\":1}\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call>"
-    let (rest, calls) = sr_parse_tool_calls(body)
-    assert calls.len() == 2u64
-    assert calls[0].arguments == "{\"obj\":{\"a\":1},\"ok\":true}"
-    assert calls[1].name == "g"
-    assert calls[1].arguments == "{}"
-    assert rest.len() == 0u64
-}
-
-test "sr_parse_tool_calls leaves incomplete blocks as content" {
-    let body = "prefix <tool_call>\n<function=weather>\n<parameter=city>\nParis"
-    let (rest, calls) = sr_parse_tool_calls(body)
-    assert calls.len() == 0u64
-    assert rest == body
-}
-
-test "sr_find handles boundaries" {
-    assert sr_find(std.bytes.of_str("abcabc")[..], "cab") == 2
-    assert sr_find(std.bytes.of_str("abc")[..], "abcd") == -1
-    assert sr_find(std.bytes.of_str("abc")[..], "") == 0
-}
-
-test "sr_sse frames preserve OpenAI chunk layouts" {
-    let d = sr_sse_delta_frame(true, "m", "hi", false)
-    assert d == "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n"
-    let f = sr_sse_final_frame(false, "m", "stop", 2u64, 0u64, 1u64, 0u64, 0u64)
-    assert f == "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":\"m\",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":\"stop\",\"logprobs\":null}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3},\"timings\":{\"cache_n\":0,\"prompt_n\":2,\"prompt_ms\":0.0,\"predicted_n\":1,\"predicted_ms\":0.0,\"predicted_per_second\":0.0}}\n\ndata: [DONE]\n\n"
-}
-
-test "sr_status_text names all supported error codes" {
-    assert sr_status_text(200u64) == "OK"
-    assert sr_status_text(400u64) == "Bad Request"
-    assert sr_status_text(404u64) == "Not Found"
-    assert sr_status_text(500u64) == "Internal Server Error"
-    assert sr_status_text(503u64) == "Service Unavailable"
-}
-
-test "q_gen_stops accepts a string or list and q_stop_at picks the earliest" {
-    let one = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":\"END\"}")[..])?
-    let stops1 = q_gen_stops(one)
-    assert stops1.len() == 1u64 && stops1[0] == "END"
-    let many = std.json.Value.parse_bytes(std.bytes.of_str("{\"stop\":[\"world\",\"STOP\"]}")[..])?
-    let stops2 = q_gen_stops(many)
-    assert stops2.len() == 2u64
-    let text = std.bytes.of_str("hello STOP world")[..]
-    assert q_stop_at(text, stops2[..]) == 6u64
-    let stop_bytes: Vec<Vec<u8>> = Vec.new()
-    stop_bytes.push(std.bytes.of_str("STOP"))
-    stop_bytes.push(std.bytes.of_str("world"))
-    assert sr_stop_at_from(text, stop_bytes[..], 0u64) == 6
-    assert sr_stop_at_from(text, stop_bytes[..], 4u64) == 6
-    assert sr_stop_at_from(text, stop_bytes[..], 7u64) == 11
-    assert sr_stop_at_from(text, stop_bytes[..], 13u64) == -1
-}
-
-test "sr_stream_hold reserves the longest stop and sr_safe_stream_len never splits UTF-8" {
-    let stops: [str] = ["</script>"]
-    assert sr_stream_hold(stops[..]) == 9
-    let none: [str] = []
-    assert sr_stream_hold(none[..]) == 4
-    let short = std.bytes.of_str("abc")[..]
-    assert sr_safe_stream_len(short, 4) == 0
-    let b: Vec<u8> = Vec.new()
-    b.push(97u8)
-    b.push(98u8)
-    b.push(0xE2u8)
-    b.push(0x82u8)
-    b.push(0xACu8)
-    assert sr_safe_stream_len(b[..], 2) == 2
-}
-
-test "sr_tool_calls_json renders OpenAI function objects" {
-    let calls: Vec<ToolCall> = Vec.new()
-    calls.push(ToolCall { name: "f", arguments: "{\"x\":1}" })
-    assert sr_tool_calls_json(calls[..]) == "[{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":1}\"}}]"
-    let d = sr_tool_calls_delta_json(calls[..])
-    assert d.len() > 10u64
-}
-
-test "sr_http_head and sr_sse_head render protocol headers" {
-    assert sr_http_head(200u64, "application/json", 2u64) == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
-    assert sr_http_head(503u64, "application/json", 0u64) == "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    assert sr_sse_head() == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-}
-
-test "sr_sse_delta_frame emits chat and completion chunks" {
-    let chat = sr_sse_delta_frame(true, "qwen4", "hi", false)
-    assert chat == "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n"
-    let reason = sr_sse_delta_frame(true, "qwen4", "think", true)
-    assert reason.len() > 20u64
-    assert std.bytes.of_str(reason)[..].len() == reason.len()
-    let plain = sr_sse_delta_frame(false, "qwen4", "hi", false)
-    assert plain == "data: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":\"qwen4\",\"choices\":[{\"text\":\"hi\",\"index\":0,\"finish_reason\":null,\"logprobs\":null}]}\n\n"
-}
-
-test "sr_sse_final_frame includes usage, timings, and DONE" {
-    let chat = sr_sse_final_frame(true, "qwen4", "stop", 10u64, 4u64, 3u64, 1_000_000u64, 2_000_000u64)
-    assert std.bytes.of_str(chat)[..].len() > 0u64
-    assert chat.starts_with("data: {") == true
-    assert chat.ends_with("data: [DONE]\n\n") == true
-    assert chat.contains("\"finish_reason\":\"stop\"") == true
-    assert chat.contains("\"cache_n\":4") == true
-    assert chat.contains("\"prompt_n\":6") == true
-    assert chat.contains("\"predicted_n\":3") == true
-    let plain = sr_sse_final_frame(false, "qwen4", "length", 8u64, 0u64, 2u64, 0u64, 0u64)
-    assert plain.contains("\"object\":\"text_completion\"") == true
-    assert plain.ends_with("data: [DONE]\n\n") == true
-}
 
 /// llama.cpp-compatible /props response for the Web UI.
 priv fn sr_props(model_id: str, chat_tmpl: str, total_slots: u64) -> str {

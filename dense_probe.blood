@@ -52,6 +52,12 @@ pub fn f16_bits_of(v: f64) -> u16 {
     if v <= 0.0 {
         return 0u16
     }
+    if v != v {
+        return 0u16
+    }
+    if v >= 65520.0 {
+        return 0x7C00u16
+    }
     // below 2^-14: subnormal, in units of 2^-24 (rounding up to 1024 lands
     // exactly on the smallest normal)
     if v < 0.00006103515625 {
@@ -96,6 +102,9 @@ pub fn make_x(n: u64, k: u64, seed: u64) -> Vec<u16> {
 }
 
 pub fn run_dense_probe(m: u64, k: u64, n: u64, reps: u64, spv: str, placement: u64, dump: bool) -> DenseReport needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    if m == 0u64 || k == 0u64 || n == 0u64 || reps == 0u64 {
+        fail std.Malformed { at: 30_001u64 }
+    }
     // Q8_0 rows are whole 32-value blocks: pad K, with zero activations in the
     // padding so its (random) codes cannot contribute
     let kp = if k % 32 == 0 { k } else { (k / 32 + 1) * 32 }

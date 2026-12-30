@@ -394,10 +394,16 @@ test "memory placement picks device-local UMA or host-only types as specified" {
     let radv: Vec<u32> = [0x1u32, 0x1u32, 0x6u32, 0x7u32, 0x7u32, 0xEu32, 0xEu32, 0xC1u32, 0xC6u32, 0xC7u32, 0xCEu32]
     assert (pick_mem_type(radv[..], MEM_DEVICE) ?? 99u64) == 3
     assert (pick_mem_type(radv[..], MEM_HOST) ?? 99u64) == 2
+    assert (pick_mem_type(radv[..], MEM_DEVICE_LOCAL) ?? 99u64) == 0
     // lavapipe: a single all-flags type; no host-only type exists
     let lvp: Vec<u32> = [0xFu32]
     assert (pick_mem_type(lvp[..], MEM_DEVICE) ?? 99u64) == 0
+    assert (pick_mem_type(lvp[..], MEM_DEVICE_LOCAL) ?? 99u64) == 0
     assert pick_mem_type(lvp[..], MEM_HOST).is_none()
+    // discrete GPU without host-visible VRAM: MEM_DEVICE fails, MEM_DEVICE_LOCAL still picks VRAM
+    let dgpu: Vec<u32> = [0x1u32, 0x6u32]
+    assert pick_mem_type(dgpu[..], MEM_DEVICE).is_none()
+    assert (pick_mem_type(dgpu[..], MEM_DEVICE_LOCAL) ?? 99u64) == 0
 }
 
 test "f16_bits_of round-trips every positive finite half" {
@@ -738,6 +744,46 @@ test "chat template renders qwen4 prompt and rejects conflicting thinking" {
     assert outcome == "malformed"
 }
 
+test "anthropic request translates to the same qwen prompt as openai" {
+    let anth_body = "{\"model\":\"qwen4\",\"max_tokens\":64,\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Weather?\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"content\":[{\"type\":\"text\",\"text\":\"sunny\"}]}]}],\"tools\":[{\"name\":\"get_weather\",\"description\":\"Get weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"low\"},\"stop_sequences\":[\"END\"],\"stream\":true}"
+    let anth = std.json.Value.parse_bytes(std.bytes.of_str(anth_body)[..])?
+    let conv = anthropic_to_openai(anth)?
+    let (prompt, open) = chat_qwen4_request(conv)?
+    assert open == true
+    let openai_body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tu_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"tu_1\",\"content\":\"sunny\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],\"enable_thinking\":true,\"reasoning_effort\":\"low\"}"
+    let (want, want_open) = chat_qwen4_request(std.json.Value.parse_bytes(std.bytes.of_str(openai_body)[..])?)?
+    assert want_open == true
+    assert prompt == want
+    let _tool = prompt.split_once("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>")?
+
+    let off_body = "{\"model\":\"qwen4\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"thinking\":{\"type\":\"disabled\"}}"
+    let off = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(off_body)[..])?)?
+    let (oprompt, oopen) = chat_qwen4_request(off)?
+    assert oopen == false
+    assert oprompt.ends_with("<think></think>") == true
+
+    let bad = std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}]}")[..])?
+    let outcome = try {
+        let _ = anthropic_to_openai(bad)?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    assert outcome == "malformed"
+}
+
+test "anthropic thinking history maps to openai reasoning_content" {
+    let anth_body = "{\"model\":\"qwen4\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Capital?\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"France.\",\"signature\":\"sig\"},{\"type\":\"text\",\"text\":\"Paris\"}]},{\"role\":\"user\",\"content\":\"Again?\"}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(anth_body)[..])?)?
+    let (prompt, open) = chat_qwen4_request(conv)?
+    assert open == false
+    let openai_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Capital?\"},{\"role\":\"assistant\",\"content\":\"Paris\",\"reasoning_content\":\"France.\"},{\"role\":\"user\",\"content\":\"Again?\"}],\"enable_thinking\":false,\"reasoning_effort\":\"off\"}"
+    let (want, want_open) = chat_qwen4_request(std.json.Value.parse_bytes(std.bytes.of_str(openai_body)[..])?)?
+    assert want_open == false
+    assert prompt == want
+    let _reason = prompt.split_once("<think>France.</think>Paris")?
+}
+
 @tag("native")
 test "native tokenizer BPE whole-word and merges" {
     provide { std.Unsafe, lbt.CAlloc } {
@@ -983,6 +1029,9 @@ test "HTTP request parsing and error helpers" {
         std.Malformed { .. } => "malformed",
     }
     assert big_res == "malformed"
+    assert q_http_content_length(std.bytes.of_str("Content-Length: 12")[..])? == 12u64
+    assert q_http_content_length(std.bytes.of_str("content-length:\t3")[..])? == 3u64
+    assert q_http_content_length(std.bytes.of_str("Host: localhost")[..])? == 0u64
 
     assert http_reason("200") == "OK"
     assert http_reason("400") == "Bad Request"
@@ -1205,4 +1254,1161 @@ test "shared OpenAI SSE chunk builders preserve wire layouts" {
     let text_tail = oa_text_chunk("cmpl-1", "m", "", jstr("stop"), .Some(0u64), ",\"usage\":{}}")
     assert text_tail == "{\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":\"m\",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":\"stop\",\"logprobs\":null}],\"usage\":{}}}"
     assert oa_sse_frame("x") == "data: x\n\n"
+}
+
+priv fn t3_anth_tool_choice_outcome(tc: str) -> str {
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":"
+    body.push(tc)
+    body.push("}")
+    let outcome = try {
+        let _ = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+        std.json.Bad { .. } => "malformed",
+    }
+    outcome
+}
+
+priv fn t3_anth_message_outcome(role: str, content_json: str) -> str {
+    let body = "{\"messages\":[{\"role\":\""
+    body.push(role)
+    body.push("\",\"content\":")
+    body.push(content_json)
+    body.push("}]}")
+    let outcome = try {
+        let _ = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+        std.json.Bad { .. } => "malformed",
+    }
+    outcome
+}
+
+priv fn t3_anth_effort_fields(effort: str, enabled: bool) -> (bool, str, str) fails { std.Malformed } {
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]"
+    if enabled {
+        body.push(",\"thinking\":{\"type\":\"enabled\"}")
+        if effort.len() > 0u64 {
+            body.push(",\"output_config\":{\"effort\":\"")
+            body.push(effort)
+            body.push("\"}")
+        }
+    } else {
+        body.push(",\"thinking\":{\"type\":\"disabled\"}")
+    }
+    body.push("}")
+    let root = std.json.Value.parse_bytes(std.bytes.of_str(body)[..]) catch { std.json.Bad { .. } => fail std.Malformed { at: 1u64 } }
+    let conv = anthropic_to_openai(root)?
+    let en = q_json_bool(conv.clone(), "enable_thinking")
+    let re = q_json_str(conv.clone(), "reasoning_effort")
+    let prompt = chat_qwen4_root(conv)?
+    (en, re, prompt)
+}
+
+test "anthropic tool_choice validates allowed shapes" {
+    assert t3_anth_tool_choice_outcome("{\"type\":\"auto\"}") == "ok"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"any\"}") == "ok"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"none\"}") == "ok"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"tool\",\"name\":\"f\"}") == "ok"
+    assert t3_anth_tool_choice_outcome("\"auto\"") == "malformed"
+    assert t3_anth_tool_choice_outcome("{}") == "malformed"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"required\"}") == "malformed"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"tool\"}") == "malformed"
+    assert t3_anth_tool_choice_outcome("{\"type\":\"tool\",\"name\":\"\"}") == "malformed"
+    let none_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"none\"}}"
+    let none = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(none_body)[..])?)?
+    assert jget(none, "tools") is .None
+}
+
+test "anthropic content blocks reject malformed shapes and missing fields" {
+    assert t3_anth_message_outcome("assistant", "[{\"type\":\"image\"}]") == "malformed"
+    assert t3_anth_message_outcome("assistant", "[\"text\"]") == "malformed"
+    assert t3_anth_message_outcome("user", "[{\"type\":\"image\"}]") == "malformed"
+    assert t3_anth_message_outcome("user", "[7]") == "malformed"
+    assert t3_anth_message_outcome("assistant", "[{\"type\":\"tool_use\",\"name\":\"f\",\"input\":{}}]") == "malformed"
+    assert t3_anth_message_outcome("assistant", "[{\"type\":\"tool_use\",\"id\":\"t1\",\"input\":{}}]") == "malformed"
+    assert t3_anth_message_outcome("assistant", "[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"f\"}]") == "malformed"
+    assert t3_anth_message_outcome("assistant", "[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"f\",\"input\":\"x\"}]") == "malformed"
+    assert t3_anth_message_outcome("user", "[{\"type\":\"tool_result\",\"content\":\"x\"}]") == "malformed"
+}
+
+test "anthropic system blocks preserve order and ignore cache_control" {
+    let body = "{\"system\":[{\"type\":\"text\",\"text\":\"First\",\"cache_control\":{\"type\":\"ephemeral\"}},{\"type\":\"text\",\"text\":\"Second\"},{\"type\":\"text\",\"text\":\"Third\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+    let prompt = chat_qwen4_root(conv)?
+    let p = prompt.split_once("First\nSecond\nThird")?
+    assert p.before.len() > 0u64
+    assert prompt.contains("cache_control") == false
+    assert prompt.contains("ephemeral") == false
+}
+
+test "anthropic redacted thinking is dropped without corrupting neighbors" {
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Q\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"reason\",\"signature\":\"sig\"},{\"type\":\"redacted_thinking\",\"data\":\"secret\"},{\"type\":\"text\",\"text\":\"visible\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"fn\",\"input\":{\"x\":1}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+    let prompt = chat_qwen4_root(conv)?
+    assert prompt.contains("redacted") == false
+    assert prompt.contains("secret") == false
+    let a = prompt.split_once("reason")?
+    let b = a.after.split_once("visible")?
+    let c = b.after.split_once("fn")?
+    let d = c.after.split_once("ok")?
+    let _ = d
+}
+
+test "anthropic thinking effort aliases map to Qwen template fields" {
+    let (l_en, l_re, l_p) = t3_anth_effort_fields("low", true)?
+    assert l_en && l_re == "low" && l_p.contains("Reasoning effort is set to low.")
+    let (m_en, m_re, m_p) = t3_anth_effort_fields("medium", true)?
+    assert m_en && m_re == "high" && m_p.contains("Reasoning effort is set to high.")
+    let (h_en, h_re, h_p) = t3_anth_effort_fields("high", true)?
+    assert h_en && h_re == "high" && h_p.contains("Reasoning effort is set to high.")
+    let (x_en, x_re, x_p) = t3_anth_effort_fields("max", true)?
+    assert x_en && x_re == "xhigh" && x_p.contains("Reasoning effort is set to xhigh.")
+    let (u_en, u_re, u_p) = t3_anth_effort_fields("bogus", true)?
+    assert u_en && u_re == "high" && u_p.contains("Reasoning effort is set to high.")
+    let (d_en, d_re, d_p) = t3_anth_effort_fields("low", false)?
+    assert d_en == false && d_re == "off"
+    assert d_p.contains("Reasoning effort is set to off.") && d_p.ends_with("<think></think>") == true
+}
+
+test "anthropic count_tokens prompt includes system and tools for both templates" {
+    let anth_body = "{\"system\":[{\"type\":\"text\",\"text\":\"Sys one\"},{\"type\":\"text\",\"text\":\"Sys two\"}],\"messages\":[{\"role\":\"user\",\"content\":\"Use tool\"}],\"tools\":[{\"name\":\"get_weather\",\"description\":\"Get weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(anth_body)[..])?)?
+    let qprompt = chat_qwen4_root(conv.clone())?
+    let gprompt = chat_gemma4_root(conv)?
+    let openai_body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Sys one\\nSys two\"},{\"role\":\"user\",\"content\":\"Use tool\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],\"enable_thinking\":false,\"reasoning_effort\":\"off\"}"
+    let (qwant, _) = chat_qwen4_request(std.json.Value.parse_bytes(std.bytes.of_str(openai_body)[..])?)?
+    let gwant = chat_gemma4_root(std.json.Value.parse_bytes(std.bytes.of_str(openai_body)[..])?)?
+    assert qprompt == qwant
+    assert gprompt == gwant
+    assert qprompt.contains("Sys one\nSys two") && qprompt.contains("get_weather")
+    assert gprompt.contains("Sys one\nSys two") && gprompt.contains("get_weather")
+    assert q_count_tokens_body(7u64) == "{\"input_tokens\":7}"
+}
+
+priv fn t4_anth_outcome(body: str) -> str {
+    let outcome = try {
+        let _ = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+        std.json.Bad { .. } => "malformed",
+    }
+    outcome
+}
+
+priv fn t4_qwen_outcome(body: str) -> str {
+    let outcome = try {
+        let _ = chat_qwen4_json(std.bytes.of_str(body)[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    outcome
+}
+
+priv fn t4_g4_outcome(body: str) -> str {
+    let outcome = try {
+        let _ = chat_gemma4_json(std.bytes.of_str(body)[..])?
+        "ok"
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+    outcome
+}
+
+test "anthropic rejects malformed request shapes and tool declarations" {
+    assert t4_anth_outcome("{\"max_tokens\":16}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":\"hi\"}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[\"hi\"]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"tool\",\"content\":\"x\"}]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":7}]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"assistant\",\"content\":7}]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":\"x\"}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[7]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"input_schema\":{\"type\":\"object\"}}]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"name\":\"f\"}]}") == "malformed"
+    assert t4_anth_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"name\":\"f\",\"input_schema\":\"x\"}]}") == "malformed"
+}
+
+test "anthropic multiple tool results keep order and tool_call_id mapping" {
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Go\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"a\",\"input\":{}},{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"b\",\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"one\"},{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":\"two\"}]}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?)?
+    let enc = std.json.Value.encode(conv.clone())
+    let p1 = enc.split_once("\"tool_call_id\":\"t1\"")?
+    let between = p1.after.split_once("\"tool_call_id\":\"t2\"")?
+    assert between.before.contains("\"content\":\"one\"")
+    let p2 = between.after.split_once("\"content\":\"two\"")?
+    let _ = p2
+    let prompt = chat_qwen4_root(conv)?
+    let a = prompt.split_once("one")?
+    let b = a.after.split_once("two")?
+    let _ = b
+}
+
+test "templates preserve JSON special characters and Unicode fields" {
+    let special_sys = "Sys \"q\" \\ \n\t café"
+    let special_user = "User \"u\" \\ \n\t 日本"
+    let special_desc = "Desc \"d\" \\ \n\t naïve"
+    let special_arg = "Arg \"a\" \\ \n\t 東京"
+    let body = "{\"messages\":[{\"role\":\"system\",\"content\":"
+    body.push(jstr(special_sys.clone()))
+    body.push("},{\"role\":\"user\",\"content\":")
+    body.push(jstr(special_user.clone()))
+    body.push("}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"tool\",\"description\":")
+    body.push(jstr(special_desc.clone()))
+    body.push(",\"parameters\":{\"type\":\"object\",\"properties\":{\"arg\":{\"type\":\"string\",\"description\":")
+    body.push(jstr(special_arg))
+    body.push("}}}}}]}")
+    let qp = chat_qwen4_json(std.bytes.of_str(body)[..])?
+    assert qp.contains(special_sys) && qp.contains(special_user)
+    let t = qp.split_once("<tools>\n")?
+    let line = t.after.split_once("\n</tools>")?
+    let toolv = std.json.Value.parse_bytes(std.bytes.of_str(line.before.trim())[..])?
+    let fnv = jget(toolv, "function") ?? std.json.Value.Null
+    let descv = jget(fnv, "description") ?? std.json.Value.Null
+    match descv {
+        .Str { value } => assert value == special_desc,
+        _ => assert false,
+    }
+    let gp = chat_gemma4_json(std.bytes.of_str(body)[..])?
+    assert gp.contains(special_sys) && gp.contains(special_user)
+    let _decl = gp.split_once("<|tool>declaration:tool{description:<|\"|>")?
+    assert gp.contains(special_desc)
+}
+
+test "empty messages, empty content, and system-only requests have defined outcomes" {
+    assert t4_anth_outcome("{\"messages\":[]}") == "malformed"
+    let anth = "{\"system\":\"Sys only\",\"messages\":[{\"role\":\"user\",\"content\":[]}]}"
+    let conv = anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(anth)[..])?)?
+    let ap = chat_qwen4_root(conv)?
+    assert ap.contains("Sys only")
+    let anth_sys = "{\"messages\":[{\"role\":\"system\",\"content\":\"Only system\"}]}"
+    let ap2 = chat_qwen4_root(anthropic_to_openai(std.json.Value.parse_bytes(std.bytes.of_str(anth_sys)[..])?)?)?
+    assert ap2.contains("Only system")
+
+    assert t4_qwen_outcome("{\"messages\":[]}") == "ok"
+    let qempty = chat_qwen4_json(std.bytes.of_str("{\"messages\":[]}")[..])?
+    assert qempty.contains("<|im_start|>assistant")
+    assert t4_qwen_outcome("{\"messages\":[{\"role\":\"user\",\"content\":[]}]}") == "ok"
+    let qsys = chat_qwen4_json(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Only sys\"}]}")[..])?
+    assert qsys.contains("Only sys") && qsys.contains("<|im_start|>assistant")
+
+    assert t4_g4_outcome("{\"messages\":[]}") == "ok"
+    let gempty = chat_gemma4_json(std.bytes.of_str("{\"messages\":[]}")[..])?
+    assert gempty.starts_with("<bos>")
+    assert t4_g4_outcome("{\"messages\":[{\"role\":\"user\",\"content\":[]}]}") == "ok"
+    let gsys = chat_gemma4_json(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Only sys\"}]}")[..])?
+    assert gsys.contains("Only sys")
+}
+
+test "chat_template_kwargs is a fallback behind top-level thinking fields" {
+    let top = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":false,\"reasoning_effort\":\"off\",\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"low\"}}"
+    let ptop = chat_qwen4_json(std.bytes.of_str(top)[..])?
+    assert ptop.contains("Reasoning effort is set to off.") && ptop.ends_with("<think></think>") == true
+    let kw = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"low\"}}"
+    let pkw = chat_qwen4_json(std.bytes.of_str(kw)[..])?
+    assert pkw.contains("Reasoning effort is set to low.") && pkw.ends_with("<think>") == true
+    let mixed = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"enable_thinking\":true,\"reasoning_effort\":\"high\",\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"}}"
+    let pmix = chat_qwen4_json(std.bytes.of_str(mixed)[..])?
+    assert pmix.contains("Reasoning effort is set to high.")
+    assert t4_qwen_outcome("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"high\"}}") == "malformed"
+}
+
+test "Gemma4 template renders multiple tool declarations, calls, and responses" {
+    let body = "{\"messages\":[{\"role\":\"system\",\"content\":\"Be helpful.\"},{\"role\":\"user\",\"content\":\"Compare\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}},{\"id\":\"c2\",\"function\":{\"name\":\"time\",\"arguments\":{\"tz\":\"UTC\"}}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"sunny\"},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"noon\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"time\",\"description\":\"Get time\",\"parameters\":{\"type\":\"object\",\"properties\":{\"tz\":{\"type\":\"string\"}},\"required\":[\"tz\"]}}}],\"add_generation_prompt\":false}"
+    let p = chat_gemma4_json(std.bytes.of_str(body)[..])?
+    assert p.contains("<|tool>declaration:weather{") && p.contains("<|tool>declaration:time{")
+    let a = p.split_once("<|tool_call>call:weather{city:<|\"|>Paris<|\"|>}<tool_call|>")?
+    let b = a.after.split_once("<|tool_call>call:time{tz:<|\"|>UTC<|\"|>}<tool_call|>")?
+    let c = b.after.split_once("<|tool_response>response:weather{")?
+    let d = c.after.split_once("sunny")?
+    let e = d.after.split_once("<|tool_response>response:time{")?
+    let f = e.after.split_once("noon")?
+    let _ = f
+}
+
+test "Gemma4 formatter and parser round-trip sorted nested Unicode arguments" {
+    let special_a = "café \"q\" \\ \n\t"
+    let call_body = "{\"function\":{\"name\":\"fn\",\"arguments\":{\"a\":"
+    call_body.push(jstr(special_a))
+    call_body.push(",\"z\":{\"a\":[true,null,1.5,\"日本\"],\"b\":{\"x\":-2}}}}}")
+    let call_root = std.json.Value.parse_bytes(std.bytes.of_str(call_body)[..])?
+    let text = g4_fmt_tool_call(call_root.clone())
+    assert text.starts_with("<|tool_call>call:fn{")
+    let (rest, calls) = q_g4_parse_tool_calls(text)
+    assert rest == "" && calls.len() == 1u64 && calls[0].name == "fn"
+    let got = std.json.Value.parse_bytes(std.bytes.of_str(calls[0].arguments)[..])?
+    let fnv = jget(call_root, "function") ?? std.json.Value.Null
+    let args = jget(fnv, "arguments") ?? std.json.Value.Null
+    assert std.json.Value.encode(got) == std.json.Value.encode(args)
+    let unsorted = std.json.Value.parse_bytes(std.bytes.of_str("{\"function\":{\"name\":\"fn\",\"arguments\":{\"z\":1,\"a\":2}}}")[..])?
+    let sorted = g4_fmt_tool_call(unsorted)
+    assert sorted.contains("{a:2,z:1}")
+}
+
+test "sr_parse_tool_calls rejects malformed tags and empty function names" {
+    let bad1 = "x <tool_call>\n<function=>\n</function>\n</tool_call> y"
+    let (r1, c1) = sr_parse_tool_calls(bad1)
+    assert c1.len() == 0u64 && r1 == bad1
+    let bad2 = "x <tool_call>\n<parameter=a>\n1\n</parameter>\n</tool_call> y"
+    let (r2, c2) = sr_parse_tool_calls(bad2)
+    assert c2.len() == 0u64 && r2 == bad2
+    let bad3 = "x <tool_call>\n<function=f>\n<parameter=a>\n1\n</function>\n</tool_call> y"
+    let (r3, c3) = sr_parse_tool_calls(bad3)
+    assert c3.len() == 0u64 && r3 == bad3
+    let good = "<tool_call>\n<function=f>\n<parameter=j>\n{\"arr\":[1,2],\"s\":\"hi\"}\n</parameter>\n</function>\n</tool_call>"
+    let (r4, c4) = sr_parse_tool_calls(good)
+    assert r4 == "" && c4.len() == 1u64
+    assert c4[0].name == "f"
+    assert c4[0].arguments == "{\"j\":{\"arr\":[1,2],\"s\":\"hi\"}}"
+}
+
+test "sr_split_think handles markers at boundaries and trailing newlines" {
+    let (r0, c0) = sr_split_think(std.bytes.of_str("plain")[..], false)
+    assert r0 == "" && c0 == "plain"
+    let (r1, c1) = sr_split_think(std.bytes.of_str("still open")[..], true)
+    assert r1 == "still open" && c1 == ""
+    let (r2, c2) = sr_split_think(std.bytes.of_str("</think>after")[..], true)
+    assert r2 == "" && c2 == "after"
+    let (r3, c3) = sr_split_think(std.bytes.of_str("before</think>")[..], true)
+    assert r3 == "before" && c3 == ""
+    let (r4, c4) = sr_split_think(std.bytes.of_str("reason</think>\n\nanswer\n")[..], true)
+    assert r4 == "reason" && c4 == "answer\n"
+    let (r5, c5) = sr_split_think(std.bytes.of_str("</think>\n")[..], true)
+    assert r5 == "" && c5 == ""
+}
+
+priv fn t5_gguf_header(mut b: Vec<u8>, tensor_count: u64, kv_count: u64) {
+    gguf_push_u32(mut b, 0x4655_4747u32)
+    gguf_push_u32(mut b, 3u32)
+    gguf_push_u64(mut b, tensor_count)
+    gguf_push_u64(mut b, kv_count)
+}
+
+test "GGUF readers reject oversized arrays, huge counts, and invalid types" {
+    let huge_arr: Vec<u8> = Vec.new()
+    t5_gguf_header(mut huge_arr, 0u64, 1u64)
+    gguf_push_str(mut huge_arr, "tokenizer.ggml.tokens")
+    gguf_push_u32(mut huge_arr, 9u32)
+    gguf_push_u32(mut huge_arr, 8u32)
+    gguf_push_u64(mut huge_arr, 1_048_577u64)
+    let o1 = try {
+        let _ = meta_get_strs(huge_arr[..], "tokenizer.ggml.tokens")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o1 == "malformed"
+
+    let short_arr: Vec<u8> = Vec.new()
+    t5_gguf_header(mut short_arr, 0u64, 1u64)
+    gguf_push_str(mut short_arr, "tokenizer.ggml.tokens")
+    gguf_push_u32(mut short_arr, 9u32)
+    gguf_push_u32(mut short_arr, 8u32)
+    gguf_push_u64(mut short_arr, 100u64)
+    gguf_push_u64(mut short_arr, 1u64)
+    short_arr.push(97u8)
+    let o2 = try {
+        let _ = meta_get_strs(short_arr[..], "tokenizer.ggml.tokens")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o2 == "malformed"
+
+    let huge_str: Vec<u8> = Vec.new()
+    t5_gguf_header(mut huge_str, 0u64, 1u64)
+    gguf_push_str(mut huge_str, "tokenizer.ggml.tokens")
+    gguf_push_u32(mut huge_str, 9u32)
+    gguf_push_u32(mut huge_str, 8u32)
+    gguf_push_u64(mut huge_str, 1u64)
+    gguf_push_u64(mut huge_str, 0xFFFF_FFFF_FFFF_FFFFu64)
+    let o3 = try {
+        let _ = meta_get_strs(huge_str[..], "tokenizer.ggml.tokens")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o3 == "malformed"
+
+    let huge_ints: Vec<u8> = Vec.new()
+    t5_gguf_header(mut huge_ints, 0u64, 1u64)
+    gguf_push_str(mut huge_ints, "tokenizer.ggml.token_type")
+    gguf_push_u32(mut huge_ints, 9u32)
+    gguf_push_u32(mut huge_ints, 5u32)
+    gguf_push_u64(mut huge_ints, 4_194_305u64)
+    let o4 = try {
+        let _ = meta_get_ints(huge_ints[..], "tokenizer.ggml.token_type")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o4 == "malformed"
+
+    let bad_scalar: Vec<u8> = Vec.new()
+    t5_gguf_header(mut bad_scalar, 0u64, 1u64)
+    gguf_push_str(mut bad_scalar, "tokenizer.ggml.token_type")
+    gguf_push_u32(mut bad_scalar, 8u32)
+    gguf_push_str(mut bad_scalar, "not-an-int")
+    let o5 = try {
+        let _ = meta_get_ints(bad_scalar[..], "tokenizer.ggml.token_type")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o5 == "malformed"
+    assert meta_get_strs(bad_scalar[..], "tokenizer.ggml.token_type")? is .None
+
+    let huge_hdr: Vec<u8> = Vec.new()
+    t5_gguf_header(mut huge_hdr, 0u64, 1_000_000u64)
+    let o6 = try {
+        let _ = parse_geometry(huge_hdr[..], 0u64)?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o6 == "malformed"
+
+    let dup_reserved: Vec<u8> = Vec.new()
+    t5_gguf_header(mut dup_reserved, 0u64, 2u64)
+    gguf_push_str(mut dup_reserved, "general.architecture")
+    gguf_push_u32(mut dup_reserved, 8u32)
+    gguf_push_str(mut dup_reserved, "a")
+    gguf_push_str(mut dup_reserved, "general.architecture")
+    gguf_push_u32(mut dup_reserved, 8u32)
+    gguf_push_str(mut dup_reserved, "b")
+    let o7 = try {
+        let _ = parse_geometry(dup_reserved[..], 0u64)?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert o7 == "malformed"
+
+    let dup_custom: Vec<u8> = Vec.new()
+    t5_gguf_header(mut dup_custom, 0u64, 2u64)
+    gguf_push_str(mut dup_custom, "custom.k")
+    gguf_push_u32(mut dup_custom, 4u32)
+    gguf_push_u32(mut dup_custom, 1u32)
+    gguf_push_str(mut dup_custom, "custom.k")
+    gguf_push_u32(mut dup_custom, 4u32)
+    gguf_push_u32(mut dup_custom, 2u32)
+    assert strict_inspect_ok(dup_custom[..], 0u64) == false
+}
+
+test "tokenizer_chat_template_prefix handles missing empty and valid metadata" {
+    let missing: Vec<u8> = Vec.new()
+    t5_gguf_header(mut missing, 0u64, 0u64)
+    assert tokenizer_chat_template_prefix(missing[..])? == ""
+
+    let empty: Vec<u8> = Vec.new()
+    t5_gguf_header(mut empty, 0u64, 1u64)
+    gguf_push_str(mut empty, "tokenizer.chat_template")
+    gguf_push_u32(mut empty, 8u32)
+    gguf_push_str(mut empty, "")
+    assert tokenizer_chat_template_prefix(empty[..])? == ""
+
+    let valid: Vec<u8> = Vec.new()
+    t5_gguf_header(mut valid, 0u64, 1u64)
+    gguf_push_str(mut valid, "tokenizer.chat_template")
+    gguf_push_u32(mut valid, 8u32)
+    gguf_push_str(mut valid, "<|im_start|>{{ messages }}")
+    assert tokenizer_chat_template_prefix(valid[..])? == "<|im_start|>{{ messages }}"
+
+    let wrong: Vec<u8> = Vec.new()
+    t5_gguf_header(mut wrong, 0u64, 1u64)
+    gguf_push_str(mut wrong, "tokenizer.chat_template")
+    gguf_push_u32(mut wrong, 4u32)
+    gguf_push_u32(mut wrong, 7u32)
+    assert tokenizer_chat_template_prefix(wrong[..])? == ""
+}
+
+priv fn t5_linear_specials(text: str, specials: [str], ids: [u32]) -> Vec<u32> {
+    let b = std.bytes.of_str(text)[..]
+    let out: Vec<u32> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < b.len {
+        let best_len: u64 = 0u64
+        let best_id: u32 = 0xFFFF_FFFFu32
+        let i: u64 = 0u64
+        while i < specials.len {
+            let sb = std.bytes.of_str(specials[i])[..]
+            if sb.len > best_len && pos + sb.len <= b.len {
+                let ok = true
+                let k: u64 = 0u64
+                while k < sb.len {
+                    if b[pos + k] != sb[k] { ok = false }
+                    k += 1u64
+                }
+                if ok {
+                    best_len = sb.len
+                    best_id = ids[i]
+                }
+            }
+            i += 1u64
+        }
+        if best_len > 0u64 {
+            out.push(best_id)
+            pos += best_len
+        } else {
+            out.push(0xFFFF_FFFFu32)
+            pos += 1u64
+        }
+    }
+    out
+}
+
+@tag("native")
+test "native tokenizer empty input and add/parse special combinations" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["<s>", "</s>", "a"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [3i64, 3i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0u64, 1u64, true, true)?
+        defer lbt.destroy(st)
+        let empty = std.bytes.of_str("")[..]
+        assert lbt.tokenize_text(st, empty, false, false)?.len() == 0u64
+        assert lbt.tokenize_text(st, empty, false, true)?.len() == 0u64
+        let e10 = lbt.tokenize_text(st, empty, true, false)?
+        assert e10.len() == 2u64 && e10[0] == 0u32 && e10[1] == 1u32
+        let e11 = lbt.tokenize_text(st, empty, true, true)?
+        assert e11.len() == 2u64 && e11[0] == 0u32 && e11[1] == 1u32
+        let one = std.bytes.of_str("a")[..]
+        let t00 = lbt.tokenize_text(st, one, false, false)?
+        assert t00.len() == 1u64 && t00[0] == 2u32
+        let t01 = lbt.tokenize_text(st, one, false, true)?
+        assert t01.len() == 1u64 && t01[0] == 2u32
+        let t10 = lbt.tokenize_text(st, one, true, false)?
+        assert t10.len() == 3u64 && t10[0] == 0u32 && t10[1] == 2u32 && t10[2] == 1u32
+        let t11 = lbt.tokenize_text(st, one, true, true)?
+        assert t11.len() == 3u64 && t11[0] == 0u32 && t11[1] == 2u32 && t11[2] == 1u32
+    }
+}
+
+@tag("native")
+test "native tokenizer bitmap matches linear special scan on repeated and overlapping tokens" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["<s>", "<s>x", "[X]", "x", "a"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [3i64, 3i64, 3i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let text = "<s><s>x[X][X]<s>x<s><s>x"
+        let got = lbt.tokenize_text(st, std.bytes.of_str(text)[..], false, true)?
+        let specials = ["<s>", "<s>x", "[X]"]
+        let ids = [0u32, 1u32, 2u32]
+        let want = t5_linear_specials(text, specials[..], ids[..])
+        assert got.len() == want.len()
+        let i: u64 = 0u64
+        while i < want.len() {
+            assert got[i] == want[i]
+            i += 1u64
+        }
+    }
+}
+
+@tag("native")
+test "native tokenizer Gemma byte fallback handles invalid UTF-8 and pieces" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["a", "<0xFF>", "<0xC3>", "<0xA9>", "<0x80>"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [1i64, 1i64, 1i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, false, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        lbt.set_gemma(st)
+        let raw: Vec<u8> = Vec.new()
+        raw.push(0xFFu8)
+        raw.push(0xC3u8)
+        raw.push(0xA9u8)
+        raw.push(0x80u8)
+        let ids = lbt.tokenize_text(st, raw[..], false, true)?
+        assert ids.len() == 4u64
+        assert ids[0] == 1u32 && ids[1] == 2u32 && ids[2] == 3u32 && ids[3] == 4u32
+        let back = lbt.detokenize(st, ids[..], false)
+        assert back.len() == raw.len()
+        let i: u64 = 0u64
+        while i < raw.len() {
+            assert back[i] == raw[i]
+            i += 1u64
+        }
+        let out: Vec<u8> = Vec.new()
+        lbt.token_piece(st, 1u32, mut out, false)
+        lbt.token_piece(st, 1u32, mut out, false)
+        assert out.len() == 2u64 && out[0] == 0xFFu8 && out[1] == 0xFFu8
+    }
+}
+
+@tag("native")
+test "native tokenizer Gemma BOS/EOS specials and detok round trip" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["<s>", "</s>", "a", "b", "▁", "<0x0A>", "<tool_call>"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [3i64, 3i64, 1i64, 1i64, 1i64, 1i64, 3i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, false, 0u64, 1u64, true, true)?
+        defer lbt.destroy(st)
+        lbt.set_gemma(st)
+        let text = "a b\n<tool_call>"
+        let ids = lbt.tokenize_text(st, std.bytes.of_str(text)[..], true, true)?
+        assert ids.len() > 3u64
+        assert ids[0] == 0u32 && ids[ids.len() - 1u64] == 1u32
+        let has_tool = false
+        let i: u64 = 0u64
+        while i < ids.len() {
+            if ids[i] == 6u32 { has_tool = true }
+            i += 1u64
+        }
+        assert has_tool
+        let plain = lbt.detokenize(st, ids[..], true)
+        assert std.bytes.to_str(plain[..])? == "a b\n"
+        let full = lbt.detokenize(st, ids[..], false)
+        assert std.bytes.to_str(full[..])? == "<s>a b\n<tool_call></s>"
+        let chat: Vec<u8> = Vec.new()
+        let ci: u64 = 0u64
+        while ci < ids.len() {
+            lbt.token_piece_chat(st, ids[ci], mut chat, true)
+            ci += 1u64
+        }
+        assert std.bytes.to_str(chat[..])? == "a b\n<tool_call>"
+        let no_bos = lbt.tokenize_text(st, std.bytes.of_str("a")[..], false, true)?
+        assert no_bos.len() == 1u64 && no_bos[0] == 2u32
+    }
+}
+
+@tag("native")
+test "native tokenizer unknown ids and short detokenize outputs" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["a", "b", "c", "d", "e"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [1i64, 1i64, 1i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, false, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+        defer lbt.destroy(st)
+        let empty: [u32] = []
+        let eb = lbt.detokenize(st, empty[..], false)
+        assert eb.len() == 0u64
+        let ids1 = [0u32]
+        let d1 = lbt.detokenize(st, ids1[..], false)
+        assert d1.len() == 1u64
+        let ids2 = [0u32, 1u32]
+        let d2 = lbt.detokenize(st, ids2[..], false)
+        assert d2.len() == 2u64
+        let ids3 = [0u32, 1u32, 2u32]
+        let d3 = lbt.detokenize(st, ids3[..], false)
+        assert d3.len() == 3u64
+        let ids5 = [0u32, 1u32, 2u32, 3u32, 4u32]
+        let d5 = lbt.detokenize(st, ids5[..], false)
+        assert std.bytes.to_str(d5[..])? == "abcde"
+        let out: Vec<u8> = Vec.new()
+        lbt.token_piece(st, 0xFFFF_FFFFu32, mut out, false)
+        lbt.token_piece_chat(st, 999u32, mut out, true)
+        assert out.len() == 0u64
+        let mixed = [0u32, 999u32, 0xFFFF_FFFFu32, 1u32]
+        let dm = lbt.detokenize(st, mixed[..], false)
+        assert std.bytes.to_str(dm[..])? == "ab"
+    }
+}
+
+@tag("native")
+test "native tokenizer cleanup on zero handle and repeated create cycles" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        lbt.destroy(0u64)
+        let toks = ["a", "b"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [1i64, 1i64]
+        let i: u64 = 0u64
+        while i < 32u64 {
+            let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, false, false)?
+            let ids = lbt.tokenize_text(st, std.bytes.of_str("ab")[..], false, false)?
+            assert ids.len() == 2u64
+            lbt.destroy(st)
+            i += 1u64
+        }
+        let bad: Vec<u8> = Vec.new()
+        t5_gguf_header(mut bad, 0u64, 2u64)
+        gguf_push_str(mut bad, "tokenizer.ggml.model")
+        gguf_push_u32(mut bad, 8u32)
+        gguf_push_str(mut bad, "gpt2")
+        gguf_push_str(mut bad, "tokenizer.ggml.pre")
+        gguf_push_u32(mut bad, 8u32)
+        gguf_push_str(mut bad, "qwen4")
+        let j: u64 = 0u64
+        while j < 8u64 {
+            let outcome = try {
+                let _ = tokenizer_open(bad[..])?
+                "ok"
+            } catch {
+                std.Malformed { .. } => "malformed",
+                lbt.OutOfMemory { .. } => "oom",
+            }
+            assert outcome == "malformed"
+            j += 1u64
+        }
+    }
+}
+
+test "malformed_message maps every code and range boundary" {
+    assert malformed_message(0u64) == "missing command"
+    assert malformed_message(1u64) == "malformed input (code 1)"
+    assert malformed_message(9000u64) == "malformed input (code 9000)"
+    assert malformed_message(9001u64) == "no usable op-probe peak in the input logs"
+    assert malformed_message(9002u64) == "malformed input (code 9002)"
+    assert malformed_message(20_200u64) == "malformed input (code 20200)"
+    assert malformed_message(20_201u64) == "q4k-check tensor is not Q4_K"
+    assert malformed_message(20_202u64) == "malformed input (code 20202)"
+    assert malformed_message(20_299u64) == "malformed input (code 20299)"
+    assert malformed_message(20_300u64) == "detokenize input size is not a multiple of 4"
+    assert malformed_message(20_301u64) == "malformed input (code 20301)"
+    assert malformed_message(9_001_999u64) == "malformed input (code 9001999)"
+    assert malformed_message(9_002_000u64) == "invalid u64 argument at position 0"
+    assert malformed_message(9_002_999u64) == "invalid u64 argument at position 999"
+    assert malformed_message(9_003_000u64) == "u64 argument out of range at position 0"
+    assert malformed_message(9_003_999u64) == "u64 argument out of range at position 999"
+    assert malformed_message(9_004_000u64) == "invalid u16 argument at position 0"
+    assert malformed_message(9_004_999u64) == "invalid u16 argument at position 999"
+    assert malformed_message(9_005_000u64) == "u16 argument out of range at position 0"
+    assert malformed_message(9_005_999u64) == "u16 argument out of range at position 999"
+    assert malformed_message(9_006_000u64) == "malformed input (code 9006000)"
+    assert malformed_message(9_100_006u64) == "command is not available on this platform"
+}
+
+test "shared CLI helpers classify help version lines and files" {
+    let empty: [str] = []
+    assert cli_help_requested(["--help"][..]) && cli_help_requested(["-h"][..])
+    assert !cli_help_requested(empty[..]) && !cli_help_requested(["--help", "x"][..])
+    assert !cli_help_requested(["--version"][..])
+    assert cli_version_requested(["--version"][..]) && cli_version_requested(["-V"][..])
+    assert !cli_version_requested(["-v"][..]) && !cli_version_requested(empty[..])
+    assert cli_usage_line("vein", "SUBCOMMAND ...") == "usage: vein SUBCOMMAND ...\n"
+    assert cli_version_line("blood-host", "0.1.0") == "blood-host 0.1.0\n"
+}
+
+priv fn t6_arg_u64_code(args: [str], idx: u64) -> u64 {
+    let code = 0u64
+    let ok = try {
+        let _ = arg_u64(args, idx, 0u64)?
+        true
+    } catch { std.Malformed { at } => { code = at; false } }
+    let _ = ok
+    code
+}
+
+priv fn t6_arg_u16_code(args: [str], idx: u64) -> u64 {
+    let code = 0u64
+    let ok = try {
+        let _ = arg_u16(args, idx, 0u16)?
+        true
+    } catch { std.Malformed { at } => { code = at; false } }
+    let _ = ok
+    code
+}
+
+test "argument helpers cover absent bounds negative overflow and whitespace" {
+    assert arg_u64(["app"][..], 1u64, 42u64)? == 42u64
+    assert arg_u64(["app"][..], 999u64, 42u64)? == 42u64
+    assert arg_u64(["app", "5"][..], 1u64, 0u64)? == 5u64
+    assert arg_u64(["app", "5"][..], 2u64, 7u64)? == 7u64
+    assert arg_u64(["app", "5"][..], 1_000_000u64, 7u64)? == 7u64
+    assert arg_str(["app"][..], 1u64, "def") == "def"
+    assert arg_str(["app", "x"][..], 1u64, "def") == "x"
+    assert arg_str(["app"][..], 0u64, "def") == "app"
+    assert arg_u16(["app"][..], 1u64, 7u16)? == 7u16
+    assert arg_u16(["app", "65535"][..], 1u64, 0u16)? == 65535u16
+    assert t6_arg_u64_code(["app", "-1"][..], 1u64) == 9_002_001u64
+    assert t6_arg_u64_code(["app", "   "][..], 1u64) == 9_002_001u64
+    assert t6_arg_u64_code(["app", "18446744073709551616"][..], 1u64) == 9_003_001u64
+    assert t6_arg_u64_code(["app", "12x"][..], 1u64) == 9_002_001u64
+    assert t6_arg_u16_code(["app", "-1"][..], 1u64) == 9_004_001u64
+    assert t6_arg_u16_code(["app", "   "][..], 1u64) == 9_004_001u64
+    assert t6_arg_u16_code(["app", "65536"][..], 1u64) == 9_005_001u64
+}
+
+test "JSON escaping round-trips control characters quotes backslashes and Unicode" {
+    let special = "quote \" backslash \\ newline \n tab \t cr \r ctrl \x01 \x1f café 日本 😀"
+    let enc = jstr(special.clone())
+    let parsed = std.json.Value.parse_bytes(std.bytes.of_str(enc)[..])?
+    match parsed {
+        .Str { value } => assert value == special,
+        _ => assert false,
+    }
+    assert enc.contains("\\\"") && enc.contains("\\\\")
+    assert enc.contains("\\n") && enc.contains("\\t") && enc.contains("\\r")
+    assert enc.contains("\\u0001") || enc.contains("\\u001")
+    assert jstr("") == "\"\""
+}
+
+test "log parsers handle empty input CRLF invalid numbers and duplicate rows" {
+    assert parse_ops_text("").len() == 0u64
+    assert parse_memcpy_text("")?.len() == 0u64
+    let empty_tr = parse_trace_text("")?
+    assert empty_tr.blocks.len() == 0u64 && empty_tr.total_us == 0.0
+    let bench_bad = try { let _ = parse_bench_text("", "decode")?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bench_bad == "malformed"
+    let probe_bad = try { let _ = parse_read_probe_text("")?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert probe_bad == "malformed"
+
+    let mem_crlf = parse_memcpy_text("=== 512 MiB ===\r\nmedian_effective_copy_gbps=222.7 min=220.3 max=224.3\r\n")?
+    assert mem_crlf.len() == 1u64 && mem_crlf[0].median == 222.7
+    let probe_crlf = parse_read_probe_text("  SUM_ROWS(type=f32): 768 runs - 1461.10 us/run - 262176 kB/run - 172.46 GB/s\r\n")?
+    assert probe_crlf == 172.46
+    let bench_crlf = parse_bench_text("| qwen35 27B Q4_K - Small | 16.68 GiB | 27.32 B | Vulkan | 99 | 1 | tg128 | 12.47 ± 0.06 |\r\n", "decode")?
+    assert bench_crlf.tps == 12.47 && bench_crlf.sd == 0.06
+
+    let mem_neg = try {
+        let _ = parse_memcpy_text("=== -1 MiB ===\nmedian_effective_copy_gbps=1.0 min=1.0 max=1.0\n")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert mem_neg == "malformed"
+    let bad_ops = parse_ops_text("  MUL_MAT(type_a=f16,type_b=f32,m=1,n=1,k=1): -3 runs - 1.0 us/run - 1.0 MFLOP/run - 1.0 GFLOPS\n  MUL_MAT(type_a=f16,type_b=f32,m=1,n=1,k=1): 999999999999999999999999 runs - 1.0 us/run - 1.0 MFLOP/run - 1.0 GFLOPS\n  MUL_MAT(type_a=f16,type_b=f32,m=1,n=1,k=1): 3 runs - -1.0 us/run - 1.0 MFLOP/run - 1.0 GFLOPS\n")
+    assert bad_ops.len() == 0u64
+    let trace_overflow = try {
+        let _ = parse_trace_text("MUL_MAT_VEC q5_K m=1: 999999999999999999999999 x 1.0 us = 1.0 us\n")?
+        "ok"
+    } catch { std.Malformed { .. } => "malformed" }
+    assert trace_overflow == "malformed"
+
+    let line = "  MUL_MAT(type_a=q5_K,type_b=f32,m=17408,n=1,k=5120,bs=[1,1]): 3927 runs - 270.43 us/run - 178.26 MFLOP/run - 659.17 GFLOPS\r\n"
+    let dup_line = line.clone()
+    dup_line.push(line)
+    let dup = parse_ops_text(dup_line)
+    assert dup.len() == 1u64 && dup[0].op == "MUL_MAT"
+}
+
+test "Neumaier and timing formatters handle zero tiny large and negative" {
+    assert neumaier_value(neumaier_new()) == 0.0
+    let acc = neumaier_new()
+    acc = neumaier_add(acc, 1.0e16)
+    acc = neumaier_add(acc, 1.0)
+    acc = neumaier_add(acc, -1.0e16)
+    assert neumaier_value(acc) == 1.0
+    let tiny = neumaier_add(neumaier_new(), 1.0e-300)
+    assert neumaier_value(tiny) == 1.0e-300
+    let neg = neumaier_add(neumaier_add(neumaier_new(), -1.0), -2.0)
+    assert neumaier_value(neg) == -3.0
+    let large = neumaier_add(neumaier_new(), 1.0e300)
+    assert neumaier_value(large) == 1.0e300
+
+    let t0 = ""
+    sr_push_tenths(mut t0, 0u64)
+    assert t0 == "0.0"
+    let t1 = ""
+    sr_push_tenths(mut t1, 123u64)
+    assert t1 == "12.3"
+    let m0 = ""
+    sr_push_ms(mut m0, 0u64)
+    assert m0 == "0.0"
+    let m1 = ""
+    sr_push_ms(mut m1, 99999u64)
+    assert m1 == "0.0"
+    let m2 = ""
+    sr_push_ms(mut m2, 1_500_000u64)
+    assert m2 == "1.5"
+    let m3 = ""
+    sr_push_ms(mut m3, 1_000_000_000u64)
+    assert m3 == "1000.0"
+    let r0 = ""
+    sr_push_rate(mut r0, 0u64, 0u64)
+    assert r0 == "0.0"
+    let r1 = ""
+    sr_push_rate(mut r1, 10u64, 0u64)
+    assert r1 == "0.0"
+    let r2 = ""
+    sr_push_rate(mut r2, 10u64, 1_000_000_000u64)
+    assert r2 == "10.0"
+    let r3 = ""
+    sr_push_rate(mut r3, 1u64, 2_000_000_000u64)
+    assert r3 == "0.5"
+    let r4 = ""
+    sr_push_rate(mut r4, 1u64, 1u64)
+    assert r4 == "1000000000.0"
+}
+
+priv fn t6_push_tok(mut b: Vec<u8>, v: u32) {
+    b.push((v & 255u32).to_u8())
+    b.push(((v >> 8) & 255u32).to_u8())
+    b.push(((v >> 16) & 255u32).to_u8())
+    b.push(((v >> 24) & 255u32).to_u8())
+}
+
+priv fn t6_counts(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { v.push(0u32); i += 1u64 }
+    v
+}
+
+test "penalty windows collect repeated token counts and apply logit factors" {
+    assert lbs.penalty_window(10u64, 0i64) == (10u64, 10u64)
+    assert lbs.penalty_window(10u64, -1i64) == (0u64, 10u64)
+    assert lbs.penalty_window(10u64, 100i64) == (0u64, 10u64)
+    assert lbs.penalty_window(10u64, 3i64) == (7u64, 10u64)
+    assert lbs.penalty_window(0u64, -5i64) == (0u64, 0u64)
+
+    let seq: Vec<u8> = Vec.new()
+    t6_push_tok(mut seq, 5u32)
+    t6_push_tok(mut seq, 5u32)
+    t6_push_tok(mut seq, 7u32)
+    t6_push_tok(mut seq, 5u32)
+
+    let c0 = t6_counts(16u64)
+    let t0: Vec<u64> = Vec.new()
+    lbs.penalty_collect(seq[..], 16u64, 0i64, mut c0, mut t0)
+    assert t0.len() == 0u64
+
+    let c1 = t6_counts(16u64)
+    let t1: Vec<u64> = Vec.new()
+    lbs.penalty_collect(seq[..], 16u64, -1i64, mut c1, mut t1)
+    assert t1.len() == 2u64 && t1[0] == 5u64 && t1[1] == 7u64
+    assert c1[5] == 3u32 && c1[7] == 1u32
+
+    let c2 = t6_counts(16u64)
+    let t2: Vec<u64> = Vec.new()
+    lbs.penalty_collect(seq[..], 16u64, 2i64, mut c2, mut t2)
+    assert t2.len() == 2u64 && c2[7] == 1u32 && c2[5] == 1u32
+
+    let c3 = t6_counts(16u64)
+    let t3: Vec<u64> = Vec.new()
+    lbs.penalty_collect(seq[..], 16u64, 100i64, mut c3, mut t3)
+    assert c3[5] == 3u32 && c3[7] == 1u32
+
+    assert lbs.penalty_apply_logit(2.0f32, 1u32, 2.0f32, 0.0f32, 0.0f32) == 1.0f32
+    assert lbs.penalty_apply_logit(-2.0f32, 1u32, 2.0f32, 0.0f32, 0.0f32) == -4.0f32
+    assert lbs.penalty_apply_logit(4.0f32, 3u32, 1.0f32, 0.25f32, 0.5f32) == 2.25f32
+}
+
+@tag("native")
+test "native sampler edge cases and non-finite logits" {
+    provide { std.Unsafe, lbs.CAlloc, lbs.LibM } {
+        let rng = lbs.rng_new(42u32)?
+        defer lbs.rng_free(rng)
+        let empty: [f32] = []
+        assert lbs.sample(empty[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)? == 0u32
+        let one = [42.0f32]
+        assert lbs.sample(one[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)? == 0u32
+        let row = [1.0f32, 3.0f32, 2.0f32]
+        let a = lbs.sample(row[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)?
+        assert a < 3u32
+        let b = lbs.sample(row[..], 1.0f32, 100i32, 1.0f32, 0.0f32, rng)?
+        assert b < 3u32
+        assert lbs.sample(row[..], 1.0f32, 0i32, 0.0f32, 0.0f32, rng)? == 1u32
+        let c = lbs.sample(row[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)?
+        assert c < 3u32
+        let mp = [0.0f32, 10.0f32, 0.0f32]
+        assert lbs.sample(mp[..], 1.0f32, 0i32, 1.0f32, 0.5f32, rng)? == 1u32
+        let tie = [1.0f32, 3.0f32, 3.0f32, -2.0f32]
+        assert lbs.sample(tie[..], 0.0f32, 0i32, 1.0f32, 0.0f32, rng)? == 1u32
+        assert lbs.sample(tie[..], -1.0f32, 5i32, 0.0f32, 0.5f32, rng)? == 1u32
+        let zero = 0.0f32
+        let inf = 1.0f32 / zero
+        let nanrow = [zero / zero, 1.0f32]
+        let n0 = lbs.sample(nanrow[..], 0.0f32, 0i32, 1.0f32, 0.0f32, rng)?
+        assert n0 < 2u32
+        let n1 = lbs.sample(nanrow[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)?
+        assert n1 < 2u32
+        let infrow = [1.0f32, inf]
+        assert lbs.sample(infrow[..], 0.0f32, 0i32, 1.0f32, 0.0f32, rng)? == 1u32
+        let i1 = lbs.sample(infrow[..], 1.0f32, 0i32, 1.0f32, 0.0f32, rng)?
+        assert i1 < 2u32
+    }
+}
+
+test "q4k and q8 dequant bounds zero blocks and tail bytes" {
+    let z4: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 144u64 { z4.push(0u8); i += 1u64 }
+    assert q4k_dequant(z4[..], 0u64)? == 0.0
+    assert q4k_dequant(z4[..], 255u64)? == 0.0
+    let bad_len = try { let _ = q4k_dequant(z4[0..143], 0u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bad_len == "malformed"
+    let bad_k = try { let _ = q4k_dequant(z4[..], 256u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bad_k == "malformed"
+
+    let blk: Vec<u8> = Vec.new()
+    let bi: u64 = 0u64
+    while bi < 144u64 { blk.push(0u8); bi += 1u64 }
+    blk[0] = 0x00u8; blk[1] = 0x38u8
+    blk[4] = 1u8
+    blk[16] = 1u8
+    let base = q4k_dequant(blk[..], 0u64)?
+    assert base == 0.5
+    blk.push(0xAAu8)
+    assert q4k_dequant(blk[..], 0u64)? == base
+
+    let xbits: Vec<u16> = Vec.new()
+    let xi: u64 = 0u64
+    while xi < 256u64 { xbits.push(0u16); xi += 1u64 }
+    let row: Vec<u8> = Vec.new()
+    let ri: u64 = 0u64
+    while ri < 144u64 { row.push(0u8); ri += 1u64 }
+    let rtail: Vec<u8> = Vec.new()
+    ri = 0u64
+    while ri < 154u64 { rtail.push(0u8); ri += 1u64 }
+    assert q4k_row_dot(rtail[..], xbits[..], 256u64)? == 0.0
+    let bad_kdim = try { let _ = q4k_row_dot(rtail[..], xbits[..], 255u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bad_kdim == "malformed"
+    let short_row = try { let _ = q4k_row_dot(row[0..143], xbits[..], 256u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert short_row == "malformed"
+
+    let z8: Vec<u8> = Vec.new()
+    let zi: u64 = 0u64
+    while zi < 34u64 { z8.push(0u8); zi += 1u64 }
+    assert q8_0_dequant(z8[..], 0u64)? == 0.0
+    assert q8_0_dequant(z8[..], 31u64)? == 0.0
+    let bad8_len = try { let _ = q8_0_dequant(z8[0..33], 0u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bad8_len == "malformed"
+    let bad8_k = try { let _ = q8_0_dequant(z8[..], 32u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert bad8_k == "malformed"
+    let z8tail: Vec<u8> = Vec.new()
+    zi = 0u64
+    while zi < 76u64 { z8tail.push(0u8); zi += 1u64 }
+    let x8: Vec<u16> = Vec.new()
+    let x8i: u64 = 0u64
+    while x8i < 64u64 { x8.push(0u16); x8i += 1u64 }
+    assert q8_0_row_dot_abs(z8tail[..], 0u64, x8[..], 0u64, 64u64)? == (0.0, 0.0)
+}
+
+test "prefill_passes aligns and caps large prompt boundaries" {
+    let sizes = [8192u64, 16384u64, 32768u64, 65536u64]
+    for n in sizes {
+        let segs = prefill_passes(n)
+        let total: u64 = 0u64
+        let i: u64 = 0u64
+        while i < segs.len() {
+            let (start, len) = segs[i]
+            assert start % 4u64 == 0u64
+            assert len > 0u64 && len <= 4096u64
+            assert start == total
+            total += len
+            i += 1u64
+        }
+        assert total == n
+        assert segs.len() == n / 4096u64
+    }
+}
+
+priv fn t6_finite(x: f64) -> bool {
+    let inf = 1.0 / 0.0
+    x == x && x < inf && x > -inf
+}
+
+priv fn t6_geom(arch: str, blocks: u64, ex: Option<u64>, used: Option<u64>, p: f64, a: f64, b: f64, ab: f64, fs: u64) -> ModelGeom {
+    ModelGeom { arch: arch.clone(), block_count: blocks, expert_count: ex, expert_used_count: used, total_params_B: p, active_params_B: a, total_bytes_GB: b, active_bytes_GB: ab, file_size: fs }
+}
+
+test "need bounds and merge_geometry partial finite metadata" {
+    let empty: [u8] = []
+    assert need(empty[..], 0u64, 0u64)? == 0u64
+    let b: [u8] = [1u8, 2u8, 3u8, 4u8]
+    assert need(b[..], 0u64, 4u64)? == 0u64
+    assert need(b[..], 4u64, 0u64)? == 4u64
+    let at_bad = try { let _ = need(b[..], 5u64, 0u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert at_bad == "malformed"
+    let n_bad = try { let _ = need(b[..], 0u64, 5u64)?; "ok" } catch { std.Malformed { .. } => "malformed" }
+    assert n_bad == "malformed"
+
+    let hdr: Vec<u8> = Vec.new()
+    t5_gguf_header(mut hdr, 0u64, 0u64)
+    let g = parse_geometry(hdr[..], 0u64)?
+    assert g.arch == "" && g.block_count == 0u64 && g.expert_count is .None && g.expert_used_count is .None
+    assert t6_finite(g.total_params_B) && t6_finite(g.active_params_B) && t6_finite(g.total_bytes_GB)
+
+    let zero = t6_geom("", 0u64, .None, .None, 0.0, 0.0, 0.0, 0.0, 0u64)
+    let one = t6_geom("qwen4exp", 41u64, .Some(256u64), .Some(8u64), 35.0, 3.4, 24.7, 3.16, 100u64)
+    let m = merge_geometry(zero, one)
+    assert m.arch == "qwen4exp" && m.block_count == 41u64
+    assert m.expert_count == .Some(256u64) && m.expert_used_count == .Some(8u64)
+    assert m.file_size == 100u64
+    assert t6_finite(m.total_params_B) && t6_finite(m.active_params_B) && t6_finite(m.total_bytes_GB) && t6_finite(m.active_bytes_GB)
+
+    let z1 = t6_geom("", 0u64, .None, .None, 0.0, 0.0, 0.0, 0.0, 0u64)
+    let z2 = t6_geom("", 0u64, .None, .None, 0.0, 0.0, 0.0, 0.0, 0u64)
+    let z = merge_geometry(z1, z2)
+    assert z.arch == "" && z.block_count == 0u64 && z.expert_count is .None && z.expert_used_count is .None
+    assert z.file_size == 0u64 && t6_finite(z.total_params_B)
+}
+
+
+test "sse headers and finish frames agree across Linux and Mac" {
+    let linux_h = sr_sse_head_rid("http://localhost:3000", "req-1")
+    let mac_h = q_sse_headers("http://localhost:3000", "req-1")
+    for h in [linux_h, mac_h] {
+        assert h.starts_with("HTTP/1.1 200 OK")
+        assert h.contains("Content-Type: text/event-stream")
+        assert h.contains("Cache-Control: no-store")
+        assert h.contains("X-Request-Id: req-1")
+        assert h.contains("Access-Control-Allow-Origin: http://localhost:3000")
+        assert h.contains("Vary: Origin")
+        assert h.contains("Connection: close")
+    }
+    let oai = sr_sse_final_frame(true, "m", "stop", 1u64, 0u64, 1u64, 0u64, 0u64)
+    assert oai.ends_with("data: [DONE]\n\n")
+    let anth = sr_anthropic_sse("", "hi", [], "m", 1u64, 1u64, "end_turn", "")
+    assert anth.ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    let linux_json = sr_http_head_rid(200u64, "application/json", 2u64, "http://localhost:3000", "req-2")
+    let mac_json = q_json_response_head("200", 2u64, "http://localhost:3000", "req-2", "")
+    for h in [linux_json, mac_json] {
+        assert h.contains("Content-Type: application/json")
+        assert h.contains("Cache-Control: no-store")
+        assert h.contains("Content-Length: 2")
+        assert h.contains("X-Request-Id: req-2")
+        assert h.contains("Vary: Origin")
+        assert h.contains("Connection: close")
+    }
+}
+
+
+test "g4_stream_new computes stop holdback" {
+    let stops: Vec<str> = Vec.new()
+    stops.push("STOP")
+    stops.push("XY")
+    let s = g4_stream_new(stops[..], g4_opts_chat())
+    assert s.hold == 4u64
+    assert s.stops.len() == 2u64
+    let long: Vec<str> = Vec.new()
+    long.push("LONGSTOP")
+    let s2 = g4_stream_new(long[..], g4_opts_completion())
+    assert s2.hold == 8u64
+    assert s2.from == 0u64 && !s2.stopped && s2.generated == 0u64 && s2.completion
+}
+
+
+test "completion SSE frames carry text and stop" {
+    let c = sse_completion_chunk("m", "hi\n")
+    assert c.contains("\"object\":\"text_completion\"")
+    assert c.contains("\"model\":\"m\"")
+    assert c.contains("hi\\n")
+    let f = sse_frame(c)
+    assert f.starts_with("data: ") && f.ends_with("\n\n")
+    let stop = sse_completion_stop("m")
+    assert stop.contains("\"finish_reason\":\"stop\"")
+    assert stop.contains("\"text\":\"\"")
+}
+
+
+test "Gemma4 think split handles channel markers" {
+    let (r1, c1) = q_g4_split_think("\n<|channel>thought\nplan\n<channel|>Hello")
+    assert r1.trim() == "plan"
+    assert c1 == "Hello"
+    let (r2, c2) = q_g4_split_think("plain answer")
+    assert r2 == "" && c2 == "plain answer"
+    let (r3, c3) = q_g4_split_think("<|channel>thought\nstill thinking")
+    assert r3 == "still thinking" && c3 == ""
+}
+
+test "g4_anth_advance streams thinking and holds tool calls" {
+    let stops: Vec<str> = Vec.new()
+    let sink = g4_stream_new(stops[..], g4_opts_anthropic(true, 5u64))
+    sink.n_gen = 8u64
+    let raw = std.bytes.of_str("\n<|channel>thought\nplan\n<channel|>Hi <|tool_call>call:weather{city:<|\"|>Paris<|\"|>}<tool_call|>")
+    let i: u64 = 0u64
+    while i < raw.len() { sink.bytes.push(raw[i]); i += 1u64 }
+    let step = g4_anth_advance(mut sink)
+    assert step.contains("thinking_delta") && step.contains("plan")
+    assert step.contains("text_delta") && step.contains("Hi ")
+    assert !step.contains("tool_call")
+    let fin = g4_anth_finish(mut sink)
+    assert fin.contains("tool_use") && fin.contains("weather") && fin.contains("Paris")
+    assert fin.contains("message_stop")
+}
+
+test "g4_anth_advance trims stop sequences" {
+    let stops: Vec<str> = Vec.new()
+    stops.push("STOP")
+    let sink = g4_stream_new(stops[..], g4_opts_anthropic(false, 5u64))
+    sink.n_gen = 8u64
+    let raw = std.bytes.of_str("hello STOP world")
+    let i: u64 = 0u64
+    while i < raw.len() { sink.bytes.push(raw[i]); i += 1u64 }
+    let _ = g4_anth_advance(mut sink)
+    let fin = g4_anth_finish(mut sink)
+    assert fin.contains("stop_sequence") && fin.contains("STOP")
+    assert !fin.contains("world")
 }

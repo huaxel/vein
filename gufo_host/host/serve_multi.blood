@@ -10,6 +10,9 @@ struct MSlot {
     pending: bool,
     raw: i32,
     is_chat: bool,
+    anthropic: bool,
+    origin: str,
+    request_id: str,
     has_tools: bool,
     thinking_open: bool,
     n_prompt: u64,
@@ -25,21 +28,33 @@ struct MSlot {
     stop_bytes: Vec<Vec<u8>>,
     realtime: bool,
     stream: bool,
+    anth: AnthStream,
     out_bytes: Vec<u8>,
     sent_bytes: u64,
     in_think: bool,
     hold: u64,
     produced: u64,
     finish: str,
+    stop_seq: str,
     alive: bool,
     prompt_ns: u64,
     decode_start_ns: u64,
     rng: u64,
     cache: Vec<u8>,
     cache_valid: bool,
+    /// Request allowed prompt-cache reuse and snapshot capture.
+    cache_prompt: bool,
+    /// Optional directory for disk-persisted pinned prompt snapshots.
+    disk_dir: str,
+    /// Maximum total bytes of persisted prompt snapshots; 0 disables disk saves.
+    disk_max: u64,
     /// Prompt tokens whose recurrent state and raw logits are saved in snap_*.
     pcache: Vec<u8>,
     pcache_valid: bool,
+    /// Request asked to keep this prompt snapshot pinned as a shared prefix.
+    pin_requested: bool,
+    /// Slot holds a pinned shared-prefix snapshot and is not assigned to requests.
+    pinned_prefix: bool,
     snap_conv: Vec<u64>,
     snap_state: Vec<u64>,
     snap_ple: Vec<u64>,
@@ -71,14 +86,16 @@ struct MSlot {
 
 priv fn m_slot_new() -> MSlot {
     MSlot {
-        active: false, pending: false, raw: -1i32, is_chat: false, has_tools: false, thinking_open: false,
+        active: false, pending: false, raw: -1i32, is_chat: false, anthropic: false, origin: "", request_id: "", has_tools: false, thinking_open: false,
         n_prompt: 0u64, base: 0u64, seq: Vec.new(), max_tokens: 0u64,
         temp: 0.0f32, top_k: 0i32, top_p: 1.0f32, min_p: 0.0f32,
         ignore_eos: false, stops: Vec.new(), stop_bytes: Vec.new(), realtime: false, stream: false,
+        anth: AnthStream { open: false, kind: 0u64, idx: 0u64 },
         out_bytes: Vec.new(), sent_bytes: 0u64, in_think: false, hold: 0u64,
-        produced: 0u64, finish: "length", alive: true,
+        produced: 0u64, finish: "length", stop_seq: "", alive: true,
         prompt_ns: 0u64, decode_start_ns: 0u64, rng: 0u64,
-        cache: Vec.new(), cache_valid: false, pcache: Vec.new(), pcache_valid: false,
+        cache: Vec.new(), cache_valid: false, cache_prompt: true, disk_dir: "", disk_max: 0u64, pcache: Vec.new(), pcache_valid: false,
+        pin_requested: false, pinned_prefix: false,
         snap_conv: Vec.new(), snap_state: Vec.new(), snap_ple: Vec.new(), snap_logits: 0u64,
         full_logits: false, d2_ready: false, d2_avail: false,
         d2_seen: Vec.new(), d2_hit: Vec.new(), d2_resume: NO_RESUME, d2_copy_trust: 1.0f64,
@@ -90,8 +107,80 @@ priv fn m_slot_new() -> MSlot {
     }
 }
 
+priv fn m_allow_for(path: str, webui: bool) -> str {
+    if path == "/health" || path == "/v1/models" || path == "/props" || path == "/slots" {
+        return "GET, HEAD, OPTIONS"
+    }
+    if path == "/tokenize" || path == "/slots/unpin" || path == "/v1/completions" ||
+       path == "/completion" || path == "/v1/completion" || path == "/v1/chat/completions" ||
+       path == "/chat/completions" || path == "/v1/messages" || path == "/v1/messages/count_tokens" {
+        return "POST, OPTIONS"
+    }
+    if path == "/" && webui { return "GET, OPTIONS" }
+    ""
+}
+
+priv fn m_method_ok(method: str, path: str, webui: bool) -> bool {
+    if method == "OPTIONS" { return true }
+    if method == "GET" || method == "HEAD" {
+        return path == "/health" || path == "/v1/models" || path == "/props" || path == "/slots" ||
+            (path == "/" && method == "GET" && webui)
+    }
+    if method == "POST" {
+        return path == "/tokenize" || path == "/slots/unpin" || path == "/v1/completions" ||
+            path == "/completion" || path == "/v1/completion" || path == "/v1/chat/completions" ||
+            path == "/chat/completions" || path == "/v1/messages" || path == "/v1/messages/count_tokens"
+    }
+    false
+}
+
+priv fn sr_err_for(anthropic: bool, status: u64, msg: str) -> str {
+    if anthropic {
+        sr_anthropic_err_body(status, msg)
+    } else {
+        sr_json_error_body(msg)
+    }
+}
+
 priv fn sr_err_body(msg: str) -> str {
-    oa_error_json(msg)
+    sr_json_error_body(msg)
+}
+
+priv fn m_serve_webui(raw: i32, webui_path: str, rp: str, origin: str, rid: str, is_anthropic: bool) needs { std.sys.Fs, std.sys.Net } {
+    let root = try {
+        std.sys.Fs.resolve(webui_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), origin, rid)
+            return ()
+        },
+    }
+    let fp = webui_path.clone()
+    fp.push(rp)
+    let real = try {
+        std.sys.Fs.resolve(fp)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), origin, rid)
+            return ()
+        },
+    }
+    let prefix = root.clone()
+    if prefix.len() > 0u64 && !prefix.ends_with("/") {
+        prefix.push("/")
+    }
+    if real.len() == 0u64 || !real.starts_with(prefix[..]) {
+        let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), origin, rid)
+        return ()
+    }
+    let fd = std.os.from_raw(raw)
+    let _ = try {
+        sr_serve_file(fd, real, origin)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
 }
 
 priv fn m_close_raw(raw: i32) needs { std.sys.Net } {
@@ -139,10 +228,11 @@ priv fn m_peer_closed(raw: i32) -> bool needs { std.sys.Net } {
 
 /// Finish a slot's HTTP response (whichever mode) and close its socket.
 priv fn m_send_final(
-    raw: i32, is_chat: bool, thinking_open: bool, bytes: [u8], finish: str,
+    raw: i32, is_chat: bool, thinking_open: bool, bytes: [u8], finish: str, stop_seq: str,
     model_id: str, n_prompt: u64, base: u64, n_comp: u64,
     prompt_ns: u64, decode_ns: u64, realtime: bool, stream: bool,
-    alive: bool, sent_bytes: u64, in_think: bool, has_tools: bool
+    alive: bool, sent_bytes: u64, in_think: bool, has_tools: bool, anthropic: bool,
+    anth: AnthStream, origin: str, request_id: str
 ) needs { std.sys.Net } {
     if raw < 0i32 {
         return ()
@@ -156,11 +246,39 @@ priv fn m_send_final(
     }
     let finish_eff = if calls.len() > 0u64 { "tool_calls" } else { finish }
     let eval_n = if n_prompt > base { n_prompt - base } else { 0u64 }
+    if anthropic {
+        let stop_reason = sr_anthropic_stop(finish, calls.len(), stop_seq.clone())
+        if stream && realtime {
+            if alive {
+                let ast = anth
+                let _ = sr_anthropic_finish_stream(
+                    raw, model_id, bytes, sent_bytes, in_think, is_chat && thinking_open,
+                    has_tools, shown, calls[..], stop_reason, stop_seq.clone(), n_comp, mut ast)
+            }
+        } else if stream {
+            if alive {
+                let sse = sr_anthropic_sse(reasoning, shown, calls[..], model_id, n_prompt, n_comp, stop_reason, stop_seq.clone())
+                let _ = sr_http_raw_rid(raw, 200u64, "text/event-stream", sse, origin, request_id.clone())
+            }
+        } else {
+            let body = sr_anthropic_message(reasoning, shown, calls[..], model_id, n_prompt, n_comp, stop_reason, stop_seq.clone())
+            let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, origin, request_id.clone())
+        }
+        m_close_raw(raw)
+        return ()
+    }
     if realtime {
         if alive {
-            let ok = sr_stream_flush(raw, is_chat, model_id, bytes, sent_bytes, in_think)
-            if ok {
-                sr_sse_final(raw, is_chat, model_id, finish_eff, n_prompt, base, n_comp, prompt_ns, decode_ns)
+            if is_chat && has_tools {
+                let _ = sr_openai_finish_stream(
+                    raw, is_chat, model_id, bytes, sent_bytes, in_think,
+                    is_chat && thinking_open, has_tools, shown, calls[..], finish_eff,
+                    n_prompt, base, n_comp, prompt_ns, decode_ns)
+            } else {
+                let ok = sr_stream_flush(raw, is_chat, model_id, bytes, sent_bytes, in_think)
+                if ok {
+                    sr_sse_final(raw, is_chat, model_id, finish_eff, n_prompt, base, n_comp, prompt_ns, decode_ns)
+                }
             }
         }
     } else if stream {
@@ -180,7 +298,7 @@ priv fn m_send_final(
             st.push(oa_sse_frame(oa_text_chunk("cmpl-1", model_id, "", jstr(finish), .Some(0u64), "")))
             st.push("data: [DONE]\n\n")
         }
-        let _ = sr_http_raw(raw, 200u64, "text/event-stream", st)
+        let _ = sr_http_raw_rid(raw, 200u64, "text/event-stream", st, origin, request_id.clone())
     } else {
         let body = "{"
         if is_chat {
@@ -227,7 +345,7 @@ priv fn m_send_final(
         body.push(",\"predicted_per_second\":")
         sr_push_rate(mut body, n_comp, decode_ns)
         body.push("}}")
-        let _ = sr_http_raw(raw, 200u64, "application/json", body)
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, origin, request_id.clone())
     }
     m_close_raw(raw)
 }
@@ -264,6 +382,52 @@ priv fn wide_states(base: [LState], wide: [WideSnap]) -> Vec<LState> {
 }
 
 /// Rebuild the per-slot cached token bytes from its full token sequence.
+/// Prompt snapshots stay valid only while the indexer ring still holds the
+/// prompt entries (before generated tokens wrap it).
+priv fn m_prompt_cache_valid(n_prompt: u64, produced: u64) -> bool {
+    n_prompt + produced <= RING.to_u64()
+}
+
+priv fn m_slots_body(slots: Vec<MSlot>) -> str {
+    let b = "["
+    let first = true
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        let s = slots[i]
+        if s.active || s.prefilling || s.pending {
+            if !first { b.push(",") }
+            first = false
+            b.push("{\"id\":")
+            b.push_u64(i)
+            let st = if s.active || s.prefilling { "processing" } else { "queued" }
+            b.push(",\"state\":")
+            b.push(sr_json_str(st))
+            b.push(",\"n_ctx\":32768,\"is_processing\":")
+            b.push(if s.active || s.prefilling { "true" } else { "false" })
+            b.push(",\"n_past\":")
+            b.push_u64(s.n_prompt + s.produced)
+            b.push(",\"n_prompt_tokens\":")
+            b.push_u64(s.n_prompt)
+            b.push(",\"n_decoded\":")
+            b.push_u64(s.produced)
+            b.push(",\"cache_n\":")
+            b.push_u64(s.base)
+            b.push(",\"stream\":")
+            b.push(if s.stream { "true" } else { "false" })
+            b.push(",\"anthropic\":")
+            b.push(if s.anthropic { "true" } else { "false" })
+            if s.request_id.len() > 0u64 {
+                b.push(",\"request_id\":")
+                b.push(sr_json_str(s.request_id))
+            }
+            b.push("}")
+        }
+        i += 1u64
+    }
+    b.push("]")
+    b
+}
+
 priv fn m_snapshot_cache(mut slots: Vec<MSlot>, si: u64) {
     let snapshot = slots[si].seq.clone()
     slots[si].cache = snapshot
@@ -272,16 +436,43 @@ priv fn m_snapshot_cache(mut slots: Vec<MSlot>, si: u64) {
 
 /// Send the slot's final response, release its RNG, and deactivate it.
 priv fn m_finish_slot(mut slots: Vec<MSlot>, si: u64, model_id: str, decode_ns: u64) needs { std.sys.Net, lbs.CAlloc } {
-    m_send_final(slots[si].raw, slots[si].is_chat, slots[si].thinking_open, slots[si].out_bytes[..], slots[si].finish, model_id, slots[si].n_prompt, slots[si].base, slots[si].produced, slots[si].prompt_ns, decode_ns, slots[si].realtime, slots[si].stream, slots[si].alive, slots[si].sent_bytes, slots[si].in_think, slots[si].has_tools)
+    m_send_final(slots[si].raw, slots[si].is_chat, slots[si].thinking_open, slots[si].out_bytes[..], slots[si].finish, slots[si].stop_seq.clone(), model_id, slots[si].n_prompt, slots[si].base, slots[si].produced, slots[si].prompt_ns, decode_ns, slots[si].realtime, slots[si].stream, slots[si].alive, slots[si].sent_bytes, slots[si].in_think, slots[si].has_tools, slots[si].anthropic, slots[si].anth, slots[si].origin, slots[si].request_id.clone())
     lbs.rng_free(slots[si].rng)
-    if slots[si].alive && slots[si].produced > 0u64 {
+    if slots[si].cache_prompt && slots[si].alive && slots[si].produced > 0u64 {
         m_snapshot_cache(mut slots, si)
     } else {
         slots[si].cache.clear()
         slots[si].cache_valid = false
     }
+    // The prompt snapshot stores recurrent state and logits, not the indexer
+    // ring/block buffers. Once generation pushes the slot past RING tokens,
+    // the ring has overwritten prompt entries needed to resume that snapshot.
+    if slots[si].produced > 0u64 && !m_prompt_cache_valid(slots[si].n_prompt, slots[si].produced) {
+        slots[si].pcache_valid = false
+    }
+    slots[si].pinned_prefix = slots[si].pin_requested && slots[si].pcache_valid
+    slots[si].pin_requested = false
     slots[si].active = false
     slots[si].raw = -1i32
+}
+
+/// Clear pinned shared-prefix state. `id < 0` unpins all slots; otherwise only
+/// the matching slot is cleared. Returns the number of slots unpinned.
+priv fn m_unpin_prefix_slots(mut slots: Vec<MSlot>, id: i64) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        let hit = id < 0i64 || id.to_u64() == i
+        if hit && slots[i].pinned_prefix {
+            slots[i].pinned_prefix = false
+            slots[i].pin_requested = false
+            slots[i].pcache_valid = false
+            slots[i].cache_valid = false
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
 }
 
 /// Copy slot `si`'s recurrent layer state and raw prompt-end logits into its
@@ -328,6 +519,438 @@ priv fn m_restore_prompt_state(
     }
 }
 
+/// Byte sizes needed to copy the first `n` cached prompt positions into a
+/// recipient slot: full-attention KV rows, indexer ring rows, and complete
+/// indexer blocks (four positions per block).
+priv struct PrefixCopyBytes {
+    kv: u64,
+    ring: u64,
+    blocks: u64,
+}
+
+priv fn m_prefix_copy_bytes(n: u64) -> PrefixCopyBytes {
+    PrefixCopyBytes {
+        kv: n * 512u64 * 2u64,
+        ring: n * 128u64 * 4u64,
+        blocks: (n / 4u64) * 128u64 * 2u64,
+    }
+}
+
+priv fn m_push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32(mut out, (v & 4294967295u64).to_u32())
+    push_u32(mut out, (v >> 32u64).to_u32())
+}
+
+priv fn m_prompt_hash(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        h = std.u64.wrapping_mul(h ^ bytes[i].to_u64(), 1099511628211u64)
+        i += 1u64
+    }
+    h
+}
+
+struct MDiskFile {
+    modified: i64,
+    size: u64,
+    path: str,
+}
+
+priv fn m_disk_max_from_mb(raw: str) -> u64 {
+    if raw.len() == 0u64 { return 512u64 * 1024u64 * 1024u64 }
+    let mb = try {
+        std.num.parse_u64(raw.clone())?
+    } catch {
+        std.Malformed { .. } => 512u64,
+        std.Overflow { .. } => 512u64,
+    }
+    if mb > 1_000_000u64 { return 1_000_000u64 * 1024u64 * 1024u64 }
+    mb * 1024u64 * 1024u64
+}
+
+priv fn m_disk_tmp_path(path: str, stamp: u64) -> str {
+    let t = path.clone()
+    t.push(".tmp")
+    t.push_u64(stamp)
+    t
+}
+
+priv fn m_disk_prune(dir: str, max_bytes: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir.clone()) ?? Vec.new()
+    let files: Vec<MDiskFile> = Vec.new()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(".bin") {
+            let path = std.path.join(dir, e.name.clone())
+            let st = try {
+                std.sys.Fs.stat(path.clone())?
+            } catch {
+                std.sys.IoError { .. } => {
+                    i += 1u64
+                    continue
+                },
+            }
+            files.push(MDiskFile { modified: st.modified.ns, size: st.len, path: path })
+            total += st.len
+        }
+        i += 1u64
+    }
+    files.sort_by { a, b => if a.modified < b.modified { std.Ordering.Less } else if a.modified > b.modified { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let j: u64 = 0u64
+    while total > max_bytes && j < files.len() {
+        let _ = try {
+            std.sys.Fs.remove(files[j].path.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        total -= files[j].size
+        j += 1u64
+    }
+}
+
+priv fn m_model_key_from_parts(path0: str, path1: str, model_id: str, len0: u64, len1: u64) -> u64 {
+    let s = path0.clone()
+    s.push("\n")
+    s.push(path1.clone())
+    s.push("\n")
+    s.push(model_id.clone())
+    s.push("\n")
+    s.push_u64(len0)
+    s.push(":")
+    s.push_u64(len1)
+    m_prompt_hash(std.bytes.of_str(s)[..])
+}
+
+priv fn m_model_cache_key(path0: str, path1: str, model_id: str) -> u64 needs { std.sys.Fs } {
+    let len0 = try {
+        std.sys.Fs.stat(path0.clone())?.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let len1 = try {
+        std.sys.Fs.stat(path1.clone())?.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    m_model_key_from_parts(path0, path1, model_id, len0, len1)
+}
+
+priv fn m_disk_path(dir: str, hash: u64) -> str {
+    let p = dir.clone()
+    p.push("/p")
+    p.push_u64(hash)
+    p.push(".bin")
+    p
+}
+
+priv fn m_disk_header(prompt_bytes: [u8], n_prompt: u64) -> Vec<u8> {
+    let h: Vec<u8> = Vec.new()
+    let magic = std.bytes.of_str("VEINPC02")
+    let i: u64 = 0u64
+    while i < 8u64 {
+        h.push(magic[i])
+        i += 1u64
+    }
+    m_push_u64_le(mut h, n_prompt)
+    m_push_u64_le(mut h, LAYERS)
+    m_push_u64_le(mut h, HC)
+    m_push_u64_le(mut h, VOCAB)
+    m_push_u64_le(mut h, CACHE)
+    m_push_u64_le(mut h, RING.to_u64())
+    let j: u64 = 0u64
+    while j < prompt_bytes.len {
+        h.push(prompt_bytes[j])
+        j += 1u64
+    }
+    h
+}
+
+priv fn m_disk_geometry_ok(head: [u8]) -> bool {
+    let magic = std.bytes.of_str("VEINPC02")
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if head[i] != magic[i] { return false }
+        i += 1u64
+    }
+    return std.bytes.load_u64_le(head, 16u64) == LAYERS &&
+        std.bytes.load_u64_le(head, 24u64) == HC &&
+        std.bytes.load_u64_le(head, 32u64) == VOCAB &&
+        std.bytes.load_u64_le(head, 40u64) == CACHE &&
+        std.bytes.load_u64_le(head, 48u64) == RING.to_u64()
+}
+
+priv fn m_disk_probe(path: str, pids: [u32]) -> u64 needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return 0u64
+        },
+    }
+    if st.len < 56u64 {
+        std.sys.Fs.close_quiet(move fd)
+        return 0u64
+    }
+    let head = try {
+        std.sys.Fs.read_exact_at(fd, 0u64, 56u64)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return 0u64
+        },
+    }
+    if !m_disk_geometry_ok(head[..]) {
+        std.sys.Fs.close_quiet(move fd)
+        return 0u64
+    }
+    let n = std.bytes.load_u64_le(head[..], 8u64)
+    if n == 0u64 || n > RING.to_u64() || st.len < 64u64 + n * 4u64 {
+        std.sys.Fs.close_quiet(move fd)
+        return 0u64
+    }
+    let toks = try {
+        std.sys.Fs.read_exact_at(fd, 56u64, n * 4u64)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return 0u64
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    sr_cache_prefix(toks[..], pids[..])
+}
+
+priv fn m_disk_find(dir: str, pids: [u32]) -> (u64, str) needs { std.sys.Fs } {
+    if dir.len() == 0u64 { return (0u64, "") }
+    let entries = std.sys.Fs.list(dir) ?? Vec.new()
+    let best_cp: u64 = 0u64
+    let best_path = ""
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(".bin") {
+            let path = std.path.join(dir, e.name.clone())
+            let cp = m_disk_probe(path.clone(), pids[..])
+            if cp > best_cp {
+                best_cp = cp
+                best_path = path
+            }
+        }
+        i += 1u64
+    }
+    (best_cp, best_path)
+}
+
+priv fn m_disk_save(si: u64, sts_all: [LState], slots: Vec<MSlot>) needs { std.Unsafe, Hip, std.sys.Fs, std.sys.Clock } {
+    let dir = slots[si].disk_dir.clone()
+    if dir.len() == 0u64 || slots[si].disk_max == 0u64 { return () }
+    let n = slots[si].n_prompt
+    if n == 0u64 || slots[si].pcache.len() != n * 4u64 { return () }
+    let header = m_disk_header(slots[si].pcache[..], n)
+    let ptrs: Vec<u64> = Vec.new()
+    let sizes: Vec<u64> = Vec.new()
+    let base = si * LAYERS
+    let l: u64 = 0u64
+    while l < LAYERS {
+        let st = sts_all[base + l]
+        if st.conv != 0u64 {
+            ptrs.push(st.conv)
+            sizes.push(3u64 * HC * 4u64)
+        }
+        if st.state != 0u64 {
+            ptrs.push(st.state)
+            sizes.push(32u64 * 128u64 * 128u64 * 4u64)
+        }
+        if st.ple != 0u64 {
+            ptrs.push(st.ple)
+            sizes.push(9u64 * HC * 4u64)
+        }
+        if st.keys != 0u64 {
+            ptrs.push(st.keys)
+            sizes.push(n * 512u64 * 2u64)
+        }
+        if st.values != 0u64 {
+            ptrs.push(st.values)
+            sizes.push(n * 512u64 * 2u64)
+        }
+        if st.ring != 0u64 {
+            ptrs.push(st.ring)
+            sizes.push(n * 128u64 * 4u64)
+        }
+        if st.blocks != 0u64 {
+            ptrs.push(st.blocks)
+            sizes.push((n / 4u64) * 128u64 * 2u64)
+        }
+        l += 1u64
+    }
+    ptrs.push(slots[si].snap_logits)
+    sizes.push(VOCAB * 4u64)
+    let path = m_disk_path(dir.clone(), m_prompt_hash(slots[si].pcache[..]))
+    let tmp = m_disk_tmp_path(path.clone(), std.sys.Clock.now())
+    let pb = std.bytes.of_str(tmp.clone())
+    let rc = Hip.write_device_segments(pb[..], header[..], ptrs[..], sizes[..])
+    if rc == 0i32 {
+        let renamed = try {
+            std.sys.Fs.rename(tmp.clone(), path.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !renamed {
+            let _ = try {
+                std.sys.Fs.remove(tmp.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    } else {
+        let _ = try {
+            std.sys.Fs.remove(tmp.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    m_disk_prune(dir, slots[si].disk_max)
+}
+
+priv fn m_disk_load(
+    path: str, si: u64, cached_n: u64, pids: [u32], sts_all: [LState], slots: Vec<MSlot>
+) -> bool needs { std.Unsafe, Hip, std.sys.Fs } {
+    let data = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if data.len() < 56u64 { return false }
+    let head = data[0..56u64]
+    if !m_disk_geometry_ok(head) { return false }
+    let n = std.bytes.load_u64_le(head, 8u64)
+    if n != cached_n || n == 0u64 || n > RING.to_u64() { return false }
+    let toks_off = 56u64
+    let toks_end = toks_off + n * 4u64
+    if data.len() < toks_end { return false }
+    if sr_cache_prefix(data[toks_off..toks_end], pids[..]) != n { return false }
+    let base = si * LAYERS
+    let expected = toks_end
+    let l: u64 = 0u64
+    while l < LAYERS {
+        let st = sts_all[base + l]
+        if st.conv != 0u64 { expected += 3u64 * HC * 4u64 }
+        if st.state != 0u64 { expected += 32u64 * 128u64 * 128u64 * 4u64 }
+        if st.ple != 0u64 { expected += 9u64 * HC * 4u64 }
+        if st.keys != 0u64 { expected += n * 512u64 * 2u64 }
+        if st.values != 0u64 { expected += n * 512u64 * 2u64 }
+        if st.ring != 0u64 { expected += n * 128u64 * 4u64 }
+        if st.blocks != 0u64 { expected += (n / 4u64) * 128u64 * 2u64 }
+        l += 1u64
+    }
+    expected += VOCAB * 4u64
+    if data.len() != expected + 8u64 { return false }
+    let payload = data[0..expected]
+    if std.hash.fnv1a(payload) != std.bytes.load_u64_le(data[expected..data.len()], 0u64) { return false }
+    let off = toks_end
+    l = 0u64
+    while l < LAYERS {
+        let st = sts_all[base + l]
+        if st.conv != 0u64 {
+            let sz = 3u64 * HC * 4u64
+            if Hip.upload(st.conv, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.state != 0u64 {
+            let sz = 32u64 * 128u64 * 128u64 * 4u64
+            if Hip.upload(st.state, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.ple != 0u64 {
+            let sz = 9u64 * HC * 4u64
+            if Hip.upload(st.ple, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.keys != 0u64 {
+            let sz = n * 512u64 * 2u64
+            if Hip.upload(st.keys, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.values != 0u64 {
+            let sz = n * 512u64 * 2u64
+            if Hip.upload(st.values, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.ring != 0u64 {
+            let sz = n * 128u64 * 4u64
+            if Hip.upload(st.ring, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        if st.blocks != 0u64 {
+            let sz = (n / 4u64) * 128u64 * 2u64
+            if Hip.upload(st.blocks, data[off..off + sz], 1i32) != 0i32 { return false }
+            off += sz
+        }
+        l += 1u64
+    }
+    if Hip.upload(slots[si].snap_logits, data[off..off + VOCAB * 4u64], 1i32) != 0i32 { return false }
+    let _ = try {
+        std.sys.Fs.set_times(path.clone(), std.sys.FileTime.Now, std.sys.FileTime.Now)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    true
+}
+
+/// Copy a donor slot's prompt snapshot (recurrent state and full-attention
+/// KV/ring/blocks) into recipient slot `si`. Used when a new prompt extends a
+/// prompt cached by another slot, so the shared prefix is not prefilled again.
+/// Only the cached prefix rows/blocks are copied; the rest is overwritten by
+/// the suffix prefill.
+priv fn m_copy_prompt_state(
+    si: u64, donor: u64, cached_n: u64, sts_all: [LState], slots: [MSlot]
+) -> () needs { std.Unsafe, Hip } fails { std.Malformed } {
+    let sz = m_prefix_copy_bytes(cached_n)
+    let l: u64 = 0
+    let base_s = si * LAYERS
+    let base_d = donor * LAYERS
+    while l < LAYERS {
+        let st_s = sts_all[base_s + l]
+        let st_d = sts_all[base_d + l]
+        if slots[donor].snap_conv[l] != 0u64 && st_s.conv != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.conv, slots[donor].snap_conv[l], 3 * HC * 4, 3i32), 168)?
+        }
+        if slots[donor].snap_state[l] != 0u64 && st_s.state != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.state, slots[donor].snap_state[l], 32 * 128 * 128 * 4, 3i32), 169)?
+        }
+        if slots[donor].snap_ple[l] != 0u64 && st_s.ple != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.ple, slots[donor].snap_ple[l], 9 * HC * 4, 3i32), 170)?
+        }
+        if st_s.keys != 0u64 && st_d.keys != 0u64 && sz.kv > 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.keys, st_d.keys, sz.kv, 3i32), 171)?
+        }
+        if st_s.values != 0u64 && st_d.values != 0u64 && sz.kv > 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.values, st_d.values, sz.kv, 3i32), 172)?
+        }
+        if st_s.ring != 0u64 && st_d.ring != 0u64 && sz.ring > 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.ring, st_d.ring, sz.ring, 3i32), 173)?
+        }
+        if st_s.blocks != 0u64 && st_d.blocks != 0u64 && sz.blocks > 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.blocks, st_d.blocks, sz.blocks, 3i32), 174)?
+        }
+        l += 1u64
+    }
+}
+
 /// Fill the host GDN batch table for the compact active slots `act` and upload it.
 priv fn m_restage_gdn(
     ws: [Blk], sts_all: [LState], act: [u64], b: u64,
@@ -359,43 +982,14 @@ priv fn m_apply_penalties(logits_host: u64, seq: [u8], rep: f32, pres: f32, freq
     if rep == 1.0f32 && pres == 0.0f32 && freq == 0.0f32 {
         return ()
     }
-    let ntok = seq.len() / 4
-    let start = if last_n < 0i64 {
-        0u64
-    } else if last_n == 0i64 {
-        return ()
-    } else if last_n.to_u64() > ntok {
-        0u64
-    } else {
-        ntok - last_n.to_u64()
-    }
-    let i = start
-    while i < ntok {
-        let tok = std.bytes.load_u32_le(seq, i * 4).to_u64()
-        if tok < VOCAB {
-            if counts[tok] == 0u32 {
-                touched.push(tok)
-            }
-            counts[tok] = counts[tok] + 1u32
-        }
-        i += 1u64
-    }
+    lbs.penalty_collect(seq, VOCAB, last_n, mut counts, mut touched)
     let lp = std.ffi.MutPtr<f32>.from_raw(logits_host)
     let u: u64 = 0
     while u < touched.len() {
         let tok = touched[u]
         let c = counts[tok]
         counts[tok] = 0u32
-        let mutx = lp.read_at(tok)
-        if rep != 1.0f32 {
-            if mutx <= 0.0f32 {
-                mutx = mutx * rep
-            } else {
-                mutx = mutx / rep
-            }
-        }
-        mutx = mutx - c.to_f32() * freq - pres
-        lp.write_at(tok, mutx)
+        lp.write_at(tok, lbs.penalty_apply_logit(lp.read_at(tok), c, rep, pres, freq))
         u += 1u64
     }
     touched.clear()
@@ -412,12 +1006,28 @@ priv fn m_emit_token(tok: u64, si: u64, id: u32, think_end_id: u64, model_id: st
     push_u32(mut slots[si].seq, id)
     sr_append_piece(tok, id, think_end_id, slots[si].thinking_open, mut slots[si].out_bytes)
     slots[si].produced += 1u64
+    if slots[si].pcache_valid && !m_prompt_cache_valid(slots[si].n_prompt, slots[si].produced) {
+        slots[si].pcache_valid = false
+    }
     if slots[si].realtime {
-        let (ns, nt, ok) = sr_stream_push(slots[si].raw, slots[si].is_chat, model_id, slots[si].out_bytes[..], slots[si].sent_bytes, slots[si].hold, slots[si].in_think)
-        slots[si].sent_bytes = ns
-        slots[si].in_think = nt
-        if !ok {
-            slots[si].alive = false
+        if slots[si].anthropic {
+            let ast = slots[si].anth
+            let (ns, nt, ok, nast) = sr_anthropic_stream_push(
+                slots[si].raw, model_id, slots[si].out_bytes[..], slots[si].sent_bytes,
+                slots[si].hold, slots[si].in_think, slots[si].has_tools, mut ast)
+            slots[si].sent_bytes = ns
+            slots[si].in_think = nt
+            slots[si].anth = nast
+            if !ok {
+                slots[si].alive = false
+            }
+        } else {
+            let (ns, nt, ok) = sr_stream_push(slots[si].raw, slots[si].is_chat, model_id, slots[si].out_bytes[..], slots[si].sent_bytes, slots[si].hold, slots[si].in_think, slots[si].has_tools)
+            slots[si].sent_bytes = ns
+            slots[si].in_think = nt
+            if !ok {
+                slots[si].alive = false
+            }
         }
     }
 }
@@ -433,6 +1043,13 @@ priv fn m_emit_and_stop(tok: u64, si: u64, id: u32, eos: u64, think_end_id: u64,
     if e || sp >= 0 || !slots[si].alive {
         slots[si].finish = "stop"
         if sp >= 0 {
+            let j: u64 = 0
+            while j < slots[si].stop_bytes.len() {
+                if slots[si].stop_seq.len() == 0u64 && sr_find(slots[si].out_bytes[sp.to_u64()..], slots[si].stop_bytes[j][..]) == 0 {
+                    slots[si].stop_seq = slots[si].stops[j].clone()
+                }
+                j += 1u64
+            }
             slots[si].out_bytes.truncate(sp.to_u64())
         }
         true
@@ -456,193 +1073,77 @@ priv fn m_prompt_text(parsed: std.json.Value, is_chat: bool) -> (str, bool) fail
     }
 }
 
-/// Take one accepted connection; static endpoints are answered directly.
-/// A connection whose request bytes are still arriving. It stays nonblocking
-/// and registered in the server poller, so a slow or silent client cannot
-/// stall decoding of the active slots.
-struct MConn {
-    raw: i32,
-    rx: std.bytes.Bytes,
-    last_scan: u64,
-    deadline_ns: u64,
-}
-
-enum MConnStep {
-    Whole { req: ServeRequest },
-    More,
-    Bad,
-}
-
-priv fn m_find_conn(conns: [MConn], raw: i32) -> u64 {
-    let i: u64 = 0
-    while i < conns.len {
-        if conns[i].raw == raw { return i }
-        i += 1u64
-    }
-    conns.len
-}
-
-priv fn m_set_blocking_raw(raw: i32) needs { std.sys.Net } {
-    let fd = std.os.from_raw(raw)
-    let _ = try {
-        std.sys.Net.set_nonblocking(fd, false)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    let _ = std.os.into_raw(move fd)
-}
-
-/// Parse one buffered request with the bounded `http` parser.
-priv fn m_conn_parse(mut c: MConn) -> MConnStep {
-    let limits = http.ConnLimits { max_head: SR_MAX_HEAD, max_headers: 256u64, max_body: SR_MAX_BODY }
-    let v = c.rx.view_of()
-    match http.next_request_with_limits(v, mut c.last_scan, limits) {
-        .Whole { req } => {
-            let method = http.method_name(req.head.method)
-            let path = http.path(v, req.head)
-            let body: Vec<u8> = Vec.with_capacity(req.body.len.to_u64())
-            let bstart = req.body.off.to_u64()
-            let bend = bstart + req.body.len.to_u64()
-            if bend > bstart {
-                body.push_bytes(v[bstart..bend])
-            }
-            .Whole { req: ServeRequest { method, path, body } }
-        },
-        .Refused { .. } => .Bad,
-        .More => .More,
-    }
-}
-
-/// Try to complete one buffered request without blocking. Reads what is
-/// available, parses with the bounded `http` parser, and returns `More` on
-/// WouldBlock so the caller keeps the connection in the poller.
-priv fn m_conn_try_read(mut c: MConn) -> MConnStep needs { std.sys.Net } {
-    loop {
-        let step = m_conn_parse(mut c)
-        match step {
-            .Whole { req } => return .Whole { req },
-            .Bad => return .Bad,
-            .More => (),
-        }
-        let fd = std.os.from_raw(c.raw)
-        let got = try {
-            let n = std.sys.Net.recv(fd, mut c.rx)?
-            if n == 0u64 { 2i32 } else { 0i32 }
-        } catch {
-            std.sys.IoError { kind, path: _ } => match kind {
-                .WouldBlock => 1i32,
-                .TimedOut => 1i32,
-                _ => 2i32,
-            },
-        }
-        let _ = std.os.into_raw(move fd)
-        if got == 1i32 { return .More }
-        if got == 2i32 { return .Bad }
-    }
-}
-
-priv fn m_drop_bad(mut poller: std.sys.Poller, c: MConn) needs { std.sys.Poll, std.sys.Net } {
-    std.sys.Poll.deregister(mut poller, c.raw) ?? ()
-    m_set_blocking_raw(c.raw)
-    let _ = sr_http_raw(c.raw, 400u64, "application/json", sr_err_body("malformed request"))
-    m_close_raw(c.raw)
-}
-
-priv fn m_expire_pending(mut poller: std.sys.Poller, mut pending: Vec<MConn>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    let i: u64 = 0
-    while i < pending.len() {
-        if now >= pending[i].deadline_ns {
-            let held = pending.try_remove(i)
-            let .Some(c) = held else { i += 1u64; continue }
-            m_drop_bad(mut poller, c)
-        } else {
-            i += 1u64
-        }
-    }
-}
-
-priv fn m_pending_wait_ns(conns: [MConn]) -> u64 needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    let best = 0xFFFF_FFFFu64
-    let i: u64 = 0
-    while i < conns.len {
-        let d = conns[i].deadline_ns
-        let rem = if d <= now { 0u64 } else { d - now }
-        if rem < best { best = rem }
-        i += 1u64
-    }
-    if best == 0xFFFF_FFFFu64 { 0u64 } else { best }
-}
-
-priv fn m_serve_webui(raw: i32, webui_path: str, rp: str) needs { std.sys.Fs, std.sys.Net } {
-    let root = try {
-        std.sys.Fs.resolve(webui_path)?
-    } catch {
-        std.sys.IoError { .. } => {
-            let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_body("not found"))
-            return ()
-        },
-    }
-    let fp = webui_path.clone()
-    fp.push(rp)
-    let real = try {
-        std.sys.Fs.resolve(fp)?
-    } catch {
-        std.sys.IoError { .. } => {
-            let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_body("not found"))
-            return ()
-        },
-    }
-    let prefix = root.clone()
-    if prefix.len() > 0u64 && !prefix.ends_with("/") {
-        prefix.push("/")
-    }
-    if real.len() == 0u64 || !real.starts_with(prefix[..]) {
-        let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_body("not found"))
-        return ()
-    }
-    let fd = std.os.from_raw(raw)
-    let _ = try {
-        sr_serve_file(fd, real)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    let _ = std.os.into_raw(move fd)
-}
-
-/// Handle one parsed request. `raw` is a blocking socket owned by this call
-/// (closed before returning unless it is handed to a slot).
-priv fn m_handle_conn(
-    raw: i32, req: ServeRequest, tok: u64, eos: u64, think_end_id: u64, model_id: str,
-    chat_tmpl: str, webui_path: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
+/// Handle one parsed request; static endpoints are answered directly.
+priv fn m_handle_request(
+    req: ServeRequest, raw: i32, tok: u64, eos: u64, think_end_id: u64, model_id: str,
+    chat_tmpl: str, webui_path: str, cache_dir: str, cache_max: u64, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work
 ) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
-    if req.path == "/health" {
-        let _ = sr_http_raw(raw, 200u64, "application/json", "{\"status\":\"ok\"}")
+    let is_count = req.path == "/v1/messages/count_tokens"
+    let is_anthropic = is_count || req.path == "/v1/messages"
+    let rid = req.request_id.clone()
+    if sr_access_refusal(req.method, req.host, req.origin, req.content_type) is .Some(refused) {
+        let _ = sr_http_raw_rid(raw, refused.status, "application/json", sr_err_for(is_anthropic, refused.status, refused.message), "", rid.clone())
         m_close_raw(raw)
         return false
     }
-    if req.path == "/v1/models" {
+    if req.method == "OPTIONS" && sr_preflight_path(req.path) {
+        let _ = sr_preflight_raw_rid(raw, req.origin, req.acrh, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
+    let allow = m_allow_for(req.path.clone(), webui_path.len() > 0u64)
+    if allow.len() > 0u64 && !m_method_ok(req.method.clone(), req.path.clone(), webui_path.len() > 0u64) {
+        let msg = sr_err_for(is_anthropic, 405u64, "method not allowed")
+        let _ = if req.method == "HEAD" {
+            sr_http_raw_head_allow(raw, 405u64, "application/json", msg.len(), req.origin, rid.clone(), allow.clone())
+        } else {
+            sr_http_raw_allow_rid(raw, 405u64, "application/json", msg, req.origin, rid.clone(), allow.clone())
+        }
+        m_close_raw(raw)
+        return false
+    }
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/health" {
+        let body = "{\"status\":\"ok\"}"
+        let _ = if req.method == "HEAD" {
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+        } else {
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+        }
+        m_close_raw(raw)
+        return false
+    }
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/v1/models" {
         let body = "{\"object\":\"list\",\"data\":[{\"id\":"
-        body.push(jstr(model_id))
-        body.push(",\"object\":\"model\",\"owned_by\":\"vein\"}]}")
-        let _ = sr_http_raw(raw, 200u64, "application/json", body)
+        body.push(sr_json_str(model_id))
+        body.push(",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"vein\"}]}")
+        let _ = if req.method == "HEAD" {
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+        } else {
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+        }
         m_close_raw(raw)
         return false
     }
-    if req.method == "GET" && req.path == "/props" {
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/props" {
         let body = sr_props(model_id, chat_tmpl, MSLOTS)
-        let _ = sr_http_raw(raw, 200u64, "application/json", body)
+        let _ = if req.method == "HEAD" {
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+        } else {
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+        }
         m_close_raw(raw)
         return false
     }
-    if req.method == "GET" && req.path == "/slots" {
-        let _ = sr_http_raw(raw, 200u64, "application/json", "[]")
+    if (req.method == "GET" || req.method == "HEAD") && req.path == "/slots" {
+        let body = m_slots_body(slots)
+        let _ = if req.method == "HEAD" {
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+        } else {
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+        }
         m_close_raw(raw)
         return false
     }
@@ -650,26 +1151,46 @@ priv fn m_handle_conn(
         let parsed = try {
             std.json.Value.parse_bytes(req.body[..])?
         } catch {
-            std.json.Bad { .. } => std.json.Value.Null,
-        }
-        let content = match jget(parsed, "content") {
-            .Some(v) => match v {
-                .Str { value } => value,
-                _ => "",
+            std.json.Bad { .. } => {
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: malformed JSON body"), req.origin, rid.clone())
+                m_close_raw(raw)
+                return false
             },
-            .None => "",
         }
+        let content = ""
+        let have_content = false
+        match jget(parsed.clone(), "content") {
+            .Some(v) => match v {
+                .Str { value } => {
+                    content = value
+                    have_content = true
+                },
+                _ => {
+                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: content must be a string"), req.origin, rid.clone())
+                    m_close_raw(raw)
+                    return false
+                },
+            },
+            .None => (),
+        }
+        if !have_content {
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: missing content"), req.origin, rid.clone())
+            m_close_raw(raw)
+            return false
+        }
+        let add_special = sr_get_bool(parsed.clone(), "add_special", true)
+        let parse_special = sr_get_bool(parsed, "parse_special", true)
         let cb = std.bytes.of_str(content)
         let ids = try {
-            lbt.tokenize_text(tok, cb[..], true, true)?
+            lbt.tokenize_text(tok, cb[..], add_special, parse_special)?
         } catch {
             std.Malformed { .. } => {
-                let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_body("tokenization failed"))
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid.clone())
                 m_close_raw(raw)
                 return false
             },
             lbt.OutOfMemory { .. } => {
-                let _ = sr_http_raw(raw, 500u64, "application/json", sr_err_body("out of memory"))
+                let _ = sr_http_raw_rid(raw, 500u64, "application/json", sr_err_body("out of memory"), req.origin, rid.clone())
                 m_close_raw(raw)
                 return false
             },
@@ -682,25 +1203,50 @@ priv fn m_handle_conn(
             ti += 1
         }
         tb.push("]}")
-        let _ = sr_http_raw(raw, 200u64, "application/json", tb)
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", tb, req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
-    if req.method != "POST" || (req.path != "/v1/completions" && req.path != "/v1/chat/completions") {
-        if req.method == "GET" && webui_path.len() > 0u64 {
-            if sr_find(std.bytes.of_str(req.path)[..], "..") >= 0 {
-                let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_body("not found"))
-            } else {
-                let rp = if req.path == "/" { "/index.html" } else { req.path.clone() }
-                m_serve_webui(raw, webui_path, rp)
+    if req.method == "POST" && req.path == "/slots/unpin" {
+        let id: i64 = -1i64
+        if req.body.len() > 0u64 {
+            let parsed = try {
+                std.json.Value.parse_bytes(req.body[..])?
+            } catch {
+                std.json.Bad { .. } => {
+                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid request"), req.origin, rid.clone())
+                    m_close_raw(raw)
+                    return false
+                },
             }
+            id = sr_get_i64(parsed, "id", -1i64)
+        }
+        if id < -1i64 || id >= MSLOTS.to_i64() {
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "slot id out of range"), req.origin, rid.clone())
+            m_close_raw(raw)
+            return false
+        }
+        let n = m_unpin_prefix_slots(mut slots, id)
+        let body = "{\"unpinned\":"
+        body.push_u64(n)
+        body.push("}")
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
+    let is_completion = req.path == "/v1/completions" || req.path == "/completion" || req.path == "/v1/completion"
+    let is_chat_route = req.path == "/v1/chat/completions" || req.path == "/chat/completions" || is_anthropic
+    if req.method != "POST" || (!is_completion && !is_chat_route) {
+        if req.method == "GET" && webui_path.len() > 0u64 {
+            let rp = if req.path == "/" { "/index.html" } else { req.path.clone() }
+            m_serve_webui(raw, webui_path, rp, req.origin.clone(), rid.clone(), is_anthropic)
         } else {
-            let _ = sr_http_raw(raw, 404u64, "application/json", sr_err_body("not found"))
+            let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin, rid.clone())
         }
         m_close_raw(raw)
         return false
     }
-    let is_chat = req.path == "/v1/chat/completions"
+    let is_chat = req.path == "/v1/chat/completions" || req.path == "/chat/completions" || is_anthropic
     let parsed = try {
         std.json.Value.parse_bytes(req.body[..])?
     } catch {
@@ -708,15 +1254,28 @@ priv fn m_handle_conn(
     }
     let ok_obj = parsed.is_object()
     if !ok_obj {
-        let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_body("request body must be a JSON object"))
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "request body must be a JSON object"), req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
+    let req_root = if is_anthropic {
+        try {
+            anthropic_to_openai(parsed.clone())?
+        } catch {
+            std.Malformed { .. } => {
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid Anthropic request"), req.origin, rid.clone())
+                m_close_raw(raw)
+                return false
+            },
+        }
+    } else {
+        parsed.clone()
+    }
     let pt = try {
-        m_prompt_text(parsed, is_chat)?
+        m_prompt_text(req_root.clone(), is_chat)?
     } catch {
         std.Malformed { .. } => {
-            let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_body("invalid request"))
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid request"), req.origin, rid.clone())
             m_close_raw(raw)
             return false
         },
@@ -724,47 +1283,69 @@ priv fn m_handle_conn(
     let prompt_text = pt.0
     let thinking_open = pt.1
     let pb = std.bytes.of_str(prompt_text)
+    if pb.len() > SR_MAX_PROMPT_BYTES {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt too large"), req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
     let pids = try {
         lbt.tokenize_text(tok, pb[..], true, true)?
     } catch {
         std.Malformed { .. } => {
-            let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_body("tokenization failed"))
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid.clone())
             m_close_raw(raw)
             return false
         },
         lbt.OutOfMemory { .. } => {
-            let _ = sr_http_raw(raw, 500u64, "application/json", sr_err_body("out of memory"))
+            let _ = sr_http_raw_rid(raw, 500u64, "application/json", sr_err_body("out of memory"), req.origin, rid.clone())
             m_close_raw(raw)
             return false
         },
     }
     let n_prompt = pids.len()
     if n_prompt == 0u64 {
-        let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_body("prompt must not be empty"))
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt must not be empty"), req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
     if n_prompt >= 32768u64 {
-        let _ = sr_http_raw(raw, 400u64, "application/json", sr_err_body("prompt too long for the 32768-token context"))
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt too long for the 32768-token context"), req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
+    if is_count {
+        let tb = "{\"input_tokens\":"
+        tb.push_u64(n_prompt)
+        tb.push("}")
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", tb, req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
+    let m_tok = sr_get_i64(req_root.clone(), "max_tokens", sr_get_i64(req_root.clone(), "n_predict", 128i64))
     let max_fit = 32768u64 - n_prompt - 1
-    let mt = q_gen_limit_fit(parsed, max_fit, 512u64, 128u64)
-    let sp = q_gen_sample(parsed)
-    let temp = sp.temperature
-    let top_k = sp.top_k
-    let top_p = sp.top_p
-    let min_p = sp.min_p
-    let repeat_penalty = q_json_f64(parsed, "repeat_penalty", 1.0).to_f32()
-    let presence_penalty = q_json_f64(parsed, "presence_penalty", 0.0).to_f32()
-    let frequency_penalty = q_json_f64(parsed, "frequency_penalty", 0.0).to_f32()
-    let penalty_last_n = q_json_i64(parsed, "repeat_last_n", q_json_i64(parsed, "penalty_last_n", 64i64))
+    let mt = if m_tok < 0i64 {
+        max_fit
+    } else if m_tok == 0i64 {
+        0u64
+    } else {
+        let u = m_tok.to_u64()
+        if u > max_fit { max_fit } else { u }
+    }
+    let temp = sr_get_f64(req_root.clone(), "temperature", 1.0).to_f32()
+    let top_k64 = sr_get_i64(req_root.clone(), "top_k", 0i64)
+    let top_k = if top_k64 > 2147483647i64 { 2147483647i32 } else if top_k64 < -2147483648i64 { -2147483648i32 } else { top_k64.to_i32() }
+    let top_p = sr_get_f64(req_root.clone(), "top_p", 1.0).to_f32()
+    let min_p = sr_get_f64(req_root.clone(), "min_p", 0.0).to_f32()
+    let repeat_penalty = sr_get_f64(req_root.clone(), "repeat_penalty", 1.0).to_f32()
+    let presence_penalty = sr_get_f64(req_root.clone(), "presence_penalty", 0.0).to_f32()
+    let frequency_penalty = sr_get_f64(req_root.clone(), "frequency_penalty", 0.0).to_f32()
+    let penalty_last_n = sr_get_i64(req_root.clone(), "repeat_last_n", sr_get_i64(req_root.clone(), "penalty_last_n", 64i64))
     let penalties_on = repeat_penalty != 1.0f32 || presence_penalty != 0.0f32 || frequency_penalty != 0.0f32
-    let seed = sp.seed.to_u64()
-    let ignore_eos = q_json_bool(parsed, "ignore_eos")
-    let stream = q_json_bool(parsed, "stream")
-    let stops = q_gen_stops(parsed)
+    let seed_in = sr_get_i64(req_root.clone(), "seed", -1i64)
+    let seed = if seed_in < 0i64 { std.sys.Clock.now() } else { seed_in.to_u64() }
+    let ignore_eos = sr_get_bool(req_root.clone(), "ignore_eos", false)
+    let stream = sr_get_bool(req_root.clone(), "stream", false)
+    let stops = sr_stops(req_root.clone())
     let stop_bytes: Vec<Vec<u8>> = Vec.new()
     let sb_i: u64 = 0
     while sb_i < stops.len() {
@@ -772,7 +1353,7 @@ priv fn m_handle_conn(
         sb_i += 1u64
     }
     let has_tools = if is_chat {
-        match jget(parsed, "tools") {
+        match jget(req_root.clone(), "tools") {
             .Some(v) => match v {
                 .List { items } => std.buf.len(items) > 0u64,
                 _ => false,
@@ -782,9 +1363,26 @@ priv fn m_handle_conn(
     } else {
         false
     }
+    let cache_prompt = sr_get_bool(req_root.clone(), "cache_prompt", true)
+    let pin_prefix = sr_get_bool(req_root.clone(), "pin_prefix", false)
+    if pin_prefix && !cache_prompt {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "pin_prefix requires cache_prompt"), req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
+    if pin_prefix && n_prompt + 1u64 > RING.to_u64() {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "pin_prefix prompt must leave room in the indexer ring"), req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
+    if pin_prefix && mt != 1u64 {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "pin_prefix requires max_tokens: 1"), req.origin, rid.clone())
+        m_close_raw(raw)
+        return false
+    }
     if mt == 0u64 {
         let empty: Vec<u8> = Vec.new()
-        m_send_final(raw, is_chat, thinking_open, empty[..], "length", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false, has_tools)
+        m_send_final(raw, is_chat, thinking_open, empty[..], "length", "", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false, has_tools, is_anthropic, AnthStream { open: false, kind: 0u64, idx: 0u64 }, req.origin, rid.clone())
         return false
     }
     let si = MSLOTS
@@ -792,9 +1390,9 @@ priv fn m_handle_conn(
     let best_mode: u64 = 0u64
     let k: u64 = 0
     while k < MSLOTS {
-        if !slots[k].active && !slots[k].prefilling && !slots[k].pending {
-            let cp_full = if slots[k].cache_valid { sr_cache_prefix(slots[k].cache[..], pids[..]) } else { 0u64 }
-            let cp_prompt = if slots[k].pcache_valid { sr_cache_prefix(slots[k].pcache[..], pids[..]) } else { 0u64 }
+        if !slots[k].active && !slots[k].prefilling && !slots[k].pending && !slots[k].pinned_prefix {
+            let cp_full = if cache_prompt && slots[k].cache_valid { sr_cache_prefix(slots[k].cache[..], pids[..]) } else { 0u64 }
+            let cp_prompt = if cache_prompt && slots[k].pcache_valid { sr_cache_prefix(slots[k].pcache[..], pids[..]) } else { 0u64 }
             let cp = if cp_full > cp_prompt { cp_full } else { cp_prompt }
             let mode = if cp == 0u64 { 0u64 } else if cp_full >= cp_prompt { 1u64 } else { 2u64 }
             if si == MSLOTS || cp > best_cached || (cp == best_cached && mode == 1u64 && best_mode == 2u64) {
@@ -806,16 +1404,49 @@ priv fn m_handle_conn(
         k += 1
     }
     if si == MSLOTS {
-        let _ = sr_http_raw(raw, 503u64, "application/json", sr_err_body("busy: all slots in use"))
+        let _ = sr_http_raw_rid(raw, 503u64, "application/json", sr_err_for(is_anthropic, 503u64, "busy: all slots in use"), req.origin, rid.clone())
         m_close_raw(raw)
         return false
     }
+    // Share a prompt prefix cached by another slot when this prompt extends it.
+    let donor_slot = MSLOTS
+    let donor_cp: u64 = 0u64
+    let dk: u64 = 0u64
+    while cache_prompt && dk < MSLOTS {
+        if dk != si && slots[dk].pcache_valid {
+            let cp = sr_cache_prefix(slots[dk].pcache[..], pids[..])
+            if cp > donor_cp {
+                donor_slot = dk
+                donor_cp = cp
+            }
+        }
+        dk += 1u64
+    }
+    if donor_slot < MSLOTS && donor_cp > best_cached {
+        best_cached = donor_cp
+        best_mode = 3u64
+    }
+    let (disk_cp, disk_path) = if cache_prompt && cache_dir.len() > 0u64 {
+        m_disk_find(cache_dir.clone(), pids[..])
+    } else {
+        (0u64, "")
+    }
+    if disk_cp > best_cached {
+        best_cached = disk_cp
+        best_mode = 4u64
+    }
     let d2_here = if si < d2_slots.len() { d2_slots[si] } else { 0u64 }
     let use_d2_prompt = d2_here != 0u64
-    let realtime = stream && mt > 0u64 && n_prompt > 0u64 && !has_tools
-    if realtime && !sr_sse_headers_raw(raw) {
-        m_close_raw(raw)
-        return false
+    let realtime = stream && mt > 0u64 && n_prompt > 0u64
+    if realtime {
+        if !sr_sse_headers_raw_rid(raw, req.origin, rid.clone()) {
+            m_close_raw(raw)
+            return false
+        }
+        if is_anthropic && !sr_anthropic_start(raw, model_id, n_prompt) {
+            m_close_raw(raw)
+            return false
+        }
     }
     let sel_mode = best_mode
     let sel_cached = best_cached
@@ -827,17 +1458,43 @@ priv fn m_handle_conn(
             sel_cached = 0u64
         }
     }
-    let pbase = if sel_mode == 2u64 { sel_cached } else if sel_cached > 1u64 { sel_cached - 1u64 } else { 0u64 }
+    let cached_n = sel_cached
+    let pbase = if sel_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64 { cached_n } else if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
     // Resume even when the uncached suffix is under 96 tokens: that tail runs
     // through the 8-row decode path from the cached state instead of
     // re-prefilling the whole conversation (the cached and fresh paths differ
     // only by decode vs prefill kernel rounding).
     let base = pbase
-    let pf_exact = sel_mode == 2u64 && sel_cached == n_prompt
+    let pf_exact = (sel_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64) && cached_n == n_prompt
     let st_lo = si * LAYERS
     let st_slice = sts_all[st_lo..st_lo + LAYERS]
-    if sel_mode == 2u64 {
+    if best_mode == 3u64 {
+        m_copy_prompt_state(si, donor_slot, cached_n, sts_all[..], slots)?
+        if cached_n == n_prompt {
+            hip_ok(Hip.hipMemcpy(slots[si].snap_logits, slots[donor_slot].snap_logits, VOCAB * 4, 3i32), 175)?
+        }
+        if d2_here != 0u64 {
+            D2.truncate(d2_here, cached_n)
+        }
+    } else if sel_mode == 2u64 {
         m_restore_prompt_state(si, sts_all[..], slots)?
+    } else if best_mode == 4u64 {
+        let ok = m_disk_load(disk_path.clone(), si, cached_n, pids[..], sts_all[..], slots)
+        if ok {
+            if d2_here != 0u64 {
+                D2.truncate(d2_here, cached_n)
+            }
+        } else {
+            let _ = try {
+                std.sys.Fs.remove(disk_path.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            base = 0u64
+            pf_exact = false
+            sr_reset_states(st_slice)?
+        }
     } else if base == 0u64 {
         sr_reset_states(st_slice)?
     }
@@ -857,6 +1514,9 @@ priv fn m_handle_conn(
     slots[si].pf_raw = raw.to_u64()
     slots[si].raw = raw
     slots[si].is_chat = is_chat
+    slots[si].anthropic = is_anthropic
+    slots[si].origin = req.origin.clone()
+    slots[si].request_id = rid.clone()
     slots[si].has_tools = has_tools
     slots[si].thinking_open = thinking_open
     slots[si].n_prompt = n_prompt
@@ -882,16 +1542,25 @@ priv fn m_handle_conn(
     slots[si].stop_bytes = stop_bytes
     slots[si].realtime = realtime
     slots[si].stream = stream
+    slots[si].anth = AnthStream { open: false, kind: 0u64, idx: 0u64 }
     slots[si].out_bytes = Vec.new()
     slots[si].sent_bytes = 0u64
     slots[si].in_think = is_chat && thinking_open
     slots[si].hold = sr_stream_hold(slots[si].stops[..])
     slots[si].produced = 0u64
     slots[si].finish = "length"
+    slots[si].stop_seq = ""
     slots[si].alive = true
     slots[si].rng = 0u64
+    // Serving this request mutates the slot's attention/indexer/state buffers;
+    // invalidate both cached-token claims until this request owns the slot.
     slots[si].cache_valid = false
     slots[si].pcache_valid = false
+    slots[si].cache_prompt = cache_prompt
+    slots[si].disk_dir = cache_dir.clone()
+    slots[si].disk_max = cache_max
+    slots[si].pin_requested = pin_prefix
+    slots[si].pinned_prefix = false
     slots[si].d2_ready = use_d2_prompt
     slots[si].d2_avail = use_d2_prompt
     if use_d2_prompt {
@@ -915,11 +1584,19 @@ priv fn m_handle_conn(
 priv fn m_prefill_finalize(
     tok: u64, si: u64, eos: u64, think_end_id: u64, model_id: str, logits_host: u64,
     sts_all: [LState], mut slots: Vec<MSlot>, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>, mut sw: lbs.Work
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Fs, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let ub = slots[si].seq.clone()
-    m_capture_prompt_state(si, sts_all, mut slots, logits_host)?
-    slots[si].pcache = ub.clone()
-    slots[si].pcache_valid = true
+    if slots[si].cache_prompt {
+        m_capture_prompt_state(si, sts_all, mut slots, logits_host)?
+        slots[si].pcache = ub.clone()
+        slots[si].pcache_valid = true
+        if slots[si].pin_requested {
+            m_disk_save(si, sts_all, slots)
+        }
+    } else {
+        slots[si].pcache.clear()
+        slots[si].pcache_valid = false
+    }
     let rng = try {
         lbs.rng_new(slots[si].pf_seed.to_u32())?
     } catch {
@@ -961,7 +1638,7 @@ priv fn m_prefill_finalize(
 priv fn m_reject_pending(mut slots: Vec<MSlot>, si: u64, msg: str) needs { std.sys.Net } {
     let raw = slots[si].raw
     if raw >= 0i32 {
-        let _ = sr_http_raw(raw, 503u64, "application/json", sr_err_body(msg))
+        let _ = sr_http_raw_rid(raw, 503u64, "application/json", sr_err_for(slots[si].anthropic, 503u64, msg), slots[si].origin, slots[si].request_id.clone())
         m_close_raw(raw)
     }
     slots[si].pending = false
@@ -969,6 +1646,7 @@ priv fn m_reject_pending(mut slots: Vec<MSlot>, si: u64, msg: str) needs { std.s
     slots[si].active = false
     slots[si].raw = -1i32
     slots[si].alive = false
+    slots[si].pin_requested = false
     slots[si].seq.clear()
 }
 
@@ -1000,19 +1678,109 @@ priv fn m_slot_counts(slots: Vec<MSlot>) -> MSlotCounts {
     MSlotCounts { active, prefilling, pending }
 }
 
-/// Prefill pending completions. When the server is idle, fresh prompts of
-/// 96..4096 tokens are packed into shared prefill passes (weights read once
-/// across requests) until the 4096-token pass budget. Cached, short, long, or
-/// busy-server pending slots are promoted to the chunked per-slot prefill path.
-priv fn m_admit_pending(
+/// State of an in-progress packed prefill, stepped one layer per event-loop
+/// tick so connections (including `/health`) stay responsive during a pass.
+priv struct PackRun {
+    active: bool,
+    group: Vec<u64>,
+    flat: Vec<u8>,
+    seq_offs: Vec<u64>,
+    lens: Vec<u64>,
+    psts: Vec<LState>,
+    feat_offs: Vec<u64>,
+    any_d2: bool,
+    feats: u64,
+    p: PackedPrefill,
+}
+
+priv fn m_pack_new() -> PackRun {
+    PackRun {
+        active: false,
+        group: Vec.new(),
+        flat: Vec.new(),
+        seq_offs: Vec.new(),
+        lens: Vec.new(),
+        psts: Vec.new(),
+        feat_offs: Vec.new(),
+        any_d2: false,
+        feats: 0u64,
+        p: PackedPrefill { offs: Vec.new(), starts: Vec.new(), total: 0u64, il: 0u64, ng_done: false },
+    }
+}
+
+/// Run one layer of the active packed prefill. On the final layer, finish the
+/// head/finalize work and return true; otherwise return false.
+priv fn m_pack_step(
     tok: u64, eos: u64, think_end_id: u64, model_id: str,
     ws: [Blk], sts_all: Vec<LState>, h: Head, src: SpecSrc,
-    hq: u64, logits_host: u64, mut pbuf: Bufs, mut pbuf_rows: u64,
-    mut slots: Vec<MSlot>, d2_slots: [u64],
+    hq: u64, logits_host: u64, mut pbuf: Bufs,
     pack_logits_dev: u64, pack_res_dev: u64, pack_pos_dev: u64,
+    mut slots: Vec<MSlot>, d2_slots: [u64],
     mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>,
-    mut sw: lbs.Work, allow_pack: bool
-) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+    mut sw: lbs.Work, mut pack: PackRun
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+    let done = prefill_packed_step(pbuf, ws[..], pack.psts[..], src, pack.flat[..], pack.seq_offs[..], pack.lens[..], pack.group.len(), pack_pos_dev, pack_res_dev, pack.feats, mut pack.p)?
+    if !done {
+        return false
+    }
+    sync()?
+    let gi: u64 = 0
+    while gi < pack.group.len() {
+        let s0 = pack.group[gi]
+        if pack.any_d2 && slots[s0].d2_ready && s0 < d2_slots.len() && d2_slots[s0] != 0u64 {
+            let d2h_s = d2_slots[s0]
+            hip_ok(D2.inject(d2h_s, pack.feats + pack.feat_offs[gi] * 5 * HID * 2, 0u64, slots[s0].n_prompt.to_u32()), 152)?
+        }
+        gi += 1u64
+    }
+    run_head(pbuf, h, pack_res_dev, pack.group.len(), hq, pack_logits_dev)?
+    sync()?
+    gi = 0
+    while gi < pack.group.len() {
+        let s0 = pack.group[gi]
+        hip_ok(Hip.hipMemcpy(logits_host + s0 * VOCAB * 4, pack_logits_dev + gi * VOCAB * 4, VOCAB * 4, 2i32), 85)?
+        gi += 1u64
+    }
+    if pack.feats != 0u64 {
+        hip_ok(Hip.hipFree(pack.feats), 88)?
+        pack.feats = 0u64
+    }
+    gi = 0
+    while gi < pack.group.len() {
+        let s0 = pack.group[gi]
+        slots[s0].pending = false
+        let _ = m_prefill_finalize(tok, s0, eos, think_end_id, model_id, logits_host + s0 * VOCAB * 4, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?
+        gi += 1u64
+    }
+    pack.active = false
+    true
+}
+
+/// Packed-prefill admission policy: never pack while the chunked path owns
+/// `pbuf`; require a pair when idle, but allow a single fresh prompt while
+/// decode is active so busy servers can overlap prefill with decode.
+priv fn m_pack_policy(active: u64, prefilling: u64) -> (bool, u64) {
+    let allow = prefilling == 0u64
+    let min_group = if active > 0u64 { 1u64 } else { 2u64 }
+    (allow, min_group)
+}
+
+/// A fresh prompt fits a packed pass if it is within the 96..MAX_TOKENS
+/// eligibility window and the group still fits one MAX_TOKENS pass.
+priv fn m_pack_eligible(base: u64, n_prompt: u64, total: u64) -> bool {
+    base == 0u64 && n_prompt >= 96u64 && n_prompt <= MAX_TOKENS && total + n_prompt <= MAX_TOKENS
+}
+
+/// Prefill pending completions. Fresh prompts of 96..4096 tokens are packed
+/// into shared prefill passes (weights read once across requests) until the
+/// 4096-token pass budget. Idle servers require a pair of prompts; busy
+/// servers can pack a single prompt while decode is active. Cached, short, or
+/// long pending slots are promoted to the chunked per-slot prefill path.
+priv fn m_admit_pending(
+    sts_all: Vec<LState>, src: SpecSrc, mut pbuf: Bufs, mut pbuf_rows: u64,
+    mut slots: Vec<MSlot>, d2_slots: [u64], pack_pos_dev: u64,
+    mut pack: PackRun, allow_pack: bool, min_group: u64
+) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     if allow_pack {
         let si0: u64 = 0
         while si0 < MSLOTS {
@@ -1020,21 +1788,20 @@ priv fn m_admit_pending(
                 si0 += 1u64
                 continue
             }
-            let eligible = slots[si0].base == 0u64 && slots[si0].n_prompt >= 96u64 && slots[si0].n_prompt <= MAX_TOKENS
-            if eligible {
+            if m_pack_eligible(slots[si0].base, slots[si0].n_prompt, 0u64) {
                 let group: Vec<u64> = Vec.new()
                 let lens: Vec<u64> = Vec.new()
                 let total: u64 = 0
                 let j = si0
                 while j < MSLOTS {
-                    if slots[j].pending && slots[j].base == 0u64 && slots[j].n_prompt >= 96u64 && slots[j].n_prompt <= MAX_TOKENS && total + slots[j].n_prompt <= MAX_TOKENS {
+                    if slots[j].pending && m_pack_eligible(slots[j].base, slots[j].n_prompt, total) {
                         group.push(j)
                         lens.push(slots[j].n_prompt)
                         total += slots[j].n_prompt
                     }
                     j += 1u64
                 }
-                if group.len() >= 2u64 {
+                if group.len() >= min_group {
                     if total > pbuf_rows {
                         let nb = try {
                             alloc_bufs(total)?
@@ -1102,37 +1869,18 @@ priv fn m_admit_pending(
                         si0 += 1u64
                         continue
                     }
-                    prefill_packed(pbuf, ws[..], psts[..], src, flat[..], seq_offs[..], lens[..], group.len(), pack_pos_dev, pack_res_dev, feats)?
-                    sync()?
-                    gi = 0
-                    while gi < group.len() {
-                        let s0 = group[gi]
-                        if any_d2 && slots[s0].d2_ready && s0 < d2_slots.len() && d2_slots[s0] != 0u64 {
-                            let d2h_s = d2_slots[s0]
-                            hip_ok(D2.inject(d2h_s, feats + feat_offs[gi] * 5 * HID * 2, 0u64, slots[s0].n_prompt.to_u32()), 152)?
-                        }
-                        gi += 1u64
-                    }
-                    run_head(pbuf, h, pack_res_dev, group.len(), hq, pack_logits_dev)?
-                    sync()?
-                    gi = 0
-                    while gi < group.len() {
-                        let s0 = group[gi]
-                        hip_ok(Hip.hipMemcpy(logits_host + s0 * VOCAB * 4, pack_logits_dev + gi * VOCAB * 4, VOCAB * 4, 2i32), 85)?
-                        gi += 1u64
-                    }
-                    if feats != 0u64 {
-                        hip_ok(Hip.hipFree(feats), 88)?
-                    }
-                    gi = 0
-                    while gi < group.len() {
-                        let s0 = group[gi]
-                        slots[s0].pending = false
-                        let _ = m_prefill_finalize(tok, s0, eos, think_end_id, model_id, logits_host + s0 * VOCAB * 4, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?
-                        gi += 1u64
-                    }
-                    si0 += 1u64
-                    continue
+                    let pp = prefill_packed_start(pbuf, src, flat[..], seq_offs[..], lens[..], group.len(), pack_pos_dev)?
+                    pack.group = group
+                    pack.flat = flat
+                    pack.seq_offs = seq_offs
+                    pack.lens = lens
+                    pack.psts = psts
+                    pack.feat_offs = feat_offs
+                    pack.any_d2 = any_d2
+                    pack.feats = feats
+                    pack.p = pp
+                    pack.active = true
+                    return ()
                 }
             }
             si0 += 1u64
@@ -1148,19 +1896,18 @@ priv fn m_admit_pending(
     }
 }
 
-/// Accept every connection currently ready on the nonblocking listener.
-/// Accept ready connections without blocking: complete requests are queued on
-/// slots, partial/silent requests stay nonblocking in `pending` until data,
-/// malformed input, or the read deadline arrives.
-priv fn m_accept_ready(
-    listener: std.os.Fd, mut poller: std.sys.Poller, mut pending: Vec<MConn>,
+/// Accept ready connections and advance every partial request without
+/// blocking; a whole request is handed to the synchronous request handler
+/// with its socket switched back to blocked writes under a send timeout.
+priv fn m_step_conns(
+    listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<SrConn>,
     tok: u64, eos: u64, think_end_id: u64, model_id: str,
-    chat_tmpl: str, webui_path: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
+    chat_tmpl: str, webui_path: str, cache_dir: str, cache_max: u64, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
-    let any = false
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, Sock } fails { std.Malformed, std.sys.IoError } {
+    let did = false
     let accepting = true
     while accepting {
         let conn = try {
@@ -1171,101 +1918,86 @@ priv fn m_accept_ready(
                 continue
             },
         }
-        let nonblocking = try {
-            std.sys.Net.set_nonblocking(conn, true)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        let raw = std.os.into_raw(move conn)
-        if !nonblocking {
+        let raw = sr_raw_fd(conn)
+        let _ = std.os.into_raw(move conn)
+        if conns.len() >= SR_MAX_CONNS || !sr_set_nonblocking_raw(raw, true) {
             m_close_raw(raw)
+            did = true
             continue
         }
-        let reg = try {
+        let registered = try {
             std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: raw.to_u64() + 2u64 }, std.sys.Interest.of(.Readable))?
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
-        if !reg {
+        if !registered {
             m_close_raw(raw)
+            did = true
             continue
         }
-        let conn_state = MConn {
-            raw,
-            rx: std.bytes.Bytes.new(),
-            last_scan: 0u64,
-            deadline_ns: std.sys.Clock.now() + SR_READ_TIMEOUT_NS,
-        }
-        let step = m_conn_try_read(mut conn_state)
-        match step {
-            .Whole { req } => {
-                std.sys.Poll.deregister(mut poller, raw) ?? ()
-                m_set_blocking_raw(raw)
-                let _ = m_handle_conn(raw, req, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
+        conns.push(SrConn { raw: raw, rx: std.bytes.Bytes.new(), last_scan: 0u64, deadline: std.sys.Clock.now() + SR_READ_TIMEOUT_NS })
+        did = true
+    }
+    let take = conns.len()
+    let kept: Vec<SrConn> = Vec.new()
+    let i: u64 = 0
+    while i < take {
+        let c = try {
+            conns.swap_remove(0u64)?
+        } catch {
+            std.NotFound { .. } => {
+                break
             },
+        }
+        let last0 = c.last_scan
+        let step_res = sr_conn_step(c.raw, mut c.rx, last0)
+        c.last_scan = step_res.0
+        match step_res.1 {
             .More => {
-                if pending.len() >= 64u64 {
-                    m_drop_bad(mut poller, conn_state)
+                if std.sys.Clock.now() >= c.deadline {
+                    let _ = try {
+                        std.sys.Poll.deregister(mut poller, c.raw)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    m_close_raw(c.raw)
+                    did = true
                 } else {
-                    pending.push(conn_state)
+                    kept.push(c)
                 }
             },
-            .Bad => m_drop_bad(mut poller, conn_state),
+            .Whole { req } => {
+                let _ = try {
+                    std.sys.Poll.deregister(mut poller, c.raw)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                sr_prepare_write(c.raw)
+                let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, cache_dir, cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
+                did = true
+            },
+            .Bad => {
+                let _ = try {
+                    std.sys.Poll.deregister(mut poller, c.raw)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                sr_prepare_write(c.raw)
+                let _ = sr_http_raw(c.raw, 400u64, "application/json", sr_json_error_body("malformed request"), "")
+                m_close_raw(c.raw)
+                did = true
+            },
         }
-        any = true
+        i += 1u64
     }
-    any
-}
-
-/// Resume one pending connection whose fd became readable.
-priv fn m_pending_ready(
-    raw: i32, mut poller: std.sys.Poller, mut pending: Vec<MConn>,
-    tok: u64, eos: u64, think_end_id: u64, model_id: str,
-    chat_tmpl: str, webui_path: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
-    src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
-    mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
-    mut sw: lbs.Work
-) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
-    let idx = m_find_conn(pending[..], raw)
-    if idx >= pending.len() { return () }
-    let held = pending.try_remove(idx)
-    let .Some(c) = held else { return () }
-    let step = m_conn_try_read(mut c)
-    match step {
-        .Whole { req } => {
-            std.sys.Poll.deregister(mut poller, raw) ?? ()
-            m_set_blocking_raw(raw)
-            let _ = m_handle_conn(raw, req, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
-        },
-        .More => pending.push(c),
-        .Bad => m_drop_bad(mut poller, c),
+    for c in move kept {
+        conns.push(c)
     }
-}
-
-/// Dispatch the ready poller events: the listener accepts new connections,
-/// any other token is a pending connection's fd (token = fd + 2).
-priv fn m_on_events(
-    ne: u64, evs: [std.sys.PollEvent], listener: std.os.Fd,
-    mut poller: std.sys.Poller, mut pending: Vec<MConn>,
-    tok: u64, eos: u64, think_end_id: u64, model_id: str,
-    chat_tmpl: str, webui_path: str, ws: [Blk], sts_all: Vec<LState>, h: Head,
-    src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
-    mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
-    mut sw: lbs.Work
-) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
-    let ei: u64 = 0
-    while ei < ne {
-        let ev = evs[ei]
-        if ev.token.raw == 1u64 {
-            let _ = m_accept_ready(listener, mut poller, mut pending, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
-        } else {
-            let raw = (ev.token.raw - 2u64).to_i32()
-            m_pending_ready(raw, mut poller, mut pending, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
-        }
-        ei += 1u64
-    }
+    did
 }
 
 /// Report a failed prefill to the client, close its socket, and return the
@@ -1277,22 +2009,13 @@ priv fn m_prefill_error(mut slots: Vec<MSlot>, si: u64, status: u64, msg: str) n
     }
     let raw = slots[si].raw
     if raw >= 0i32 {
-        if slots[si].realtime {
-            let body = "data: "
-            body.push(oa_error_json(msg))
-            body.push("\n\ndata: [DONE]\n\n")
-            let _ = sr_send_raw(raw, body)
-        } else {
-            let _ = sr_http_raw(raw, status, "application/json", sr_err_body(msg))
-        }
+        let _ = sr_http_raw_rid(raw, status, "application/json", sr_err_for(slots[si].anthropic, status, msg), slots[si].origin, slots[si].request_id.clone())
         m_close_raw(raw)
     }
     slots[si].raw = -1i32
     slots[si].pending = false
     slots[si].prefilling = false
-    slots[si].active = false
-    slots[si].cache_valid = false
-    slots[si].pcache_valid = false
+    slots[si].pin_requested = false
 }
 
 /// Advance one prefilling slot by one chunk and return whether work was done.
@@ -1418,7 +2141,25 @@ priv fn m_prefill_step(
     (next_rr, true)
 }
 
-pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+    let prompt_cache_root = std.sys.Env.var("VEIN_PROMPT_CACHE_DIR") ?? ""
+    let prompt_cache_dir = if prompt_cache_root.len() > 0u64 {
+        let d = prompt_cache_root.clone()
+        d.push("/m")
+        d.push_u64(m_model_cache_key(path0.clone(), path1.clone(), model_id.clone()))
+        d
+    } else {
+        ""
+    }
+    let prompt_cache_max = m_disk_max_from_mb(std.sys.Env.var("VEIN_PROMPT_CACHE_MAX_MB") ?? "")
+    if prompt_cache_dir.len() > 0u64 {
+        let _ = try {
+            std.sys.Fs.make_dir_all(prompt_cache_dir.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
     let sw = lbs.work_new()
     defer lbs.work_free(move sw)
     let bm = load_batch_model(path0, path1)?
@@ -1634,18 +2375,52 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     let poller = std.sys.Poll.open()?
     std.sys.Poll.register(mut poller, sr_raw_fd(listener), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
     let evs: Vec<std.sys.PollEvent> = Vec.new()
-    let pending: Vec<MConn> = Vec.new()
+    let conns: Vec<SrConn> = Vec.new()
+    let pack = m_pack_new()
     std.sys.Stdio.write_out("vein serve: listening on 127.0.0.1:$port ($MSLOTS slots)\n")?
     while true {
-        m_expire_pending(mut poller, mut pending)
         let counts0 = m_slot_counts(slots)
         let b_act = counts0.active
-        let timeout: Option<u64> = if counts0.active == 0u64 && counts0.prefilling == 0u64 && counts0.pending == 0u64 {
-            if pending.len() > 0u64 { .Some(m_pending_wait_ns(pending[..])) } else { .None }
-        } else { .Some(0u64) }
+        let timeout: Option<u64> = if counts0.active == 0u64 && counts0.prefilling == 0u64 && counts0.pending == 0u64 && !pack.active {
+            if conns.len() > 0u64 {
+                let now0 = std.sys.Clock.now()
+                let wait0 = SR_READ_TIMEOUT_NS
+                let ci0: u64 = 0
+                while ci0 < conns.len() {
+                    let rem0 = if conns[ci0].deadline > now0 { conns[ci0].deadline - now0 } else { 0u64 }
+                    if rem0 < wait0 {
+                        wait0 = rem0
+                    }
+                    ci0 += 1u64
+                }
+                .Some(wait0)
+            } else {
+                .None
+            }
+        } else {
+            .Some(0u64)
+        }
         let ne = std.sys.Poll.wait(mut poller, mut evs, timeout)?
-        if ne > 0u64 {
-            m_on_events(ne, evs[..], listener, mut poller, mut pending, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+        let did_conn = if ne > 0u64 || conns.len() > 0u64 {
+            m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+        } else {
+            false
+        }
+        let woke = did_conn
+        let pack_layer = false
+        if pack.active {
+            let pack_done = m_pack_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, hq, logits_host, mut pbuf, pack_logits_dev, pack_res_dev, pack_pos_dev, mut slots, d2_slots[..], mut pen_counts, mut pen_touched, mut sw, mut pack)?
+            if !pack_done {
+                if counts0.active == 0u64 {
+                    continue
+                }
+                // Advance one packed layer per tick, then decode active slots.
+                pack_layer = true
+            } else {
+                woke = true
+            }
+        }
+        if !pack.active && (ne > 0u64 || woke) {
             let after_accept = m_slot_counts(slots)
             if after_accept.pending > 0u64 && after_accept.active == 0u64 && after_accept.prefilling == 0u64 {
                 let deadline = std.sys.Clock.now() + 10_000_000u64
@@ -1657,21 +2432,27 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                     } else {
                         let rem = deadline - now
                         let ne2 = std.sys.Poll.wait(mut poller, mut evs, .Some(rem))?
-                        if ne2 > 0u64 {
-                            m_on_events(ne2, evs[..], listener, mut poller, mut pending, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
+                        if ne2 > 0u64 || conns.len() > 0u64 {
+                            let _ = m_step_conns(listener, mut poller, mut conns, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, prompt_cache_dir, prompt_cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], mut sw)?
                         }
                     }
                 }
             }
             let ready = m_slot_counts(slots)
             if ready.pending > 0u64 {
-                let allow_pack = ready.active == 0u64 && ready.prefilling == 0u64
-                m_admit_pending(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, hq, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], pack_logits_dev, pack_res_dev, pack_pos_dev, mut pen_counts, mut pen_touched, mut sw, allow_pack)?
+                // Pack fresh concurrent prompts on an idle or busy server, but
+                // never while a chunked per-slot prefill is already active.
+                let (allow_pack, min_group) = m_pack_policy(ready.active, ready.prefilling)
+                m_admit_pending(sts_all, src, mut pbuf, mut pbuf_rows, mut slots, d2_slots[..], pack_pos_dev, mut pack, allow_pack, min_group)?
             }
         }
         // Advance one prefilling slot by one chunk, then decode active slots.
-        let (next_rr, _did) = m_prefill_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, mut pen_counts, mut pen_touched, mut sw, pf_rr)?
-        pf_rr = next_rr
+        // A packed prefill advances one layer above; skip the chunked path so
+        // both cannot share `pbuf` in the same tick.
+        if !pack_layer {
+            let (next_rr, _did) = m_prefill_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, mut pen_counts, mut pen_touched, mut sw, pf_rr)?
+            pf_rr = next_rr
+        }
         b_act = m_slot_counts(slots).active
         if b_act == 0u64 {
             continue
@@ -2243,38 +3024,160 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     }
 }
 
-test "m_conn_parse buffers partial requests and rejects oversized lengths" {
-    // A request whose body has not arrived yet stays More, then completes on
-    // the next chunk using the carried last_scan.
-    let rx = std.bytes.Bytes.new()
-    rx.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n")
-    let c0 = MConn { raw: -1i32, rx: rx, last_scan: 0u64, deadline_ns: 0u64 }
-    let partial = match m_conn_parse(mut c0) { .More => true, _ => false }
-    assert partial
-    c0.rx.push_str("{}")
-    let whole = match m_conn_parse(mut c0) {
-        .Whole { req } => req.method == "POST" && req.path == "/v1/chat/completions" && req.body.len() == 2u64,
-        _ => false,
+test "m_pack_policy requires a pair when idle and allows one busy prompt" {
+    let (a0, g0) = m_pack_policy(0u64, 0u64)
+    assert a0 && g0 == 2u64
+    let (a1, g1) = m_pack_policy(1u64, 0u64)
+    assert a1 && g1 == 1u64
+    let (a2, _) = m_pack_policy(1u64, 1u64)
+    assert !a2
+    let (a3, _) = m_pack_policy(0u64, 1u64)
+    assert !a3
+}
+
+test "m_pack_eligible enforces fresh, length, and pass-budget bounds" {
+    assert m_pack_eligible(0u64, 96u64, 0u64)
+    assert !m_pack_eligible(0u64, 95u64, 0u64)
+    assert !m_pack_eligible(1u64, 200u64, 0u64)
+    assert m_pack_eligible(0u64, MAX_TOKENS, 0u64)
+    assert !m_pack_eligible(0u64, 2048u64, 2049u64)
+    assert m_pack_eligible(0u64, 2048u64, 2048u64)
+}
+
+
+test "m_prompt_cache_valid keeps snapshots inside the indexer ring" {
+    assert m_prompt_cache_valid(100u64, 0u64)
+    assert m_prompt_cache_valid(100u64, RING.to_u64() - 100u64)
+    assert !m_prompt_cache_valid(100u64, RING.to_u64() - 99u64)
+    assert !m_prompt_cache_valid(RING.to_u64() + 1u64, 0u64)
+}
+
+test "m_disk_header round trips geometry and prompt tokens" {
+    let prompt: Vec<u8> = Vec.new()
+    push_u32(mut prompt, 11u32)
+    push_u32(mut prompt, 22u32)
+    let h = m_disk_header(prompt[..], 2u64)
+    assert h.len() == 56u64 + 8u64
+    assert m_disk_geometry_ok(h[..])
+    assert std.bytes.load_u64_le(h[..], 8u64) == 2u64
+    assert std.bytes.load_u64_le(h[..], 16u64) == LAYERS
+    assert m_prompt_hash(prompt[..]) == m_prompt_hash(prompt[..])
+    let p1: Vec<u8> = Vec.new()
+    push_u32(mut p1, 11u32)
+    assert m_prompt_hash(prompt[..]) != m_prompt_hash(p1[..])
+    assert m_disk_path("/tmp/cache", 42u64) == "/tmp/cache/p42.bin"
+}
+
+test "m_prefix_copy_bytes scales with cached prefix positions" {
+    let z = m_prefix_copy_bytes(0u64)
+    assert z.kv == 0u64 && z.ring == 0u64 && z.blocks == 0u64
+    let p = m_prefix_copy_bytes(600u64)
+    assert p.kv == 600u64 * 512u64 * 2u64
+    assert p.ring == 600u64 * 128u64 * 4u64
+    assert p.blocks == 150u64 * 128u64 * 2u64
+    let q = m_prefix_copy_bytes(603u64)
+    assert q.blocks == 150u64 * 128u64 * 2u64
+    assert q.kv == 603u64 * 512u64 * 2u64
+}
+
+test "m_slots_body lists active slots and omits idle slots" {
+    let slots: Vec<MSlot> = Vec.new()
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        slots.push(m_slot_new())
+        i += 1u64
     }
-    assert whole
+    assert m_slots_body(slots) == "[]"
+    slots[1].active = true
+    slots[1].n_prompt = 12u64
+    slots[1].produced = 3u64
+    slots[1].base = 12u64
+    slots[1].stream = true
+    slots[1].request_id = "req-1"
+    slots[2].pending = true
+    slots[2].n_prompt = 7u64
+    let body = m_slots_body(slots)
+    let parsed = std.json.Value.parse_bytes(std.bytes.of_str(body)[..])?
+    match parsed {
+        .List { items } => assert std.buf.len(items) == 2u64,
+        _ => assert false,
+    }
+    assert body.contains("\"id\":1")
+    assert body.contains("\"state\":\"processing\"")
+    assert body.contains("\"n_past\":15")
+    assert body.contains("\"n_prompt_tokens\":12")
+    assert body.contains("\"n_decoded\":3")
+    assert body.contains("\"cache_n\":12")
+    assert body.contains("\"stream\":true")
+    assert body.contains("\"request_id\":\"req-1\"")
+    assert body.contains("\"id\":2")
+    assert body.contains("\"state\":\"queued\"")
+    assert body.contains("\"is_processing\":false")
+    assert !body.contains("\"id\":0")
+}
 
-    // Overflowing or malformed framing is Bad, never a runtime trap.
-    let rx2 = std.bytes.Bytes.new()
-    rx2.push_str("POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999999999999999999\r\n\r\n{}")
-    let c2 = MConn { raw: -1i32, rx: rx2, last_scan: 0u64, deadline_ns: 0u64 }
-    let bad = match m_conn_parse(mut c2) { .Bad => true, _ => false }
-    assert bad
 
-    let rx3 = std.bytes.Bytes.new()
-    rx3.push_str("POST /x HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
-    let c3 = MConn { raw: -1i32, rx: rx3, last_scan: 0u64, deadline_ns: 0u64 }
-    let no_host = match m_conn_parse(mut c3) { .Bad => true, _ => false }
-    assert no_host
+test "m_unpin_prefix_slots clears one or all pinned prefixes" {
+    let slots: Vec<MSlot> = Vec.new()
+    let i: u64 = 0u64
+    while i < MSLOTS {
+        slots.push(m_slot_new())
+        i += 1u64
+    }
+    slots[0].pinned_prefix = true
+    slots[0].pcache_valid = true
+    slots[0].cache_valid = true
+    slots[2].pinned_prefix = true
+    slots[2].pcache_valid = true
+    assert m_unpin_prefix_slots(mut slots, 0i64) == 1u64
+    assert !slots[0].pinned_prefix && !slots[0].pcache_valid && !slots[0].cache_valid
+    assert slots[2].pinned_prefix && slots[2].pcache_valid
+    assert m_unpin_prefix_slots(mut slots, -1i64) == 1u64
+    assert !slots[2].pinned_prefix && !slots[2].pcache_valid
+}
 
-    // find_conn and wait-timeout helpers.
-    let list: Vec<MConn> = Vec.new()
-    list.push(MConn { raw: 7i32, rx: std.bytes.Bytes.new(), last_scan: 0u64, deadline_ns: 100u64 })
-    list.push(MConn { raw: 9i32, rx: std.bytes.Bytes.new(), last_scan: 0u64, deadline_ns: 50u64 })
-    assert m_find_conn(list[..], 9i32) == 1u64
-    assert m_find_conn(list[..], 11i32) == 2u64
+
+test "m_disk_max_from_mb defaults clamps and parses" {
+    assert m_disk_max_from_mb("") == 512u64 * 1024u64 * 1024u64
+    assert m_disk_max_from_mb("1") == 1024u64 * 1024u64
+    assert m_disk_max_from_mb("0") == 0u64
+    assert m_disk_max_from_mb("bad") == 512u64 * 1024u64 * 1024u64
+    assert m_disk_max_from_mb("1000001") == 1_000_000u64 * 1024u64 * 1024u64
+}
+
+test "m_disk_tmp_path appends unique suffix" {
+    assert m_disk_tmp_path("/tmp/cache/p42.bin", 123u64) == "/tmp/cache/p42.bin.tmp123"
+    assert m_disk_tmp_path("/tmp/cache/p42.bin", 124u64) != m_disk_tmp_path("/tmp/cache/p42.bin", 123u64)
+}
+
+
+test "m_disk checksum uses standard fnv1a" {
+    let b = std.bytes.of_str("hello")
+    assert std.hash.fnv1a(b[..]) == 0xa430d84680aabd0bu64
+}
+
+
+test "m_allow_for and m_method_ok cover known Linux routes" {
+    assert m_allow_for("/health", false) == "GET, HEAD, OPTIONS"
+    assert m_allow_for("/tokenize", false) == "POST, OPTIONS"
+    assert m_allow_for("/", true) == "GET, OPTIONS"
+    assert m_allow_for("/", false) == ""
+    assert m_allow_for("/unknown", false) == ""
+    assert m_method_ok("GET", "/health", false)
+    assert m_method_ok("HEAD", "/props", false)
+    assert !m_method_ok("POST", "/health", false)
+    assert m_method_ok("POST", "/completion", false)
+    assert !m_method_ok("GET", "/completion", false)
+    assert m_method_ok("GET", "/", true)
+    assert !m_method_ok("HEAD", "/", true)
+}
+
+
+test "m_model_key_from_parts separates models and shard sizes" {
+    let a = m_model_key_from_parts("/a.gguf", "/b.gguf", "qwen4", 10u64, 20u64)
+    let b = m_model_key_from_parts("/a.gguf", "/b.gguf", "qwen4", 11u64, 20u64)
+    let c = m_model_key_from_parts("/a.gguf", "/b.gguf", "other", 10u64, 20u64)
+    assert a != b
+    assert a != c
+    assert a == m_model_key_from_parts("/a.gguf", "/b.gguf", "qwen4", 10u64, 20u64)
 }

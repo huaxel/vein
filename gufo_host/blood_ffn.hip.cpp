@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "blood_hsaco_util.h"
 #include "shim_abi.h"
 
 namespace {
@@ -224,61 +225,12 @@ bool LoadKernel(const std::string& path, const char* sym, hipModule_t* mod, hipF
   return true;
 }
 
-// Reads the kernel's kernarg_segment_size from the AMDGPU .note msgpack metadata.
-// Returns -1 if not found or unreadable.
-int ReadKernargSize(const std::string& path) {
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (!f) {
-    return -1;
-  }
-  std::vector<unsigned char> buf(65536);
-  const std::size_t n = std::fread(buf.data(), 1, buf.size(), f);
-  std::fclose(f);
-  if (n == 0) {
-    return -1;
-  }
-  static const char kKey[] = "kernarg_segment_size";
-  const std::size_t klen = sizeof(kKey) - 1;
-  for (std::size_t i = 0; i + klen < n; ++i) {
-    bool match = true;
-    for (std::size_t j = 0; j < klen; ++j) {
-      if (buf[i + j] != static_cast<unsigned char>(kKey[j])) {
-        match = false;
-        break;
-      }
-    }
-    if (!match) {
-      continue;
-    }
-    const std::size_t v = i + klen;
-    if (v >= n) {
-      return -1;
-    }
-    const unsigned char b = buf[v];
-    if (b <= 0x7fu) {
-      return static_cast<int>(b);
-    }
-    if (b == 0xccu && v + 1 < n) {
-      return static_cast<int>(buf[v + 1]);
-    }
-    if (b == 0xcdu && v + 2 < n) {
-      return static_cast<int>(buf[v + 1]) | (static_cast<int>(buf[v + 2]) << 8);
-    }
-    if (b == 0xceu && v + 4 < n) {
-      return static_cast<int>(buf[v + 1]) | (static_cast<int>(buf[v + 2]) << 8) |
-             (static_cast<int>(buf[v + 3]) << 16) | (static_cast<int>(buf[v + 4]) << 24);
-    }
-    return -1;
-  }
-  return -1;
-}
-
 bool CheckAbi(const std::string& path, int want, const char* what) {
-  const int got = ReadKernargSize(path);
+  const int got = vein_blood::ReadKernargSize(path);
   if (got != want) {
     std::fprintf(stderr,
                  "blood_ffn: %s has kernarg size %d, expected %d (incompatible Blood kernel ABI; "
-                 "rebuild with blood_gpu/build.sh); disabling Blood FFN\n",
+                 "rebuild with blood_gpu/build_pure.sh); disabling Blood FFN\n",
                  what, got, want);
     return false;
   }
@@ -315,7 +267,7 @@ bool EnsureInit(BloodFfnState& s) {
     return false;
   }
   const std::string q5_gate = base + "/q5kf16_moe_gate_up_swiglu_h.hsaco";
-  const int q5_gate_abi = ReadKernargSize(q5_gate);
+  const int q5_gate_abi = vein_blood::ReadKernargSize(q5_gate);
   if (q5_gate_abi == 76) {
     s.have_q5_gate = LoadKernel(q5_gate, "k_q5kf16_moe_gate_up_swiglu_h_kernel",
                                       &s.mod_q5_gate, &s.fn_q5_gate, true);
@@ -331,17 +283,17 @@ bool EnsureInit(BloodFfnState& s) {
   } else {
     std::fprintf(stderr,
                  "blood_ffn: q5kf16_moe_gate_up_swiglu_h.hsaco has kernarg size %d, expected 76 "
-                 "(incompatible Blood kernel ABI; rebuild with blood_gpu/build.sh); Q5_K gate "
+                 "(incompatible Blood kernel ABI; rebuild with blood_gpu/build_pure.sh); Q5_K gate "
                  "layers fall back to Gufo\n",
                  q5_gate_abi);
   }
   // Optional in-place expert-order panel path: gate writes panels into uppad,
   // down reads panels without a slot map and scatters F16 output to slots.
   const bool panel_ok =
-      ReadKernargSize(base + "/q4kf16_moe_gate_up_panel_h.hsaco") == 76 &&
-      ReadKernargSize(base + "/q5kf16_moe_gate_up_panel_h.hsaco") == 76 &&
-      ReadKernargSize(base + "/q5kf16_moe_panel_h.hsaco") == 68 &&
-      ReadKernargSize(base + "/q6kf16_moe_panel_h.hsaco") == 68 &&
+      vein_blood::ReadKernargSize(base + "/q4kf16_moe_gate_up_panel_h.hsaco") == 76 &&
+      vein_blood::ReadKernargSize(base + "/q5kf16_moe_gate_up_panel_h.hsaco") == 76 &&
+      vein_blood::ReadKernargSize(base + "/q5kf16_moe_panel_h.hsaco") == 68 &&
+      vein_blood::ReadKernargSize(base + "/q6kf16_moe_panel_h.hsaco") == 68 &&
       LoadKernel(base + "/q4kf16_moe_gate_up_panel_h.hsaco",
                  "k_q4kf16_moe_gate_up_panel_h_kernel", &s.mod_gate_panel,
                  &s.fn_gate_panel, true) &&
@@ -364,6 +316,9 @@ bool EnsureInit(BloodFfnState& s) {
 bool EnsureCapacity(BloodFfnState& s, std::size_t rows) {
   if (rows <= s.cap_rows) {
     return true;
+  }
+  if (rows > static_cast<std::size_t>(-1) / (kInter * sizeof(__half))) {
+    return false;
   }
   if (s.uppad) {
     (void)hipFree(s.uppad);
@@ -419,6 +374,14 @@ void* blood_ffn_ctx_new() {
   return s;
 }
 
+// A Gufo-only context for callers that need the single-call gated-SwiGLU
+// output rather than the two-step panel handoff.
+void* blood_ffn_ctx_new_gufo() {
+  auto* s = new BloodFfnState();
+  s->init_state = -1;
+  return s;
+}
+
 void blood_ffn_ctx_free(void* ctx) {
   if (ctx == nullptr) {
     return;
@@ -470,7 +433,7 @@ std::int32_t blood_moe_gated(void* ctx, const void* gate, const void* up, std::u
     return -1;
   }
   const std::size_t n_cap = static_cast<std::size_t>(n_tiles) * 128u;
-  if (!EnsureCapacity(*s, n_cap)) {
+  if (n_cap > 0x7fffffffu || !EnsureCapacity(*s, n_cap)) {
     return -1;
   }
 

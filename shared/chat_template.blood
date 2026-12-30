@@ -269,7 +269,10 @@ pub fn chat_qwen4_json(body: [u8]) -> str fails { std.Malformed } {
 }
 
 /// Render an OpenAI chat request object and report whether the rendered prompt
-/// ends inside an open `<think>` block. This is the single request-parsing path
+/// ends inside an open `<think>` block. An empty `messages` array is accepted
+/// and renders the reasoning scaffold plus generation prompt; empty content
+/// arrays contribute no text; a system-only message list renders as a system
+/// turn followed by the generation prompt. This is the single request-parsing path
 /// for both `chat-format` and the HTTP server: `chat_template_kwargs` is a
 /// fallback for the thinking options, `reasoning_effort` accepts the WebUI
 /// aliases (`medium` -> `high`, `none` -> `off`), and
@@ -360,6 +363,319 @@ pub fn chat_qwen4_request(root: std.json.Value) -> (str, bool) fails { std.Malfo
 pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {
     let (prompt, _) = chat_qwen4_request(root)?
     prompt
+}
+
+// ---- Anthropic Messages API -> Qwen chat request ----
+
+fn a_json_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+/// Plain text from an Anthropic string or list of text blocks.
+fn a_text_of(v: std.json.Value) -> str fails { std.Malformed } {
+    match v {
+        .Null => "",
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out = ""
+            let first = true
+            let i = 0u64
+            while i < std.buf.len(items) {
+                let p = items[i].clone()
+                match p.clone() {
+                    .Str { value } => {
+                        if !first { out.push("\n") }
+                        out.push(value)
+                        first = false
+                    },
+                    .Object { .. } => {
+                        let ty = j_get_str(p.clone(), "type")
+                        if ty == "text" {
+                            if !first { out.push("\n") }
+                            out.push(j_text_default(jget(p, "text")))
+                            first = false
+                        } else {
+                            fail std.Malformed { at: 500u64 }
+                        }
+                    },
+                    _ => fail std.Malformed { at: 501u64 },
+                }
+                i += 1u64
+            }
+            out
+        },
+        _ => fail std.Malformed { at: 502u64 },
+    }
+}
+
+fn a_message(role: str, content: str) -> std.json.Value {
+    let m = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    m.push("role", a_json_str(role))
+    m.push("content", a_json_str(content))
+    (move m).finish()
+}
+
+fn a_tool_message(id: str, content: str) -> std.json.Value {
+    let m = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    m.push("role", a_json_str("tool"))
+    m.push("tool_call_id", a_json_str(id))
+    m.push("content", a_json_str(content))
+    (move m).finish()
+}
+
+/// Translate an Anthropic `/v1/messages` request body into the OpenAI-style
+/// request object that `chat_qwen4_request` and the server already parse.
+/// Preserves messages, system prompt, tools, tool results, thinking settings,
+/// sampling fields, stop sequences and streaming. Requires a non-empty
+/// `messages` list; a top-level `system` with a user message whose content is
+/// an empty array yields a system-only converted request, while empty content
+/// arrays otherwise contribute no message text.
+pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.Malformed } {
+    if !j_is_object(root.clone()) {
+        fail std.Malformed { at: 503u64 }
+    }
+    let msgs = std.buf.new<std.json.Value>()
+
+    if jget(root.clone(), "system") is .Some(sys) {
+        if !j_is_null(sys.clone()) {
+            let stxt = a_text_of(sys)?
+            if stxt.len() > 0u64 {
+                std.buf.push(mut msgs, a_message("system", stxt))
+            }
+        }
+    }
+
+    let msg_items = match jget(root.clone(), "messages") {
+        .Some(v) => match v {
+            .List { items } => items,
+            _ => fail std.Malformed { at: 504u64 },
+        },
+        .None => fail std.Malformed { at: 505u64 },
+    }
+    if std.buf.len(msg_items) == 0u64 {
+        fail std.Malformed { at: 506u64 }
+    }
+    let mi = 0u64
+    while mi < std.buf.len(msg_items) {
+        let m = msg_items[mi].clone()
+        if !j_is_object(m.clone()) {
+            fail std.Malformed { at: 507u64 }
+        }
+        let role = j_get_str(m.clone(), "role")
+        let content = jget(m.clone(), "content") ?? std.json.Value.Null
+        if role == "assistant" {
+            let text = ""
+            let thinking = ""
+            let calls = std.buf.new<std.json.Value>()
+            let had_text = false
+            match content.clone() {
+                .Str { value } => { text = value; had_text = true },
+                .Null => (),
+                .List { items } => {
+                    had_text = false
+                    let ci = 0u64
+                    while ci < std.buf.len(items) {
+                        let b = items[ci].clone()
+                        if !j_is_object(b.clone()) {
+                            fail std.Malformed { at: 508u64 }
+                        }
+                        let ty = j_get_str(b.clone(), "type")
+                        if ty == "text" {
+                            if had_text { text.push("\n") }
+                            text.push(j_text_default(jget(b.clone(), "text")))
+                            had_text = true
+                        } else if ty == "thinking" {
+                            if thinking.len() > 0u64 { thinking.push("\n") }
+                            thinking.push(j_text_default(jget(b.clone(), "thinking")))
+                        } else if ty == "redacted_thinking" {
+                            ()
+                        } else if ty == "tool_use" {
+                            let cid = j_get_str(b.clone(), "id")
+                            if cid.len() == 0u64 { fail std.Malformed { at: 519u64 } }
+                            let name = j_get_str(b.clone(), "name")
+                            if name.len() == 0u64 { fail std.Malformed { at: 520u64 } }
+                            let input = match jget(b.clone(), "input") {
+                                .Some(v) => v,
+                                .None => fail std.Malformed { at: 521u64 },
+                            }
+                            if !j_is_object(input.clone()) { fail std.Malformed { at: 522u64 } }
+                            let fnv = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+                            fnv.push("name", a_json_str(name))
+                            fnv.push("arguments", a_json_str(j_tojson(input)))
+                            let call = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+                            call.push("id", a_json_str(cid))
+                            call.push("type", a_json_str("function"))
+                            call.push("function", (move fnv).finish())
+                            std.buf.push(mut calls, (move call).finish())
+                        } else {
+                            fail std.Malformed { at: 509u64 }
+                        }
+                        ci += 1u64
+                    }
+                },
+                _ => fail std.Malformed { at: 510u64 },
+            }
+            let n_calls = std.buf.len(calls)
+            if had_text || thinking.len() > 0u64 || n_calls > 0u64 {
+                let mo = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+                mo.push("role", a_json_str("assistant"))
+                mo.push("content", a_json_str(text))
+                if thinking.len() > 0u64 {
+                    mo.push("reasoning_content", a_json_str(thinking))
+                }
+                if n_calls > 0u64 {
+                    mo.push("tool_calls", .List { items: calls })
+                }
+                std.buf.push(mut msgs, (move mo).finish())
+            }
+        } else if role == "user" {
+            match content.clone() {
+                .Null => (),
+                .Str { value } => std.buf.push(mut msgs, a_message("user", value)),
+                .List { items } => {
+                    let text = ""
+                    let had_text = false
+                    let ci = 0u64
+                    while ci < std.buf.len(items) {
+                        let b = items[ci].clone()
+                        if !j_is_object(b.clone()) {
+                            fail std.Malformed { at: 511u64 }
+                        }
+                        let ty = j_get_str(b.clone(), "type")
+                        if ty == "text" {
+                            if had_text { text.push("\n") }
+                            text.push(j_text_default(jget(b.clone(), "text")))
+                            had_text = true
+                        } else if ty == "tool_result" {
+                            let cid = j_get_str(b.clone(), "tool_use_id")
+                            if cid.len() == 0u64 { fail std.Malformed { at: 523u64 } }
+                            let rc = jget(b.clone(), "content") ?? std.json.Value.Null
+                            let rtext = a_text_of(rc)?
+                            std.buf.push(mut msgs, a_tool_message(cid, rtext))
+                        } else {
+                            fail std.Malformed { at: 512u64 }
+                        }
+                        ci += 1u64
+                    }
+                    if had_text {
+                        std.buf.push(mut msgs, a_message("user", text))
+                    }
+                },
+                _ => fail std.Malformed { at: 513u64 },
+            }
+        } else if role == "system" {
+            let stxt = a_text_of(content)?
+            std.buf.push(mut msgs, a_message("system", stxt))
+        } else {
+            fail std.Malformed { at: 514u64 }
+        }
+        mi += 1u64
+    }
+
+    let rb = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    rb.push("messages", .List { items: msgs })
+
+    let tools_off = false
+    if jget(root.clone(), "tool_choice") is .Some(tc) {
+        if !j_is_object(tc.clone()) { fail std.Malformed { at: 517u64 } }
+        let tcty = j_get_str(tc.clone(), "type")
+        if tcty == "none" {
+            tools_off = true
+        } else if tcty == "auto" || tcty == "any" {
+            ()
+        } else if tcty == "tool" {
+            let tcname = j_get_str(tc, "name")
+            if tcname.len() == 0u64 { fail std.Malformed { at: 518u64 } }
+        } else {
+            fail std.Malformed { at: 517u64 }
+        }
+    }
+    if !tools_off {
+        if jget(root.clone(), "tools") is .Some(tv) {
+            if !j_is_null(tv.clone()) {
+                let titems = match tv {
+                    .List { items } => items,
+                    _ => fail std.Malformed { at: 515u64 },
+                }
+                let arr = std.buf.new<std.json.Value>()
+                let ti = 0u64
+                while ti < std.buf.len(titems) {
+                    let t = titems[ti].clone()
+                    if !j_is_object(t.clone()) {
+                        fail std.Malformed { at: 516u64 }
+                    }
+                    let name = j_get_str(t.clone(), "name")
+                    if name.len() == 0u64 { fail std.Malformed { at: 524u64 } }
+                    let desc = j_get_str(t.clone(), "description")
+                    let schema = match jget(t.clone(), "input_schema") {
+                        .Some(v) => v,
+                        .None => fail std.Malformed { at: 525u64 },
+                    }
+                    if !j_is_object(schema.clone()) { fail std.Malformed { at: 526u64 } }
+                    let fnv = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+                    fnv.push("name", a_json_str(name))
+                    if desc.len() > 0u64 {
+                        fnv.push("description", a_json_str(desc))
+                    }
+                    fnv.push("parameters", schema)
+                    let tobj = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+                    tobj.push("type", a_json_str("function"))
+                    tobj.push("function", (move fnv).finish())
+                    std.buf.push(mut arr, (move tobj).finish())
+                    ti += 1u64
+                }
+                rb.push("tools", .List { items: arr })
+            }
+        }
+    }
+
+    if jget(root.clone(), "max_tokens") is .Some(v) {
+        if !j_is_null(v.clone()) { rb.push("max_tokens", v) }
+    }
+    if jget(root.clone(), "temperature") is .Some(v) {
+        if !j_is_null(v.clone()) { rb.push("temperature", v) }
+    }
+    if jget(root.clone(), "top_p") is .Some(v) {
+        if !j_is_null(v.clone()) { rb.push("top_p", v) }
+    }
+    if jget(root.clone(), "top_k") is .Some(v) {
+        if !j_is_null(v.clone()) { rb.push("top_k", v) }
+    }
+    if jget(root.clone(), "stream") is .Some(v) {
+        if !j_is_null(v.clone()) { rb.push("stream", v) }
+    }
+    if jget(root.clone(), "stop_sequences") is .Some(v) {
+        if !j_is_null(v.clone()) { rb.push("stop", v) }
+    }
+
+    // Anthropic only thinks when the request asks for it. Map the thinking
+    // switch and output_config.effort to Qwen's template fields.
+    let think = false
+    if jget(root.clone(), "thinking") is .Some(th) {
+        if j_is_object(th.clone()) {
+            let ty = j_get_str(th, "type")
+            think = ty == "enabled"
+        }
+    }
+    if think {
+        let eff = "high"
+        if jget(root.clone(), "output_config") is .Some(oc) {
+            if j_is_object(oc.clone()) {
+                let e = j_get_str(oc, "effort")
+                if e == "xhigh" || e == "high" || e == "low" || e == "max" {
+                    eff = if e == "max" { "xhigh" } else { e }
+                } else if e == "medium" {
+                    eff = "high"
+                } else if e == "none" || e == "off" {
+                    eff = "off"
+                }
+            }
+        }
+        rb.push("enable_thinking", .Bool { value: eff != "off" })
+        rb.push("reasoning_effort", a_json_str(eff))
+    } else {
+        rb.push("enable_thinking", .Bool { value: false })
+        rb.push("reasoning_effort", a_json_str("off"))
+    }
+    (move rb).finish()
 }
 
 // ---- JSON helpers ----
@@ -1114,7 +1430,7 @@ priv fn g4_fmt_tool_response(name: str, response: std.json.Value) -> str {
     o
 }
 
-priv fn g4_fmt_tool_call(call: std.json.Value) -> str {
+pub fn g4_fmt_tool_call(call: std.json.Value) -> str {
     let name = ""
     let args: Option<std.json.Value> = .None
     match jget(call, "function") {
@@ -1263,6 +1579,9 @@ pub fn chat_gemma4_json(body: [u8]) -> str fails { std.Malformed } {
     chat_gemma4_root(root)?
 }
 
+/// Render an OpenAI-style request with the Gemma4 template. Empty `messages`
+/// arrays are accepted (`<bos>` plus the generation scaffold); system-only
+/// message lists render a system turn; empty content arrays contribute no text.
 pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
     if !j_is_object(root) { fail std.Malformed { at: 450u64 } }
     let msgs = match jget(root.clone(), "messages") {

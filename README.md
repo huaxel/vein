@@ -32,16 +32,33 @@ and kill criteria stay in `ai-inference-bench`. Open work is tracked in
 | `metal.blood`, `metal_probe.blood`, `mac/metal_ctx.m` | Metal C-ABI host shim and Blood bindings plus the GEMV bandwidth probe (macOS arm64) |
 | `gemma4.blood`, `dflash.blood`, `shaders/mac/gemma4.metal`, `shaders/mac/dflash.metal` | gemma-4-26B-A4B Metal decode/prefill engine and DFlash speculative draft model |
 | `qwen.blood` + `shaders/mac/qwen.metal` | Qwen3.6-35B-A3B hybrid Gated Delta Net + full-attention Metal decode/prefill/MTP engine |
+| `serve_common.blood` | Shared Mac HTTP server helpers: request guards, CORS/preflight, Anthropic stream/tool helpers, `/props`, `/slots`, `/tokenize` |
 | `shaders/` | GLSL compute kernels and checked-in SPIR-V; `shaders/build.sh` rebuilds and verifies them |
 | `main.blood` | Root CLI: ledger/analysis build plus `tokenize`, `detokenize`, `chat-format`, `geom`, `tensors`, `q4k-check`, `prefill-geom`, `gen-logits`, `sampler-bench`, `topk-bench`, `vk-probe`, `coop-probe`, `routed-probe`, `dense-probe`, `read-bw`, `prefix-probe`, the Metal `metal-probe` / `gemma4` / `qwen` groups on macOS, and `blood-*` kernel probes |
 | `gufo_host/host/` | Host binary (`hostentry.main`): `model`, `decode-gen`, `batch-gen`, `batch-spec-gen`, `batch-dflash-gen`, `spec-gen`, `dflash-gen`, `packed-prefill`, `serve`, and related checks |
 | `gufo_host/build.sh` | Builds pinned Gufo kernels, C++ shim/controls, and the Blood host with cached native objects |
 | `blood_gpu/build.sh` | Builds SPIR-V and gfx1151 kernels from `blood_gpu/kernels.manifest` with validation and spill gate |
-| `blood_gpu/retarget.py` | LLVM IR/SPIR-V retargeting helpers for the Blood GPU kernels |
+| `blood_gpu/retarget_llvm.cpp` | LLVM 22 C++ IR/SPIR-V retargeting helper for the Blood GPU kernels |
 | `phase0_tests.blood` | Root unit tests for parsers, JSON helpers, sampler, arguments, and prefix arithmetic |
+| `improvement_tests.blood` | Additional root VM regression tests for argument helpers, prefill passes, and related edges |
+| `plans/` | Implementation plans and status (`plans/README.md`, `plans/006-100-improvements.md`) |
+| `hub/` | Draft Hugging Face Kernel Hub source repos (`vein-gdn-rocm/`, `vein-q4-gemv/`) with README/CARD files |
 | `tools/` | Python helpers and unit tests, llama.cpp reference/dump C++ tools |
 | `controls/` | Gufo Rust sampler control bench (`gufo-sampler-bench`) |
-| `docs/mac.md`, `BACKLOG.md`, `VISION.md`, `upstream/` | macOS engine notes/measurements, open engineering items, vision, upstream Blood issue/PR drafts |
+| `docs/mac.md`, `docs/server-api.md`, `docs/cli.md`, `docs/nanoattention-muse-glimmer.md`, `BACKLOG.md`, `VISION.md`, `upstream/` | macOS engine notes/measurements, server endpoint matrix and loopback/CORS policy, CLI reference, M5 comparison with nanoattention/Splash, open engineering items, vision, upstream Blood issue/PR drafts |
+
+Server endpoint capabilities and the canonical loopback/CORS policy are in
+[`docs/server-api.md`](docs/server-api.md#loopback-and-cors-policy). CLI
+commands, defaults, and ranges are in [`docs/cli.md`](docs/cli.md).
+
+## License
+
+This repository is MIT-licensed; see [`LICENSE`](LICENSE). Ideas and
+architecture notes were compared against community peers tracked in the
+external `blood-ecosystem` snapshot, whose licenses vary and include
+no-license/`NOASSERTION` repositories. No peer code is copied into this
+repository without a compatible license and attribution; review a peer's
+license before borrowing code rather than only ideas.
 
 ## Toolchain
 
@@ -382,10 +399,14 @@ conflicting thinking settings).
 
 ```sh
 just ci                    # GPU-free gate: checks, VM + native tests, syntax, whitespace, Metal shader check on macOS
+just ci-fast               # fast GPU-free subset: check + VM tests (no native/kernels/shaders)
 just check-metal           # macOS: compile every Metal shader and check grouped MoE kernels vs CPU reference
 just test-native           # native tokenizer and sampler tests (CAlloc + host linker)
-just test-lavapipe         # optional Blood SPIR-V probes on Mesa lavapipe
-just test-server           # optional live HTTP/SSE server tests with Blood FFN kernels
+just kernels               # build pure-Blood gfx1151 HSACO + coop SPIR-V
+just kernels-verify        # verify pure-Blood kernels on gfx1151
+just test-lavapipe         # optional pure-Blood SPIR-V kernels on Mesa lavapipe
+# same kernels on RADV: LAVAPIPE_ICD=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vulkan/icd.d/radeon_icd.x86_64.json just test-lavapipe
+just test-server           # optional live HTTP/SSE server tests with Blood FFN + dense kernels
 blood test --engine vm --skip-tag native   # pure logic tests
 blood check                # types, ownership, effects
 blood lint

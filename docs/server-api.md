@@ -1,0 +1,125 @@
+# Server API matrix
+
+Three loopback servers share most of their protocol surface:
+
+- **Linux ROCm**: `blood-host serve SHARD1 SHARD2 [PORT=8000] [MODEL_ID=qwen4] [DFLASH|-] [WEBUI|-]`
+  (`gufo_host/host/serve_multi.blood`).
+- **macOS Qwen**: `vein qwen serve MODEL [PORT=8080] [CTX=1024] [SHADER]`
+  (`qwen.blood`, `serve_common.blood`).
+- **macOS Gemma4**: `vein gemma4 serve MODEL [PORT=8080] [CTX=1024] [SHADER] [DRAFT] [DSHADER] [N_DRAFT=3]`
+  (`gemma4.blood`, including the DFlash speculative server).
+
+Every server binds loopback only and enforces the policy in
+[Loopback and CORS policy](#loopback-and-cors-policy).
+
+## Endpoints
+
+| Endpoint | Linux ROCm | macOS Qwen | macOS Gemma4 |
+|---|---|---|---|
+| `/health` | `GET`, `HEAD` → `{"status":"ok"}` | `GET`, `HEAD` | `GET`, `HEAD` |
+| `/v1/models` | `GET`, `HEAD` → OpenAI model list; includes `created`, `owned_by` | `GET`, `HEAD`; includes `created`, `owned_by` | `GET`, `HEAD`; includes `created`, `owned_by` |
+| `/props` | `GET`, `HEAD`; `total_slots: 8`, `n_ctx: 32768`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template |
+| `/slots` | `GET`, `HEAD` → active slot objects (`[]` when idle) | `GET` → `[]` | `GET` → `[]` |
+| `/slots/unpin` | `POST` `{}` or `{"id":N}` → `{"unpinned":N}`; clears pinned prefix slots | — | — |
+| `/tokenize` | `POST` `{"content":...,"add_special":true,"parse_special":true}` → `{"tokens":[...]}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` |
+| `/v1/completions` | `POST` raw `prompt`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
+| `/completion` | `POST` alias for `/v1/completions`, JSON or SSE | `POST`; JSON or OpenAI text-completion SSE | `POST`; JSON or OpenAI text-completion SSE |
+| `/v1/completion` | `POST` alias for `/v1/completions`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
+| `/v1/chat/completions` | `POST` OpenAI chat, tools, JSON or real-time SSE | `POST` OpenAI chat, tools, stop, JSON or real-time SSE | `POST` OpenAI chat, tools, stop, JSON or real-time SSE |
+| `/chat/completions` | `POST` alias for `/v1/chat/completions` | `POST` alias for `/v1/chat/completions` | `POST` alias for `/v1/chat/completions` |
+| `/v1/messages` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` | `POST` Anthropic Messages; real-time SSE; thinking/tool blocks; `stop_sequences` |
+| `/v1/messages/count_tokens` | `POST` → `{"input_tokens":N}` | `POST` → `{"input_tokens":N}` | `POST` → `{"input_tokens":N}` |
+| `/` | `GET` static WebUI index (`index.html` and assets) when `WEBUI_DIR` is set | — | — |
+
+`OPTIONS` preflight is supported on all API paths above except static files. Linux and Mac JSON/SSE responses include `Cache-Control: no-store`; static WebUI files keep `Cache-Control: no-cache`.
+Wrong methods on known routes return `405` with `Allow`; unknown paths return
+`404`.
+
+## Capabilities
+
+| Capability | Linux ROCm | macOS Qwen | macOS Gemma4 |
+|---|---|---|---|
+| Concurrent slots | up to 8, shared batched decode tick | 1 connection at a time | 1 connection at a time |
+| OpenAI chat tools (`tool_calls`) | JSON and real-time SSE | JSON and real-time SSE | JSON and real-time SSE |
+| Anthropic tools (`tool_use`) | JSON and real-time SSE | JSON and real-time SSE | JSON and real-time SSE |
+| Anthropic thinking blocks | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` |
+| Stop sequences | `stop` and `stop_sequences` | `stop` and `stop_sequences` | `stop` and `stop_sequences` |
+| Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt; `pin_prefix` warmup keeps a shared prefix slot; `cache_prompt: false` forces a cold request | per-request reset | per-request reset |
+| `HEAD` for health/models/props/slots | health/models/props/slots | health/models/props | health/models/props |
+| `Cache-Control: no-store` | JSON and SSE responses; static files remain `no-cache` | JSON and SSE responses | JSON and SSE responses |
+| `X-Request-Id` echo | JSON, SSE, preflight headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes |
+
+### Pinned shared-prefix slots (Linux ROCm)
+
+A request with `"pin_prefix": true` and `max_tokens: 1` keeps its prompt
+snapshot in the serving slot after it finishes. The slot is then reserved as a
+read-only donor and is not assigned to new requests. Prompts that extend the
+pinned prefix copy its recurrent state and the cached prefix rows/blocks of the
+full-attention KV/ring buffers, then suffix-prefill only the remaining tokens.
+This allows several agent requests to share a system prefix without
+re-prefilling it.
+
+For a chat system prompt, warm the prefix with a system-only request and
+`add_generation_prompt: false`; normal agent requests with the same system
+message and thinking options then extend that prefix. The prompt must leave at
+least one token of indexer-ring room (`n_prompt + 1 <= 8192`), and
+`max_tokens` must be `1`. Use `POST /slots/unpin` with `{}` to unpin all slots
+or `{"id": N}` to unpin one; the server also clears pins on restart. When every
+slot is pinned or busy, requests return `503`. `pin_prefix` requires
+`cache_prompt` to remain enabled; a request with `"cache_prompt": false` skips
+both cache reads and snapshot writes, so it can be used as a cold baseline.
+Set `VEIN_PROMPT_CACHE_DIR=<dir>` on the Linux server to persist pinned-prefix
+snapshots to disk and reload the longest matching prefix after a restart.
+Snapshots are stored under `<dir>/m<hash>`, keyed by model id, shard paths, and
+shard sizes, so a shared directory cannot load state for a different model. Saves
+rename a temporary file into place and prune oldest snapshots above
+`VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk saves); loaded
+snapshots are touched to keep recently used entries. A trailing
+FNV-1a checksum is verified before a snapshot is loaded; invalid files are
+removed so they cannot shadow valid snapshots.
+
+## Error shapes
+
+- Linux OpenAI/completion routes:
+  `{"error":{"message":"...","type":"invalid_request_error"}}`.
+- Linux and Mac Anthropic `/v1/messages*` routes:
+  `{"type":"error","error":{"type":"invalid_request_error|permission_error|overloaded_error|api_error|not_found_error","message":"..."}}`.
+- Mac OpenAI/completion routes: `{"error":"..."}`; streaming failures after
+  headers emit an SSE error event followed by `[DONE]`.
+- Linux statuses: `400` malformed request/JSON/tokenization, `403` access
+  refusal, `404` unknown path, `405` wrong method with `Allow`, `415` wrong
+  media type, `500` prefill mismatch, `503` busy/out-of-memory.
+- Mac statuses: `400` malformed HTTP/JSON/request, `403` access refusal, `404`
+  unknown path, `405` wrong method with `Allow`, `415` wrong media type, `500`
+  generation failure.
+
+## Loopback and CORS policy
+
+This is the canonical policy for both the Linux ROCm server and the macOS
+Qwen/Gemma4 servers.
+
+1. **Host check**: every request's `Host` header must be `127.0.0.1`,
+   `localhost`, or `[::1]`, optionally followed by `:PORT` where `PORT` is
+   `1..65535`. Missing or non-loopback hosts (for example `evil.test` or
+   `127.0.0.1.evil.test`) return `403`.
+2. **Origin check**: if an `Origin` header is present, it must be a loopback
+   HTTP origin: `http://127.0.0.1[:PORT]`, `http://localhost[:PORT]`, or
+   `http://[::1][:PORT]`. Non-loopback, HTTPS non-loopback, `null`, or
+   control-character origins return `403`.
+3. **JSON media type**: every POST to a known API path must send
+   `Content-Type: application/json` (media type compared case-insensitively;
+   parameters such as `; charset=utf-8` are allowed). Missing or other media
+   types, including `application/json-patch+json`, return `415`.
+4. **CORS response headers**: for an accepted loopback `Origin`, responses
+   include `Access-Control-Allow-Origin: <origin>` and `Vary: Origin`.
+   Non-loopback origins are never reflected.
+5. **Preflight**: `OPTIONS` on a known API path with a valid loopback `Host` and
+   `Origin` returns `204 No Content` with
+   `Access-Control-Allow-Methods: GET, POST, OPTIONS`,
+   `Access-Control-Max-Age: 600`, and
+   `Access-Control-Allow-Headers` set to the sanitized requested headers
+   (printable values only; otherwise a default JSON/auth header list).
+6. **Scope**: these checks apply before `/health`, `/props`, `/v1/models`,
+   WebUI files, and inference routes. They are local-process protections
+   against DNS rebinding and browser cross-origin requests, not authentication
+   for network exposure; do not bind the servers beyond loopback.

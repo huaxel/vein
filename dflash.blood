@@ -712,6 +712,8 @@ pub fn gemma4_spec_run(
     ids: [u32],
     n_gen: u64,
     n_draft: u64,
+    stops: [str],
+    opts: G4StreamOpts,
     stream: bool,
     fd: std.os.Fd,
     model: str,
@@ -761,7 +763,8 @@ pub fn gemma4_spec_run(
     defer metal_buf_free(drafts_buf)
     let vt: Vec<u32> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
-    let pending: Vec<u8> = Vec.new()
+    let sink = g4_stream_new(stops, opts)
+    sink.n_gen = n_gen
     let id_last0: u32 = ids[n_prompt]
     let id_last = id_last0
     let pos = n_prompt
@@ -813,17 +816,17 @@ pub fn gemma4_spec_run(
             while ci < acc && !stop_hit && generated < n_gen {
                 let tok = metal_read_u32(drafts_buf, ci * 4u64)
                 out_ids.push(tok)
-                if stream && !d4_stop_token(tok) { sse_emit_token(st, tok, fd, model, mut pending)? }
+                if stream && !d4_stop_token(tok) { g4_stream_emit(st, tok, fd, model, mut sink)? }
                 generated += 1u64
-                if d4_stop_token(tok) { stop_hit = true }
+                if d4_stop_token(tok) || sink.stopped { stop_hit = true }
                 ci += 1u64
             }
             let bonus = metal_read_u32(argmax_v, acc * 4u64)
             if !stop_hit && generated < n_gen {
                 out_ids.push(bonus)
-                if stream && !d4_stop_token(bonus) { sse_emit_token(st, bonus, fd, model, mut pending)? }
+                if stream && !d4_stop_token(bonus) { g4_stream_emit(st, bonus, fd, model, mut sink)? }
                 generated += 1u64
-                if d4_stop_token(bonus) { stop_hit = true }
+                if d4_stop_token(bonus) || sink.stopped { stop_hit = true }
             }
             total_proposed += block_drafts
             total_accepted += acc
@@ -842,15 +845,19 @@ pub fn gemma4_spec_run(
             if rcd2 != 0i32 { fail EngineFail { at: 50_306u64 } }
             let id = metal_read_u32(e.am_out, 0u64)
             out_ids.push(id)
-            if stream && !d4_stop_token(id) { sse_emit_token(st, id, fd, model, mut pending)? }
+            if stream && !d4_stop_token(id) { g4_stream_emit(st, id, fd, model, mut sink)? }
             generated += 1u64
             id_last = id
             pos += 1u64
-            if d4_stop_token(id) { stop_hit = true }
+            if d4_stop_token(id) || sink.stopped { stop_hit = true }
         }
     }
     if stream {
-        sse_emit_pending(fd, model, pending)?
+        g4_stream_finish(fd, model, mut sink)?
+        metal_buf_free(feats_v)
+        metal_buf_free(logits_v)
+        metal_buf_free(argmax_v)
+        metal_buf_free(drafts_buf)
         return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" } }
     }
     let mut_bytes: Vec<u8> = Vec.new()
@@ -870,6 +877,8 @@ pub fn gemma4_spec_run_sampled(
     n_gen: u64,
     n_draft: u64,
     sp: GenSample,
+    stops: [str],
+    opts: G4StreamOpts,
     stream: bool,
     fd: std.os.Fd,
     model: str,
@@ -919,7 +928,8 @@ pub fn gemma4_spec_run_sampled(
     defer metal_buf_free(drafts_buf)
     let vt: Vec<u32> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
-    let pending: Vec<u8> = Vec.new()
+    let sink = g4_stream_new(stops, opts)
+    sink.n_gen = n_gen
     let mut_work = lbs.work_new()
     defer lbs.work_free(move mut_work)
     let rng = lbs.rng_new(sp.seed)?
@@ -1000,16 +1010,16 @@ pub fn gemma4_spec_run_sampled(
             while ci < acc && !stop_hit && generated < n_gen {
                 let tok = metal_read_u32(drafts_buf, ci * 4u64)
                 out_ids.push(tok)
-                if stream && !d4_stop_token(tok) { sse_emit_token(st, tok, fd, model, mut pending)? }
+                if stream && !d4_stop_token(tok) { g4_stream_emit(st, tok, fd, model, mut sink)? }
                 generated += 1u64
-                if d4_stop_token(tok) { stop_hit = true }
+                if d4_stop_token(tok) || sink.stopped { stop_hit = true }
                 ci += 1u64
             }
             if !stop_hit && generated < n_gen {
                 out_ids.push(next_id)
-                if stream && !d4_stop_token(next_id) { sse_emit_token(st, next_id, fd, model, mut pending)? }
+                if stream && !d4_stop_token(next_id) { g4_stream_emit(st, next_id, fd, model, mut sink)? }
                 generated += 1u64
-                if d4_stop_token(next_id) { stop_hit = true }
+                if d4_stop_token(next_id) || sink.stopped { stop_hit = true }
             }
             total_proposed += block_drafts
             total_accepted += acc
@@ -1027,11 +1037,11 @@ pub fn gemma4_spec_run_sampled(
             if rcf != 0i32 { fail EngineFail { at: 50_357u64 } }
             let id = q_sample_next(mut mut_work, e.logits.ptr, n_vocab, sp, rng)?
             out_ids.push(id)
-            if stream && !d4_stop_token(id) { sse_emit_token(st, id, fd, model, mut pending)? }
+            if stream && !d4_stop_token(id) { g4_stream_emit(st, id, fd, model, mut sink)? }
             generated += 1u64
             id_last = id
             pos += 1u64
-            if d4_stop_token(id) { stop_hit = true }
+            if d4_stop_token(id) || sink.stopped { stop_hit = true }
         }
     }
     let stats = ""
@@ -1045,7 +1055,11 @@ pub fn gemma4_spec_run_sampled(
         stats.push("\n")
     }
     if stream {
-        sse_emit_pending(fd, model, pending)?
+        g4_stream_finish(fd, model, mut sink)?
+        metal_buf_free(feats_v)
+        metal_buf_free(logits_v)
+        metal_buf_free(argmax_v)
+        metal_buf_free(drafts_buf)
         return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: stats, finish: if stop_hit { "stop" } else { "length" } }
     }
     let mut_bytes: Vec<u8> = Vec.new()
@@ -1067,7 +1081,8 @@ pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64,
     let d = d4_load(draft_path, dshader_path, e.ctx, e.wbuf, e.tok_embd, e.tok_embd_row, e.head_q4, e.cfg.n_vocab, max_ctx, mask_id)?
     let dummy_fd = std.sys.Fs.open("/dev/null", std.sys.OpenHow.Read)?
     defer std.sys.Net.close_quiet(move dummy_fd)
-    let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, false, dummy_fd, "")?
+    let no_stops: Vec<str> = Vec.new()
+    let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, no_stops[..], g4_opts_chat(), false, dummy_fd, "")?
     let out = r.text
     d4_free(mut d)
     g4_free(mut e)

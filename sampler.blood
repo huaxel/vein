@@ -184,6 +184,9 @@ pub fn greedy(row: [f32], c: SamplerConfig, pens: [Penalty]) -> u32 fails { std.
 /// Deterministic penalty list shared with the Rust control: `count` sorted,
 /// unique tokens with mixed repeat / generated states.
 pub fn make_penalties(vocab: u64, count: u64, seed: u64) -> Vec<Penalty> {
+    if vocab == 0u64 || count > vocab {
+        return Vec.new()
+    }
     let seen: Vec<bool> = Vec.new()
     let i: u64 = 0
     while i < vocab {
@@ -272,6 +275,9 @@ pub fn sampler_cases() -> Vec<BenchCase> {
 /// Times `reps` passes of greedy over every row per case; returns the report
 /// text and appends each case's chosen tokens (u32 LE, row order) to `tokens`.
 pub fn sampler_bench(rows: [f32], vocab: u64, pens: [Penalty], reps: u64, mut tokens: Vec<u8>) -> str needs { std.sys.Clock } fails { std.Malformed } {
+    if vocab == 0u64 || reps == 0u64 || rows.len < vocab || rows.len % vocab != 0 {
+        fail std.Malformed { at: 0 }
+    }
     let n_rows = rows.len / vocab
     let out = ""
     let none: Vec<Penalty> = Vec.new()
@@ -321,6 +327,9 @@ pub fn sampler_bench(rows: [f32], vocab: u64, pens: [Penalty], reps: u64, mut to
 /// Penalty list for the benchmark: `make_penalties` plus every row's
 /// unpenalized greedy winner, so the penalized cases must change decisions.
 pub fn decisive_penalties(rows: [f32], vocab: u64, count: u64, seed: u64) -> Vec<Penalty> fails { std.Malformed } {
+    if vocab == 0u64 || rows.len < vocab || rows.len % vocab != 0 {
+        fail std.Malformed { at: 0 }
+    }
     let base = make_penalties(vocab, count, seed)
     let mark: Vec<u32> = Vec.new() // 0 = none, else index+1 into base or 0xFFFFFFFF for winners
     let i: u64 = 0

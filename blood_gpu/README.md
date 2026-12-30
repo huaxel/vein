@@ -1,20 +1,67 @@
-# Blood functions as GPU kernels (prototype)
+# Pure-Blood GPU kernels (`pure/`, `build_pure.sh`)
 
-Blood has no GPU target (`blood build --target amdgcn-amd-amdhsa` or
-`spirv64-unknown-unknown` fail with `cannot resolve native inputs`), but it
-compiles through LLVM, and its internal function bodies come out of
-`blood build --emit ir` as plain LLVM IR. This directory turns them into
-GPU kernels without hand-editing the Blood code:
+`blood_gpu/pure/<kernel>/` holds every production kernel from
+`kernels.manifest` as a self-contained Blood package (`app.blood` +
+`package.blood`) using `@gpu_kernel`, `std.gpu`, `std.simd` and WMMA/wave
+primitives. No Python IR rewrites, hand-written shims or C++ tile bodies are
+involved; the compiler emits gfx1151 HSACO and Vulkan SPIR-V directly.
+
+Requires a Blood compiler with the GPU targets (`--target amdgcn-amd-amdhsa`,
+`--target spirv-vulkan`), e.g. `~/.blood/pr-gpu/bin/blood` (`blood-pr`), or set
+`BLOOD_PURE` to another GPU-capable compiler:
+
+```sh
+source ~/.blood/pr-gpu/env.sh
+blood_gpu/build_pure.sh OUT_DIR
+# or: just kernels
+# verify on gfx1151: just kernels-verify (kernels, dense/FFN host glue, MoE)
+# verify the SPIR-V kernels on lavapipe or RADV:
+#   just test-lavapipe
+#   LAVAPIPE_ICD=<mesa>/share/vulkan/icd.d/radeon_icd.x86_64.json just test-lavapipe
+```
+
+`build_pure.sh` builds every manifest kernel to `OUT_DIR/<name>.hsaco` (gfx1151)
+and the `coop` kernels additionally to `OUT_DIR/<name>.spv` (validated with
+`spirv-val --target-env vulkan1.3`), then runs the same spill gate as
+`build.sh`. The `.hsaco` filenames and kernel symbols match the legacy build,
+so the host can load the output directory unchanged (`VEIN_BLOOD_FFN_DIR`,
+`VEIN_BLOOD_DENSE_DIR`, `moe_gu`/`synth_panel`, etc.).
+
+`vkctx.blood` reads the entry-point name from each SPIR-V module (legacy shims
+use `main`, pure-Blood kernels use `k_*_kernel`), so the same launchers run
+both.
+
+Both build scripts require exactly one output-directory argument and validate
+their compiler/tool paths before doing work; `verify_pure.sh` preflights the
+required `.hsaco` files so a partial build fails immediately instead of midway
+through the HIP host tests.
+
+# Legacy shim pipeline (historical)
+
+Before Blood had native GPU targets, kernels were retargeted from
+`blood build --emit ir` LLVM IR (`retarget_llvm.cpp`, `build.sh`, `shims/`).
+The current pure-Blood path is above (`pure/`, `build_pure.sh`); the legacy
+shims remain for A/B comparison (`just kernels-legacy`, `just test-lavapipe-legacy`).
+
+The legacy pipeline starts from `blood build --emit ir` plain LLVM IR and turns
+it into GPU kernels without hand-editing the Blood code:
 
 1. `kern/kern.blood`: the Blood source (`k_saxpy`: `a * x + y`; `k_dot`: a
    bounds-checked loop over two slices).
 2. `blood build kern.main --release --emit ir`: host LLVM IR.
-3. `retarget.py`: copies the `blood$kern_kern.k_*` bodies verbatim, strips
-   x86-only function attributes, and appends the only hand-written code, a
-   launch shim (thread id and buffer bindings in, Blood function call).
+3. `retarget_llvm.cpp`: an LLVM 22 C++ tool that parses the emitted IR with
+   `llvm::parseIRFile`, follows the kernel closure, strips x86-only attributes
+   and site metadata, runs the inlining/cleanup pass pipeline in-process, and
+   appends the launch shim (thread id and buffer bindings in, Blood function
+   call).
    - amdgcn: Blood's `alloca`s move to addrspace(5); `__blood_trap_bounds`
      becomes `llvm.trap`; the trap's host site record becomes null.
    - vulkan: scalar functions only (see limits).
+   - All hand-written GPU IR bodies are checked-in LLVM IR under `shims/`:
+     the 23 gfx1151 WMMA/W8A8 tile shims (`<symbol>.ll`), `_base.ll`,
+     `_globals.ll`, `_decls.ll`, `_vulkan_defs_{3,4}.ll`,
+     `_legacy_{vulkan,amdgcn}.ll`, and `_vulkan_entry.ll`/`_amdgcn_entry.ll`;
+     `retarget_llvm.cpp` loads only the shims a kernel closure calls.
 4. `build.sh OUT`: LLVM 22 SPIR-V backend -> `saxpy_blood.spv` (validated
    with `spirv-val --target-env vulkan1.3`); ROCm LLVM 22 amdgcn ->
    `blood.hsaco` for gfx1151 plus its disassembly.
@@ -396,17 +443,23 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   `qh`, and the code chunks are cached across the four stages of a Q6_K
   superblock (and header/qh across Q5_K stages), cutting global weight loads
   per stage. The activation B quarter selection and lane weight chunk use the
-  same `half_id` mapping as the dense kernels (`f_c = half_id`), preserving
-  bit-exact K16 accumulation order on odd rows (an early parity-swapped
-  mapping differed by up to 2 F16 ULP on 20 of 131k synthetic outputs).
-  Static (with `rows_in` map setup): 162 VGPR / 36 SGPR / 17,408 B LDS / 0
-  spills (Q5_K MoE) and 167 VGPR / 33 SGPR / 17,408 B LDS / 0 spills (Q6_K
-  MoE); dense and f32 MoE variants remain on the LDS-staged 25,728 B path.
+  Gufo `RoutedDownF16Kernel` lane mapping: `f_c = half_id ^ (sub_lane & 1)` and
+  fixed K32 B quarters (`sub_lane + {0, 258}`), so both row parities accumulate
+  K in Gufo's order. Q6_K also keeps a zero bias operand in the packed FMA, as
+  Gufo does (a `-0` zero code under a negative scale becomes `+0`). Q5_K/Q6_K
+  outputs are now bit-identical to Gufo's `RoutedDownF16Kernel` on real weights
+  and routing (67,108,864 outputs each at 4096 tokens, uniform+skew); the
+  per-expert dense shim retains the older `f_c = half_id` mapping and differs
+  by at most 4 F16 ULP (Q6_K) / 1 ULP (Q5_K) on the synthetic verify cases.
+  Static (with `rows_in` map setup): 160 VGPR / 36 SGPR / 17,408 B LDS / 0
+  spills (Q5_K MoE) and 166 VGPR / 33 SGPR / 17,408 B LDS / 0 spills (Q6_K
+  MoE); panel variants are 160/34 and 166/31. Dense and f32 MoE variants remain
+  on the LDS-staged 25,728 B path.
   Q5_K/Q6_K 128-token tile counts match Gufo's exactly (380 uniform / 392
-  skew at 4096; 256 / 267 at 1024). Verified bit-for-bit against the
-  per-expert dense kernels on 3 experts with buckets 64/128/64 (`m=512,
-  k=256`, variable live rows) for all five kernels. Real Qwen4 4096-token
-  weight runs (UD-Q4_K_XL shard 1, layers 0/16/24/40 covering all
+  skew at 4096; 256 / 267 at 1024). Synthetic 3-expert verification
+  (buckets 64/128/64, `m=512, k=256`, variable live rows) is exact for
+  q4/q5/q6/q4_h and within 4/1 ULP for q6_h/q5_h dense comparison. Real Qwen4
+  4096-token weight runs (UD-Q4_K_XL shard 1, layers 0/16/24/40 covering all
   gate Q4_K/Q5_K x down Q5_K/Q6_K combinations) pass against ggml-exact double
   dequant: max gate/up error ~5e-4 (Q4_K) / ~8e-4 (Q5_K), down ~1e-4, zero
   padding exact, with 16-row bucket
@@ -452,7 +505,8 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   accumulates the two K16 halves of a K32 sub-block in the opposite order for
   odd row parities; double-precision error bound unchanged). Grouped MoE is
   bit-identical to per-expert dense (`E=3`, buckets `64/128/64`, `pad_nz=0`),
-  chained into the Q5_K slot-scatter down kernel bit-identically (synthetic
+  chained into the Q5_K slot-scatter down kernel within 1 F16 ULP (the down
+  shim's Gufo K-order differs from the dense shim's older order; synthetic
   identity maps; real route shares `row_slot` for pair `rows_out` and down
   `rows_in`/`rows_out`), and passes real-weight verification at 4096 and 1024
   tokens (uniform and skew, layers 0/16/24/40 covering Q4_K/Q5_K gate/up x
@@ -499,14 +553,17 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   double-precision dequant reference with full-range ql/qh bits and signed
   scales (max relative error ~5e-8, tolerance 1e-4*mag + 1e-5).
 
-`retarget.py` builds both targets from the linked `blood build --emit ir`
-module (`vulkan-kernel` / `amdgcn-kernel`):
+`retarget_llvm.cpp` builds both targets from the linked `blood build --emit ir`
+module (`vulkan-kernel` / `amdgcn-kernel`). `build.sh` compiles the helper
+against the Nix LLVM 22 dev/lib outputs before the kernel jobs start:
 
 1. Follow the kernel's call graph and drop everything else; fail the build if
    the kernel reaches any host symbol (allocator, runtime, another effect).
-2. Strip host attributes and `inlinehint` -> `alwaysinline`, then run LLVM 22
-   `opt -passes='always-inline,function(sroa,instcombine<no-verify-fixpoint>,simplifycfg)'`
-   so wrappers disappear and directive arguments become constants.
+2. Strip host attributes and `inlinehint` -> `alwaysinline`, then run the
+   `always-inline,function(sroa,instcombine<no-verify-fixpoint>,simplifycfg)`
+   pass pipeline in-process through LLVM's `PassBuilder` (with the target
+   machine registered for the module triple) so wrappers disappear and
+   directive arguments become constants.
 3. Remove `launch_bounds(a, b)` and take the workgroup size from its constant
    argument (non-constant or missing -> build error).
 4. Lower the `__vein_gpu_*` symbols:
@@ -535,7 +592,7 @@ module (`vulkan-kernel` / `amdgcn-kernel`):
      parameters come from one params binding at index N (u32 array, bitcast for
      `f32`), and `launch_bounds` sets the workgroup size. amdgcn passes them as
      ordinary kernel arguments.
-   - `retarget.py emit-launchers` generates typed Blood Vulkan launchers in
+   - `retarget_llvm.cpp emit-launchers` generates typed Blood Vulkan launchers in
      `blood_kernels_gen.blood` (`launch_k_*`); `build.sh` verifies the repo copy
      stays in sync with `kern.blood` (refresh with `UPDATE_LAUNCHERS=1`).
 5. `exact_spv.py` marks float ALU ops `NoContraction`, fixes LLVM's `OpControlBarrier`
@@ -585,9 +642,9 @@ checked exactly against the CPU sum (inputs < 2^24 so no u32 block sum wraps):
 | native gfx1151 Q4_K×F16 half-out `k_q4kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (1x1x256, 17x23x512, 128x64x256, 256x64x256, 271x77x512, 256x256x1024; tolerance 1.2e-3*mag+1e-4) |
 | native gfx1151 Q5_K×F16 WMMA `k_q5kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 17x23x512, 256x64x256, 271x77x512, 256x256x1024; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
 | native gfx1151 Q5_K×F16 half-out `k_q5kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (1x1x256, 17x23x512, 128x64x256, 256x64x256, 271x77x512, 256x256x1024; tolerance 1.2e-3*mag+1e-4) |
-| native gfx1151 grouped MoE `k_q4/q5/q6kf16_moe_wmma` (+`_h`) | — | — | — | — | — | 0 bad, PASS: bit-identical vs per-expert dense on E=3 padded buckets 64/128/64, m=512, k=256 (q4/q5/q6 + q4_h/q5_h/q6_h) |
+| native gfx1151 grouped MoE `k_q4/q5/q6kf16_moe_wmma` (+`_h`) | — | — | — | — | — | 0 bad, PASS: q4/q5/q6/q4_h bit-identical vs per-expert dense on E=3 padded buckets 64/128/64, m=512, k=256; q6_h/q5_h within 4/1 F16 ULP (slot kernels bit-identical to Gufo RoutedDownF16Kernel) |
 | native gfx1151 MoE slot combine `k_moe_combine_slots_f32` | — | — | — | — | — | 0 bad, PASS: every `(token, hidden)` matches double-weighted slot sum for real Qwen4 weights at 1024/4096 tokens, uniform+skew, layers 0/16 (max_err ≤ 3.2e-8) |
-| native gfx1151 paired Q4_K gate+up+SwiGLU `k_q4kf16[_moe]_gate_up_swiglu_h` | — | — | — | — | — | 0 bad, PASS: <=4 ULP vs separate GPU gate/up + CPU SwiGLU (1x1x256, 1x1x0, 17x23x512, 128x64x256, 135x77x512, 256x256x1024; same double-ref error); bit-identical MoE + zero-pad + q5_h FFN chain |
+| native gfx1151 paired Q4_K gate+up+SwiGLU `k_q4kf16[_moe]_gate_up_swiglu_h` | — | — | — | — | — | 0 bad, PASS: <=4 ULP vs separate GPU gate/up + CPU SwiGLU (1x1x256, 1x1x0, 17x23x512, 128x64x256, 135x77x512, 256x256x1024; same double-ref error); bit-identical MoE + zero-pad + q5_h FFN chain within 1 ULP |
 | native gfx1151 real Qwen4-35B-A3B weights (UD-Q4_K_XL shard 1, layers 0/16/24/40) | — | — | — | — | — | 0 bad, PASS: real Q4_K/Q5_K gate/up + Q5_K/Q6_K down (both F16 output), 1024/4096 tokens uniform+skew, ggml-exact double dequant reference (max ~5e-4 Q4_K / ~8e-4 Q5_K gate, ~1e-4 down); pad_nz=0; 16-row buckets 1.06x/1.22x live |
 | native gfx1151 Q6_K×F16 WMMA `k_q6kf16gemm_wmma` | — | — | — | — | — | 0 bad, PASS (1x1x256, 1x1x0, 3x5x256, 16x16x256, 128x128x512, 17x23x512, 64x64x1024, 256x512x2048; tolerance 5e-4*mag+1e-4; 50/50 stress 128x128x512) |
 | native gfx1151 Q6_K×F16 half-out `k_q6kf16gemm_wmma_h` | — | — | — | — | — | 0 bad, PASS (128x128x256, 256x64x1024; tolerance 1.2e-3*mag+1e-4; bit-identical MoE parity) |
@@ -775,6 +832,28 @@ tried and rejected: both lanes' duplicate loads hit the same cache lines (no
 bandwidth to recover), and the extra `v_permlanex16` exchange cost ~1-3% in a
 controlled same-process A/B.
 
+**MoE down lane mapping (2026-12-28):** Q5_K/Q6_K slot-scatter down now follows
+Gufo's `RoutedDownF16Kernel` lane mapping, `f_c = half_id ^ (sub_lane & 1)` with
+fixed K32 B quarters (`sub_lane + {0, 258}`), and Q6_K kept the zero bias FMA
+operand. Real Qwen4-35B-A3B weights/routing at 4096 tokens matched Gufo
+bit-for-bit over 67,108,864 outputs for both Q5_K and Q6_K (uniform and skew);
+synthetic `verify` passes with exact q4/q5/q6/q4_h and dense-order q6_h/q5_h
+within 4/1 F16 ULP. VGPR dropped to 160 (Q5_K) / 166 (Q6_K) with 0 spills. In
+same-process real-weight A/B against the pre-change shim, interleaved medians
+were q5 2.413 vs 2.871 ms (skew) and q6 2.742 vs 3.265 ms (uniform); direct
+interleaved Gufo comparison on the shared GPU had vein equal or faster
+(q5 2.679 vs 2.716, q6 3.029 vs 3.607 uniform; q5 2.939 vs 3.174, q6 3.274 vs
+3.866 skew). A two-stage ping-pong loop rewrite was tried and reverted
+(slower: 2.507 vs 2.285 ms Q5_K, 177 vs 160 VGPR).
+Full-model checks on `long.i32` with the new kernels: top1 matched Gufo baseline
+at both N=1024 (748, logit 23.0874 vs 23.0993) and N=4096 (321, logit 25.5255
+vs 25.5368); `decode-gen N=1024 K=16` generated the same 16 token IDs as
+baseline (Blood teacher-forced prefill agreement 16/16, baseline 15/16).
+Current N=4096 last-sample hash is `17511036006614925126` (full logits
+`15196733038750128831`); the earlier documented `12908493355752779822` /
+`10411345115650449594` hashes predate the lane remap. Full-model hashes change
+slightly at the ULP level as expected; top1 is unchanged.
+
 
 Two further memory-path experiments on the paired gate/up kernel were rejected
 by same-process A/B on the gfx1151 card:
@@ -849,9 +928,19 @@ same-process old-vs-new runs on gfx1151 gave **+3.6-5.2%** on
 `12288x4096x2048`, **+1.6-2.5%** on `4096x4096x4096`, **+1%** on
 `12288x1024x2048`, and neutral (±2%) elsewhere, with bit-identical outputs
 (`bad=0`, `diff_old_new=0`).
-The earlier 256x64 `k_q8f16gemm_wmma` remains as the transposed `[m,n]`
-variant; `gufo_host/blood_dense.hip.cpp` routes stride-0 Q8_0xF16 prefill
-calls to `k_q8f16reg_wmma` when `VEIN_BLOOD_DENSE_DIR` points at its `.hsaco`.
+The pure-Blood `k_q8f16reg_wmma` stores each prefetched activation vector into
+the next LDS double buffer immediately after loading it, keeping the global
+loads at the loop head instead of sinking them to the barrier (193 VGPRs,
+26 SGPRs, 0 spills; ~26-31 TF on `1024x4096x2048`, `bad=0` on all verify
+shapes). It also takes an activation row stride (`stride` i32; 0 means `k`),
+so the padded `ssm_out` rows (`k + 32` for batch >= 1024) run in pure Blood
+too: on gfx1151 the 40-byte ABI matches Gufo `SsmOutGemm` at
+`2048x4096x4096` (~36.7 vs 36.5 TF) and is faster at `1024x4096x4096`
+(~35.7 vs 33.3 TF), with `bad=0` against Gufo. The earlier 256x64
+`k_q8f16gemm_wmma` remains as the transposed `[m,n]` variant;
+`gufo_host/blood_dense.hip.cpp` routes both contiguous and padded Q8_0xF16
+prefill calls to `k_q8f16reg_wmma` when `VEIN_BLOOD_DENSE_DIR` points at its
+`.hsaco` (36-byte contiguous ABI is still accepted for legacy builds).
 
 Limits: one fixed 1024-element workgroup array (4096 B, reused as u32/i32/f32);
 scalar u32/i32/byte/f32 ops only (no f32 vector/wave/e4m3 ops, no atomics);
@@ -900,3 +989,9 @@ plain `DenseF16Gemm` was 7.452 ms (27.7 TF). Splitting fused `ssm_in` into
 Blood dense + `gdn_unconv` therefore gives no single-prefill win; the packed
 prefill server path keeps the split projection because it shares weights
 across requests.
+
+**RADV verification (gfx1151)**: `just test-lavapipe` also passes with
+`LAVAPIPE_ICD=<mesa>/share/vulkan/icd.d/radeon_icd.x86_64.json` for all six
+cooperative SPIR-V kernels (`blocksum`, `blocksum_wave`, `i8gemm`, `rmsnorm`,
+`f32gemm`, `f32sum`), including partial/non-square shapes (`n=1000`,
+`96x80x128`, `rows=17`) with `bad=0`.

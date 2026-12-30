@@ -1,0 +1,213 @@
+namespace app;
+
+@inline(always) @overflow(wrap) @device priv fn q4k_smem_load8(idx: i32) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        std.gpu.smem_ld_f32(idx),
+        std.gpu.smem_ld_f32(idx + 1),
+        std.gpu.smem_ld_f32(idx + 2),
+        std.gpu.smem_ld_f32(idx + 3),
+        std.gpu.smem_ld_f32(idx + 4),
+        std.gpu.smem_ld_f32(idx + 5),
+        std.gpu.smem_ld_f32(idx + 6),
+        std.gpu.smem_ld_f32(idx + 7),
+    ])
+}
+
+@inline(always) @overflow(wrap) @device priv fn q4k_sum4(v: simd<i32, 4>) -> i32 {
+    let a0 = std.gpu.sdot4(v.lane(0u64).to_u32(), 0x01010101u32, 0)
+    let a1 = std.gpu.sdot4(v.lane(1u64).to_u32(), 0x01010101u32, a0)
+    let a2 = std.gpu.sdot4(v.lane(2u64).to_u32(), 0x01010101u32, a1)
+    std.gpu.sdot4(v.lane(3u64).to_u32(), 0x01010101u32, a2)
+}
+
+@inline(always) @overflow(wrap) @device priv fn q4k_accum(
+    avlo: simd<i32, 4>, avhi: simd<i32, 4>,
+    bvl: simd<i32, 4>, bvh: simd<i32, 4>,
+    vw1: simd<f32, 8>, vw2: simd<f32, 8>,
+    da: f32, sums: f32,
+) -> simd<f32, 8> {
+    let zero8 = std.simd.i32x8.splat(0)
+    let dab = std.simd.f32x8.splat(da)
+    let sv1 = vw1 * dab
+    let sv2 = (vw2 * dab) * std.simd.f32x8.splat(sums)
+    let dotlo = std.gpu.wmma_i8_i32(avlo, bvl, zero8)
+    let doti = std.gpu.wmma_i8_i32(avhi, bvh, dotlo)
+    sv1 * doti.to_f32() - sv2
+}
+
+@inline(always) @overflow(wrap) @device priv fn q4k_rh(
+    a: u64, rh: i32, j: i32, qoff: u64, qboff: u64, q4row: u64, odd: i32,
+    as_row: i32, aok: bool,
+    b0l: simd<i32, 4>, b0h: simd<i32, 4>, b1l: simd<i32, 4>, b1h: simd<i32, 4>,
+    da0: f32, da1: f32, sums0: f32, sums1: f32,
+) -> (simd<f32, 8>, simd<f32, 8>) {
+    let vgrp = (rh << 1) | odd
+    let vbase = (vgrp << 4) + j * 64
+    let vw1 = q4k_smem_load8(vbase)
+    let vw2 = q4k_smem_load8(vbase + 8)
+    let abq = as_row.to_u64() * q4row + qboff
+    let aoff = abq + qoff
+    let zero8 = std.simd.i32x8.splat(0)
+    let aqw = if aok { std.gpu.ld_u32x8_at(a, aoff) } else { zero8 }
+    let mask = std.simd.i32x8.splat(0x0F0F0F0F)
+    let aqn1 = if (j & 1) == 0 { aqw & mask } else { (aqw >> std.simd.i32x8.splat(4)) & mask }
+    let avlo = std.simd.i32x4.from_array([aqn1.lane(0u64), aqn1.lane(1u64), aqn1.lane(2u64), aqn1.lane(3u64)])
+    let avhi = std.simd.i32x4.from_array([aqn1.lane(4u64), aqn1.lane(5u64), aqn1.lane(6u64), aqn1.lane(7u64)])
+    let d0 = q4k_accum(avlo, avhi, b0l, b0h, vw1, vw2, da0, sums0)
+    let d1 = q4k_accum(avlo, avhi, b1l, b1h, vw1, vw2, da1, sums1)
+    (d0, d1)
+}
+
+@inline(always) @overflow(wrap) @device priv fn q4k_subblock(
+    a: u64, b: u64, j: i32, qboff: u64, qbb8: u64, q4row: u64, q8row: u64, odd: i32,
+    as0: i32, aok0: bool, as1: i32, aok1: bool, bs0: i32, bok0: bool, bs1: i32, bok1: bool,
+) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let qoff = 16u64 + 32u64 * (j >> 1).to_u64()
+    let bj = qbb8 + j.to_u64() * 34u64
+    let b0blk = bs0.to_u64() * q8row + bj
+    let b1blk = bs1.to_u64() * q8row + bj
+    let da0 = if bok0 { std.gpu.ld_half_f32(b, b0blk / 2u64) } else { 0.0f32 }
+    let da1 = if bok1 { std.gpu.ld_half_f32(b, b1blk / 2u64) } else { 0.0f32 }
+    let zero4 = std.simd.i32x4.splat(0)
+    let b0l = if bok0 { std.gpu.ld_u32x4_at2(b, b0blk + 2u64) } else { zero4 }
+    let b0h = if bok0 { std.gpu.ld_u32x4_at2(b, b0blk + 18u64) } else { zero4 }
+    let b1l = if bok1 { std.gpu.ld_u32x4_at2(b, b1blk + 2u64) } else { zero4 }
+    let b1h = if bok1 { std.gpu.ld_u32x4_at2(b, b1blk + 18u64) } else { zero4 }
+    let sums0 = (q4k_sum4(b0l) + q4k_sum4(b0h)).to_f32()
+    let sums1 = (q4k_sum4(b1l) + q4k_sum4(b1h)).to_f32()
+    let (d00, d01) = q4k_rh(a, 0, j, qoff, qboff, q4row, odd, as0, aok0, b0l, b0h, b1l, b1h, da0, da1, sums0, sums1)
+    let (d10, d11) = q4k_rh(a, 1, j, qoff, qboff, q4row, odd, as1, aok1, b0l, b0h, b1l, b1h, da0, da1, sums0, sums1)
+    (d00, d01, d10, d11)
+}
+
+@inline(always) @overflow(wrap) @device priv fn q4k_decode_scales(a: u64, rldblk: u64, lane: i32) {
+    let hdr = std.gpu.ld_u32x4_at(a, rldblk)
+    let sdh = hdr.lane(0u64).to_u32()
+    let sdw0 = hdr.lane(1u64).to_u32()
+    let sdw1 = hdr.lane(2u64).to_u32()
+    let sdw2 = hdr.lane(3u64).to_u32()
+    let sddf = std.f16.from_bits((sdh & 0xFFFFu32).to_u16()).to_f32()
+    let sddmf = std.f16.from_bits((sdh >> 16u32).to_u16()).to_f32()
+    let sgrh = lane >> 4
+    let sgodd = lane & 1
+    let sg = sgrh << 1
+    let sgrp = sg | sgodd
+    let sglane = lane & 14
+    let slk = sglane >> 1
+    let sg16 = sgrp << 4
+    let sgoff = sg16 + slk
+    let j: i32 = 0
+    while j < 8 {
+        let sc: u32 = if j < 4 {
+            (sdw0 >> (8u32 * j.to_u32())) & 63u32
+        } else {
+            let jj = j - 4
+            ((sdw2 >> (8u32 * jj.to_u32())) & 15u32) | (((sdw0 >> (8u32 * jj.to_u32() + 6u32)) & 3u32) << 4u32)
+        }
+        let mn: u32 = if j < 4 {
+            (sdw1 >> (8u32 * j.to_u32())) & 63u32
+        } else {
+            let jj = j - 4
+            ((sdw2 >> (8u32 * jj.to_u32() + 4u32)) & 15u32) | (((sdw1 >> (8u32 * jj.to_u32() + 6u32)) & 3u32) << 4u32)
+        }
+        let sdw1r = sddf * sc.to_f32()
+        let sdw2r = sddmf * mn.to_f32()
+        let sdidx = sgoff + j * 64
+        std.gpu.smem_st_f32(sdidx, sdw1r)
+        std.gpu.smem_st_f32(sdidx + 8, sdw2r)
+        j += 1
+    }
+}
+
+@inline(always) @overflow(wrap) @device priv fn q4k_tile(a: u64, b: u64, row0: i32, col0: i32, m: i32, n: i32, k: i32, lane: i32) {
+    let slot = lane & 15
+    let odd = lane >> 4
+    let arow0 = row0 + slot
+    let arow1 = arow0 + 16
+    let bcol0 = col0 + slot
+    let bcol1 = bcol0 + 16
+    let aok0 = arow0 < m
+    let aok1 = arow1 < m
+    let bok0 = bcol0 < n
+    let bok1 = bcol1 < n
+    let as0 = if aok0 { arow0 } else { 0 }
+    let as1 = if aok1 { arow1 } else { 0 }
+    let bs0 = if bok0 { bcol0 } else { 0 }
+    let bs1 = if bok1 { bcol1 } else { 0 }
+    let nq = k >> 8
+    let nb32 = k >> 5
+    let q4row = nq.to_u64() * 144u64
+    let q8row = nb32.to_u64() * 34u64
+    let cbase = lane * 32
+    let zero4 = std.simd.i32x4.splat(0)
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    let acc2 = std.simd.f32x8.splat(0.0f32)
+    let acc3 = std.simd.f32x8.splat(0.0f32)
+    let qb: i32 = 0
+    while qb < nq {
+        let qboff = qb.to_u64() * 144u64
+        let qbb8 = qb.to_u64() * 272u64
+        let rld = row0 + lane
+        let rlds = if rld < m { rld } else { 0 }
+        let rldblk = rlds.to_u64() * q4row + qboff
+        q4k_decode_scales(a, rldblk, lane)
+        std.gpu.sync()
+        let j: i32 = 0
+        while j < 8 {
+            let (u0, u1, u2, u3) = q4k_subblock(a, b, j, qboff, qbb8, q4row, q8row, odd, as0, aok0, as1, aok1, bs0, bok0, bs1, bok1)
+            acc0 = acc0 + u0
+            acc1 = acc1 + u1
+            acc2 = acc2 + u2
+            acc3 = acc3 + u3
+            j += 1
+        }
+        std.gpu.sync()
+        qb += 1
+    }
+    let d0 = std.simd.f32x8.to_array(acc0)
+    let d1 = std.simd.f32x8.to_array(acc1)
+    let d2 = std.simd.f32x8.to_array(acc2)
+    let d3 = std.simd.f32x8.to_array(acc3)
+    let q: u64 = 0u64
+    while q < 8u64 {
+        std.gpu.smem_st_f32(cbase + q.to_i32(), d0[q])
+        std.gpu.smem_st_f32(cbase + 8 + q.to_i32(), d1[q])
+        std.gpu.smem_st_f32(cbase + 16 + q.to_i32(), d2[q])
+        std.gpu.smem_st_f32(cbase + 24 + q.to_i32(), d3[q])
+        q += 1u64
+    }
+}
+
+@overflow(wrap)
+@kernel("k_q4kgemm_wmma_kernel")
+pub fn k_q4kgemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
+    std.gpu.launch_bounds(32, 1)
+    let lane = std.gpu.tid()
+    let slot = lane & 15
+    let odd = lane >> 4
+    let row0 = std.gpu.bid_x().to_i32() * 32
+    let col0 = std.gpu.bid_y().to_i32() * 32
+    q4k_tile(a, b, row0, col0, m, n, k, lane)
+    let cbase = lane * 32
+    let t: i32 = 0
+    while t < 4 {
+        let rh = t >> 1
+        let ch = t & 1
+        let row_base = row0 + rh * 16
+        let col_base = col0 + ch * 16
+        let col = col_base + slot
+        let acc_base = cbase + t * 8
+        let ii: i32 = 0
+        while ii < 8 {
+            let yr = row_base + ii * 2 + odd
+            if yr < m && col < n {
+                std.gpu.st_f32(y, yr.to_u64() * n.to_u64() + col.to_u64(), std.gpu.smem_ld_f32(acc_base + ii))
+            }
+            ii += 1
+        }
+        t += 1
+    }
+}
+
+pub fn main() {}

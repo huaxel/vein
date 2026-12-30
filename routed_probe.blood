@@ -33,6 +33,9 @@ pub struct RoutedReport {
 }
 
 pub fn run_routed_probe(gguf: str, tensor_name: str, tokens: u64, top_k: u64, seed: u64, reps: u64, spv: str, version: u64, bm: u64, placement: u64) -> RoutedReport needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    if tokens == 0u64 || top_k == 0u64 || reps == 0u64 || (version != 1u64 && version != 2u64) || (bm != 64u64 && bm != 128u64 && bm != 256u64) {
+        fail std.Malformed { at: 20_000u64 }
+    }
     // ---- locate and read the expert tensor ----
     let all = read_tensors(gguf)?
     let found: Option<u64> = .None
@@ -246,7 +249,8 @@ pub fn routed_report_text(r: RoutedReport) -> str {
     out.push_u64(r.real_rows)
     out.push(" pad_frac=")
     let padded = r.tiles * r.tile
-    std.text.push_f64(mut out, 1.0 - r.real_rows.to_f64() / padded.to_f64(), 3u8)
+    let pad_frac = if padded > 0u64 { 1.0 - r.real_rows.to_f64() / padded.to_f64() } else { 0.0 }
+    std.text.push_f64(mut out, pad_frac, 3u8)
     out.push("\nmemory: type=")
     out.push_u64(r.mem_type.to_u64())
     out.push(" heap=")

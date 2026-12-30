@@ -217,6 +217,9 @@ priv fn collect_top(row: [f32], c: SamplerConfig, pens: [Penalty], maxima: [f64]
 
 /// selected.rs: select_row (top_k > 0) + filter + normalize_selected.
 pub fn topk_distribution(row: [f32], cfg: TopKConfig, pens: [Penalty], tuned: bool, mut out: Vec<Cand>) needs { LibM } fails { std.Malformed } {
+    if row.len == 0u64 || cfg.temperature <= 0.0f32 {
+        fail std.Malformed { at: 0 }
+    }
     let (maxima, finite_blocks) = block_maxima(row, cfg.pen, pens)?
     let minimum_keep = if cfg.min_keep > 1 { cfg.min_keep } else { 1u64 }
     let limit = if cfg.top_k > minimum_keep { cfg.top_k } else { minimum_keep }
@@ -328,6 +331,9 @@ priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
 /// draw over every row per case. Appends, for the last pass, each row's drawn
 /// token, entry count and (token, f64 bits) entries to `digest`.
 pub fn topk_bench(rows: [f32], vocab: u64, pens: [Penalty], reps: u64, seed: u64, tuned: bool, mut digest: Vec<u8>) -> str needs { std.sys.Clock, LibM } fails { std.Malformed } {
+    if vocab == 0u64 || reps == 0u64 || rows.len < vocab || rows.len % vocab != 0 {
+        fail std.Malformed { at: 0 }
+    }
     let n_rows = rows.len / vocab
     let text = ""
     let none: Vec<Penalty> = Vec.new()

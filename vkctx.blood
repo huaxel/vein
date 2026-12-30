@@ -55,14 +55,24 @@ pub fn vk_ctx_new() -> VkCtx needs { std.Unsafe, CRt, VkSys } fails { std.Malfor
     vk_ctx_new_placed(MEM_DEVICE)?
 }
 
+/// Minimal Vulkan context for transfer/copy probes: picks any TRANSFER or
+/// COMPUTE queue, requests no Vulkan 1.1+/cooperative-matrix features or
+/// extensions, and selects the first DEVICE_LOCAL memory type.
+pub fn vk_ctx_new_transfer() -> VkCtx needs { std.Unsafe, CRt, VkSys } fails { std.Malformed } {
+    vk_ctx_create(MEM_DEVICE_LOCAL, false)?
+}
+
 /// Buffer placement: MEM_DEVICE takes the first DEVICE_LOCAL | HOST_VISIBLE |
 /// HOST_COHERENT type (on Strix Halo RADV that is type 3, heap 1, which the
 /// kernel may back with the 512 MiB VRAM carveout for small buffers);
 /// MEM_HOST takes the first HOST_VISIBLE | HOST_COHERENT type without
 /// DEVICE_LOCAL (system memory / GTT, where real model weights live; the
-/// analogue of GGML_VK_PREFER_HOST_MEMORY=1).
+/// analogue of GGML_VK_PREFER_HOST_MEMORY=1);
+/// MEM_DEVICE_LOCAL takes the first DEVICE_LOCAL type without requiring
+/// HOST_VISIBLE (works on discrete GPUs with unmapped VRAM as well as UMA).
 pub const MEM_DEVICE: u64 = 0
 pub const MEM_HOST: u64 = 1
+pub const MEM_DEVICE_LOCAL: u64 = 2
 
 /// Index of the memory type `placement` selects from (flags per type), or
 /// None. Pure, so the selection rule is unit-tested.
@@ -70,7 +80,13 @@ pub fn pick_mem_type(flags: [u32], placement: u64) -> Option<u64> {
     let i: u64 = 0
     while i < flags.len {
         let f = flags[i]
-        let ok = if placement == MEM_HOST { (f & 6u32) == 6u32 && (f & 1u32) == 0u32 } else { (f & 7u32) == 7u32 }
+        let ok = if placement == MEM_HOST {
+            (f & 6u32) == 6u32 && (f & 1u32) == 0u32
+        } else if placement == MEM_DEVICE_LOCAL {
+            (f & 1u32) != 0u32
+        } else {
+            (f & 7u32) == 7u32
+        }
         if ok {
             return Option.Some(i)
         }
@@ -80,6 +96,10 @@ pub fn pick_mem_type(flags: [u32], placement: u64) -> Option<u64> {
 }
 
 pub fn vk_ctx_new_placed(placement: u64) -> VkCtx needs { std.Unsafe, CRt, VkSys } fails { std.Malformed } {
+    vk_ctx_create(placement, true)?
+}
+
+priv fn vk_ctx_create(placement: u64, compute_features: bool) -> VkCtx needs { std.Unsafe, CRt, VkSys } fails { std.Malformed } {
     // VkApplicationInfo: sType@0 pNext@8 pAppName@16 appVer@24 pEngine@32 engVer@40 apiVer@44 (48)
     let app = blob(48)?
     put32(app, 44, 4_206_592u32) // 1.3
@@ -100,7 +120,7 @@ pub fn vk_ctx_new_placed(placement: u64) -> VkCtx needs { std.Unsafe, CRt, VkSys
     cm_ok(VkSys.vkEnumeratePhysicalDevices(instance, count, pds), 4)?
     let physical = get64(pds, 0)
 
-    // Queue family with COMPUTE (VkQueueFamilyProperties is 24 bytes, flags@0).
+    // Queue family with COMPUTE (or TRANSFER|COMPUTE for minimal transfer contexts).
     let qcount = blob(8)?
     VkSys.vkGetPhysicalDeviceQueueFamilyProperties(physical, qcount, 0u64)
     let nq = get32(qcount, 0).to_u64()
@@ -110,7 +130,9 @@ pub fn vk_ctx_new_placed(placement: u64) -> VkCtx needs { std.Unsafe, CRt, VkSys
     let found = false
     let qi: u64 = 0
     while qi < nq {
-        if (get32(qprops, qi * 24) & 2u32) != 0u32 {
+        let flags = get32(qprops, qi * 24)
+        let q_ok = if compute_features { (flags & 2u32) != 0u32 } else { (flags & 4u32) != 0u32 || (flags & 2u32) != 0u32 }
+        if q_ok {
             qfam = qi.to_u32()
             found = true
             break
@@ -121,32 +143,6 @@ pub fn vk_ctx_new_placed(placement: u64) -> VkCtx needs { std.Unsafe, CRt, VkSys
         fail std.Malformed { at: 10_005u64 }
     }
 
-    // VkPhysicalDeviceVulkan13Features (sType 53): subgroupSizeControl idx7 @44, computeFullSubgroups idx8 @48 (80)
-    let f13 = blob(80)?
-    put32(f13, 0, 53u32)
-    put32(f13, 44, 1u32)
-    put32(f13, 48, 1u32)
-    // VkPhysicalDeviceVulkan12Features (sType 51): storageBuffer8BitAccess idx2 @24, shaderFloat16 idx7 @44,
-    // shaderInt8 idx8 @48, vulkanMemoryModel idx41 @180, vulkanMemoryModelDeviceScope idx42 @184 (208)
-    let f12 = blob(208)?
-    put32(f12, 0, 51u32)
-    put64(f12, 8, f13)
-    put32(f12, 24, 1u32)
-    put32(f12, 44, 1u32)
-    put32(f12, 48, 1u32)
-    put32(f12, 180, 1u32)
-    put32(f12, 184, 1u32)
-    // VkPhysicalDeviceVulkan11Features (sType 49): storageBuffer16BitAccess idx0 @16 (64)
-    let f11 = blob(64)?
-    put32(f11, 0, 49u32)
-    put64(f11, 8, f12)
-    put32(f11, 16, 1u32)
-    // VkPhysicalDeviceCooperativeMatrixFeaturesKHR (sType 1000506000): cooperativeMatrix @16 (24)
-    let fcm = blob(24)?
-    put32(fcm, 0, 1_000_506_000u32)
-    put64(fcm, 8, f11)
-    put32(fcm, 16, 1u32)
-
     let prio = blob(8)?
     std.ffi.MutPtr<f32>.from_raw(prio).write(1.0f32)
     // VkDeviceQueueCreateInfo: sType@0 pNext@8 flags@16 qfi@20 count@24 pPrio@32 (40)
@@ -155,20 +151,58 @@ pub fn vk_ctx_new_placed(placement: u64) -> VkCtx needs { std.Unsafe, CRt, VkSys
     put32(qci, 20, qfam)
     put32(qci, 24, 1u32)
     put64(qci, 32, prio)
-    let ext_name = cstr("VK_KHR_cooperative_matrix")?
-    let ext_arr = blob(8)?
-    put64(ext_arr, 0, ext_name)
     // VkDeviceCreateInfo: sType@0 pNext@8 flags@16 qciCount@20 pQci@24 layers@32/40 extCount@48 ppExt@56 pFeatures@64 (72)
     let dci = blob(72)?
     put32(dci, 0, 3u32)
-    put64(dci, 8, fcm)
     put32(dci, 20, 1u32)
     put64(dci, 24, qci)
-    put32(dci, 48, 1u32)
-    put64(dci, 56, ext_arr)
+    let f13: u64 = 0u64
+    let f12: u64 = 0u64
+    let f11: u64 = 0u64
+    let fcm: u64 = 0u64
+    let ext_name: u64 = 0u64
+    let ext_arr: u64 = 0u64
+    if compute_features {
+        // VkPhysicalDeviceVulkan13Features (sType 53): subgroupSizeControl idx7 @44, computeFullSubgroups idx8 @48 (80)
+        f13 = blob(80)?
+        put32(f13, 0, 53u32)
+        put32(f13, 44, 1u32)
+        put32(f13, 48, 1u32)
+        // VkPhysicalDeviceVulkan12Features (sType 51): storageBuffer8BitAccess idx2 @24, shaderFloat16 idx7 @44,
+        // shaderInt8 idx8 @48, vulkanMemoryModel idx41 @180, vulkanMemoryModelDeviceScope idx42 @184 (208)
+        f12 = blob(208)?
+        put32(f12, 0, 51u32)
+        put64(f12, 8, f13)
+        put32(f12, 24, 1u32)
+        put32(f12, 44, 1u32)
+        put32(f12, 48, 1u32)
+        put32(f12, 180, 1u32)
+        put32(f12, 184, 1u32)
+        // VkPhysicalDeviceVulkan11Features (sType 49): storageBuffer16BitAccess idx0 @16 (64)
+        f11 = blob(64)?
+        put32(f11, 0, 49u32)
+        put64(f11, 8, f12)
+        put32(f11, 16, 1u32)
+        // VkPhysicalDeviceCooperativeMatrixFeaturesKHR (sType 1000506000): cooperativeMatrix @16 (24)
+        fcm = blob(24)?
+        put32(fcm, 0, 1_000_506_000u32)
+        put64(fcm, 8, f11)
+        put32(fcm, 16, 1u32)
+        ext_name = cstr("VK_KHR_cooperative_matrix")?
+        ext_arr = blob(8)?
+        put64(ext_arr, 0, ext_name)
+        put64(dci, 8, fcm)
+        put32(dci, 48, 1u32)
+        put64(dci, 56, ext_arr)
+    }
     let dev_out = blob(8)?
     cm_ok(VkSys.vkCreateDevice(physical, dci, 0u64, dev_out), 9)?
     let device = get64(dev_out, 0)
+    if compute_features {
+        for b in [f13, f12, f11, fcm, ext_name, ext_arr] {
+            free_blob(b)
+        }
+    }
     let q_out = blob(8)?
     VkSys.vkGetDeviceQueue(device, qfam, 0u32, q_out)
     let queue = get64(q_out, 0)
@@ -223,7 +257,7 @@ pub fn vk_ctx_new_placed(placement: u64) -> VkCtx needs { std.Unsafe, CRt, VkSys
     put32(submit, 40, 1u32)
     put64(submit, 48, cb_arr)
 
-    for b in [app, ici, inst_out, count, pds, qcount, qprops, f13, f12, f11, fcm, prio, qci, ext_name, ext_arr, dci, dev_out, q_out, mprops, cpci, cp_out, cbai, fci] {
+    for b in [app, ici, inst_out, count, pds, qcount, qprops, prio, qci, dci, dev_out, q_out, mprops, cpci, cp_out, cbai, fci] {
         free_blob(b)
     }
     VkCtx {
@@ -254,16 +288,113 @@ pub fn vk_ctx_free(ctx: VkCtx) needs { std.Unsafe, CRt, VkSys } {
     free_blob(ctx.submit_info)
 }
 
+/// Unmapped buffer bound to `ctx.mem_type` with explicit `usage` flags.
+pub fn vk_buf_device(ctx: VkCtx, size: u64, usage: u32, site: u64) -> VkBuf needs { std.Unsafe, CRt, VkSys } fails { std.Malformed } {
+    // VkBufferCreateInfo: sType@0 pNext@8 flags@16 size@24 usage@32 sharing@36 qfiCount@40 pQfi@48 (56)
+    let bci = blob(56)?
+    put32(bci, 0, 12u32)
+    put64(bci, 24, size)
+    put32(bci, 32, usage)
+    let out = blob(8)?
+    cm_ok(VkSys.vkCreateBuffer(ctx.device, bci, 0u64, out), site)?
+    let buffer = get64(out, 0)
+    // VkMemoryRequirements: size@0 alignment@8 memoryTypeBits@16 (24)
+    let req = blob(24)?
+    VkSys.vkGetBufferMemoryRequirements(ctx.device, buffer, req)
+    // VkMemoryAllocateInfo: sType@0 pNext@8 allocationSize@16 memoryTypeIndex@24 (32)
+    let mai = blob(32)?
+    put32(mai, 0, 5u32)
+    put64(mai, 16, get64(req, 0))
+    put32(mai, 24, ctx.mem_type)
+    let mout = blob(8)?
+    cm_ok(VkSys.vkAllocateMemory(ctx.device, mai, 0u64, mout), site + 1)?
+    let memory = get64(mout, 0)
+    cm_ok(VkSys.vkBindBufferMemory(ctx.device, buffer, memory, 0u64), site + 2)?
+    for b in [bci, out, req, mai, mout] {
+        free_blob(b)
+    }
+    VkBuf { buffer, memory, mapped: 0u64, size }
+}
+
+pub fn vk_buf_device_free(ctx: VkCtx, b: VkBuf) needs { VkSys } {
+    VkSys.vkDestroyBuffer(ctx.device, b.buffer, 0u64)
+    VkSys.vkFreeMemory(ctx.device, b.memory, 0u64)
+}
+
+/// Records, submits, and waits for a single vkCmdCopyBuffer; returns wall nanoseconds.
+pub fn vk_copy_buffer(ctx: VkCtx, src: VkBuf, dst: VkBuf, size: u64) -> u64 needs { std.Unsafe, CRt, VkSys, std.sys.Clock } fails { std.Malformed } {
+    // VkBufferCopy: srcOffset@0 dstOffset@8 size@16 (24)
+    let copy_region = blob(24)?
+    put64(copy_region, 16, size)
+    cm_ok(VkSys.vkResetCommandBuffer(ctx.cb, 0u32), 40)?
+    cm_ok(VkSys.vkResetFences(ctx.device, 1u32, ctx.fence_arr), 41)?
+    cm_ok(VkSys.vkBeginCommandBuffer(ctx.cb, ctx.begin_info), 42)?
+    VkSys.vkCmdCopyBuffer(ctx.cb, src.buffer, dst.buffer, 1u32, copy_region)
+    free_blob(copy_region)
+    cm_ok(VkSys.vkEndCommandBuffer(ctx.cb), 43)?
+    let t0 = std.sys.Clock.now()
+    cm_ok(VkSys.vkQueueSubmit(ctx.queue, 1u32, ctx.submit_info, ctx.fence), 44)?
+    cm_ok(VkSys.vkWaitForFences(ctx.device, 1u32, ctx.fence_arr, 1u32, 18_446_744_073_709_551_615u64), 45)?
+    let t1 = std.sys.Clock.now()
+    if t1 > t0 { t1 - t0 } else { 1u64 }
+}
+
 /// Storage buffer bound to persistently mapped UMA memory.
 pub fn vk_buf(ctx: VkCtx, size: u64, site: u64) -> VkBuf needs { std.Unsafe, CRt, VkSys, VkCompute } fails { std.Malformed } {
-    let (buffer, memory, mapped) = cm_buffer(ctx.device, size, ctx.mem_type, site)?
-    VkBuf { buffer, memory, mapped, size }
+    let b = vk_buf_device(ctx, size, 0x23u32, site)? // TRANSFER_SRC | TRANSFER_DST | STORAGE_BUFFER
+    let mapped_out = blob(8)?
+    cm_ok(VkCompute.vkMapMemory(ctx.device, b.memory, 0u64, 18_446_744_073_709_551_615u64, 0u32, mapped_out), site + 3)?
+    let mapped = get64(mapped_out, 0)
+    free_blob(mapped_out)
+    VkBuf { buffer: b.buffer, memory: b.memory, mapped, size }
 }
 
 pub fn vk_buf_free(ctx: VkCtx, b: VkBuf) needs { VkSys, VkCompute } {
     VkCompute.vkUnmapMemory(ctx.device, b.memory)
     VkSys.vkDestroyBuffer(ctx.device, b.buffer, 0u64)
     VkSys.vkFreeMemory(ctx.device, b.memory, 0u64)
+}
+
+/// First `OpEntryPoint` name in a SPIR-V module (the legacy shims name it
+/// `main`; pure-Blood kernels use their `k_*_kernel` symbol). Fails on a
+/// malformed module instead of silently falling back to `main`.
+priv fn spirv_entry_point(view: [u8], n: u64) -> str fails { std.Malformed } {
+    if n < 20u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    if std.bytes.load_u32_le(view, 0u64) != 0x07230203u32 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let off: u64 = 20u64
+    while off + 4u64 <= n {
+        let w0 = std.bytes.load_u32_le(view, off)
+        let wc = (w0 >> 16).to_u64()
+        if wc == 0u64 || off + wc * 4u64 > n {
+            fail std.Malformed { at: off }
+        }
+        if (w0 & 0xFFFFu32) == 15u32 && wc >= 4u64 {
+            let name: str = ""
+            let p: u64 = off + 12u64
+            let end = off + wc * 4u64
+            while p < end {
+                let b = view[p]
+                if b == 0u8 {
+                    if name.len() == 0u64 {
+                        fail std.Malformed { at: p }
+                    }
+                    return name
+                }
+                if b >= 128u8 {
+                    fail std.Malformed { at: p }
+                }
+                std.text.push_byte(mut name, b)
+                p += 1
+            }
+            fail std.Malformed { at: end }
+        }
+        off += wc * 4u64
+    }
+    fail std.Malformed { at: n }
 }
 
 /// Compute pipeline over `n_bindings` storage buffers (bindings 0..n-1) with a
@@ -314,6 +445,7 @@ pub fn vk_pipe(ctx: VkCtx, spv: str, n_bindings: u64, push_size: u32, spec: u64,
     let code_blob = blob(n)?
     let cw = std.ffi.MutPtr<u8>.from_raw(code_blob)
     let view = code.view_of()
+    let entry_name = spirv_entry_point(view, n)?
     let ci: u64 = 0
     while ci < n {
         cw.write_at(ci, view[ci])
@@ -331,7 +463,7 @@ pub fn vk_pipe(ctx: VkCtx, spv: str, n_bindings: u64, push_size: u32, spec: u64,
     let rsg = blob(24)?
     put32(rsg, 0, 1_000_225_001u32)
     put32(rsg, 16, required_sg)
-    let entry = cstr("main")?
+    let entry = cstr(entry_name)?
     // VkComputePipelineCreateInfo: sType@0 pNext@8 flags@16 stage@24..72 layout@72 base@80 baseIdx@88 (96)
     // embedded VkPipelineShaderStageCreateInfo: sType@0 pNext@8 flags@16 stage@20 module@24 pName@32 pSpec@40 (48)
     let cpi = blob(96)?
@@ -445,4 +577,81 @@ pub fn vk_pipe_free(ctx: VkCtx, pipe: VkPipe) needs { std.Unsafe, CRt, VkCompute
     VkCompute.vkDestroyDescriptorSetLayout(ctx.device, pipe.dsl, 0u64)
     free_blob(pipe.dsl_arr)
     free_blob(pipe.set_arr)
+}
+
+
+priv fn spirv_entry_test_result(m: std.bytes.Bytes) -> str {
+    let v = m.view_of()
+    try {
+        spirv_entry_point(v, v.len())?
+    } catch {
+        std.Malformed { .. } => "malformed",
+    }
+}
+
+test "spirv_entry_point finds the entry name and rejects malformed modules" {
+    let good = std.bytes.Bytes.new()
+    good.push_u32_le(0x07230203u32)
+    good.push_u32_le(0x00010600u32)
+    good.push_u32_le(0u32)
+    good.push_u32_le(1u32)
+    good.push_u32_le(0u32)
+    good.push_u32_le((5u32 << 16) | 15u32)
+    good.push_u32_le(5u32)
+    good.push_u32_le(1u32)
+    good.push_u32_le(0x6e69616du32) // "main"
+    good.push_u32_le(0u32)
+    assert spirv_entry_test_result(good) == "main"
+
+    let bad_magic = std.bytes.Bytes.new()
+    bad_magic.push_u32_le(0u32)
+    bad_magic.push_u32_le(0x00010600u32)
+    bad_magic.push_u32_le(0u32)
+    bad_magic.push_u32_le(1u32)
+    bad_magic.push_u32_le(0u32)
+    assert spirv_entry_test_result(bad_magic) == "malformed"
+
+    let no_entry = std.bytes.Bytes.new()
+    no_entry.push_u32_le(0x07230203u32)
+    no_entry.push_u32_le(0x00010600u32)
+    no_entry.push_u32_le(0u32)
+    no_entry.push_u32_le(1u32)
+    no_entry.push_u32_le(0u32)
+    assert spirv_entry_test_result(no_entry) == "malformed"
+
+    let empty_name = std.bytes.Bytes.new()
+    empty_name.push_u32_le(0x07230203u32)
+    empty_name.push_u32_le(0x00010600u32)
+    empty_name.push_u32_le(0u32)
+    empty_name.push_u32_le(1u32)
+    empty_name.push_u32_le(0u32)
+    empty_name.push_u32_le((4u32 << 16) | 15u32)
+    empty_name.push_u32_le(5u32)
+    empty_name.push_u32_le(1u32)
+    empty_name.push_u32_le(0u32)
+    assert spirv_entry_test_result(empty_name) == "malformed"
+
+    let bad_name = std.bytes.Bytes.new()
+    bad_name.push_u32_le(0x07230203u32)
+    bad_name.push_u32_le(0x00010600u32)
+    bad_name.push_u32_le(0u32)
+    bad_name.push_u32_le(1u32)
+    bad_name.push_u32_le(0u32)
+    bad_name.push_u32_le((5u32 << 16) | 15u32)
+    bad_name.push_u32_le(5u32)
+    bad_name.push_u32_le(1u32)
+    bad_name.push_u32_le(0x000000ffu32)
+    bad_name.push_u32_le(0u32)
+    assert spirv_entry_test_result(bad_name) == "malformed"
+
+    let truncated = std.bytes.Bytes.new()
+    truncated.push_u32_le(0x07230203u32)
+    truncated.push_u32_le(0x00010600u32)
+    truncated.push_u32_le(0u32)
+    truncated.push_u32_le(1u32)
+    truncated.push_u32_le(0u32)
+    truncated.push_u32_le((5u32 << 16) | 15u32)
+    truncated.push_u32_le(5u32)
+    truncated.push_u32_le(1u32)
+    assert spirv_entry_test_result(truncated) == "malformed"
 }

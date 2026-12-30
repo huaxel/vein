@@ -81,7 +81,7 @@ priv fn top_sorted(d: u64, n: u64, npartial: u64) -> Vec<Td> needs { std.Unsafe 
     let i: u64 = 0
     while i < n {
         let f = scale * logit_at(d, i) + inter
-        let ib = if f >= 127.0f32 { 127u64 } else if f < 1.0f32 { 0u64 } else { f.to_u64() }
+        let ib = if f >= 127.0f32 { 127u64 } else if !(f >= 1.0f32) { 0u64 } else { f.to_u64() }
         bucket.push(ib.to_u8())
         hist[ib] = hist[ib] + 1
         i += 1
@@ -204,6 +204,9 @@ priv fn top_k_apply(a: u64, k: i32) needs { std.Unsafe } {
 priv fn softmax_nosort(a: u64) needs { std.Unsafe, LibM } {
     let d = arr_data(a)
     let n = arr_size(a)
+    if n == 0u64 {
+        return ()
+    }
     let max_l = logit_at(d, 0)
     if !arr_sorted(a) {
         let i: u64 = 1
@@ -229,7 +232,7 @@ priv fn softmax_nosort(a: u64) needs { std.Unsafe, LibM } {
 }
 
 priv fn top_p_apply(a: u64, p: f32, min_keep: u64) needs { std.Unsafe, LibM } {
-    if p >= 1.0f32 {
+    if p >= 1.0f32 || arr_size(a) == 0u64 {
         return ()
     }
     softmax_nosort(a)
@@ -789,7 +792,7 @@ pub fn probs_raw_ws(mut w: Work, logits_ptr: u64, n: u64, temp: f32, top_k: i32,
     while j < sz {
         let td = td_at(d, j)
         let pv = td.p / sum
-        if td.id >= 0i32 {
+        if td.id >= 0i32 && td.id.to_u64() < n {
             outp.write_at(td.id.to_u64(), pv)
         }
         j += 1u64
@@ -802,6 +805,51 @@ pub fn sample_raw(logits_ptr: u64, n: u64, temp: f32, top_k: i32, top_p: f32, mi
     let w = work_new()
     defer work_free(move w)
     sample_raw_ws(mut w, logits_ptr, n, temp, top_k, top_p, min_p, rng)?
+}
+
+/// Window `(start, end)` of the last `last_n` token IDs. Negative `last_n`
+/// means the whole sequence; zero means no penalty window.
+pub fn penalty_window(ntok: u64, last_n: i64) -> (u64, u64) {
+    if last_n < 0i64 {
+        (0u64, ntok)
+    } else if last_n == 0i64 {
+        (ntok, ntok)
+    } else if last_n.to_u64() > ntok {
+        (0u64, ntok)
+    } else {
+        (ntok - last_n.to_u64(), ntok)
+    }
+}
+
+/// Accumulate token counts over the penalty window; `touched` receives each
+/// distinct token once in first-seen order.
+pub fn penalty_collect(seq: [u8], vocab: u64, last_n: i64, mut counts: Vec<u32>, mut touched: Vec<u64>) {
+    let ntok = seq.len / 4u64
+    let (start, end) = penalty_window(ntok, last_n)
+    let i = start
+    while i < end {
+        let tok = std.bytes.load_u32_le(seq, i * 4).to_u64()
+        if tok < vocab {
+            if counts[tok] == 0u32 {
+                touched.push(tok)
+            }
+            counts[tok] = counts[tok] + 1u32
+        }
+        i += 1u64
+    }
+}
+
+/// Apply llama.cpp repeat/presence/frequency penalties to one logit.
+pub fn penalty_apply_logit(logit: f32, count: u32, rep: f32, pres: f32, freq: f32) -> f32 {
+    let v = logit
+    if rep != 1.0f32 {
+        if v <= 0.0f32 {
+            v = v * rep
+        } else {
+            v = v / rep
+        }
+    }
+    v - count.to_f32() * freq - pres
 }
 
 test "greedy argmax picks the first maximum logit" {

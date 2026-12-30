@@ -1,0 +1,6 @@
+Package {
+    name: "q6kgemm_wmma"
+    version: "0.1.0"
+    entry: "app.main"
+    ffi: Ffi { symbols: ["__blood_gpu_*"] }
+}

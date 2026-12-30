@@ -5,7 +5,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
@@ -23,9 +28,17 @@ namespace q = gufo::models::qwen4exp::rocm;
 // whole token can be captured into a HIP graph and replayed.
 thread_local hipStream_t g_stream = nullptr;
 
+
 namespace {
 std::int32_t FinishLaunch() { return hipGetLastError() == hipSuccess ? 0 : -1; }
 }  // namespace
+
+extern "C" std::int32_t gk_set_send_timeout(std::int32_t fd, std::uint32_t ms) {
+  timeval tv{};
+  tv.tv_sec = static_cast<time_t>(ms / 1000u);
+  tv.tv_usec = static_cast<suseconds_t>((ms % 1000u) * 1000u);
+  return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0 ? 0 : -1;
+}
 
 extern "C" {
 std::uint64_t gk_q8_bytes(std::uint64_t n, std::uint64_t k) { return q::Q8TiledBytes(n, k); }
@@ -71,6 +84,9 @@ std::int32_t gk_compact(const void* ids, const void* counts, void* bounds, void*
 }
 std::uint64_t gk_ffn_ctx_new() {
   return reinterpret_cast<std::uint64_t>(blood_ffn_ctx_new());
+}
+std::uint64_t gk_ffn_ctx_new_gufo() {
+  return reinterpret_cast<std::uint64_t>(blood_ffn_ctx_new_gufo());
 }
 void gk_ffn_ctx_free(std::uint64_t ctx) {
   blood_ffn_ctx_free(reinterpret_cast<void*>(ctx));
@@ -462,7 +478,10 @@ void* gk_gdn_item(const F* qkv, const F* z, const F* alpha_beta, F* conv_state, 
   item.n_tokens = n;
   void* dev_item = nullptr;
   if (hipMalloc(&dev_item, sizeof(item)) != hipSuccess) return nullptr;
-  if (hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) != hipSuccess) return nullptr;
+  if (hipMemcpy(dev_item, &item, sizeof(item), hipMemcpyHostToDevice) != hipSuccess) {
+    (void)hipFree(dev_item);
+    return nullptr;
+  }
   return dev_item;
 }
 static q::RollbackRows state_rows(F* base);
@@ -514,6 +533,7 @@ void gk_gdn_batch_set_host(void* dst, std::uint32_t idx, const F* qkv, const F* 
 std::int32_t gk_gdn_batch_fused(const void* items, std::uint32_t count, std::uint32_t max_tokens,
                                 const F* conv_w, const F* a, const F* dt, const F* norm_w, F eps,
                                 const F* out_base, void* out_q8_1, void* fused_state) {
+  if (count == 0 || count >= 32) return -1;
   const std::uint32_t active = (1U << count) - 1U;
   return q::GatedDeltaNetBatch(static_cast<const q::GdnBatchItem*>(items), count, max_tokens,
                                active, 12288, 12288, conv_w, a, dt, norm_w, 16, 32, eps, g_stream,
@@ -788,6 +808,58 @@ std::int32_t gk_copy_async(std::uint64_t dst, std::uint64_t src, std::uint64_t b
              ? 0
              : -1;
 }
+std::int32_t gk_write_device_segments(const char* path, std::uint64_t path_len,
+                                      const std::uint8_t* header, std::uint64_t header_len,
+                                      const std::uint64_t* ptrs, std::uint64_t nptrs,
+                                      const std::uint64_t* sizes, std::uint64_t nsizes) {
+  if (nptrs != nsizes) return -1;
+  std::string path_str(path, static_cast<std::size_t>(path_len));
+  FILE* f = std::fopen(path_str.c_str(), "wb");
+  if (!f) return -1;
+  bool ok = true;
+  std::uint64_t hash = 14695981039346656037ULL;
+  auto mix = [&](const std::uint8_t* bytes, std::size_t n) {
+    for (std::size_t j = 0; j < n; ++j) {
+      hash ^= bytes[j];
+      hash *= 1099511628211ULL;
+    }
+  };
+  if (header_len > 0U) {
+    mix(header, static_cast<std::size_t>(header_len));
+    if (std::fwrite(header, 1U, static_cast<std::size_t>(header_len), f) != header_len) {
+      ok = false;
+    }
+  }
+  const std::size_t chunk = 4U * 1024U * 1024U;
+  std::uint8_t* host = ok ? static_cast<std::uint8_t*>(std::malloc(chunk)) : nullptr;
+  if (ok && !host) ok = false;
+  for (std::uint64_t i = 0; ok && i < nptrs; ++i) {
+    std::uint64_t off = 0;
+    while (ok && off < sizes[i]) {
+      const std::uint64_t left = sizes[i] - off;
+      const std::size_t n = left < chunk ? static_cast<std::size_t>(left) : chunk;
+      if (hipMemcpy(host, reinterpret_cast<const void*>(ptrs[i] + off), n,
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        ok = false;
+        break;
+      }
+      mix(host, n);
+      if (std::fwrite(host, 1U, n, f) != n) {
+        ok = false;
+        break;
+      }
+      off += n;
+    }
+  }
+  if (host) std::free(host);
+  if (ok) {
+    std::uint8_t tail[8];
+    for (int j = 0; j < 8; ++j) tail[j] = static_cast<std::uint8_t>(hash >> (8 * j));
+    if (std::fwrite(tail, 1U, 8U, f) != 8U) ok = false;
+  }
+  if (std::fclose(f) != 0) ok = false;
+  return ok ? 0 : -1;
+}
 std::int32_t gk_event_record() {
   if (g_copy_event == nullptr &&
       hipEventCreateWithFlags(&g_copy_event, hipEventDisableTiming) != hipSuccess) {
@@ -803,8 +875,12 @@ std::uint64_t gk_toktab_upload(const std::uint8_t* iq4, std::uint64_t iq4_bytes,
   static const std::int8_t kBook[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                          1,    13,   25,   38,   53,   69,   89,   113};
   const std::uint64_t blocks = cols / 32;
+  if (blocks == 0 || rows == 0) return 0;
+  if (blocks > SIZE_MAX / 18 || blocks > SIZE_MAX / 34) return 0;
   const std::size_t src_row = blocks * 18, dst_row = blocks * 34;
-  if (blocks == 0 || iq4_bytes != rows * src_row) return 0;
+  if (rows > SIZE_MAX / src_row) return 0;
+  if (iq4_bytes != rows * src_row) return 0;
+  if (rows > SIZE_MAX / dst_row) return 0;
   const std::size_t bytes = rows * dst_row;
   std::vector<std::uint8_t> out(bytes);
   for (std::uint64_t r = 0; r < rows; ++r) {
@@ -850,6 +926,12 @@ thread_local qwen4exp_mmq_screen_entry* g_screen_kept_host = nullptr;
 thread_local qwen4exp_mmq_screen_entry* g_screen_kept_dev = nullptr;
 int gk_head_planarize(const void* w, int M, int K) {
   if (w == nullptr || qwen4exp_mmq_q6_Kp_convertible(w, M, K) != 1) return 0;
+  if (g_head_sketch != nullptr) {
+    (void)hipFree(g_head_sketch);
+    g_head_sketch = nullptr;
+    g_head_planar = false;
+    g_head_w = nullptr;
+  }
   if (qwen4exp_mmq_q6_Kp_convert(const_cast<void*>(w), M, K, g_stream) != 0) return -1;
   const std::size_t bytes = qwen4exp_mmq_head_sketch_bytes(M, K);
   if (bytes == 0) return -1;
@@ -983,8 +1065,6 @@ std::int32_t gk_gdn_fused(const F* qkv, const F* z, const F* alpha_beta, const F
 }
 // ---- fused decode mixer (HcMixQ8Fused): combine + HC mixer in one launch ----
 std::uint64_t gk_hc_fused_bytes() { return q::HcMixQ8FusedStateBytes(); }
-// The parts HcMixEpilogue (not Vec4) and HcMixQ8Fused write: Blocks(hidden).
-std::uint32_t gk_inject_parts8() { return q::HcInjectParts(kHidden); }
 std::int32_t gk_hc_epilogue8(const F* xn, const F* gate, const F* inject_w, F* mixed, F* inject,
                              void* mixed_q8, std::uint32_t n) {
   q::HcMixEpilogue(xn, gate, inject_w, mixed, inject, n, kHidden, kStreams, g_stream, mixed_q8);

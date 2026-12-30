@@ -21,7 +21,7 @@ pub fn f16_from_f32(x: f32) -> u32 fails { std.Malformed } {
     }
     let e = bits >> 23
     let m = bits & 0x7FFFFFu32
-    if e >= 143u32 {
+    if e >= 143u32 || x >= 65520.0f32 {
         fail std.Malformed { at: 121u64 }
     }
     let sh = 13u32

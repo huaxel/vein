@@ -41,12 +41,18 @@ pub fn tokenizer_open(prefix: [u8]) -> u64 needs { std.Unsafe, lbt.CAlloc } fail
     let bos: u64 = 0xFFFF_FFFFu64
     if meta_get_ints(prefix, "tokenizer.ggml.bos_token_id")? is .Some(xs) {
         if xs.len() > 0u64 {
+            if xs[0] < 0i64 {
+                fail std.Malformed { at: 43u64 }
+            }
             bos = xs[0].to_u64()
         }
     }
     let eos: u64 = 0xFFFF_FFFFu64
     if meta_get_ints(prefix, "tokenizer.ggml.eos_token_id")? is .Some(xs) {
         if xs.len() > 0u64 {
+            if xs[0] < 0i64 {
+                fail std.Malformed { at: 44u64 }
+            }
             eos = xs[0].to_u64()
         }
     }
@@ -74,12 +80,17 @@ pub fn tokenizer_open_file(path: str) -> u64 needs { std.sys.Fs, std.Unsafe, lbt
     tokenizer_open(prefix)?
 }
 
-/// Read the model's chat template string from the first shard's metadata (empty if absent).
-pub fn tokenizer_chat_template_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let prefix = read_prefix(path)?
+/// Read the chat template from a GGUF metadata prefix (empty if absent or not a string).
+pub fn tokenizer_chat_template_prefix(prefix: [u8]) -> str fails { std.Malformed } {
     if meta_get_str(prefix, "tokenizer.chat_template")? is .Some(s) {
         s
     } else {
         ""
     }
+}
+
+/// Read the model's chat template string from the first shard's metadata (empty if absent).
+pub fn tokenizer_chat_template_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let prefix = read_prefix(path)?
+    tokenizer_chat_template_prefix(prefix)?
 }

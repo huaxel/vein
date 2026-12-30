@@ -93,15 +93,41 @@ def foreign():
     return out
 
 
+def _read_int_file(path):
+    try:
+        with open(path) as f:
+            return int(f.read())
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f'cannot read {path}: {e}') from e
+
+
+def _mem_available_mib():
+    try:
+        with open('/proc/meminfo') as f:
+            m = re.search(r'MemAvailable:\s+(\d+)', f.read())
+    except OSError as e:
+        raise RuntimeError(f'cannot read /proc/meminfo: {e}') from e
+    if m is None:
+        raise RuntimeError('/proc/meminfo has no MemAvailable field')
+    return int(m[1]) >> 20
+
+
+def _load_average():
+    try:
+        with open('/proc/loadavg') as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError) as e:
+        raise RuntimeError(f'cannot read /proc/loadavg: {e}') from e
+
+
 def quiet(limit=6 * 3600):
+    if limit < 0:
+        raise ValueError('limit must be non-negative')
     end, ok = time.time() + limit, 0
     while time.time() < end:
-        with open('/proc/meminfo') as f:
-            avail = int(re.search(r'MemAvailable:\s+(\d+)', f.read())[1]) >> 20
-        with open('/sys/class/drm/card1/device/gpu_busy_percent') as f:
-            busy = int(f.read())
-        with open('/proc/loadavg') as f:
-            load = float(f.read().split()[0])
+        avail = _mem_available_mib()
+        busy = _read_int_file('/sys/class/drm/card1/device/gpu_busy_percent')
+        load = _load_average()
         ok = ok + 1 if avail >= 34 and busy <= 5 and load < 10 and not foreign() else 0
         if ok >= 4:
             return
@@ -120,7 +146,7 @@ def vein_bin():
 
 def vocab():
     def decode(ids):
-        with tempfile.NamedTemporaryFile(suffix='.i32') as f:
+        with tempfile.NamedTemporaryFile(suffix='.i32', mode='wb') as f:
             f.write(struct.pack(f'<{len(ids)}I', *ids))
             f.flush()
             r = subprocess.run([vein_bin(), 'detokenize', S1, f.name],
@@ -130,6 +156,9 @@ def vocab():
 
 
 def ids(name):
-    with open(os.path.join(P, f'{name}.i32'), 'rb') as f:
+    path = os.path.join(P, f'{name}.i32')
+    with open(path, 'rb') as f:
         b = f.read()
+    if len(b) % 4 != 0:
+        raise ValueError(f'{path}: size {len(b)} is not a multiple of 4')
     return struct.unpack(f'<{len(b) // 4}i', b)

@@ -15,6 +15,9 @@ priv fn unit(r: u64) -> f64 {
 /// Row `row` of the synthetic distribution, as f32 values.
 pub fn logit_row(vocab: u64, row: u64, seed: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.new()
+    if vocab == 0u64 {
+        return out
+    }
     let state = seed ^ (row * 0x9E37_79B9u64)
     let t: u64 = 0
     while t < vocab {

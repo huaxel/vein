@@ -1,0 +1,27 @@
+[general]
+name = "vein-q4-gemv"
+version = 1
+edition = 6
+license = "MIT"
+backends = ["metal"]
+
+[general.hub]
+repo-id = "huaxel/vein-q4-gemv"
+
+[torch]
+src = [
+    "torch-ext/torch_binding.cpp",
+    "torch-ext/torch_binding.h",
+]
+
+[kernel.vein_q4_gemv]
+language = "cpp-metal"
+depends = [
+    "torch",
+    "metal-cpp",
+]
+src = [
+    "vein_q4_gemv/vein_q4_gemv.cpp",
+    "vein_q4_gemv/metallib_loader.mm",
+    "vein_q4_gemv/vein_q4_gemv.metal",
+]

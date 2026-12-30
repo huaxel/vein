@@ -1,19 +1,25 @@
-# Upstream Blood work for vein (prepared 2026-12-27)
+# Upstream Blood work for vein (final status 2026-12-29)
 
-Research base: Blood `v0.0.25` release binary + `dev` at `fed349c15`.
 Target machine: AMD Strix Halo (`gfx1151`), Vulkan/RADV and ROCm/HIP.
-Nothing here has been filed, opened, or committed yet. PR 1 (`--cpu` flag), PR 2 (AMDGCN target row + HSACO output), PR 3 (`@gpu_kernel` + `std.gpu` on AMDGCN), and PR 4 (Vulkan SPIR-V target + scalar/shared-memory kernel output) are implemented locally on the `feat/cli-cpu-flag` branch (uncommitted, stacked). Note: `.github/PULL_REQUEST_TEMPLATE.md` says the repo is **not taking outside pull requests** ("please open an issue instead"), so the PR sequence below is an implementation plan for maintainers or local branches, not a set of PRs to open from outside.
+A GPU-complete compiler implementation is on the public fork
+`huaxel/blood:feat/cli-cpu-flag` (tip `ad1b67cbd`, 33 commits ahead of
+`origin/dev` base `d756d1afc`, cherry-picking `#11844` and adding `--cpu`,
+AMDGCN/HSACO, Vulkan SPIR-V, and `@kernel` support). No PR was opened because
+`.github/PULL_REQUEST_TEMPLATE.md` says the repo is **not taking outside pull
+requests** ("please open an issue instead").
 
-## Existing upstream item
+## Filed upstream items
 
 - **anomalyco/blood#267** — `[compiler] Support pure Blood GPU compilation targets (NVPTX / CUDA and AMDGCN / ROCm)`.
-  OPEN, no comments, no linked PR. Covers AMDGCN/NVPTX targets, `@gpu_kernel` + launch bounds,
-  device restrictions, thread/block IDs, barriers, shared memory, defined trap behavior, and lists
-  shuffles/WMMA as follow-ups. It does **not** mention Vulkan/SPIR-V, SIMD lane mapping, exact IEEE
-  SPIR-V lowering, the `std.gpu` surface, or `--cpu`. A prepared comment expanding it is in
-  [issues/00-comment-267.md](issues/00-comment-267.md).
+  OPEN. Comment posted 2026-12-29T15:31Z covering AMDGCN `gfx1151` requirements,
+  shared memory/vector LDS, wave/WMMA, `@overflow(wrap)`, and register/spill budgets.
+- **anomalyco/blood#11844** — `feat(gpu): first-class NVPTX64 kernels, std.gpu, embedded cubins, bench, and profile`.
+  OPEN. Establishes `@kernel`, `@device`, `@ptx`, `--gpu-arch`, `@budget`, and `std.gpu`.
+- **anomalyco/blood#11938** — `[compiler] Add a Vulkan SPIR-V compute target alongside @kernel / std.gpu`.
+  OPEN, filed 2026-12-29T15:35Z. Covers logical addressing/slices, checked arithmetic,
+  `fptosi.sat`/`fcmp uno`, trap failure channel, `NoContraction`, and exact f32 div/sqrt.
 
-## New issue drafts (ordered by value to vein)
+## Prepared drafts (01 is posted as #11938; 00 is posted on #267; 02–07 are supplemental scope drafts)
 
 1. [issues/01-spirv-vulkan-target.md](issues/01-spirv-vulkan-target.md) — Vulkan SPIR-V compute target.
 2. [issues/02-spirv-kernel-lowering.md](issues/02-spirv-kernel-lowering.md) — slices + checked arithmetic lowering for SPIR-V.
@@ -32,8 +38,28 @@ Nothing here has been filed, opened, or committed yet. PR 1 (`--cpu` flag), PR 2
 | 3 | `@gpu_kernel` + `std.gpu` device primitives on AMDGCN | 2 | syntax attrs, `compiler/check`, `compiler/ir`, `compiler/llvm`, `std/gpu.blood` |
 | 4 | SPIR-V target row + SPIR-V scalar/shared-memory kernel output | 1/3 | target profiles, `compiler/llvm`, emit |
 | 5 | SPIR-V slice + checked-arith lowering | 4 | `compiler/llvm` |
-| 6 | SPIR-V IEEE exactness (`NoContraction`, exact div/sqrt) | 4 | `compiler/llvm` |
-| 7 | `simd<T, N>` GPU-lane lowering | 2/4 | `compiler/codegen/simd_target.blood`, `compiler/llvm/simd/`, `std/simd.blood` |
-| 8 | WMMA + wave ops | 3/4 | `std.gpu`, `compiler/llvm` target intrinsics |
+| 6 | SPIR-V IEEE exactness (`NoContraction`, exact div/sqrt) — implemented locally | 4 | `compiler/llvm` |
+| 7 | `simd<T, N>` GPU-lane lowering — implemented locally | 2/4 | `compiler/llvm/gpu_simd.blood`, `compiler/llvm/ir.blood`, `compiler/drive/qv2/artifacts.blood` |
+| 8 | WMMA + wave ops | 4/4 | `std.gpu`, `compiler/llvm` target intrinsics |
 
 Each issue draft ends with the likely PR scope and acceptance test. See [prs/README.md](prs/README.md) for the per-PR test plan.
+
+
+## Implementation status (2026-12-29)
+
+- Fork `huaxel/blood:feat/cli-cpu-flag` (`ad1b67cbd`): NVPTX64 (`#11844`) + AMDGCN
+  (`amdgcn-amd-amdhsa`, `gfx1151` HSACO) + Vulkan SPIR-V + `--cpu`; 33 commits ahead of
+  `origin/dev` base `d756d1afc`.
+- Vein `feat/pure-blood-kernels`: all 36 production kernels ported to pure Blood
+  (`@kernel`/`@device`, `std.gpu`), `package.lock` pins Blood `v0.0.26`.
+- Verified with the rebuilt toolchain (`blood 0.0.26`, 392-file std-store): all 36
+  kernels build for gfx1151 with strict 0-spill/0-private gate; `verify_pure.sh` 45 PASS
+  / `fails=0`; 6 cooperative SPIR-V kernels 12/12 `bad=0` on Mesa lavapipe and RADV;
+  `just test-server` 27/27 committed protocol tests pass (31/31 with current WIP tests).
+- AMDGCN Dev/Test builds now keep ThinLTO at O3 so local-memory helpers inline into kernels;
+  verified a `--dev` `k_blocksum_kernel` has direct LDS/barrier code (0 traps/calls) and passes
+  on gfx1151 (`bad=0` at n=1000 and n=65537).
+
+- Rechecked with `0cffc6192` toolchain (`blood 0.0.26 #77c6f74d`): lavapipe + RADV 12/12 `bad=0`, live server 31/31 tests OK.
+
+- Refreshed to rebased fork `ad1b67cbd` over `origin/dev` `d756d1afc` and rebuilt toolchain (`blood 0.0.26 #f1333db8`): compiler check ok, AMDGCN LTO + GPU/SPIR-V tests pass, pure kernels 36 HSACO + 6 SPIR-V with `verify_pure.sh` 45 PASS / `fails=0`, dev `k_blocksum_kernel` `bad=0`, lavapipe + RADV 12/12 `bad=0`.

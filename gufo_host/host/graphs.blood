@@ -69,6 +69,8 @@ pub fn destroy_verify_graphs(execs: [u64], gst: u64, extra: u64) needs { Hip, Gr
     if extra != 0u64 {
         hip_ok(Graph.hipGraphExecDestroy(extra), 99)?
     }
-    hip_ok(Graph.hipStreamDestroy(gst), 100)?
+    if gst != 0u64 {
+        hip_ok(Graph.hipStreamDestroy(gst), 100)?
+    }
     Dk.set_stream(0u64)
 }

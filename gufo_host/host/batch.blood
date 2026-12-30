@@ -210,6 +210,15 @@ priv fn stage_lookahead_rows(
     hip_ok(Hip.copy_async(d.ple_emb, src.hple, r * HID * 4, 1i32), 83)?
 }
 
+/// Update the sparse indexer for `rows` rows of one session in a batched pass.
+/// Dense passes must update it too: blocks selected after 2,048 tokens need
+/// the keys and pooled blocks from every earlier token.
+priv fn index_batch_rows(d: Dec, w_blk: Blk, st: LState, off: u64, rows: u64, pos: u64) -> () needs { Gufo, Dk } fails { std.Malformed } {
+    let v = seg_view(d, off, rows, 4096)
+    v.pos = pos
+    hip_ok(Dk.index_fused(v.ifs, w_blk.ix_k, w_blk.ix_q, v.mixed, v.ik, v.iq, st.ring, w_blk.ix_q_norm, w_blk.ix_k_norm, st.blocks, v.pos, rows.to_u32(), RING, EPS), 80)?
+}
+
 /// One layer of a multi-stream decode pass of `b` sessions (1..=SEG).
 /// `sts` is flattened `[b * LAYERS]`, indexed by `s * LAYERS + il`.
 /// `positions` holds each session's current position; `pos_dev` holds `b`
@@ -246,6 +255,11 @@ priv fn decode_layer_batch(d: Dec, w: Blk, sts: [LState], il: u64, positions: [u
         vec_pre(w.qkv, d.packed, 9216, HID, d)?
         Dk.prefetch2(w.ffn_down, 2228224u64, w.mix_out, 8912896u64)
         if attn_rows_dev != 0 {
+            let si: u64 = 0
+            while si < b {
+                index_batch_rows(d, w, sts[si * LAYERS + il], si, 1u64, pos_dev + si * 8)?
+                si += 1
+            }
             hip_ok(Dk.attn_batch_dense(d.packed, w.q_norm, w.k_norm, d.query, d.qgate, d.ctx, d.xq, d.partials, b.to_u32(), attn_rows_dev, attn_sess_dev + il * b * sess_bytes, EPS), 77)?
         } else {
             let s: u64 = 0
@@ -653,10 +667,21 @@ priv fn run_block_packed(s: Bufs, w: Blk, sts: [LState], il: u64, offs: [u64], l
     }
 }
 
-/// Packed prefill of `b` independent prompts laid out in `flat_tokens` at
-/// `seq_offs[s]` with lengths `lens[s]`, all fitting in one pass (`total <= MAX_TOKENS`).
-/// Writes each prompt's final residual row to `last_res + s * HC * 4`.
-priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64, d2_feats: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+/// Layer-incremental state for a packed prefill pass. `prefill_packed_start`
+/// uploads inputs; each `prefill_packed_step` runs one layer and returns true
+/// when all layers are done (last residual rows written to `last_res`).
+pub struct PackedPrefill {
+    pub offs: Vec<u64>,
+    pub starts: Vec<u64>,
+    pub total: u64,
+    pub il: u64,
+    pub ng_done: bool,
+}
+
+/// Start a packed prefill of `b` independent prompts laid out in
+/// `flat_tokens` at `seq_offs[s]` with lengths `lens[s]`, all fitting in one
+/// pass (`total <= MAX_TOKENS`).
+priv fn prefill_packed_start(s: Bufs, src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64) -> PackedPrefill needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let offs: Vec<u64> = Vec.new()
     let starts: Vec<u64> = Vec.new()
     let pb: Vec<u8> = Vec.new()
@@ -673,10 +698,10 @@ priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat
         let bi: u64 = 0
         while bi < nbytes {
             packed_toks.push(flat_tokens[base + bi])
-            bi += 1
+            bi += 1u64
         }
         total += lens[si]
-        si += 1
+        si += 1u64
     }
     if total < 96 || total > MAX_TOKENS {
         fail std.Malformed { at: 145u64 }
@@ -684,44 +709,65 @@ priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat
     hip_ok(Hip.upload(src.ids, packed_toks[..], 1i32), 3)?
     hip_ok(Dk.embed_tokens(src.toktab, src.ids, s.res, total.to_u32(), 4u32), 134)?
     hip_ok(Hip.upload(pos_dev, pb[..], 1i32), 83)?
+    PackedPrefill { offs, starts, total, il: 0u64, ng_done: false }
+}
 
-    let ng_done = false
+/// Run one packed prefill layer. Returns true after the last layer has also
+/// copied each prompt's final residual row to `last_res + s * HC * 4`.
+priv fn prefill_packed_step(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64, d2_feats: u64, mut p: PackedPrefill) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let total = p.total
+    if p.il >= LAYERS {
+        return true
+    }
     let buf = s
     buf.stride = Layer.padded_stride(total, HID, 4096)
-    let il: u64 = 0
-    while il < LAYERS {
-        if ws[il].ple_key != 0 && !ng_done {
-            let emb = host_mem(total * HID * 4)?
-            si = 0
-            while si < b {
-                let len_s = lens[si]
-                if len_s > 0 {
-                    let base = seq_offs[si] * 4
-                    ngram_range(src.ng, flat_tokens[base..base + len_s * 4], 0u64, len_s, emb + offs[si] * HID * 4)?
-                }
-                si += 1
-            }
-            hip_ok(Hip.hipMemcpy(s.ple_emb, emb, total * HID * 4, 1i32), 3)?
-            CMem.free(std.ffi.Ptr<u8>.from_raw(emb))
-            ng_done = true
-        }
-        si = 0
+    let il = p.il
+    if ws[il].ple_key != 0 && !p.ng_done {
+        let emb = host_mem(total * HID * 4)?
+        let si: u64 = 0
         while si < b {
-            let st = sts[si * LAYERS + il]
-            zero_state(st, false)?
-            si += 1
+            let len_s = lens[si]
+            if len_s > 0 {
+                let base = seq_offs[si] * 4
+                ngram_range(src.ng, flat_tokens[base..base + len_s * 4], 0u64, len_s, emb + p.offs[si] * HID * 4)?
+            }
+            si += 1u64
         }
-        let more = il + 1 < LAYERS && il != 0
-        let res16_in = il >= 2
-        let res16_out = more
-        run_block_packed(buf, ws[il], sts, il, offs[..], lens, starts[..], pos_dev, b, total, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 }, res16_in, res16_out, d2_feats)?
-        il += 1
+        hip_ok(Hip.hipMemcpy(s.ple_emb, emb, total * HID * 4, 1i32), 3)?
+        CMem.free(std.ffi.Ptr<u8>.from_raw(emb))
+        p.ng_done = true
+    }
+    let si: u64 = 0
+    while si < b {
+        let st = sts[si * LAYERS + il]
+        zero_state(st, false)?
+        si += 1u64
+    }
+    let more = il + 1 < LAYERS && il != 0
+    let res16_in = il >= 2
+    let res16_out = more
+    run_block_packed(buf, ws[il], sts, il, p.offs[..], lens, p.starts[..], pos_dev, b, total, il > 1, if more { ws[il + 1].attn_norm } else { 0u64 }, if more { ws[il + 1].attn_inject } else { 0u64 }, res16_in, res16_out, d2_feats)?
+    p.il = il + 1u64
+    if p.il < LAYERS {
+        return false
     }
     si = 0
     while si < b {
-        let last_row = offs[si] + lens[si] - 1
+        let last_row = p.offs[si] + lens[si] - 1
         hip_ok(Hip.hipMemcpy(last_res + si * HC * 4, s.res + last_row * HC * 4, HC * 4, 3i32), 82)?
-        si += 1
+        si += 1u64
+    }
+    true
+}
+
+/// Packed prefill of `b` independent prompts laid out in `flat_tokens` at
+/// `seq_offs[s]` with lengths `lens[s]`, all fitting in one pass (`total <= MAX_TOKENS`).
+/// Writes each prompt's final residual row to `last_res + s * HC * 4`.
+priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64, d2_feats: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let p = prefill_packed_start(s, src, flat_tokens, seq_offs, lens, b, pos_dev)?
+    let done = false
+    while !done {
+        done = prefill_packed_step(s, ws, sts, src, flat_tokens, seq_offs, lens, b, pos_dev, last_res, d2_feats, mut p)?
     }
 }
 
@@ -932,6 +978,11 @@ priv fn decode_layer_batch_spec(d: Dec, w_blk: Blk, sts: [LState], il: u64, gdn_
                 s += 1
             }
         } else {
+            let si: u64 = 0
+            while si < b {
+                index_batch_rows(d, w_blk, sts[si * LAYERS + il], offs[si], ws_s[si], pos_dev + si * 8)?
+                si += 1
+            }
             hip_ok(Dk.attn_batch_dense(d.packed, w_blk.q_norm, w_blk.k_norm, d.query, d.qgate, d.ctx, d.xq, d.partials, r.to_u32(), attn_rows_dev, attn_sess_dev + il * b * sess_bytes, EPS), 77)?
         }
     }
@@ -1032,6 +1083,11 @@ priv fn mtp_pass_batch(m: Dec, x: Mtp, src: SpecSrc, hidden: u64, b: u64, w: u64
             s += 1
         }
     } else {
+        let si: u64 = 0
+        while si < b {
+            index_batch_rows(mb, w_blk, xstates[si], si * w, w, pos_dev + si * 8)?
+            si += 1
+        }
         hip_ok(Dk.attn_batch_dense(mb.packed, w_blk.q_norm, w_blk.k_norm, mb.query, mb.qgate, mb.ctx, mb.xq, mb.partials, n, mtp_rows_dev, mtp_sess_dev, EPS), 77)?
     }
     if w > 1 {
@@ -1081,9 +1137,9 @@ struct BatchRates {
 /// Shared timing summary for batched speculative benchmarks.
 priv fn batch_rates(timed_tokens: u64, passes: u64, total_accepted: u64, b: u64, verify_ns: u64, draft_ns: u64, wall_ns: u64) -> BatchRates {
     let wall_ms = wall_ns.to_f64() / 1.0e6
-    let agg_tps = timed_tokens.to_f64() * 1000.0 / wall_ms
-    let per_sess_tps = agg_tps / b.to_f64()
-    let tp_pass = (total_accepted + passes * b).to_f64() / (passes * b).to_f64()
+    let agg_tps = if wall_ms > 0.0 { timed_tokens.to_f64() * 1000.0 / wall_ms } else { 0.0 }
+    let per_sess_tps = if b > 0 { agg_tps / b.to_f64() } else { 0.0 }
+    let tp_pass = if passes > 0 && b > 0 { (total_accepted + passes * b).to_f64() / (passes * b).to_f64() } else { 0.0 }
     let tp = if passes > 1 { (passes - 1).to_f64() } else { 1.0 }
     let vms = verify_ns.to_f64() / tp / 1.0e6
     let dms = draft_ns.to_f64() / tp / 1.0e6
@@ -1115,6 +1171,86 @@ test "batch_rates computes per-pass and per-session rates" {
     assert r.tp_pass == 7.0
     assert r.vms == 0.5
     assert r.dms == 0.25
+}
+
+test "choose_dflash_widths keeps copy rows and skips drafting when all copy" {
+    let confs: Vec<f32> = Vec.new()
+    let seen: Vec<f64> = Vec.new()
+    let hit: Vec<f64> = Vec.new()
+    let copy: Vec<bool> = [true, true]
+    let lens: Vec<u64> = [2u64, 3u64]
+    let w = choose_dflash_widths(2u64, 4u64, confs[..], seen[..], hit[..], copy[..], lens[..], 4096u64)
+    assert w.len() == 2u64
+    assert w[0] == 2u64
+    assert w[1] == 3u64
+}
+
+test "improvement batch verify and draft cost helpers are monotonic" {
+    assert d2_batch_base(1u64) == 15.4
+    assert d2_batch_base(8u64) > d2_batch_base(4u64)
+    assert d2_batch_verify_ms(2u64, 1u64, 0u64) > d2_batch_verify_ms(1u64, 1u64, 0u64)
+    assert d2_batch_verify_ms(8u64, 4u64, 4096u64) >= d2_batch_verify_ms(4u64, 4u64, 4096u64)
+    assert d2_batch_draft_ms(4u64) > d2_batch_draft_ms(1u64)
+}
+
+test "improvement batch_rates handles zero denominators" {
+    let r = batch_rates(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    assert r.agg_tps == 0.0
+    assert r.per_sess_tps == 0.0
+    assert r.tp_pass == 0.0
+    assert r.vms == 0.0 && r.dms == 0.0
+}
+
+test "improvement choose_dflash_widths falls back to prior for unseen bins" {
+    let confs: Vec<f32> = [0.99f32]
+    let seen: Vec<f64> = Vec.with_capacity(14u64)
+    let hit: Vec<f64> = Vec.with_capacity(14u64)
+    let i: u64 = 0
+    while i < 14u64 {
+        seen.push(0.0f64)
+        hit.push(0.0f64)
+        i += 1u64
+    }
+    let copy: Vec<bool> = [false]
+    let lens: Vec<u64> = [0u64]
+    let w = choose_dflash_widths(1u64, 1u64, confs[..], seen[..], hit[..], copy[..], lens[..], 4096u64)
+    assert w.len() == 1u64
+    assert w[0] == 1u64
+}
+
+test "choose_dflash_widths respects depth and ROWS budget" {
+    let confs: Vec<f32> = Vec.new()
+    let seen: Vec<f64> = Vec.new()
+    let hit: Vec<f64> = Vec.new()
+    let copy: Vec<bool> = Vec.new()
+    let lens: Vec<u64> = Vec.new()
+    let s: u64 = 0
+    while s < 5u64 {
+        copy.push(false)
+        lens.push(0u64)
+        let c: u64 = 0
+        while c < 7u64 {
+            confs.push(0.99f32)
+            c += 1u64
+        }
+        let k: u64 = 0
+        while k < 14u64 {
+            seen.push(16.0f64)
+            hit.push(15.0f64)
+            k += 1u64
+        }
+        s += 1u64
+    }
+    let w = choose_dflash_widths(5u64, 7u64, confs[..], seen[..], hit[..], copy[..], lens[..], 4096u64)
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < 5u64 {
+        assert w[i] <= 7u64
+        total += w[i]
+        i += 1u64
+    }
+    assert total <= ROWS
+    assert total >= 5u64
 }
 
 /// Multi-stream speculative MTP decode: `b` independent sessions (`1 <= b <= 8`),
@@ -1502,7 +1638,8 @@ priv fn choose_dflash_widths(b: u64, depth: u64, confs: [f32], cal_seen: [f64], 
             if !is_copy[si] && a < depth && rows + 1u64 <= ROWS {
                 let p = confs[si * depth + a]
                 let bin = d2_bin(p)
-                let est = cal_hit[si * 14u64 + bin] / cal_seen[si * 14u64 + bin]
+                let idx = si * 14u64 + bin
+                let est = if cal_seen[idx] > 0.0 { cal_hit[idx] / cal_seen[idx] } else { d2_prior(bin) }
                 let g = survive[si] * est
                 if pick < 0 || g > gain {
                     pick = si.to_i64()
@@ -1518,7 +1655,8 @@ priv fn choose_dflash_widths(b: u64, depth: u64, confs: [f32], cal_seen: [f64], 
             let a = at[pk]
             let p = confs[pk * depth + a]
             let bin = d2_bin(p)
-            let est = cal_hit[pk * 14u64 + bin] / cal_seen[pk * 14u64 + bin]
+            let idx = pk * 14u64 + bin
+            let est = if cal_seen[idx] > 0.0 { cal_hit[idx] / cal_seen[idx] } else { d2_prior(bin) }
             survive[pk] = survive[pk] * est
             at[pk] = a + 1u64
             order.push(pk)

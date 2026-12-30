@@ -5,6 +5,7 @@
 // OUT_PREFIX.logits.f32: [sample][vocab]
 // The model is causal, so a prefix of the tokens gives a prefix of the output.
 #include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,16 +43,34 @@ int main(int argc, char** argv) {
   auto w = q::ModelWeights::Bind(*reader, &error);
   if (!w) Fail(error);
   auto& c = w->config;
-  if (argc > 5) c.num_layers = static_cast<std::uint32_t>(std::atoi(argv[5]));
-  const std::uint32_t stride = argc > 6 ? static_cast<std::uint32_t>(std::atoi(argv[6])) : 64;
+  if (argc > 5) {
+    char* layers_end = nullptr;
+    const unsigned long layers = std::strtoul(argv[5], &layers_end, 10);
+    if (layers_end == argv[5] || *layers_end != '\0' || layers > UINT32_MAX)
+      Fail("invalid layer count");
+    c.num_layers = static_cast<std::uint32_t>(layers);
+  }
+  std::uint32_t stride = 64;
+  if (argc > 6) {
+    char* stride_end = nullptr;
+    const unsigned long value = std::strtoul(argv[6], &stride_end, 10);
+    if (stride_end == argv[6] || *stride_end != '\0' || value == 0 || value > UINT32_MAX)
+      Fail("invalid stride");
+    stride = static_cast<std::uint32_t>(value);
+  }
   const auto& t = w->ple_table;
   auto ngram = q::NgramTable::Open(reader->GetMappedRegions()[t.shard].file_descriptor, t.file_offset,
                                    t.rows, c.ple_head_dim, t.type, &error);
   if (!ngram) Fail(error);
   std::ifstream f(argv[2], std::ios::binary | std::ios::ate);
-  std::vector<std::int32_t> tokens(static_cast<std::size_t>(f.tellg()) / 4);
+  if (!f) Fail("cannot open tokens");
+  const auto end = f.tellg();
+  if (end < 0 || end % 4 != 0) Fail("tokens size is not a multiple of 4");
+  std::vector<std::int32_t> tokens(static_cast<std::size_t>(end) / 4);
+  if (tokens.empty()) Fail("no tokens");
   f.seekg(0);
-  f.read(reinterpret_cast<char*>(tokens.data()), static_cast<std::streamsize>(tokens.size() * 4));
+  if (!f.read(reinterpret_cast<char*>(tokens.data()), static_cast<std::streamsize>(tokens.size() * 4)))
+    Fail("tokens");
   const bool decode = argc > 4 && std::strcmp(argv[4], "decode") == 0;
   const auto storage =
       decode ? q::ReferenceModel::Storage::kDecode : q::ReferenceModel::Storage::kFloat32;
@@ -62,6 +81,7 @@ int main(int argc, char** argv) {
   if (check) step = std::make_unique<q::ReferenceModel>(*w, ngram.get(), n, storage);
   std::ofstream res_out(std::string(argv[3]) + ".res.f32", std::ios::binary);
   std::ofstream logit_out(std::string(argv[3]) + ".logits.f32", std::ios::binary);
+  if (!res_out || !logit_out) Fail("cannot open outputs");
   const std::size_t hid = c.hidden_size, hc = c.HcDim();
   std::vector<float> res(hc), mixed(hid), inject(c.hc_count), block(hid), logits(c.vocab_size), other(hc);
   for (std::uint32_t pos = 0; pos < n; ++pos) {

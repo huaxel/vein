@@ -19,7 +19,7 @@ is a hand-declared `extern service GpuDev` with symbol names the Python shim mus
 
 The kernel entry itself is also hand-written: `@export` wrappers carry host runtime (TLS arena,
 trap-site pointers, `setjmp`), so only internal `blood$kern_kern.k_*` bodies are device-safe and
-`retarget.py` appends a launch shim.
+`retarget_llvm.cpp` appends a launch shim.
 
 **Proposed behavior**
 

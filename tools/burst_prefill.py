@@ -14,6 +14,8 @@ CASES = ((128, 8), (256, 8), (512, 8), (1024, 4))
 
 
 def slices(toks, n, b):
+    if n <= 0 or b <= 0:
+        raise ValueError(f'slices needs n>0 and b>0, got n={n} b={b}')
     total = n * b; slack = len(toks) - n
     out = []
     for si in range(b):
@@ -32,10 +34,14 @@ def ask1(model, prompt):
     except urllib.error.HTTPError as e:
         raise RuntimeError(f'HTTP {e.code}: {e.read().decode(errors="replace")}') from e
     d = json.load(r)
+    if 'timings' not in d:
+        raise RuntimeError(f'completion response has no timings: {str(d)[:200]}')
     return time.time() - t0, d['timings']
 
 
 def gufo_burst(text, toks, reps=3):
+    if reps < 1:
+        raise ValueError('reps must be >= 1')
     subprocess.run(['docker', 'rm', '-f', NAME], capture_output=True)
     subprocess.run(['docker', 'run', '-d', '--rm', '--name', NAME, '--device=/dev/kfd', '--device=/dev/dri', '-v', f'{MODELS}:/models:ro',
                     '-p', f'127.0.0.1:{PORT}:{PORT}', IMG, 'gufo', 'serve', 'llm', '-m', '/models/' + REL % 1, '-c', '4096', '-j', '8',
@@ -69,18 +75,31 @@ def gufo_burst(text, toks, reps=3):
     return out
 
 
+def packed_prefill_argv(binary, tok_path, n, b, reps):
+    if n <= 0 or b <= 0 or reps <= 0:
+        raise ValueError(f'packed-prefill needs n>0, b>0 and reps>0, got n={n} b={b} reps={reps}')
+    return [binary, 'packed-prefill', S1, S2, tok_path, str(n), str(b), str(reps)]
+
+
 def vein_burst(host, tok_path, reps=3):
+    if reps < 1:
+        raise ValueError('reps must be >= 1')
+    binary = os.path.join(host, 'blood-host')
+    if not os.path.isfile(binary):
+        sys.exit(f'blood-host not found at {binary}')
     env = dict(os.environ, LD_LIBRARY_PATH=f'{host}:{clr_lib()}')
     out = {}
     for n, b in CASES:
         quiet()
-        r = subprocess.run([host + '/blood-host', 'packed-prefill', S1, S2, tok_path, str(n), str(b), str(reps)],
+        r = subprocess.run(packed_prefill_argv(binary, tok_path, n, b, reps),
                            env=env, capture_output=True, text=True, timeout=400)
         o = r.stdout + r.stderr
         if r.returncode: sys.exit(f'vein {b}x{n} rc={r.returncode}\n{o[-600:]}')
         vm = re.search(r'max_rel_diff=(\S+) argmax_agree=(\d+/\d+)', o)
         sm = re.search(r'separate: median ([\d.]+) ms', o)
         pm = re.search(r'packed:\s+median ([\d.]+) ms', o)
+        if not (vm and sm and pm):
+            sys.exit(f'vein {b}x{n}: could not parse packed-prefill output\n{o[-600:]}')
         out[(n, b)] = dict(sep_ms=float(sm[1]), pack_ms=float(pm[1]), diff=vm[1], agree=vm[2])
     return out
 
@@ -93,6 +112,8 @@ def main():
     host, tok_path = args.hostdir, args.tokens
     with open(tok_path, 'rb') as f:
         raw = f.read()
+    if len(raw) % 4 != 0 or len(raw) == 0:
+        raise SystemExit(f'{tok_path}: expected a non-empty multiple of 4 bytes, got {len(raw)}')
     toks = struct.unpack(f'<{len(raw) // 4}i', raw)
     text = vocab()
     quiet()
