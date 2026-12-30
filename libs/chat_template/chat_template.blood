@@ -779,6 +779,33 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
         if !j_is_null(v) { rb.push("stop", v) }
     }
 
+    if jget(root, "output_config") is .Some(oc) {
+        if j_is_object(oc) {
+            if jget(oc, "format") is .Some(fmt) {
+                if j_is_object(fmt) {
+                    let fty = j_get_str(fmt, "type")
+                    if fty == "json_schema" {
+                        if jget(fmt, "schema") is .Some(schema) {
+                            if j_is_object(schema) {
+                                let js = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+                                js.push("name", a_json_str("response"))
+                                js.push("schema", schema)
+                                let rf = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+                                rf.push("type", a_json_str("json_schema"))
+                                rf.push("json_schema", (move js).finish())
+                                rb.push("response_format", (move rf).finish())
+                            }
+                        }
+                    } else if fty == "json_object" {
+                        let rf = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+                        rf.push("type", a_json_str("json_object"))
+                        rb.push("response_format", (move rf).finish())
+                    }
+                }
+            }
+        }
+    }
+
     // Anthropic only thinks when the request asks for it. Map the thinking
     // switch and output_config.effort to Qwen's template fields.
     let think = false

@@ -13,6 +13,9 @@ pub fn root_usage() -> str {
     out.push("       vein EXP_DIR [REPO_ROOT]  (rebuild ledger)\n\n")
     out.push("Common commands:\n")
     out.push("  geom SHARD... | tensors SHARD... | prefill-geom SHARD...\n")
+    out.push("  roofline SHARD... [--hw gfx1151|m5] [--mode all|prefill|decode|batch|spec]\n")
+    out.push("    [--tokens N] [--batch B] [--width W] [--context S] [--max-width N] [--accept P] [--draft-ms X]\n")
+    out.push("           [--tokens N] [--batch B] [--width W] [--context S]\n")
     out.push("  tokenize MODEL TEXT... | detokenize MODEL IDS... | chat-format REQUEST.json\n")
     out.push("  prefix-probe [PORT] [MODEL] | gen-logits DIR [ROWS] [VOCAB]\n")
     out.push("  topk-bench DIR [VOCAB] [REPS] | sampler-bench DIR [VOCAB] [REPS]\n")
@@ -231,7 +234,7 @@ priv fn cli_usage() -> str {
     u.push("  gemma4 <logits|prefill|prefill-bench|profile|prefill-debug|prefill-profile|gen|bench|bench-kernels|format|text|chat|spec|spec-text|spec-chat|serve> ...\n")
     u.push("  qwen <logits|gen|bench|profile|debug|text|chat|prefill-bench|prefill-profile|serve> ...\n")
     u.push("  metal-probe <info|gemv|gemv-repacked> ...\n")
-    u.push("  tokenize|detokenize|chat-format|geom|tensors|q4k-check|prefill-geom|vk-probe|coop-probe ...\n")
+    u.push("  tokenize|detokenize|chat-format|geom|tensors|q4k-check|prefill-geom|roofline|vk-probe|coop-probe ...\n")
     u.push("  vein EXP_DIR [REPO_ROOT]   rebuild the phase-0 ledger\n")
     u.push("Run 'vein gemma4 --help' or 'vein qwen --help' for the macOS engine commands.\n")
     u
@@ -348,6 +351,252 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         out.push("\nmatmul GFLOP per prompt token=")
         std.text.push_f64(mut out, 2.0 * mm / 1.0e9, 4u8)
         out.push(" (attention-score and recurrent-scan FLOPs not included)\n")
+        std.sys.Stdio.write_out(out)?
+        return 0u8
+    }
+    if args.len() >= 2 && args[0] == "roofline" {
+        // roofline SHARD... [--hw gfx1151|m5] [--mode all|prefill|decode|batch|spec]
+        // [--tokens N] [--batch B] [--width W] [--context S]
+        // [--max-width N] [--accept P] [--draft-ms X]
+        let hw_name = "gfx1151"
+        let mode = "all"
+        let tokens = 4096u64
+        let batch = 8u64
+        let width = 1u64
+        let context = 4096u64
+        let max_width = 8u64
+        let accept_prob = 0.5
+        let draft_ms = 0.0
+        let shards: Vec<str> = Vec.new()
+        let ai: u64 = 1
+        while ai < args.len() {
+            if args[ai] == "--hw" && ai + 1 < args.len() {
+                hw_name = args[ai + 1].clone()
+                ai += 2
+            } else if args[ai] == "--mode" && ai + 1 < args.len() {
+                mode = args[ai + 1].clone()
+                ai += 2
+            } else if args[ai] == "--tokens" && ai + 1 < args.len() {
+                tokens = arg_u64(args[..], ai + 1, 4096u64)?
+                ai += 2
+            } else if args[ai] == "--batch" && ai + 1 < args.len() {
+                batch = arg_u64(args[..], ai + 1, 8u64)?
+                ai += 2
+            } else if args[ai] == "--width" && ai + 1 < args.len() {
+                width = arg_u64(args[..], ai + 1, 1u64)?
+                ai += 2
+            } else if args[ai] == "--context" && ai + 1 < args.len() {
+                context = arg_u64(args[..], ai + 1, 4096u64)?
+                ai += 2
+            } else if args[ai] == "--max-width" && ai + 1 < args.len() {
+                max_width = arg_u64(args[..], ai + 1, 8u64)?
+                ai += 2
+            } else if args[ai] == "--accept" && ai + 1 < args.len() {
+                accept_prob = std.num.parse_f64(args[ai + 1].clone())?
+                ai += 2
+            } else if args[ai] == "--draft-ms" && ai + 1 < args.len() {
+                draft_ms = std.num.parse_f64(args[ai + 1].clone())?
+                ai += 2
+            } else {
+                shards.push(args[ai].clone())
+                ai += 1
+            }
+        }
+        if shards.len() == 0 {
+            std.sys.Stdio.write_out("vein: roofline requires at least one GGUF shard\n")?
+            return 2u8
+        }
+        if mode != "all" && mode != "prefill" && mode != "decode" && mode != "batch" && mode != "spec" {
+            std.sys.Stdio.write_out("vein: unknown --mode (use all, prefill, decode, batch or spec)\n")?
+            return 2u8
+        }
+        let g = read_geometry(shards[0].clone())?
+        let si: u64 = 1
+        while si < shards.len() {
+            g = vein.gguf_quant.merge_geometry(g, read_geometry(shards[si].clone())?)
+            si += 1
+        }
+        let n_exp = g.expert_count ?? 1u64
+        let n_used = g.expert_used_count ?? 1u64
+        let frac = n_used.to_f64() / n_exp.to_f64()
+        let pg = vein.gguf_quant.PrefillGeom { routed_params: 0.0, dense_params: 0.0, head_params: 0.0, mtp_params: 0.0, vector_params: 0.0, lookup_params: 0.0 }
+        let pb = vein.gguf_quant.PrefillBytes { routed_active: 0.0, routed_total: 0.0, dense: 0.0, head: 0.0, mtp: 0.0, vector: 0.0, lookup: 0.0 }
+        let ti: u64 = 0
+        while ti < shards.len() {
+            for t in read_tensors(shards[ti].clone())? {
+                vein.gguf_quant.prefill_classify(t.name, t.dims, frac, mut pg)
+                vein.gguf_quant.prefill_bytes_classify(t.name, t.dims, t.nbytes, frac, mut pb)
+            }
+            ti += 1
+        }
+        let hw = vein.gguf_quant.RooflineHw { pmax_tflops: 54.5, bdram_gbps: 222.7, bllc_gbps: 1064.5 }
+        if hw_name == "m5" {
+            hw = vein.gguf_quant.RooflineHw { pmax_tflops: 10.5, bdram_gbps: 121.6, bllc_gbps: 150.7 }
+        } else if hw_name != "gfx1151" {
+            std.sys.Stdio.write_out("vein: unknown --hw (use gfx1151 or m5)\n")?
+            return 2u8
+        }
+        let prefix = read_prefix(shards[0].clone())?
+        let meta = vein.gguf_quant.parse_meta(prefix[..], g.arch)?
+        let trunk_blocks = if pb.mtp > 0.0 && g.block_count > 0u64 { g.block_count - 1u64 } else { g.block_count }
+        let g_state = vein.gguf_quant.ModelGeom {
+            arch: g.arch.clone(), block_count: trunk_blocks, expert_count: g.expert_count, expert_used_count: g.expert_used_count,
+            total_params_B: g.total_params_B, active_params_B: g.active_params_B, total_bytes_GB: g.total_bytes_GB, active_bytes_GB: g.active_bytes_GB, file_size: g.file_size,
+        }
+        let st = vein.gguf_quant.estimate_state(g_state, meta, context, 2.0)
+        let r = vein.gguf_quant.compute_roofline(g, pg, pb, hw, tokens)
+        let out = "hardware="
+        out.push(hw_name)
+        out.push(" mode=")
+        out.push(mode)
+        out.push(" I*_dram=")
+        std.text.push_f64(mut out, r.ista_dram, 1u8)
+        out.push(" FLOP/B I*_llc=")
+        std.text.push_f64(mut out, r.ista_llc, 1u8)
+        out.push(" FLOP/B\n")
+        if mode == "all" || mode == "prefill" {
+            out.push("tokens=")
+            out.push_u64(tokens)
+            out.push("\nparams: routed=")
+            std.text.push_f64(mut out, pg.routed_params / 1.0e9, 4u8)
+            out.push("B dense=")
+            std.text.push_f64(mut out, pg.dense_params / 1.0e9, 4u8)
+            out.push("B matmul_total=")
+            std.text.push_f64(mut out, (pg.routed_params + pg.dense_params) / 1.0e9, 4u8)
+            out.push("B routed_share=")
+            std.text.push_f64(mut out, r.routed_share, 3u8)
+            out.push(" amdahl_prefill_cap=")
+            std.text.push_f64(mut out, r.amdahl_prefill_cap, 3u8)
+            out.push("\nbytes: dense=")
+            std.text.push_f64(mut out, pb.dense / 1.0e9, 4u8)
+            out.push("GB routed_total=")
+            std.text.push_f64(mut out, pb.routed_total / 1.0e9, 4u8)
+            out.push("GB routed_active=")
+            std.text.push_f64(mut out, pb.routed_active / 1.0e9, 4u8)
+            out.push("GB head=")
+            std.text.push_f64(mut out, pb.head / 1.0e9, 4u8)
+            out.push("GB vector=")
+            std.text.push_f64(mut out, pb.vector / 1.0e9, 4u8)
+            out.push("GB lookup=")
+            std.text.push_f64(mut out, pb.lookup / 1.0e9, 4u8)
+            out.push("GB mtp=")
+            std.text.push_f64(mut out, pb.mtp / 1.0e9, 4u8)
+            out.push("GB\nridge: dense_N=")
+            std.text.push_f64(mut out, r.dense_ridge_n, 1u8)
+            out.push(" routed_Te=")
+            std.text.push_f64(mut out, r.routed_ridge_te, 2u8)
+            out.push(" routed_N=")
+            std.text.push_f64(mut out, r.routed_ridge_n, 1u8)
+            out.push(" llc_dense_N=")
+            std.text.push_f64(mut out, r.llc_dense_ridge_n, 1u8)
+            out.push(" llc_routed_N=")
+            std.text.push_f64(mut out, r.llc_routed_ridge_n, 1u8)
+            out.push("\nprefill: flops=")
+            std.text.push_f64(mut out, r.prefill_flops_tflop, 4u8)
+            out.push("TFLOP compute_ms=")
+            std.text.push_f64(mut out, r.prefill_compute_ms, 1u8)
+            out.push(" dram_ms=")
+            std.text.push_f64(mut out, r.prefill_dram_ms, 1u8)
+            out.push(" roof_ms=")
+            std.text.push_f64(mut out, r.prefill_roof_ms, 1u8)
+            out.push(" roof_tps=")
+            std.text.push_f64(mut out, r.prefill_roof_tps, 1u8)
+            out.push("\n")
+        }
+        if mode == "all" || mode == "decode" {
+            out.push("decode: active_bytes=")
+            std.text.push_f64(mut out, r.decode_active_bytes_gb, 4u8)
+            out.push("GB roof_ms=")
+            std.text.push_f64(mut out, r.decode_roof_ms, 2u8)
+            out.push(" roof_tps=")
+            std.text.push_f64(mut out, r.decode_roof_tps, 1u8)
+            out.push(" (weights only)\n")
+            let state_gb = (st.kv_bytes_per_slot + st.gdn_state_bytes) / 1.0e9
+            let total_gb = r.decode_active_bytes_gb + state_gb
+            let total_ms = if hw.bdram_gbps > 0.0 { total_gb / hw.bdram_gbps * 1000.0 } else { 0.0 }
+            let total_tps = if total_ms > 0.0 { hw.bdram_gbps / total_gb } else { 0.0 }
+            out.push("decode_with_state: state=")
+            std.text.push_f64(mut out, state_gb, 4u8)
+            out.push("GB total_bytes=")
+            std.text.push_f64(mut out, total_gb, 4u8)
+            out.push("GB roof_ms=")
+            std.text.push_f64(mut out, total_ms, 2u8)
+            out.push(" roof_tps=")
+            std.text.push_f64(mut out, total_tps, 1u8)
+            out.push(" (context=")
+            out.push_u64(context)
+            out.push(")\n")
+        }
+        if mode == "batch" || mode == "spec" {
+            let br = vein.gguf_quant.compute_batch_roofline(g, pg, pb, hw, batch, width, st)
+            out.push("state: attn_layers=")
+            out.push_u64(st.attn_layers)
+            out.push(" gdn_layers=")
+            out.push_u64(st.gdn_layers)
+            out.push(" full_layers=")
+            out.push_u64(st.full_layers)
+            out.push(" swa_layers=")
+            out.push_u64(st.swa_layers)
+            out.push(" sliding_window=")
+            out.push_u64(st.sliding_window)
+            out.push(" indexer_top_k=")
+            out.push_u64(st.indexer_top_k)
+            out.push(" kv_bytes_per_slot=")
+            std.text.push_f64(mut out, st.kv_bytes_per_slot / 1.0e9, 4u8)
+            out.push("GB kv_full_bytes_per_slot=")
+            std.text.push_f64(mut out, st.kv_full_bytes_per_slot / 1.0e9, 4u8)
+            out.push("GB gdn_state_bytes=")
+            std.text.push_f64(mut out, st.gdn_state_bytes / 1.0e9, 4u8)
+            out.push("GB kv_bytes_per_token=")
+            std.text.push_f64(mut out, st.kv_bytes_per_token, 1u8)
+            out.push("B S*_KV_vs_weights=")
+            std.text.push_f64(mut out, br.s_star, 1u8)
+            out.push("\nbatch: batch=")
+            out.push_u64(batch)
+            out.push(" width=")
+            out.push_u64(width)
+            out.push(" tokens_per_tick=")
+            out.push_u64(br.tokens_per_tick)
+            out.push(" context=")
+            out.push_u64(context)
+            out.push(" moe_expert_fraction=")
+            std.text.push_f64(mut out, br.moe_expert_fraction, 4u8)
+            out.push(" tick_weight_bytes=")
+            std.text.push_f64(mut out, br.tick_weight_bytes_gb, 4u8)
+            out.push("GB tick_state_bytes=")
+            std.text.push_f64(mut out, br.tick_state_bytes_gb, 4u8)
+            out.push("GB tick_bytes=")
+            std.text.push_f64(mut out, br.tick_bytes_gb, 4u8)
+            out.push("GB roof_ms=")
+            std.text.push_f64(mut out, br.tick_roof_ms, 2u8)
+            out.push(" roof_tps=")
+            std.text.push_f64(mut out, br.tick_roof_tps, 1u8)
+            out.push("\n")
+            if mode == "spec" {
+                let sw = vein.gguf_quant.compute_spec_width(g, pg, pb, hw, st, batch, max_width, accept_prob, draft_ms)
+                out.push("spec: W*=")
+                out.push_u64(sw.best_width)
+                out.push(" expected_tokens=")
+                std.text.push_f64(mut out, sw.expected_tokens, 3u8)
+                out.push(" verify_ms=")
+                std.text.push_f64(mut out, sw.verify_ms, 2u8)
+                out.push(" draft_ms=")
+                std.text.push_f64(mut out, sw.draft_ms, 2u8)
+                out.push(" pass_ms=")
+                std.text.push_f64(mut out, sw.pass_ms, 2u8)
+                out.push(" roof_tps=")
+                std.text.push_f64(mut out, sw.tps, 1u8)
+                out.push(" plain_W1_tps=")
+                std.text.push_f64(mut out, sw.plain_tps, 1u8)
+                out.push(" max_W_tps=")
+                std.text.push_f64(mut out, sw.max_width_tps, 1u8)
+                out.push(" (accept=")
+                std.text.push_f64(mut out, accept_prob, 3u8)
+                out.push(" max_width=")
+                out.push_u64(max_width)
+                out.push(")\n")
+            }
+        }
         std.sys.Stdio.write_out(out)?
         return 0u8
     }

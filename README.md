@@ -35,7 +35,7 @@ and kill criteria stay in `ai-inference-bench`. Open work is tracked in
 | `qwen.blood` + `shaders/mac/qwen.metal` | Qwen3.6-35B-A3B hybrid Gated Delta Net + full-attention Metal decode/prefill/MTP engine |
 | `serve_common.blood` | Shared Mac HTTP server helpers: request guards, CORS/preflight, Anthropic stream/tool helpers, `/props`, `/slots`, `/tokenize` |
 | `shaders/` | GLSL compute kernels and checked-in SPIR-V; `shaders/build.sh` rebuilds and verifies them |
-| `main.blood` | Root CLI: ledger/analysis build plus `tokenize`, `detokenize`, `chat-format`, `geom`, `tensors`, `q4k-check`, `prefill-geom`, `gen-logits`, `sampler-bench`, `topk-bench`, `vk-probe`, `coop-probe`, `routed-probe`, `dense-probe`, `read-bw`, `prefix-probe`, the Metal `metal-probe` / `gemma4` / `qwen` groups on macOS, and `blood-*` kernel probes |
+| `main.blood` | Root CLI: ledger/analysis build plus `tokenize`, `detokenize`, `chat-format`, `geom`, `tensors`, `q4k-check`, `prefill-geom`, `roofline`, `gen-logits`, `sampler-bench`, `topk-bench`, `vk-probe`, `coop-probe`, `routed-probe`, `dense-probe`, `read-bw`, `prefix-probe`, the Metal `metal-probe` / `gemma4` / `qwen` groups on macOS, and `blood-*` kernel probes |
 | `gufo_host/host/` | Host binary (`hostentry.main`): `model`, `decode-gen`, `batch-gen`, `batch-spec-gen`, `batch-dflash-gen`, `spec-gen`, `dflash-gen`, `packed-prefill`, `serve`, and related checks |
 | `gufo_host/build.sh` | Builds pinned Gufo kernels, C++ shim/controls, and the Blood host with cached native objects |
 | `blood_gpu/build.sh` | Builds SPIR-V and gfx1151 kernels from `blood_gpu/kernels.manifest` with validation and spill gate |
@@ -46,11 +46,13 @@ and kill criteria stay in `ai-inference-bench`. Open work is tracked in
 | `hub/` | Draft Hugging Face Kernel Hub source repos (`vein-gdn-rocm/`, `vein-q4-gemv/`) with README/CARD files |
 | `tools/` | Python helpers and unit tests, llama.cpp reference/dump C++ tools |
 | `controls/` | Gufo Rust sampler control bench (`gufo-sampler-bench`) |
-| `docs/mac.md`, `docs/server-api.md`, `docs/cli.md`, `docs/nanoattention-muse-glimmer.md`, `docs/backend-benchmark.md`, `BACKLOG.md`, `VISION.md`, `upstream/` | macOS engine notes/measurements, server endpoint matrix and loopback/CORS policy, CLI reference, M5 comparison with nanoattention/Splash, compiler backend benchmark, open engineering items, vision, upstream Blood issue/PR drafts |
+| `docs/roofline.md`, `docs/mac.md`, `docs/server-api.md`, `docs/cli.md`, `docs/nanoattention-muse-glimmer.md`, `docs/backend-benchmark.md`, `BACKLOG.md`, `VISION.md`, `upstream/` | First-principles roofline analysis and task inventory across all workloads/models, macOS engine notes/measurements, server endpoint matrix and loopback/CORS policy, CLI reference, M5 comparison with nanoattention/Splash, compiler backend benchmark, open engineering items, vision, upstream Blood issue/PR drafts |
 
 Server endpoint capabilities and the canonical loopback/CORS policy are in
 [`docs/server-api.md`](docs/server-api.md#loopback-and-cors-policy). CLI
 commands, defaults, and ranges are in [`docs/cli.md`](docs/cli.md).
+First-principles workload rooflines and the prioritized task inventory are in
+[`docs/roofline.md`](docs/roofline.md).
 
 ## License
 

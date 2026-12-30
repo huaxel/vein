@@ -1,0 +1,241 @@
+namespace vein.grammar
+
+/// ASCII vocabulary: token 0 is `<eos>`, tokens 1..=128 are single bytes,
+/// token 129 is `"true"`, token 130 is `"\"name\":"`, token 131 is `"\"bad\":"`.
+priv fn test_vocab() -> (Vec<u32>, Vec<u8>, Vec<u32>, Vec<u32>, u32) {
+    let offsets: Vec<u32> = [0u32]
+    let data: Vec<u8> = []
+    for b in b"<eos>" { data.push(b) }
+    offsets.push(data.len().to_u32())
+    for b in 0u32..128u32 {
+        data.push(b.to_u8())
+        offsets.push(data.len().to_u32())
+    }
+    for b in b"true" { data.push(b) }
+    offsets.push(data.len().to_u32())
+    for b in b"\"name\":" { data.push(b) }
+    offsets.push(data.len().to_u32())
+    for b in b"\"bad\":" { data.push(b) }
+    offsets.push(data.len().to_u32())
+    let stops: Vec<u32> = [0u32]
+    let specials: Vec<u32> = []
+    (move offsets, move data, move stops, move specials, 132u32)
+}
+
+priv fn ascii_tok(ch: u8) -> u32 { ch.to_u32() + 1u32 }
+
+test "grammar engine masks JSON schema fields and accepts valid output" {
+    let (offsets, data, stops, specials, vocab_size) = test_vocab()
+    let schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\"},\"ok\":{\"type\":\"boolean\"}},\"required\":[\"name\",\"age\",\"ok\"],\"additionalProperties\":false}"
+    let g = GrammarEngine.compile(
+        offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+        vocab_size, .JsonSchema, schema
+    )?
+    defer g.close()
+    let logits = Vec.filled<f32>(vocab_size.to_u64(), 1.0)
+    g.mask_logits(mut logits.view_of_mut())?
+    assert logits[ascii_tok('{').to_u64()] == 1.0
+    assert logits[ascii_tok('a').to_u64()] == std.f32.NEG_INFINITY
+    assert logits[0] == std.f32.NEG_INFINITY
+    assert g.token_allowed(ascii_tok('{').to_u64())?
+    assert !g.token_allowed(ascii_tok('a').to_u64())?
+
+    let valid = "{\"name\":\"Alice\",\"age\":30,\"ok\":true}"
+    let i: u64 = 0
+    while i < valid.len() {
+        assert !g.accept_token(ascii_tok(valid.byte(i)))?
+        i += 1u64
+    }
+    assert g.token_allowed(0u64)?
+    assert g.accept_token(0u32)?
+    assert g.is_terminated()
+}
+
+test "grammar engine rejects disallowed token and invalid schema" {
+    let (offsets, data, stops, specials, vocab_size) = test_vocab()
+    let schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}"
+    let g = GrammarEngine.compile(
+        offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+        vocab_size, .JsonSchema, schema
+    )?
+    defer g.close()
+    assert !g.accept_token(ascii_tok('{'))?
+    // A disallowed key start must be rejected without advancing the grammar.
+    let ok = try { let _ = g.accept_token(ascii_tok('b'))?; true } catch {
+        Error.GrammarError { .. } => false,
+    }
+    assert !ok
+    // The state is intact: the declared key token still advances it.
+    assert !g.accept_token(130u32)?
+    let bad_schema = try {
+        let _ = GrammarEngine.compile(
+            offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+            vocab_size, .JsonSchema, "{not json"
+        )?
+        false
+    } catch {
+        Error.GrammarError { .. } => true,
+    }
+    assert bad_schema
+}
+
+test "grammar engine handles nested arrays and enums" {
+    let (offsets, data, stops, specials, vocab_size) = test_vocab()
+    let schema = "{\"type\":\"object\",\"properties\":{\"role\":{\"enum\":[\"user\",\"bot\"]},\"scores\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":1,\"maxItems\":2}},\"required\":[\"role\",\"scores\"],\"additionalProperties\":false}"
+    let g = GrammarEngine.compile(
+        offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+        vocab_size, .JsonSchema, schema
+    )?
+    defer g.close()
+    let prefix = "{\"role\":\""
+    let i: u64 = 0
+    while i < prefix.len() {
+        assert !g.accept_token(ascii_tok(prefix.byte(i)))?
+        i += 1u64
+    }
+    assert g.token_allowed(ascii_tok('u').to_u64())?
+    assert g.token_allowed(ascii_tok('b').to_u64())?
+    assert !g.token_allowed(ascii_tok('a').to_u64())?
+    let tail = "bot\",\"scores\":[1.5,-2e3]}"
+    i = 0
+    while i < tail.len() {
+        assert !g.accept_token(ascii_tok(tail.byte(i)))?
+        i += 1u64
+    }
+    assert g.accept_token(0u32)?
+    assert g.is_terminated()
+}
+
+test "grammar engine compute_allowed_ids returns sorted allowed ids" {
+    let (offsets, data, stops, specials, vocab_size) = test_vocab()
+    let schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}"
+    let g = GrammarEngine.compile(
+        offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+        vocab_size, .JsonSchema, schema
+    )?
+    defer g.close()
+    let ids = Vec.filled<u32>(vocab_size.to_u64(), 0u32)
+    let n = g.compute_allowed_ids(mut ids.view_of_mut())?
+    assert n > 0u64
+    let i: u64 = 0
+    while i < n {
+        assert g.token_allowed(ids[i].to_u64())?
+        if i > 0u64 {
+            assert ids[i - 1u64] < ids[i]
+        }
+        i += 1u64
+    }
+}
+
+test "grammar engine rejects unsupported schema keywords" {
+    let (offsets, data, stops, specials, vocab_size) = test_vocab()
+    let bad = try {
+        let _ = GrammarEngine.compile(
+            offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+            vocab_size, .JsonSchema,
+            "{\"type\":\"object\",\"properties\":{\"x\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}}}"
+        )?
+        false
+    } catch {
+        Error.GrammarError { .. } => true,
+    }
+    assert bad
+    let ok = try {
+        let _ = GrammarEngine.compile(
+            offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+            vocab_size, .JsonSchema,
+            "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"x\",\"type\":\"object\"}"
+        )?
+        true
+    } catch {
+        Error.GrammarError { .. } => false,
+    }
+    assert ok
+}
+
+test "grammar engine follows GBNF classes and repetition" {
+    let (offsets, data, stops, specials, vocab_size) = test_vocab()
+    let g = GrammarEngine.compile(
+        offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+        vocab_size, .Gbnf, "root ::= \"a\" [0-9]+"
+    )?
+    defer g.close()
+    assert g.token_allowed(ascii_tok('a').to_u64())?
+    assert !g.token_allowed(ascii_tok('b').to_u64())?
+    assert !g.token_allowed(0u64)?
+    assert !g.accept_token(ascii_tok('a'))?
+    assert g.token_allowed(ascii_tok('7').to_u64())?
+    assert !g.accept_token(ascii_tok('7'))?
+    assert g.token_allowed(ascii_tok('0').to_u64())?
+    assert !g.accept_token(ascii_tok('0'))?
+    assert !g.token_allowed(ascii_tok('a').to_u64())?
+    assert g.token_allowed(0u64)?
+    assert g.accept_token(0u32)?
+    assert g.is_terminated()
+}
+
+test "grammar engine follows multi-byte GBNF token and resets" {
+    let (offsets, data, stops, specials, vocab_size) = test_vocab()
+    let g = GrammarEngine.compile(
+        offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+        vocab_size, .Gbnf, "root ::= \"true\" | \"false\""
+    )?
+    defer g.close()
+    assert g.token_allowed(129u64)?
+    assert !g.accept_token(129u32)?
+    assert g.token_allowed(0u64)?
+    assert g.accept_token(0u32)?
+    assert g.is_terminated()
+    g.reset()
+    assert !g.is_terminated()
+    assert g.token_allowed(ascii_tok('f').to_u64())?
+    assert g.token_allowed(ascii_tok('t').to_u64())?
+}
+
+test "grammar engine compute_allowed_ids works for GBNF" {
+    let (offsets, data, stops, specials, vocab_size) = test_vocab()
+    let g = GrammarEngine.compile(
+        offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+        vocab_size, .Gbnf, "root ::= [a-c]+"
+    )?
+    defer g.close()
+    let ids = Vec.filled<u32>(vocab_size.to_u64(), 0u32)
+    let n = g.compute_allowed_ids(mut ids.view_of_mut())?
+    assert n == 3u64
+    assert ids[0] == ascii_tok('a')
+    assert ids[1] == ascii_tok('b')
+    assert ids[2] == ascii_tok('c')
+}
+
+test "grammar engine preserves GBNF state after rejection" {
+    let (offsets, data, stops, specials, vocab_size) = test_vocab()
+    let g = GrammarEngine.compile(
+        offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+        vocab_size, .Gbnf, "root ::= \"a\" [0-9]+"
+    )?
+    defer g.close()
+    assert !g.accept_token(ascii_tok('a'))?
+    let rejected = try {
+        let _ = g.accept_token(ascii_tok('x'))?
+        false
+    } catch {
+        Error.GrammarError { .. } => true,
+    }
+    assert rejected
+    assert g.token_allowed(ascii_tok('7').to_u64())?
+    assert !g.accept_token(ascii_tok('7'))?
+}
+
+test "grammar engine rejects malformed GBNF" {
+    let (offsets, data, stops, specials, vocab_size) = test_vocab()
+    let bad = try {
+        let _ = GrammarEngine.compile(
+            offsets.view_of(), data.view_of(), stops.view_of(), specials.view_of(),
+            vocab_size, .Gbnf, "root ::= ("
+        )?
+        false
+    } catch {
+        Error.GrammarError { .. } => true,
+    }
+    assert bad
+}

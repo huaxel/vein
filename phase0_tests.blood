@@ -1764,3 +1764,18 @@ test "g4_anth_advance trims stop sequences" {
     assert fin.contains("stop_sequence") && fin.contains("STOP")
     assert !fin.contains("world")
 }
+
+@tag("native")
+test "native tokenizer token_count and special_id_list" {
+    provide { std.Unsafe, lbt.CAlloc } {
+        let toks = ["<s>", "</s>", "a", "b"]
+        let mrg: Vec<str> = Vec.new()
+        let ty = [3i64, 3i64, 1i64, 1i64]
+        let st = lbt.create(toks[..], mrg[..], ty[..], false, true, 0u64, 1u64, false, false)?
+        defer lbt.destroy(st)
+        assert lbt.token_count(st) == 4u64
+        let sp = lbt.special_id_list(st)
+        assert sp.len() == 2u64
+        assert sp[0] + sp[1] == 1u32
+    }
+}

@@ -916,6 +916,87 @@ priv fn decode_head_screen(d: Dec, h: Head, out_host: u64) needs { Gufo, Layer, 
     head_full_argmax(d, h, out_host)?
 }
 
+/// Full-head greedy argmax restricted to each row's grammar bitmask.
+priv fn head_full_argmax_mask(d: Dec, h: Head, out_host: u64, masks_host: u64, words: u64) needs { Gufo, Layer, Model, Dk, Hip, CMem, std.Unsafe } fails { std.Malformed } {
+    hip_ok(Model.head_q6k(h.out, d.xq, d.logits, VOCAB.to_i32(), d.n.to_i32(), HID.to_i32(), Dk.curr_stream()), 81)?
+    sync()?
+    let outp = std.ffi.MutPtr<u32>.from_raw(out_host)
+    let hbuf = host_mem(VOCAB * 4)?
+    let mp = std.ffi.Ptr<u32>.from_raw(masks_host)
+    let row: u64 = 0
+    while row < d.n {
+        hip_ok(Hip.hipMemcpy(hbuf, d.logits + row * VOCAB * 4, VOCAB * 4, 2i32), 85)?
+        let lp = std.ffi.Ptr<f32>.from_raw(hbuf)
+        let best_row: u32 = 0u32
+        let best_v: f32 = 0.0
+        let found = false
+        let i: u64 = 0
+        while i < VOCAB {
+            let w = mp.read_at(row * words + i / 32u64)
+            if ((w >> (i % 32u64).to_u32()) & 1u32) != 0u32 {
+                let v = lp.read_at(i)
+                if !found || v > best_v || (v == best_v && i.to_u32() < best_row) {
+                    best_row = i.to_u32()
+                    best_v = v
+                    found = true
+                }
+            }
+            i += 1u64
+        }
+        outp.write_at(row, best_row)
+        row += 1u64
+    }
+    CMem.free(std.ffi.Ptr<u8>.from_raw(hbuf))
+}
+
+/// Grammar-masked variant of [[decode_head_screen]]: row `t`'s mask lives at
+/// `masks_host + t * words * 4` (one u32 bitmask word per 32 vocabulary
+/// tokens). If the screened rows do not decide a row, the full head is
+/// evaluated and its argmax is restricted to the same mask.
+priv fn decode_head_screen_mask(d: Dec, h: Head, out_host: u64, masks_host: u64, words: u64) needs { Gufo, Layer, Model, Dk, Hip, CMem, std.Unsafe } fails { std.Malformed } {
+    head_prep(d, h)?
+    let outp = std.ffi.MutPtr<u32>.from_raw(out_host)
+    if !h.screened {
+        head_full_argmax_mask(d, h, out_host, masks_host, words)?
+        return ()
+    }
+    hip_ok(Model.head_screen_masks(d.xq, VOCAB.to_i32(), d.n.to_i32(), HID.to_i32(), masks_host, words.to_i32()), 82)?
+    sync()?
+    let kh = std.ffi.Ptr<u32>.from_raw(Model.screen_kept_host())
+    let complete = true
+    let t: u64 = 0
+    while t < d.n {
+        let base = t * 4096u64
+        let best_row: u32 = 0xFFFFFFFFu32
+        let best_v: f32 = 0.0
+        let found = false
+        let i: u64 = 1
+        while i < 2048 {
+            let row = kh.read_at(base + i * 2)
+            if row == 0xFFFFFFFFu32 {
+                break
+            }
+            let v = f32.from_bits(kh.read_at(base + i * 2 + 1))
+            if !found || v > best_v || (v == best_v && row < best_row) {
+                best_row = row
+                best_v = v
+                found = true
+            }
+            i += 1u64
+        }
+        if i >= 2048u64 || !found {
+            complete = false
+        } else {
+            outp.write_at(t, best_row)
+        }
+        t += 1u64
+    }
+    if complete {
+        return ()
+    }
+    head_full_argmax_mask(d, h, out_host, masks_host, words)?
+}
+
 /// The 40 layers of one pass: no head and no host sync, so this is exactly
 /// the work a HIP graph captures (Gufo records its verify passes by batch
 /// shape, `Executor::Run` keyed on the pass width).
@@ -936,6 +1017,14 @@ pub fn decode_heads(d: Dec, h: Head, out_host: u64) needs { Gufo, Layer, Model, 
     // the screened head takes at most kScreenRows rows per launch
     for (off, cnt) in segments(d.n).view_of() {
         decode_head_screen(seg_view(d, off, cnt, HID), h, out_host + off * 4)?
+    }
+}
+
+/// Grammar-masked [[decode_heads]]: `masks_host` holds `d.n` contiguous
+/// bitmasks of `words` u32 words each.
+pub fn decode_heads_mask(d: Dec, h: Head, out_host: u64, masks_host: u64, words: u64) needs { Gufo, Layer, Model, Dk, Hip, CMem, std.Unsafe } fails { std.Malformed } {
+    for (off, cnt) in segments(d.n).view_of() {
+        decode_head_screen_mask(seg_view(d, off, cnt, HID), h, out_host + off * 4, masks_host + off * words * 4u64, words)?
     }
 }
 

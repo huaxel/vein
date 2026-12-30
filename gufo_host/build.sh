@@ -86,6 +86,7 @@ cc() {
   pids+=($!)
 }
 for f in kernels kernels_gemm kernels_moe kernels_routed_gemm kernels_gdn kernels_small_gemm kernels_attention kernels_select kernels_regw_gemm; do cc "$f" "$r/$f.hip.cpp"; done
+cc draft_head -fno-fast-math "$r/draft_head.hip.cpp"
 cc w8a8_wave64 -mwavefrontsize64 "$r/w8a8_wave64.hip"
 cc dflash2 -Xclang -target-feature -Xclang -real-true16 "$r/dflash2.hip"
 # the Q6_K output head lives in Gufo's vendored llama.cpp tier (C interface)
@@ -119,7 +120,7 @@ if [[ $control_rebuild -eq 1 ]]; then
   "$clr/bin/hipcc" "${flags[@]}" "$here/control/moe_bench.cpp" -x none "$out/ref_moe.o" "$out/ref_dequant.o" -o "$out/moe-bench" -L"$out" -lgufokernels
   "$clr/bin/hipcc" "${flags[@]}" "$here/control/capture_check.cpp" -x none -o "$out/capture-check" -L"$out" -lgufokernels
 fi
-host_sig=$({ sha256sum "$here"/host/*.blood "$here/host/package.blood" "$here/host/package.lock" "$root"/shared/*.blood "$root/shared/package.blood" "$root/shared/package.lock" "$root/workspace.blood"; } | sha256sum | cut -d' ' -f1)
+host_sig=$({ sha256sum "$here"/host/*.blood "$here/host/package.blood" "$here/host/package.lock" "$root"/shared/*.blood "$root/shared/package.blood" "$root/shared/package.lock" "$root"/libs/grammar/*.blood "$root/libs/grammar/package.blood" "$root/workspace.blood"; } | sha256sum | cut -d' ' -f1)
 host_sig_file="$out/.host_sig"
 if [[ $rebuild -eq 1 || ! -f "$out/blood-host" || ! -f "$host_sig_file" || "$(cat "$host_sig_file")" != "$host_sig" ]]; then
   host_gpu=(--gpu-arch gfx1151)

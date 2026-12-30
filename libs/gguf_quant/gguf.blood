@@ -379,3 +379,423 @@ pub fn prefill_classify(name: str, dims: Vec<u64>, expert_frac: f64, mut g: Pref
         g.dense_params = g.dense_params + n
     }
 }
+
+/// Byte totals by kernel family, mirroring `PrefillGeom`.
+@derive(Copy)
+pub struct PrefillBytes {
+    pub routed_active: f64,
+    pub routed_total: f64,
+    pub dense: f64,
+    pub head: f64,
+    pub mtp: f64,
+    pub vector: f64,
+    pub lookup: f64,
+}
+
+pub fn prefill_bytes_classify(name: str, dims: Vec<u64>, nbytes: u64, expert_frac: f64, mut g: PrefillBytes) {
+    let b = nbytes.to_f64()
+    if name.contains("token_embd.weight") {
+        g.lookup = g.lookup + b
+    } else if name.contains("_exps.") {
+        g.routed_total = g.routed_total + b
+        g.routed_active = g.routed_active + b * expert_frac
+    } else if name.starts_with("output.weight") {
+        g.head = g.head + b
+    } else if name.contains("nextn") {
+        g.mtp = g.mtp + b
+    } else if dims.len() == 1 || name.contains("norm") || name.contains("conv1d") || name.ends_with(".bias") || name.ends_with("ssm_a") || name.contains("ssm_dt") {
+        g.vector = g.vector + b
+    } else {
+        g.dense = g.dense + b
+    }
+}
+
+/// Hardware roof constants for one measured target.
+@derive(Copy)
+pub struct RooflineHw {
+    pub pmax_tflops: f64,
+    pub bdram_gbps: f64,
+    pub bllc_gbps: f64,
+}
+
+/// First-principles roofline summary for one model and token count.
+@derive(Copy)
+pub struct RooflineResult {
+    pub ista_dram: f64,
+    pub ista_llc: f64,
+    pub matmul_gflop_per_token: f64,
+    pub routed_share: f64,
+    pub amdahl_prefill_cap: f64,
+    pub dense_ridge_n: f64,
+    pub routed_ridge_te: f64,
+    pub routed_ridge_n: f64,
+    pub llc_dense_ridge_n: f64,
+    pub llc_routed_ridge_n: f64,
+    pub prefill_flops_tflop: f64,
+    pub prefill_compute_ms: f64,
+    pub prefill_dram_ms: f64,
+    pub prefill_roof_ms: f64,
+    pub prefill_roof_tps: f64,
+    pub prefill_weight_bytes_gb: f64,
+    pub decode_active_bytes_gb: f64,
+    pub decode_roof_ms: f64,
+    pub decode_roof_tps: f64,
+}
+
+pub fn compute_roofline(
+    geom: ModelGeom,
+    pg: PrefillGeom,
+    pb: PrefillBytes,
+    hw: RooflineHw,
+    tokens: u64,
+) -> RooflineResult {
+    let ista_dram = if hw.bdram_gbps > 0.0 { hw.pmax_tflops * 1000.0 / hw.bdram_gbps } else { 0.0 }
+    let ista_llc = if hw.bllc_gbps > 0.0 { hw.pmax_tflops * 1000.0 / hw.bllc_gbps } else { 0.0 }
+    let mm_params = pg.routed_params + pg.dense_params
+    let matmul_gflop_per_token = 2.0 * mm_params / 1.0e9
+    let routed_share = if mm_params > 0.0 { pg.routed_params / mm_params } else { 0.0 }
+    let dense_share = 1.0 - routed_share
+    let amdahl_prefill_cap = if dense_share > 0.0 { 1.0 / dense_share } else { 0.0 }
+    let dense_bpp = if pg.dense_params > 0.0 { pb.dense / pg.dense_params } else { 0.0 }
+    let routed_active_bpp = if pg.routed_params > 0.0 { pb.routed_active / pg.routed_params } else { 0.0 }
+    let dense_ridge_n = ista_dram * dense_bpp / 2.0
+    let routed_ridge_te = ista_dram * routed_active_bpp / 2.0
+    let n_exp = geom.expert_count ?? 1u64
+    let n_used = geom.expert_used_count ?? 1u64
+    let routed_ridge_n = if n_used > 0u64 { routed_ridge_te * n_exp.to_f64() / n_used.to_f64() } else { 0.0 }
+    let llc_dense_ridge_n = ista_llc * dense_bpp / 2.0
+    let llc_routed_ridge_n = if n_used > 0u64 { ista_llc * routed_active_bpp / 2.0 * n_exp.to_f64() / n_used.to_f64() } else { 0.0 }
+    let n_tok = tokens.to_f64()
+    let prefill_flops_tflop = 2.0 * n_tok * mm_params / 1.0e12
+    let prefill_compute_ms = if hw.pmax_tflops > 0.0 { prefill_flops_tflop / hw.pmax_tflops * 1000.0 } else { 0.0 }
+    let prefill_weight_bytes_gb = (pb.dense + pb.routed_total + pb.head + pb.vector) / 1.0e9
+    let prefill_dram_ms = if hw.bdram_gbps > 0.0 { prefill_weight_bytes_gb / hw.bdram_gbps * 1000.0 } else { 0.0 }
+    let prefill_roof_ms = if prefill_compute_ms > prefill_dram_ms { prefill_compute_ms } else { prefill_dram_ms }
+    let prefill_roof_tps = if prefill_roof_ms > 0.0 { n_tok / (prefill_roof_ms / 1000.0) } else { 0.0 }
+    let decode_active_bytes_gb = geom.active_bytes_GB
+    let decode_roof_ms = if hw.bdram_gbps > 0.0 { decode_active_bytes_gb / hw.bdram_gbps * 1000.0 } else { 0.0 }
+    let decode_roof_tps = if decode_active_bytes_gb > 0.0 { hw.bdram_gbps / decode_active_bytes_gb } else { 0.0 }
+    RooflineResult {
+        ista_dram,
+        ista_llc,
+        matmul_gflop_per_token,
+        routed_share,
+        amdahl_prefill_cap,
+        dense_ridge_n,
+        routed_ridge_te,
+        routed_ridge_n,
+        llc_dense_ridge_n,
+        llc_routed_ridge_n,
+        prefill_flops_tflop,
+        prefill_compute_ms,
+        prefill_dram_ms,
+        prefill_roof_ms,
+        prefill_roof_tps,
+        prefill_weight_bytes_gb,
+        decode_active_bytes_gb,
+        decode_roof_ms,
+        decode_roof_tps,
+    }
+}
+
+/// Attention and GDN dimensions read from `<arch>.*` GGUF metadata.
+@derive(Copy)
+pub struct ModelMeta {
+    pub n_head: u64,
+    pub n_head_kv: u64,
+    pub head_dim: u64,
+    pub full_attention_interval: u64,
+    pub ssm_state: u64,
+    pub ssm_inner: u64,
+    pub ssm_k_heads: u64,
+    pub ssm_v_heads: u64,
+    pub ssm_conv: u64,
+    pub indexer_top_k: u64,
+    pub sliding_window: u64,
+    pub key_length_swa: u64,
+    pub full_layers: u64,
+    pub swa_layers: u64,
+    pub full_kv_elems_per_token: f64,
+    pub swa_kv_elems_per_token: f64,
+}
+
+priv fn meta_key_ints(buf: [u8], arch: str, suffix: str) -> Vec<i64> fails { std.Malformed } {
+    let key = arch.clone()
+    key.push(suffix)
+    if meta_get_ints(buf, key)? is .Some(xs) {
+        return xs
+    }
+    Vec.new()
+}
+
+priv fn meta_key_u64(buf: [u8], arch: str, suffix: str) -> u64 fails { std.Malformed } {
+    let xs = meta_key_ints(buf, arch, suffix)?
+    if xs.len() > 0 && xs[0] > 0i64 {
+        return xs[0].to_u64()
+    }
+    0u64
+}
+
+pub fn parse_meta(prefix: [u8], arch: str) -> ModelMeta fails { std.Malformed } {
+    let n_head = meta_key_u64(prefix, arch, ".attention.head_count")?
+    let kv_heads = meta_key_ints(prefix, arch, ".attention.head_count_kv")?
+    let n_head_kv = if kv_heads.len() > 0 && kv_heads[0] > 0i64 { kv_heads[0].to_u64() } else { 0u64 }
+    let head_dim = meta_key_u64(prefix, arch, ".attention.key_length")?
+    let key_swa_raw = meta_key_u64(prefix, arch, ".attention.key_length_swa")?
+    let key_length_swa = if key_swa_raw > 0u64 { key_swa_raw } else { head_dim }
+    let sliding_window = meta_key_u64(prefix, arch, ".attention.sliding_window")?
+    let sliding_pattern = meta_key_ints(prefix, arch, ".attention.sliding_window_pattern")?
+    let full_attention_interval = meta_key_u64(prefix, arch, ".full_attention_interval")?
+    let meta_blocks = meta_key_u64(prefix, arch, ".block_count")?
+    let meta_attn = if full_attention_interval > 0u64 && meta_blocks > 0u64 {
+        meta_blocks / full_attention_interval
+    } else if n_head_kv > 0u64 && meta_blocks > 0u64 {
+        meta_blocks
+    } else {
+        0u64
+    }
+    let swa_layers = 0u64
+    let full_layers = 0u64
+    let swa_elems = 0.0
+    let full_elems = 0.0
+    let li: u64 = 0
+    while li < meta_attn {
+        let is_swa = if sliding_window > 0u64 && sliding_pattern.len() >= meta_attn {
+            sliding_pattern[li] != 0i64
+        } else {
+            sliding_window > 0u64
+        }
+        let kvh = if kv_heads.len() >= meta_attn && kv_heads.len() > 0u64 {
+            if kv_heads[li] > 0i64 { kv_heads[li].to_u64() } else { 0u64 }
+        } else {
+            n_head_kv
+        }
+        if is_swa {
+            swa_layers += 1u64
+            swa_elems += 2.0 * kvh.to_f64() * key_length_swa.to_f64()
+        } else {
+            full_layers += 1u64
+            full_elems += 2.0 * kvh.to_f64() * head_dim.to_f64()
+        }
+        li += 1u64
+    }
+    ModelMeta {
+        n_head,
+        n_head_kv,
+        head_dim,
+        full_attention_interval,
+        ssm_state: meta_key_u64(prefix, arch, ".ssm.state_size")?,
+        ssm_inner: meta_key_u64(prefix, arch, ".ssm.inner_size")?,
+        ssm_k_heads: meta_key_u64(prefix, arch, ".ssm.group_count")?,
+        ssm_v_heads: meta_key_u64(prefix, arch, ".ssm.time_step_rank")?,
+        ssm_conv: meta_key_u64(prefix, arch, ".ssm.conv_kernel")?,
+        indexer_top_k: meta_key_u64(prefix, arch, ".attention.indexer.top_k")?,
+        sliding_window,
+        key_length_swa,
+        full_layers,
+        swa_layers,
+        full_kv_elems_per_token: full_elems,
+        swa_kv_elems_per_token: swa_elems,
+    }
+}
+
+/// Per-slot KV and recurrent-state byte estimates at one context length.
+@derive(Copy)
+pub struct StateEstimate {
+    pub attn_layers: u64,
+    pub gdn_layers: u64,
+    pub full_layers: u64,
+    pub swa_layers: u64,
+    pub sliding_window: u64,
+    pub indexer_top_k: u64,
+    pub kv_bytes_per_token: f64,
+    pub kv_bytes_per_slot: f64,
+    pub kv_full_bytes_per_slot: f64,
+    pub gdn_state_bytes: f64,
+}
+
+pub fn estimate_state(geom: ModelGeom, meta: ModelMeta, context: u64, kv_bytes: f64) -> StateEstimate {
+    let attn_layers = if meta.full_attention_interval > 0u64 {
+        geom.block_count / meta.full_attention_interval
+    } else if meta.n_head_kv > 0u64 || meta.full_layers + meta.swa_layers > 0u64 {
+        geom.block_count
+    } else {
+        0u64
+    }
+    let gdn_layers = if meta.ssm_state > 0u64 && attn_layers <= geom.block_count {
+        geom.block_count - attn_layers
+    } else {
+        0u64
+    }
+    let meta_attn = meta.full_layers + meta.swa_layers
+    let full_layers = 0u64
+    let swa_layers = 0u64
+    let full_elems = 0.0
+    let swa_elems = 0.0
+    if meta_attn > 0u64 {
+        let scale = if meta_attn > 0u64 { attn_layers.to_f64() / meta_attn.to_f64() } else { 0.0 }
+        full_elems = meta.full_kv_elems_per_token * scale
+        swa_elems = meta.swa_kv_elems_per_token * scale
+        if attn_layers == meta_attn {
+            full_layers = meta.full_layers
+            swa_layers = meta.swa_layers
+        } else {
+            // Fallback for trimmed MTP blocks: keep the metadata layer split.
+            full_layers = meta.full_layers
+            swa_layers = meta.swa_layers
+        }
+    } else if attn_layers > 0u64 && meta.n_head_kv > 0u64 && meta.head_dim > 0u64 {
+        // Metadata without block_count (synthetic tests): assume uniform full attention.
+        full_layers = attn_layers
+        full_elems = 2.0 * attn_layers.to_f64() * meta.n_head_kv.to_f64() * meta.head_dim.to_f64()
+    }
+    // Sparse indexer top_k caps full-attention keys; sliding_window caps SWA keys.
+    let full_keys = if meta.indexer_top_k > 0u64 && context > meta.indexer_top_k {
+        meta.indexer_top_k
+    } else {
+        context
+    }
+    let swa_keys = if meta.sliding_window > 0u64 && context > meta.sliding_window {
+        meta.sliding_window
+    } else {
+        context
+    }
+    let kv_bytes_per_token = (full_elems + swa_elems) * kv_bytes
+    let kv_bytes_per_slot = (full_elems * full_keys.to_f64() + swa_elems * swa_keys.to_f64()) * kv_bytes
+    let kv_full_bytes_per_slot = (full_elems + swa_elems) * context.to_f64() * kv_bytes
+    // f32 recurrent state read + written once per token/slot; conv history excluded.
+    let gdn_state_bytes = if gdn_layers > 0u64 && meta.ssm_v_heads > 0u64 && meta.ssm_state > 0u64 {
+        2.0 * gdn_layers.to_f64() * meta.ssm_v_heads.to_f64() * meta.ssm_state.to_f64() * meta.ssm_state.to_f64() * 4.0
+    } else {
+        0.0
+    }
+    StateEstimate { attn_layers, gdn_layers, full_layers, swa_layers, sliding_window: meta.sliding_window, indexer_top_k: meta.indexer_top_k, kv_bytes_per_token, kv_bytes_per_slot, kv_full_bytes_per_slot, gdn_state_bytes }
+}
+
+/// Batched/speculative verify tick roofline.
+@derive(Copy)
+pub struct BatchRoofline {
+    pub tokens_per_tick: u64,
+    pub moe_expert_fraction: f64,
+    pub tick_weight_bytes_gb: f64,
+    pub tick_state_bytes_gb: f64,
+    pub tick_bytes_gb: f64,
+    pub tick_roof_ms: f64,
+    pub tick_roof_tps: f64,
+    pub s_star: f64,
+}
+
+pub fn compute_batch_roofline(
+    geom: ModelGeom,
+    pg: PrefillGeom,
+    pb: PrefillBytes,
+    hw: RooflineHw,
+    batch: u64,
+    width: u64,
+    state: StateEstimate,
+) -> BatchRoofline {
+    let m = batch * width
+    let n_exp = geom.expert_count ?? 1u64
+    let n_used = geom.expert_used_count ?? 1u64
+    let moe_expert_fraction = if n_exp > 0u64 && n_used > 0u64 {
+        let miss_base = 1.0 - n_used.to_f64() / n_exp.to_f64()
+        let miss = 1.0
+        let j: u64 = 0
+        while j < m {
+            miss = miss * miss_base
+            j += 1
+        }
+        1.0 - miss
+    } else {
+        0.0
+    }
+    let tick_weight_bytes_gb = (pb.dense + pb.routed_total * moe_expert_fraction + pb.head + pb.vector) / 1.0e9
+    let tick_state_bytes_gb = batch.to_f64() * (state.kv_bytes_per_slot + state.gdn_state_bytes) / 1.0e9
+    let tick_bytes_gb = tick_weight_bytes_gb + tick_state_bytes_gb
+    let tick_roof_ms = if hw.bdram_gbps > 0.0 { tick_bytes_gb / hw.bdram_gbps * 1000.0 } else { 0.0 }
+    let tick_roof_tps = if tick_roof_ms > 0.0 { m.to_f64() / (tick_roof_ms / 1000.0) } else { 0.0 }
+    let active_weight_bytes = pb.dense + pb.routed_active + pb.head + pb.vector
+    let s_star = if state.kv_bytes_per_token > 0.0 && active_weight_bytes > state.gdn_state_bytes {
+        (active_weight_bytes - state.gdn_state_bytes) / state.kv_bytes_per_token
+    } else {
+        0.0
+    }
+    BatchRoofline {
+        tokens_per_tick: m,
+        moe_expert_fraction,
+        tick_weight_bytes_gb,
+        tick_state_bytes_gb,
+        tick_bytes_gb,
+        tick_roof_ms,
+        tick_roof_tps,
+        s_star,
+    }
+}
+
+/// Optimal speculative verify width under a constant per-draft acceptance rate.
+@derive(Copy)
+pub struct SpecWidthResult {
+    pub best_width: u64,
+    pub expected_tokens: f64,
+    pub verify_ms: f64,
+    pub draft_ms: f64,
+    pub pass_ms: f64,
+    pub tps: f64,
+    pub plain_tps: f64,
+    pub max_width_tps: f64,
+}
+
+pub fn compute_spec_width(
+    geom: ModelGeom,
+    pg: PrefillGeom,
+    pb: PrefillBytes,
+    hw: RooflineHw,
+    state: StateEstimate,
+    batch: u64,
+    max_width: u64,
+    accept_prob: f64,
+    draft_ms: f64,
+) -> SpecWidthResult {
+    let max_w = if max_width < 1u64 { 1u64 } else { max_width }
+    let p = if accept_prob < 0.0 { 0.0 } else if accept_prob > 1.0 { 1.0 } else { accept_prob }
+    let best_w = 1u64
+    let best_tps = 0.0
+    let best_exp = 0.0
+    let best_verify = 0.0
+    let plain_tps = 0.0
+    let max_tps = 0.0
+    let w: u64 = 1
+    while w <= max_w {
+        let br = compute_batch_roofline(geom, pg, pb, hw, batch, w, state)
+        // W = 1 + drafts; expected accepted tokens = 1 + p + ... + p^(W-1).
+        let exp_tok = 1.0
+        let surv = 1.0
+        let i: u64 = 1
+        while i < w {
+            surv = surv * p
+            exp_tok = exp_tok + surv
+            i += 1
+        }
+        let pass_ms = br.tick_roof_ms + draft_ms
+        let tps = if pass_ms > 0.0 { exp_tok / (pass_ms / 1000.0) } else { 0.0 }
+        if w == 1u64 { plain_tps = tps }
+        if w == max_w { max_tps = tps }
+        if tps > best_tps {
+            best_tps = tps
+            best_w = w
+            best_exp = exp_tok
+            best_verify = br.tick_roof_ms
+        }
+        w += 1
+    }
+    SpecWidthResult {
+        best_width: best_w,
+        expected_tokens: best_exp,
+        verify_ms: best_verify,
+        draft_ms,
+        pass_ms: best_verify + draft_ms,
+        tps: best_tps,
+        plain_tps,
+        max_width_tps: max_tps,
+    }
+}

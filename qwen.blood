@@ -2939,6 +2939,63 @@ pub fn qwen_generate_text_sampled(mut e: QEngine, st: u64, text: str, n_gen: u64
     QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats, finish: r.finish }
 }
 
+/// Constrained non-streaming Qwen decode: plain AR (no MTP) with a grammar mask
+/// applied to the shared-storage logits buffer before each greedy/sampled step.
+pub fn qwen_generate_text_constrained(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample, mut c: QConstraint) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
+    let stop_id = eos.to_u32()
+    let ids = lbt.tokenize_text(st, text[..], false, true)?
+    if ids.len() == 0u64 { fail std.Malformed { at: 52_480u64 } }
+    if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_481u64 } }
+    q_prepare_prompt(mut e, ids[..])?
+    let mut_work = lbs.work_new()
+    defer lbs.work_free(move mut_work)
+    let rng = lbs.rng_new(sp.seed)?
+    defer lbs.rng_free(rng)
+    let out_ids: Vec<u32> = Vec.new()
+    let piece: Vec<u8> = Vec.new()
+    q_constraint_apply(mut c, e.logits.ptr, e.cfg.n_vocab)
+    let mut_id = if sp.temperature > 0.0f32 {
+        q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
+    } else {
+        q_argmax_host(e.logits.ptr, e.cfg.n_vocab)
+    }
+    out_ids.push(mut_id)
+    piece.clear()
+    lbt.token_piece(st, mut_id, mut piece, false)
+    q_constraint_advance(mut c, mut_id, piece[..])
+    let generated = 1u64
+    let pos = ids.len()
+    let stop_hit = mut_id == stop_id
+    let mut_c = mut_id
+    while generated < n_gen && !stop_hit && pos < e.max_ctx {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_forward(mut e, mut_c, pos)?
+        q_sync(mut e)?
+        q_constraint_apply(mut c, e.logits.ptr, e.cfg.n_vocab)
+        let nid = if sp.temperature > 0.0f32 {
+            q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
+        } else {
+            q_argmax_host(e.logits.ptr, e.cfg.n_vocab)
+        }
+        out_ids.push(nid)
+        piece.clear()
+        lbt.token_piece(st, nid, mut piece, false)
+        q_constraint_advance(mut c, nid, piece[..])
+        generated += 1u64
+        pos += 1u64
+        if nid == stop_id { stop_hit = true }
+        mut_c = nid
+    }
+    let mut_bytes: Vec<u8> = Vec.new()
+    for tok in out_ids {
+        if tok != stop_id {
+            lbt.token_piece(st, tok, mut mut_bytes, false)
+        }
+    }
+    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" } }
+}
+
 pub struct QStreamSink {
     pub anthropic: bool,
     pub completion: bool,
@@ -3437,6 +3494,75 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
     (ids.len(), generated, sink.dead)
 }
 
+/// Parse and compile a request constraint; returns `(has_constraint, error)`.
+priv fn q_qwen_constraint_setup(st: u64, root: std.json.Value, thinking_open: bool, mut vcache: QVocabCsr, mut c: QConstraint) -> (bool, str) needs { std.Unsafe, lbt.CAlloc } fails { std.Malformed, lbt.OutOfMemory } {
+    let spec = q_constraint_spec(root)
+    if spec.error.len() > 0u64 { return (false, spec.error) }
+    if !spec.present { return (false, "") }
+    let is_gbnf = spec.gbnf
+    if !q_constraint_build(st, spec, mut vcache, mut c) {
+        return (false, if is_gbnf { "invalid GBNF grammar" } else { "invalid or unsupported JSON schema" })
+    }
+    if thinking_open {
+        let te = lbt.tokenize_text(st, std.bytes.of_str("</think>")[..], false, true)?
+        if te.len() == 1u64 {
+            q_constraint_wait_token(mut c, te[0])
+        }
+    }
+    (true, "")
+}
+
+/// Constrained streaming Qwen decode: plain AR (no MTP) with grammar masking
+/// and the existing SSE sink/stop handling.
+pub fn qwen_stream_generate_constrained(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample, fd: std.os.Fd, mut sink: QStreamSink, mut c: QConstraint) -> (u64, u64, bool) needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
+    let stop_id = eos.to_u32()
+    let ids = lbt.tokenize_text(st, text[..], false, true)?
+    if ids.len() == 0u64 { fail std.Malformed { at: 52_482u64 } }
+    if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_483u64 } }
+    q_prepare_prompt(mut e, ids[..])?
+    let mut_work = lbs.work_new()
+    defer lbs.work_free(move mut_work)
+    let rng = lbs.rng_new(sp.seed)?
+    defer lbs.rng_free(rng)
+    let piece: Vec<u8> = Vec.new()
+    q_constraint_apply(mut c, e.logits.ptr, e.cfg.n_vocab)
+    let mut_id = if sp.temperature > 0.0f32 {
+        q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
+    } else {
+        q_argmax_host(e.logits.ptr, e.cfg.n_vocab)
+    }
+    piece.clear()
+    lbt.token_piece(st, mut_id, mut piece, false)
+    q_constraint_advance(mut c, mut_id, piece[..])
+    if mut_id != stop_id { q_stream_emit(st, mut_id, fd, mut sink)? }
+    let generated = 1u64
+    let pos = ids.len()
+    let stop_hit = mut_id == stop_id
+    let mut_c = mut_id
+    while generated < n_gen && !stop_hit && !sink.stopped && !sink.dead && pos < e.max_ctx {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_forward(mut e, mut_c, pos)?
+        q_sync(mut e)?
+        q_constraint_apply(mut c, e.logits.ptr, e.cfg.n_vocab)
+        let nid = if sp.temperature > 0.0f32 {
+            q_sample_next(mut mut_work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
+        } else {
+            q_argmax_host(e.logits.ptr, e.cfg.n_vocab)
+        }
+        piece.clear()
+        lbt.token_piece(st, nid, mut piece, false)
+        q_constraint_advance(mut c, nid, piece[..])
+        if nid != stop_id { q_stream_emit(st, nid, fd, mut sink)? }
+        generated += 1u64
+        pos += 1u64
+        if nid == stop_id { stop_hit = true }
+        mut_c = nid
+    }
+    q_stream_finish(st, n_gen, fd, mut sink)?
+    (ids.len(), generated, sink.dead)
+}
+
 pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
@@ -3450,11 +3576,12 @@ pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) ->
     line.push_u64(port)
     line.push("\n")
     std.sys.Stdio.eprintln(line)
+    let vcache = q_vocab_csr_init()
     let running = true
     while running {
         let fd = std.sys.Net.accept(listener)?
         let ok = try {
-            q_serve_conn(fd, mut e, st, max_ctx, chat_tmpl)?
+            q_serve_conn(fd, mut e, st, max_ctx, chat_tmpl, mut vcache)?
             true
         } catch {
             std.sys.IoError { .. } => true,
@@ -3468,7 +3595,7 @@ pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) ->
     q_free(mut e)
 }
 
-priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_tmpl: str, mut vcache: QVocabCsr) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let req_opt: Option<HttpRequest> = try {
         .Some(http_read_request(fd)?)
     } catch {
@@ -3490,7 +3617,7 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_
                 hs.origin = req.origin.clone()
                 hs.request_id = req.request_id.clone()
                 hs.anthropic = req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens"
-                q_handle_request(fd, mut e, st, chat_tmpl, req, mut hs)?
+                q_handle_request(fd, mut e, st, chat_tmpl, req, mut hs, mut vcache)?
             },
             .None => (),
         }
@@ -3547,7 +3674,7 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_
     }
 }
 
-priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState, mut vcache: QVocabCsr) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let allow = q_route_allow(req.path)
     let ct_for_access = if req.method == "POST" && allow.len() > 0u64 && !q_route_method_allowed(req.path, req.method) {
         "application/json"
@@ -3610,6 +3737,9 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         let sp = q_gen_sample(conv)
         let has_tools = q_has_tools(conv)
         let stops = q_stops(conv)
+        let con = q_constraint_init()
+        let (has_con, cerr) = q_qwen_constraint_setup(st, conv, thinking_open, mut vcache, mut con)?
+        if cerr.len() > 0u64 { q_send_bad_request(fd, true, cerr, origin, hs.request_id)?; return () }
         if q_json_bool(conv, "stream") {
             let ids = lbt.tokenize_text(st, prompt[..], false, true)?
             if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 52_203u64 } }
@@ -3635,13 +3765,23 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         dead: false,
                 hold: q_stream_hold(stops[..], if has_tools { 11u64 } else { 4u64 }),
             }
-            let (p_tok, g_tok, dead) = qwen_stream_generate(mut e, st, prompt, n_gen, sp, fd, mut sink)?
+            let (p_tok, g_tok, dead) = if has_con {
+                qwen_stream_generate_constrained(mut e, st, prompt, n_gen, sp, fd, mut sink, mut con)?
+            } else {
+                qwen_stream_generate(mut e, st, prompt, n_gen, sp, fd, mut sink)?
+            }
             let _ = p_tok
             let _ = g_tok
             let _ = dead
             return ()
         }
-        let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)? } else { qwen_generate_text(mut e, st, prompt, n_gen)? }
+        let r = if has_con {
+            qwen_generate_text_constrained(mut e, st, prompt, n_gen, sp, mut con)?
+        } else if sp.temperature > 0.0f32 {
+            qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)?
+        } else {
+            qwen_generate_text(mut e, st, prompt, n_gen)?
+        }
         let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
         let rb = std.bytes.of_str(trimmed)
         let (reasoning, shown0) = vein.api_core.sr_split_think(rb[..], thinking_open)
@@ -3665,6 +3805,9 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         let n_gen = q_gen_limit(root)
         let sp = q_gen_sample(root)
         let stops = q_stops(root)
+        let con = q_constraint_init()
+        let (has_con, cerr) = q_qwen_constraint_setup(st, root, thinking_open, mut vcache, mut con)?
+        if cerr.len() > 0u64 { q_send_bad_request(fd, false, cerr, origin, hs.request_id)?; return () }
         if q_json_bool(root, "stream") {
             let ids = lbt.tokenize_text(st, text[..], false, true)?
             if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 52_203u64 } }
@@ -3690,7 +3833,11 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         dead: false,
                 hold: q_stream_hold(stops[..], if has_tools { 11u64 } else { 4u64 }),
             }
-            let (p_tok, g_tok, dead) = qwen_stream_generate(mut e, st, text, n_gen, sp, fd, mut sink)?
+            let (p_tok, g_tok, dead) = if has_con {
+                qwen_stream_generate_constrained(mut e, st, text, n_gen, sp, fd, mut sink, mut con)?
+            } else {
+                qwen_stream_generate(mut e, st, text, n_gen, sp, fd, mut sink)?
+            }
             let _ = p_tok
             if !has_tools && stops.len() == 0u64 && !dead {
                 let finish = if g_tok >= n_gen { "length" } else { "stop" }
@@ -3698,7 +3845,13 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
             }
             return ()
         }
-        let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, text, n_gen, sp)? } else { qwen_generate_text(mut e, st, text, n_gen)? }
+        let r = if has_con {
+            qwen_generate_text_constrained(mut e, st, text, n_gen, sp, mut con)?
+        } else if sp.temperature > 0.0f32 {
+            qwen_generate_text_sampled(mut e, st, text, n_gen, sp)?
+        } else {
+            qwen_generate_text(mut e, st, text, n_gen)?
+        }
         if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
         let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
         let calls: Vec<vein.api_core.ToolCall> = Vec.new()
@@ -3742,6 +3895,9 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         let sp = q_gen_sample(root)
         let stops = q_stops(root)
         let streaming = q_json_bool(root, "stream")
+        let con = q_constraint_init()
+        let (has_con, cerr) = q_qwen_constraint_setup(st, root, false, mut vcache, mut con)?
+        if cerr.len() > 0u64 { q_send_bad_request(fd, false, cerr, origin, hs.request_id)?; return () }
         if streaming {
             let ids = lbt.tokenize_text(st, prompt[..], false, true)?
             if ids.len() == 0u64 { fail std.Malformed { at: 52_101u64 } }
@@ -3767,13 +3923,23 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
                 dead: false,
                 hold: q_stream_hold(stops[..], 4u64),
             }
-            let (p_tok, g_tok, dead) = qwen_stream_generate(mut e, st, prompt, n_gen, sp, fd, mut sink)?
+            let (p_tok, g_tok, dead) = if has_con {
+                qwen_stream_generate_constrained(mut e, st, prompt, n_gen, sp, fd, mut sink, mut con)?
+            } else {
+                qwen_stream_generate(mut e, st, prompt, n_gen, sp, fd, mut sink)?
+            }
             let _ = p_tok
             let _ = g_tok
             let _ = dead
             return ()
         }
-        let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)? } else { qwen_generate_text(mut e, st, prompt, n_gen)? }
+        let r = if has_con {
+            qwen_generate_text_constrained(mut e, st, prompt, n_gen, sp, mut con)?
+        } else if sp.temperature > 0.0f32 {
+            qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)?
+        } else {
+            qwen_generate_text(mut e, st, prompt, n_gen)?
+        }
         if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
         let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
         let finish = if stop_seq.len() > 0u64 { "stop" } else { r.finish }

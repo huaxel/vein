@@ -826,3 +826,231 @@ priv fn q_survives_mutated_prefix() -> bool needs { std.Gen } {
 prop "gguf_quant survives 512 deterministic mutated prefixes without trapping" {
     assert q_survives_mutated_prefix()
 }
+
+test "prefill_bytes_classify separates bytes and active routed share" {
+    let b = PrefillBytes { routed_active: 0.0, routed_total: 0.0, dense: 0.0, head: 0.0, mtp: 0.0, vector: 0.0, lookup: 0.0 }
+    let f = 8.0 / 256.0
+    prefill_bytes_classify("blk.0.ffn_gate_exps.weight", [2048u64, 512u64, 256u64], 1000u64, f, mut b)
+    prefill_bytes_classify("blk.0.attn_qkv_gate.weight", [2048u64, 12288u64], 2000u64, f, mut b)
+    prefill_bytes_classify("output.weight", [2048u64, 248320u64], 3000u64, f, mut b)
+    prefill_bytes_classify("blk.40.nextn.eh_proj.weight", [4096u64, 2048u64], 4000u64, f, mut b)
+    prefill_bytes_classify("blk.0.hc_attn_norm.weight", [8192u64], 500u64, f, mut b)
+    prefill_bytes_classify("token_embd.weight", [2048u64, 100u64], 600u64, f, mut b)
+    assert b.routed_total == 1000.0
+    assert b.routed_active == 1000.0 * f
+    assert b.dense == 2000.0
+    assert b.head == 3000.0
+    assert b.mtp == 4000.0
+    assert b.vector == 500.0
+    assert b.lookup == 600.0
+}
+
+test "compute_roofline derives ridge points, roofs and Amdahl cap" {
+    let geom = ModelGeom {
+        arch: "synthetic", block_count: 2, expert_count: .Some(8), expert_used_count: .Some(2),
+        total_params_B: 4.0, active_params_B: 2.0, total_bytes_GB: 3.0, active_bytes_GB: 2.0, file_size: 100,
+    }
+    let pg = PrefillGeom { routed_params: 1.0e9, dense_params: 1.0e9, head_params: 0.0, mtp_params: 0.0, vector_params: 0.0, lookup_params: 0.0 }
+    let pb = PrefillBytes { routed_active: 0.5e9, routed_total: 2.0e9, dense: 1.0e9, head: 0.0, mtp: 0.0, vector: 0.0, lookup: 0.0 }
+    let hw = RooflineHw { pmax_tflops: 10.0, bdram_gbps: 100.0, bllc_gbps: 1000.0 }
+    let r = compute_roofline(geom, pg, pb, hw, 1000u64)
+    assert r.ista_dram == 100.0 && r.ista_llc == 10.0
+    assert r.matmul_gflop_per_token == 4.0
+    assert r.routed_share == 0.5 && r.amdahl_prefill_cap == 2.0
+    assert r.dense_ridge_n == 50.0
+    assert r.routed_ridge_te == 25.0 && r.routed_ridge_n == 100.0
+    assert r.llc_dense_ridge_n == 5.0 && r.llc_routed_ridge_n == 10.0
+    assert r.prefill_flops_tflop == 4.0
+    assert r.prefill_compute_ms == 400.0 && r.prefill_dram_ms == 30.0
+    assert r.prefill_roof_ms == 400.0 && r.prefill_roof_tps == 2500.0
+    assert r.prefill_weight_bytes_gb == 3.0
+    assert r.decode_active_bytes_gb == 2.0 && r.decode_roof_ms == 20.0 && r.decode_roof_tps == 50.0
+}
+
+priv fn q_meta_u32(mut b: Vec<u8>, key: str, val: u32) {
+    q_gguf_push_str(mut b, key)
+    q_gguf_push_u32(mut b, 4u32)
+    q_gguf_push_u32(mut b, val)
+}
+
+priv fn q_meta_u32_arr(mut b: Vec<u8>, key: str, vals: [u32]) {
+    q_gguf_push_str(mut b, key)
+    q_gguf_push_u32(mut b, 9u32)
+    q_gguf_push_u32(mut b, 4u32)
+    q_gguf_push_u64(mut b, vals.len)
+    for v in vals {
+        q_gguf_push_u32(mut b, v)
+    }
+}
+
+test "parse_meta and estimate_state derive KV and GDN state bytes" {
+    let b: Vec<u8> = Vec.new()
+    q_t5_gguf_header(mut b, 0u64, 7u64)
+    q_meta_u32(mut b, "synthetic.attention.head_count", 16u32)
+    q_meta_u32(mut b, "synthetic.attention.head_count_kv", 2u32)
+    q_meta_u32(mut b, "synthetic.attention.key_length", 256u32)
+    q_meta_u32(mut b, "synthetic.full_attention_interval", 4u32)
+    q_meta_u32(mut b, "synthetic.ssm.state_size", 128u32)
+    q_meta_u32(mut b, "synthetic.ssm.inner_size", 2048u32)
+    q_meta_u32(mut b, "synthetic.ssm.time_step_rank", 32u32)
+    let m = parse_meta(b[..], "synthetic")?
+    assert m.n_head == 16u64 && m.n_head_kv == 2u64 && m.head_dim == 256u64
+    assert m.full_attention_interval == 4u64 && m.ssm_state == 128u64 && m.ssm_v_heads == 32u64
+    assert m.indexer_top_k == 0u64
+    let geom = ModelGeom {
+        arch: "synthetic", block_count: 40, expert_count: .Some(256), expert_used_count: .Some(8),
+        total_params_B: 4.0, active_params_B: 2.0, total_bytes_GB: 3.0, active_bytes_GB: 2.0, file_size: 100,
+    }
+    let st = estimate_state(geom, m, 2048u64, 2.0)
+    assert st.attn_layers == 10u64 && st.gdn_layers == 30u64
+    assert st.full_layers == 10u64 && st.swa_layers == 0u64
+    assert st.sliding_window == 0u64 && st.indexer_top_k == 0u64
+    assert st.kv_bytes_per_token == 10.0 * 2.0 * 2.0 * 256.0 * 2.0
+    assert st.kv_bytes_per_slot == st.kv_bytes_per_token * 2048.0
+    assert st.kv_full_bytes_per_slot == st.kv_bytes_per_slot
+    assert st.gdn_state_bytes == 2.0 * 30.0 * 32.0 * 128.0 * 128.0 * 4.0
+}
+
+test "sparse indexer top_k caps effective KV keys" {
+    let b: Vec<u8> = Vec.new()
+    q_t5_gguf_header(mut b, 0u64, 7u64)
+    q_meta_u32(mut b, "synthetic.attention.head_count", 16u32)
+    q_meta_u32(mut b, "synthetic.attention.head_count_kv", 2u32)
+    q_meta_u32(mut b, "synthetic.attention.key_length", 256u32)
+    q_meta_u32(mut b, "synthetic.full_attention_interval", 4u32)
+    q_meta_u32(mut b, "synthetic.ssm.state_size", 128u32)
+    q_meta_u32(mut b, "synthetic.ssm.time_step_rank", 32u32)
+    q_meta_u32(mut b, "synthetic.attention.indexer.top_k", 2048u32)
+    let m = parse_meta(b[..], "synthetic")?
+    assert m.indexer_top_k == 2048u64
+    let geom = ModelGeom {
+        arch: "synthetic", block_count: 40, expert_count: .Some(256), expert_used_count: .Some(8),
+        total_params_B: 4.0, active_params_B: 2.0, total_bytes_GB: 3.0, active_bytes_GB: 2.0, file_size: 100,
+    }
+    let st = estimate_state(geom, m, 4096u64, 2.0)
+    assert st.full_layers == 10u64 && st.swa_layers == 0u64
+    assert st.indexer_top_k == 2048u64
+    assert st.kv_bytes_per_slot == st.kv_bytes_per_token * 2048.0
+    assert st.kv_full_bytes_per_slot == st.kv_bytes_per_token * 4096.0
+    assert st.kv_full_bytes_per_slot == 2.0 * st.kv_bytes_per_slot
+}
+
+test "Qwen4 fixture metadata yields sparse-capped 10/30 hybrid state" {
+    let b: Vec<u8> = Vec.new()
+    q_t5_gguf_header(mut b, 0u64, 8u64)
+    q_meta_u32(mut b, "qwen4exp.block_count", 41u32)
+    q_meta_u32(mut b, "qwen4exp.attention.head_count", 16u32)
+    q_meta_u32(mut b, "qwen4exp.attention.head_count_kv", 2u32)
+    q_meta_u32(mut b, "qwen4exp.attention.key_length", 256u32)
+    q_meta_u32(mut b, "qwen4exp.full_attention_interval", 4u32)
+    q_meta_u32(mut b, "qwen4exp.attention.indexer.top_k", 2048u32)
+    q_meta_u32(mut b, "qwen4exp.ssm.state_size", 128u32)
+    q_meta_u32(mut b, "qwen4exp.ssm.time_step_rank", 32u32)
+    let m = parse_meta(b[..], "qwen4exp")?
+    let geom = ModelGeom {
+        arch: "qwen4exp", block_count: 40, expert_count: .Some(256), expert_used_count: .Some(8),
+        total_params_B: 35.0, active_params_B: 3.0, total_bytes_GB: 21.0, active_bytes_GB: 3.0, file_size: 100,
+    }
+    let st = estimate_state(geom, m, 4096u64, 2.0)
+    assert st.attn_layers == 10u64 && st.gdn_layers == 30u64
+    assert st.full_layers == 10u64 && st.swa_layers == 0u64 && st.indexer_top_k == 2048u64
+    assert st.kv_bytes_per_slot > 0.0419e9 && st.kv_bytes_per_slot < 0.0420e9
+    assert st.kv_full_bytes_per_slot > 0.0838e9 && st.kv_full_bytes_per_slot < 0.0839e9
+    assert st.gdn_state_bytes > 0.1258e9 && st.gdn_state_bytes < 0.1259e9
+}
+
+test "Gemma4 fixture metadata yields 25 SWA / 5 full state with sliding cap" {
+    let b: Vec<u8> = Vec.new()
+    q_t5_gguf_header(mut b, 0u64, 7u64)
+    q_meta_u32(mut b, "gemma4.block_count", 30u32)
+    q_meta_u32(mut b, "gemma4.attention.head_count", 16u32)
+    q_meta_u32_arr(mut b, "gemma4.attention.head_count_kv", [8u32, 8u32, 8u32, 8u32, 8u32, 2u32, 8u32, 8u32, 8u32, 8u32, 8u32, 2u32, 8u32, 8u32, 8u32, 8u32, 8u32, 2u32, 8u32, 8u32, 8u32, 8u32, 8u32, 2u32, 8u32, 8u32, 8u32, 8u32, 8u32, 2u32])
+    q_meta_u32(mut b, "gemma4.attention.key_length", 512u32)
+    q_meta_u32(mut b, "gemma4.attention.key_length_swa", 256u32)
+    q_meta_u32(mut b, "gemma4.attention.sliding_window", 1024u32)
+    q_meta_u32_arr(mut b, "gemma4.attention.sliding_window_pattern", [1u32, 1u32, 1u32, 1u32, 1u32, 0u32, 1u32, 1u32, 1u32, 1u32, 1u32, 0u32, 1u32, 1u32, 1u32, 1u32, 1u32, 0u32, 1u32, 1u32, 1u32, 1u32, 1u32, 0u32, 1u32, 1u32, 1u32, 1u32, 1u32, 0u32])
+    let m = parse_meta(b[..], "gemma4")?
+    let geom = ModelGeom {
+        arch: "gemma4", block_count: 30, expert_count: .Some(128), expert_used_count: .Some(8),
+        total_params_B: 26.0, active_params_B: 4.0, total_bytes_GB: 13.0, active_bytes_GB: 1.4, file_size: 100,
+    }
+    let st = estimate_state(geom, m, 2048u64, 2.0)
+    assert st.attn_layers == 30u64 && st.full_layers == 5u64 && st.swa_layers == 25u64
+    assert st.sliding_window == 1024u64
+    assert st.kv_bytes_per_slot > 0.2516e9 && st.kv_bytes_per_slot < 0.2518e9
+    assert st.kv_full_bytes_per_slot > 0.4613e9 && st.kv_full_bytes_per_slot < 0.4615e9
+    let st512 = estimate_state(geom, m, 512u64, 2.0)
+    assert st512.kv_bytes_per_slot > 0.1152e9 && st512.kv_bytes_per_slot < 0.1154e9
+}
+
+test "sliding window pattern and per-layer KV heads cap SWA state" {
+    let b: Vec<u8> = Vec.new()
+    q_t5_gguf_header(mut b, 0u64, 7u64)
+    q_meta_u32(mut b, "synthetic.block_count", 3u32)
+    q_meta_u32(mut b, "synthetic.attention.head_count", 16u32)
+    q_meta_u32_arr(mut b, "synthetic.attention.head_count_kv", [8u32, 8u32, 2u32])
+    q_meta_u32(mut b, "synthetic.attention.key_length", 512u32)
+    q_meta_u32(mut b, "synthetic.attention.key_length_swa", 256u32)
+    q_meta_u32(mut b, "synthetic.attention.sliding_window", 1024u32)
+    q_meta_u32_arr(mut b, "synthetic.attention.sliding_window_pattern", [1u32, 1u32, 0u32])
+    let m = parse_meta(b[..], "synthetic")?
+    assert m.sliding_window == 1024u64 && m.key_length_swa == 256u64
+    assert m.swa_layers == 2u64 && m.full_layers == 1u64
+    let geom = ModelGeom {
+        arch: "synthetic", block_count: 3, expert_count: .None, expert_used_count: .None,
+        total_params_B: 1.0, active_params_B: 1.0, total_bytes_GB: 1.0, active_bytes_GB: 1.0, file_size: 100,
+    }
+    let st = estimate_state(geom, m, 4096u64, 2.0)
+    assert st.attn_layers == 3u64 && st.swa_layers == 2u64 && st.full_layers == 1u64
+    // SWA: 2 layers * 2 * 8 heads * 256 dim; full: 1 * 2 * 2 * 512
+    assert st.kv_bytes_per_token == (2.0 * 2.0 * 8.0 * 256.0 + 2.0 * 2.0 * 512.0) * 2.0
+    assert st.kv_bytes_per_slot == (2.0 * 2.0 * 8.0 * 256.0 * 1024.0 + 2.0 * 2.0 * 512.0 * 4096.0) * 2.0
+    assert st.kv_full_bytes_per_slot == st.kv_bytes_per_token * 4096.0
+}
+
+test "compute_batch_roofline models expert fanout, per-slot state and S*" {
+    let geom = ModelGeom {
+        arch: "synthetic", block_count: 40, expert_count: .Some(8), expert_used_count: .Some(2),
+        total_params_B: 4.0, active_params_B: 2.0, total_bytes_GB: 3.0, active_bytes_GB: 2.0, file_size: 100,
+    }
+    let pg = PrefillGeom { routed_params: 1.0e9, dense_params: 1.0e9, head_params: 0.0, mtp_params: 0.0, vector_params: 0.0, lookup_params: 0.0 }
+    let pb = PrefillBytes { routed_active: 0.5e9, routed_total: 2.0e9, dense: 1.0e9, head: 0.0, mtp: 0.0, vector: 0.0, lookup: 0.0 }
+    let hw = RooflineHw { pmax_tflops: 10.0, bdram_gbps: 100.0, bllc_gbps: 1000.0 }
+    let st = StateEstimate { attn_layers: 10u64, gdn_layers: 30u64, full_layers: 10u64, swa_layers: 0u64, sliding_window: 0u64, indexer_top_k: 0u64, kv_bytes_per_token: 1000.0, kv_bytes_per_slot: 100000.0, kv_full_bytes_per_slot: 100000.0, gdn_state_bytes: 200000.0 }
+    let r = compute_batch_roofline(geom, pg, pb, hw, 4u64, 2u64, st)
+    assert r.tokens_per_tick == 8u64
+    // M=8, E=8, k=2 -> 1 - (1 - 0.25)^8 = 0.899887085
+    assert r.moe_expert_fraction > 0.8998 && r.moe_expert_fraction < 0.9000
+    // tick weights = 1e9 + 2e9 * frac; state = 4 * 300000 bytes
+    assert r.tick_bytes_gb > 2.800 && r.tick_bytes_gb < 2.802
+    assert r.tick_roof_tps > 285.0 && r.tick_roof_tps < 286.5
+    // S* = (active weights 1.5e9 - gdn state 200000) / 1000 bytes/token
+    assert r.s_star == 1499800.0
+}
+
+test "compute_spec_width trades draft acceptance against verify bytes" {
+    let geom = ModelGeom {
+        arch: "synthetic", block_count: 40, expert_count: .Some(8), expert_used_count: .Some(2),
+        total_params_B: 4.0, active_params_B: 2.0, total_bytes_GB: 3.0, active_bytes_GB: 2.0, file_size: 100,
+    }
+    let pg = PrefillGeom { routed_params: 1.0e9, dense_params: 1.0e9, head_params: 0.0, mtp_params: 0.0, vector_params: 0.0, lookup_params: 0.0 }
+    let pb = PrefillBytes { routed_active: 0.5e9, routed_total: 2.0e9, dense: 1.0e9, head: 0.0, mtp: 0.0, vector: 0.0, lookup: 0.0 }
+    let hw = RooflineHw { pmax_tflops: 10.0, bdram_gbps: 100.0, bllc_gbps: 1000.0 }
+    let st = StateEstimate { attn_layers: 10u64, gdn_layers: 30u64, full_layers: 10u64, swa_layers: 0u64, sliding_window: 0u64, indexer_top_k: 0u64, kv_bytes_per_token: 1000.0, kv_bytes_per_slot: 100000.0, kv_full_bytes_per_slot: 100000.0, gdn_state_bytes: 200000.0 }
+    // Zero acceptance: drafting only adds verify bytes, so W*=1.
+    let zero = compute_spec_width(geom, pg, pb, hw, st, 1u64, 8u64, 0.0, 0.0)
+    assert zero.best_width == 1u64
+    assert zero.expected_tokens == 1.0
+    assert zero.tps == zero.plain_tps
+    // Free drafts and full acceptance: widest width wins.
+    let free = compute_spec_width(geom, pg, pb, hw, st, 1u64, 4u64, 1.0, 0.0)
+    assert free.best_width == 4u64
+    assert free.expected_tokens == 4.0
+    // Low acceptance: extra verify bytes outweigh the extra accepted token.
+    let low = compute_spec_width(geom, pg, pb, hw, st, 1u64, 8u64, 0.1, 0.0)
+    assert low.best_width == 1u64
+    // Moderate acceptance and free drafts: interior optimum beats both W=1 and max W.
+    let mid = compute_spec_width(geom, pg, pb, hw, st, 1u64, 8u64, 0.5, 0.0)
+    assert mid.best_width > 1u64 && mid.best_width < 8u64
+    assert mid.tps > mid.plain_tps && mid.tps > mid.max_width_tps
+}

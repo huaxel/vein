@@ -112,6 +112,7 @@ pub extern service Gufo {
     fn q8_1_bytes(n: u64, k: u64) -> u64 = "gk_q8_1_bytes";
     fn quantize_q8_1(x: u64, out: u64, n: u64, k: u64) -> i32 = "gk_quantize_q8_1";
     fn dense_q8_vec(w: u64, w_gate: u64, xq: u64, y: u64, m: u64, n: u64, k: u64) -> i32 = "gk_dense_q8_vec";
+    fn q4_dense_convert(w: u64, rows: u64, cols: u64, group: u64) -> i32 = "gk_q4_dense_convert";
     fn moe_decode(gate_type: i32, gate: u64, up: u64, down_type: i32, down: u64, x: u64, ids: u64, gated: u64, out: u64, used: u32) -> i32 = "gk_moe_decode";
     fn mmq_init(device: i32) -> i32 = "qwen4exp_mmq_init";
 }
