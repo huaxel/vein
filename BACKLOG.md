@@ -260,12 +260,20 @@ is a proposal, not a measured claim; pick them by expected value and keep
   randomized kernel shape/scale fuzz agrees with the reference within stated
   tolerances, and a multi-slot test admits slots in different orders and shows
   identical token outputs per request.
-- **Tokenizer hardening:** `superintelligenceco/bpe` (MIT) and `platelet` (MIT)
-  use table-driven pre-tokenizers, adversarial long-run handling, reusable
-  encoders, and bit-exact parity across many tokenizer families. Acceptance:
-  adversarial megabyte runs finish without pathological slowdown, encoding has
-  a `@budget(max_heap_allocs: 0)` check where applicable, and a multi-family
-  fixture matches llama.cpp/HF token-for-token.
+- **Tokenizer hardening (landed 2026-12-30):** `shared/tokenizer.blood` now
+  indexes special tokens with a trie (qwen35's 290 `[PAD...]` entries no longer
+  scan linearly on repeated `[` input), packs BPE heap keys into `u64` with
+  per-symbol rank invalidation and a direct 2-byte merge-rank table, reuses one
+  Gemma `<0xXX>` hex scratch buffer instead of allocating per fallback byte,
+  and shares reusable input/scratch buffers with zero-copy output growth. Added
+  `lbt.tokenize_into` (raw caller-owned output buffer) with a warmed
+  `@budget(max_heap_allocs: 0)` proof in `phase0_tests.blood`, megabyte
+  adversarial regressions (single-letter merge chain, whitespace, 290 overlapping
+  specials, Gemma byte fallback, invalid UTF-8), and minimal checked-in
+  qwen4/qwen35/gemma4 GGUF fixtures (`tools/fixtures/tokenizer/`) matched
+  token-for-token against `llama-tokenize` (including `add_special` /
+  `parse_special` combinations and detokenization round-trips). The reusable
+  path preserves existing tokenizer output and all prior tokenizer tests.
 - **Sustained-load serving bench and trace:** `qwen4-blood-ring` reports
   `--replenish` steady/aggregate rates and tail drain time and has an opt-in
   wave trace. vein's `shared_prefix_bench.py` covers cold/seq/conc, not queue
