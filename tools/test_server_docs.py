@@ -53,7 +53,8 @@ class ServerDocsTests(unittest.TestCase):
         plans = read('plans/README.md')
         self.assertNotIn('Planning-time working-tree note', plans)
         self.assertIn('DONE (Batch 10/10)', plans)
-        self.assertIn('87dbb4d', plans)
+        self.assertIn('Current commit:', plans)
+        self.assertIn('branch `main`', plans)
 
 
 if __name__ == '__main__':

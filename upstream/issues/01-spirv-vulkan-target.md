@@ -5,7 +5,7 @@
 **Problem**
 `issue #267` and `pr #11844` cover NVPTX64 and AMDGCN/ROCm (qualify `owner/repo` if `#11844` is external), but Blood has no Vulkan SPIR-V compute target. `blood build --target spirv-unknown-vulkan` (or `spirv64-unknown-vulkan`) fails as an unrecognized target, forcing Vulkan compute users (RADV, `lavapipe`, MoltenVK) into separate GLSL/WGSL/C++ shaders or manual `--emit ir` rewrites.
 
-Lowering real kernels in [`vein`](https://github.com/huaxel/vein/tree/feat/pure-blood-kernels) (`gfx1151`, RADV, and Mesa `lavapipe`) hit three blockers:
+Lowering real kernels in [`vein`](https://github.com/huaxel/vein/tree/main) (`gfx1151`, RADV, and Mesa `lavapipe`) hit three blockers:
 
 1. **Logical addressing & slices:** `(ptr, len)` generic-pointer bitcasts fail LLVM SPIR-V legalization under logical addressing.
 2. **Unsupported ops & traps:** `sadd`/`ssub.with.overflow.*` fail selection; `fptosi.sat` emits Kernel-only `SaturatedConversion`; `fcmp uno` hits SPIR-V lowering/validation errors (confirm exact diagnostic); host traps (`__blood_trap_*` + `unreachable`) cannot safely abort a Vulkan queue.

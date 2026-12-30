@@ -53,7 +53,7 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
   deferred test declarations. The earlier `v0.0.28`-based branch
   `feat/cli-cpu-flag-0.0.28` (`2154713b4`) was retired on 2026-12-30; its tip is
   preserved locally as tag `archive/gpu-fork-v0.0.28` (not pushed).
-- Vein `feat/pure-blood-kernels`: all 36 production kernels ported to pure Blood
+- Vein `main`: all 36 production kernels ported to pure Blood
   (`@kernel`/`@device`, `std.gpu`), `package.lock` pins Blood `v0.0.28`.
 - Verified with the rebuilt toolchain (`blood 0.0.26`, 392-file std-store): all 36
   kernels build for gfx1151 with strict 0-spill/0-private gate; `verify_pure.sh` 45 PASS

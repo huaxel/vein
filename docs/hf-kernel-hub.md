@@ -6,12 +6,11 @@ publish to the Hub as kernel repos so `transformers` users can load them with
 `kernels.get_kernel` / layer mapping.
 
 This note records what vein has worth sharing, what the Hub layout requires, and the
-prepared Hub source repos. The kernel work is committed locally on
-`feat/pure-blood-kernels` (ahead of `origin`), all 14 ROCm variants are
-built and packaged, and the first upload attempt was rejected pending Hugging Face
-Kernel Hub publishing approval for `huaxel`; nothing has been pushed or uploaded
-yet, and this Linux box cannot build Metal kernels (needs macOS 26+, Xcode 26, Metal
-Toolchain).
+prepared Hub source repos. The kernel work is public on `main` (commit `7bbf33e`;
+`hub/vein-gdn-rocm/` resolves on GitHub), all 14 ROCm variants are built and
+packaged, and the first upload attempt was rejected pending Hugging Face Kernel Hub
+publishing approval for `huaxel`; nothing has been uploaded yet, and this Linux box
+cannot build Metal kernels (needs macOS 26+, Xcode 26, Metal Toolchain).
 
 ## What vein has to share
 
@@ -135,9 +134,9 @@ from 258.6 to 244.9 us in isolated A/B (native 488.8 us there). See
 mapping-override snippet. All 14 required ROCm variants are built and packaged
 (metadata/digests checked across all 14 artifacts), but nothing has been uploaded
 pending kernel-publishing approval. The prepared bundle was built from a clean
-standalone copy of `hub/vein-gdn-rocm/` at commit `b52bbd0` (source identical to
-the repo); before uploading, rebuild from the pushed monorepo commit if provenance
-must resolve to the public source URI.
+standalone copy of `hub/vein-gdn-rocm/` at commit `b52bbd0`; the source is now
+public on `main` at commit `7bbf33e`, so rebuild from that pushed monorepo commit
+before uploading if provenance must resolve to the public source URI.
 
 API sketch:
 
@@ -166,11 +165,11 @@ attempt (`kernel-builder upload --repo-id huaxel/vein-gdn-rocm`) was rejected:
 > open a discussion on the `kernels-community` organization:
 > https://huggingface.co/spaces/kernels-community/README/discussions/new
 
-Nothing has been published yet. Before posting the kernels-community
-publishing-access request (draft below), push the local commits to
-`origin/feat/pure-blood-kernels` so the source URI resolves on GitHub; currently
-`hub/vein-gdn-rocm/` on that branch returns 404. Posting the discussion was not
-attempted automatically because it posts publicly from the user's account.
+Nothing has been published yet. The source is now public on `main`
+(`https://github.com/huaxel/vein/tree/main/hub/vein-gdn-rocm`); the remaining steps
+are to post the kernels-community publishing-access request (draft below), rebuild
+the 14-variant bundle from the pushed commit, and upload. Posting the discussion
+was not attempted automatically because it posts publicly from the user's account.
 
 ## Short write-up / post draft
 
@@ -202,7 +201,7 @@ attempted automatically because it posts publicly from the user's account.
 > plus the four `rocm71` builds) compile, but their Nix ROCm 7.0/7.1 runtime segfaults
 > inside PyTorch GPU kernels on this gfx1151 host (including `torch.randn` and
 > `torch.ones`) before any vein kernel runs. Source: https://github.com/huaxel/vein (`hub/vein-gdn-rocm/`,
-> branch `feat/pure-blood-kernels`), target repo `huaxel/vein-gdn-rocm`. On Qwen3.5-0.8B
+> branch `main`, commit `7bbf33e`), target repo `huaxel/vein-gdn-rocm`. On Qwen3.5-0.8B
 > with transformers 5.27.1, prefill 38.0 -> 27.3 ms (81 tok) / 62.2 -> 43.5 ms (241 tok)
 > / 181.2 -> 134.9 ms (1001 tok), decode 39.3 -> 48.9 tok/s, matching native greedy
 > tokens (64/64); fused decode conv+SiLU+q/k L2 norm cuts that stage 13.4-14.9 us ->
@@ -216,13 +215,12 @@ attempted automatically because it posts publicly from the user's account.
    fields in sync (both already declare MIT).
 2. Build `hub/vein-q4-gemv/` on the Mac with Xcode 26 + kernel-builder; run tests and
    `kernels benchmark`; fix wrapper/ABI issues and record numbers in `docs/mac.md`.
-3. Push the local commits to `origin/feat/pure-blood-kernels` (or otherwise make the
-   source URI public), then request Kernel Hub publishing access for `huaxel` via a
-   discussion on `kernels-community/README` (the upload API requires this approval),
-   then re-run `kernel-builder upload --repo-id huaxel/vein-gdn-rocm` from the prepared
-   14-variant `build/` directory (ideally after rebuilding from the pushed commit so
-   provenance resolves). Draft request content is under "Kernel publishing access
-   request" above.
+3. The source URI is public on `main` at commit `7bbf33e`; request Kernel Hub
+   publishing access for `huaxel` via a discussion on `kernels-community/README` (the
+   upload API requires this approval), then re-run
+   `kernel-builder upload --repo-id huaxel/vein-gdn-rocm` from the prepared 14-variant
+   `build/` directory (rebuild from the pushed commit so provenance resolves). Draft
+   request content is under "Kernel publishing access request" above.
 4. All 14 required ROCm torch variants for `hub/vein-gdn-rocm/` are built from the
    same source and packaged; 9 pass 24/24 op tests in their Nix test shells and the 5
    older variants (`torch210-rocm70` plus four `rocm71`) compile but their Nix ROCm

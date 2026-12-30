@@ -226,8 +226,7 @@ Takeaways:
    passes 29/29 direct tests, and passes 24/24 op tests in 9 Nix test shells (the
    5 older ROCm 7.0/7.1 shells segfault inside PyTorch GPU kernels, including
    `torch.randn` / `torch.ones`, on this gfx1151 host before our kernel runs; all
-   14 compiled). Upload is blocked on
-   Kernel Hub publishing access approval for `huaxel`; the source branch still needs
-   to be pushed so the request's source URI resolves. Optionally implement chunked
-   prefill for contexts beyond 1024 tokens, or upstream the transformers mapping
-   override.
+   14 compiled). The source is public on `main` (commit `7bbf33e`); upload is blocked
+   on Kernel Hub publishing access approval for `huaxel`. Optionally implement
+   chunked prefill for contexts beyond 1024 tokens, or upstream the transformers
+   mapping override.
