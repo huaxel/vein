@@ -153,37 +153,81 @@ priv fn look_id(seq: [u8], drafts: [u32], t0: u64, t: u64) -> u64 {
     if t <= t0 { id_at(seq, t) } else { drafts[t - t0 - 1].to_u64() }
 }
 
+/// Append the shared benchmark `generated: id ...` report line.
+priv fn push_generated(mut o: str, seq: [u8], from: u64, k: u64) {
+    o.push("generated:")
+    let i: u64 = 0
+    while i < k {
+        let id = std.bytes.load_u32_le(seq, (from + i) * 4).to_u64()
+        o.push(" $id")
+        i += 1
+    }
+    o.push("\n")
+}
+
+/// Prompt lengths of the `b` sessions: `n - s * 16`.
+priv fn batch_session_lens(n: u64, b: u64) -> Vec<u64> {
+    let lens: Vec<u64> = Vec.new()
+    let s: u64 = 0
+    while s < b {
+        lens.push(n - s * 16)
+        s += 1
+    }
+    lens
+}
+
+/// Stage the lookahead ids, n-gram hints, and position record for session `s`.
+/// `w_s` rows start at row `off`; position records live after the `r` id slots.
+priv fn stage_lookahead_session_hints(
+    src: SpecSrc, seq: [u8], drafts: [u32], t0: u64, off: u64, w_s: u64,
+    s: u64, r: u64, p0: u64
+) -> () needs { std.Unsafe, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
+    let hpos = src.hres + r * 4 + 64
+    let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
+    hpp.write_at(s * 2, t0.to_u32())
+    hpp.write_at(s * 2 + 1, (t0 / 4).to_u32())
+    let li: u64 = 0
+    while li < w_s {
+        let t = t0 + li
+        let x0 = look_id(seq, drafts, t0, t)
+        let x1 = if t >= 1 { look_id(seq, drafts, t0, t - 1) } else { src.ng.eos }
+        let x2 = if t >= 2 && x1 != src.ng.eos { look_id(seq, drafts, t0, t - 2) } else { src.ng.eos }
+        ngram_hint(src.ng, x0, x1, x2, p0)?
+        hidp.write_at(off + li, x0.to_u32())
+        li += 1
+    }
+}
+
+/// Stage session `s`'s n-gram embedding rows for the same lookahead batch.
+priv fn stage_lookahead_session_rows(
+    src: SpecSrc, seq: [u8], drafts: [u32], t0: u64, off: u64, w_s: u64
+) -> () needs { std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let li: u64 = 0
+    while li < w_s {
+        let t = t0 + li
+        let x0 = look_id(seq, drafts, t0, t)
+        let x1 = if t >= 1 { look_id(seq, drafts, t0, t - 1) } else { src.ng.eos }
+        let x2 = if t >= 2 && x1 != src.ng.eos { look_id(seq, drafts, t0, t - 2) } else { src.ng.eos }
+        ngram_row(src.ng, x0, x1, x2, src.hple + (off + li) * HID * 4)?
+        li += 1
+    }
+}
+
 /// Stage lookahead ids, n-gram hints, embeddings, and position records for a
 /// batched step. `w_sess[s]` rows for session `s` start at `offs[s]`.
 priv fn stage_lookahead_hints(
     src: SpecSrc, d: Dec, seqs: [Vec<u8>], drafts: [Vec<u32>], positions: [u64],
     w_sess: [u64], offs: [u64], b: u64, r: u64, pos_dev: u64, p0: u64
 ) -> () needs { std.Unsafe, Hip, Dk, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
-    let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
-    let hpos = src.hres + r * 4 + 64
-    let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
     let s: u64 = 0
     while s < b {
-        let t0 = positions[s]
-        let off = offs[s]
-        let w_s = w_sess[s]
-        hpp.write_at(s * 2, t0.to_u32())
-        hpp.write_at(s * 2 + 1, (t0 / 4).to_u32())
-        let li: u64 = 0
-        while li < w_s {
-            let t = t0 + li
-            let x0 = look_id(seqs[s][..], drafts[s][..], t0, t)
-            let x1 = if t >= 1 { look_id(seqs[s][..], drafts[s][..], t0, t - 1) } else { src.ng.eos }
-            let x2 = if t >= 2 && x1 != src.ng.eos { look_id(seqs[s][..], drafts[s][..], t0, t - 2) } else { src.ng.eos }
-            ngram_hint(src.ng, x0, x1, x2, p0)?
-            hidp.write_at(off + li, x0.to_u32())
-            li += 1
-        }
+        stage_lookahead_session_hints(src, seqs[s][..], drafts[s][..], positions[s], offs[s], w_sess[s], s, r, p0)?
         s += 1
     }
     hip_ok(Hip.copy_async(src.ids, src.hres, r * 4, 1i32), 83)?
     hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, r.to_u32(), 4u32), 134)?
-    hip_ok(Hip.copy_async(pos_dev, hpos, b * 8, 1i32), 83)?
+    hip_ok(Hip.copy_async(pos_dev, src.hres + r * 4 + 64, b * 8, 1i32), 83)?
 }
 
 /// Stage n-gram embedding rows and upload them for the same lookahead batch.
@@ -193,21 +237,114 @@ priv fn stage_lookahead_rows(
 ) -> () needs { std.Unsafe, Hip, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let s: u64 = 0
     while s < b {
-        let t0 = positions[s]
-        let off = offs[s]
-        let w_s = w_sess[s]
-        let li: u64 = 0
-        while li < w_s {
-            let t = t0 + li
-            let x0 = look_id(seqs[s][..], drafts[s][..], t0, t)
-            let x1 = if t >= 1 { look_id(seqs[s][..], drafts[s][..], t0, t - 1) } else { src.ng.eos }
-            let x2 = if t >= 2 && x1 != src.ng.eos { look_id(seqs[s][..], drafts[s][..], t0, t - 2) } else { src.ng.eos }
-            ngram_row(src.ng, x0, x1, x2, src.hple + (off + li) * HID * 4)?
-            li += 1
-        }
+        stage_lookahead_session_rows(src, seqs[s][..], drafts[s][..], positions[s], offs[s], w_sess[s])?
         s += 1
     }
     hip_ok(Hip.copy_async(d.ple_emb, src.hple, r * HID * 4, 1i32), 83)?
+}
+
+/// Stage hints and embedding rows for a fixed-width lookahead batch.
+priv fn stage_lookahead_batch(
+    src: SpecSrc, d: Dec, seqs: [Vec<u8>], drafts: [Vec<u32>], positions: [u64],
+    w_sess: [u64], offs: [u64], b: u64, r: u64, pos_dev: u64, p0: u64
+) -> () needs { std.Unsafe, Hip, Dk, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    stage_lookahead_hints(src, d, seqs, drafts, positions, w_sess, offs, b, r, pos_dev, p0)?
+    stage_lookahead_rows(src, d, seqs, drafts, positions, w_sess, offs, b, r)?
+}
+
+/// Per-session row widths and row offsets for a variable-width batched pass.
+priv fn width_partition(k_sess: [u64], b: u64) -> (Vec<u64>, Vec<u64>, u64) {
+    let ws_sess: Vec<u64> = Vec.new()
+    let offs: Vec<u64> = Vec.new()
+    let r: u64 = 0
+    let s: u64 = 0
+    while s < b {
+        let w_s = 1u64 + k_sess[s]
+        ws_sess.push(w_s)
+        offs.push(r)
+        r = r + w_s
+        s += 1
+    }
+    (ws_sess, offs, r)
+}
+
+/// Build the `b` distinct prompt slices of `n` tokens each from `file_bytes`.
+priv fn build_packed_prompts(file_bytes: [u8], file_toks: u64, n: u64, b: u64) -> (Vec<u8>, Vec<u64>, Vec<u64>) {
+    let total = n * b
+    let flat: Vec<u8> = Vec.new()
+    let seq_offs: Vec<u64> = Vec.new()
+    let lens: Vec<u64> = Vec.new()
+    let slack = file_toks - n
+    let si: u64 = 0
+    while si < b {
+        let start_tok = if file_toks >= total { si * n } else if b > 1 { si * slack / (b - 1) } else { 0u64 }
+        seq_offs.push(si * n)
+        lens.push(n)
+        push_tokens(mut flat, file_bytes, start_tok * 4, n)
+        si += 1
+    }
+    (flat, seq_offs, lens)
+}
+
+/// Stage per-pass GatedDeltaNetBatch host records for variable-width sessions
+/// and upload them. `scratch_rows` is the per-session scratch stride in rows.
+priv fn stage_gdn_batch_host(
+    ws: [Blk], sts: [LState], d: Dec, ws_sess: [u64], offs: [u64], b: u64,
+    item_bytes: u64, scratch_rows: u64, snaps: bool, gdn_host: u64, gdn_items: u64
+) -> () needs { std.Unsafe, Hip, Dk, Gufo } fails { std.Malformed } {
+    let il: u64 = 0
+    while il < LAYERS {
+        if ws[il].linear {
+            let s: u64 = 0
+            while s < b {
+                let w_s = ws_sess[s]
+                let off_s = offs[s]
+                let v = seg_view(d, off_s, w_s, 4096)
+                let st_l = sts[s * LAYERS + il]
+                let sc = d.scratch + s * scratch_rows * HC * 4
+                let snap_state = if snaps { st_l.snap_state } else { 0u64 }
+                let snap_conv = if snaps { st_l.snap_conv } else { 0u64 }
+                Dk.gdn_batch_set_host(gdn_host + il * b * item_bytes, s.to_u32(), v.qkvz, v.qkvz + 8192 * 4, v.ab, st_l.conv, sc, v.qn, v.kn, v.raw, st_l.state, v.gout, snap_state, snap_conv, w_s.to_u32())
+                s += 1
+            }
+        }
+        il += 1
+    }
+    hip_ok(Hip.copy_async(gdn_items, gdn_host, LAYERS * b * item_bytes, 1i32), 83)?
+}
+
+/// Stage per-pass AttentionBatch row and session host tables for variable-width
+/// sessions and upload them.
+priv fn stage_attn_batch_host(
+    ws: [Blk], sts: [LState], ws_sess: [u64], offs: [u64], pos_dev: u64, b: u64,
+    r: u64, sess_bytes: u64, attn_rows_host: u64, attn_rows_dev: u64,
+    attn_sess_host: u64, attn_sess_dev: u64
+) -> () needs { std.Unsafe, Hip, Dk } fails { std.Malformed } {
+    let s: u64 = 0
+    while s < b {
+        let w_s = ws_sess[s]
+        let off_s = offs[s]
+        let loc: u64 = 0
+        while loc < w_s {
+            Dk.attn_batch_set_row_host(attn_rows_host, (off_s + loc).to_u32(), pos_dev + s * 8, loc.to_u32(), s.to_u32())
+            loc += 1
+        }
+        s += 1
+    }
+    hip_ok(Hip.copy_async(attn_rows_dev, attn_rows_host, r * Dk.attn_batch_row_bytes(), 1i32), 83)?
+    let il: u64 = 0
+    while il < LAYERS {
+        if !ws[il].linear {
+            let s2: u64 = 0
+            while s2 < b {
+                let st_l = sts[s2 * LAYERS + il]
+                Dk.attn_batch_set_sess_host(attn_sess_host + il * b * sess_bytes, s2.to_u32(), st_l.keys, st_l.values, st_l.ring, st_l.blocks, pos_dev + s2 * 8, pos_dev + s2 * 8 + 4, ws_sess[s2].to_u32())
+                s2 += 1
+            }
+        }
+        il += 1
+    }
+    hip_ok(Hip.copy_async(attn_sess_dev, attn_sess_host, LAYERS * b * sess_bytes, 1i32), 83)?
 }
 
 /// Update the sparse indexer for `rows` rows of one session in a batched pass.
@@ -332,6 +469,49 @@ priv fn alloc_attn_batch(ws: [Blk], sts: [LState], pos_dev: u64, b: u64, w: u64)
     (rows, sess)
 }
 
+/// Finish a HIP stream capture and instantiate the captured graph.
+priv fn graph_finish_capture(st: u64, slot: u64) -> u64 needs { std.Unsafe, CMem, Hip, Graph } fails { std.Malformed } {
+    let gp = host_mem(8)?
+    hip_ok(Graph.hipStreamEndCapture(st, gp), 94)?
+    let g = std.ffi.Ptr<u64>.from_raw(gp).read_at(0)
+    CMem.free(std.ffi.Ptr<u8>.from_raw(gp))
+    let ep = host_mem(8)?
+    let inst_e = Graph.hipGraphInstantiate(ep, g, 0u64, 0u64, 0u64)
+    let ex = std.ffi.Ptr<u64>.from_raw(ep).read_at(0)
+    CMem.free(std.ffi.Ptr<u8>.from_raw(ep))
+    hip_ok(Graph.hipGraphDestroy(g), 96)?
+    hip_ok(inst_e, 95)?
+    ex
+}
+
+/// Run all layers of one batched pass: fixed-width `w == 1` uses the uniform
+/// batch engine, wider passes use the variable-width speculative engine.
+priv fn batch_decode_layers(
+    d: Dec, ws: [Blk], sts: [LState], positions: [u64], pos_dev: u64,
+    gdn_items: u64, item_bytes: u64, gbfs: u64, attn_rows_dev: u64,
+    attn_sess_dev: u64, sess_bytes: u64, b: u64, w: u64, graph_sparse: u32
+) needs { Gufo, Layer, Model, Dk, Hip } fails { std.Malformed } {
+    if w == 1u64 {
+        decode_layers_batch(d, ws, sts, positions, pos_dev, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b)?
+    } else {
+        decode_layers_batch_spec(d, ws, sts, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w, positions, pos_dev, graph_sparse)?
+    }
+}
+
+/// Shared batched decode step: all layers, then the head rows into `tok_host`.
+priv fn batch_decode_step(
+    d: Dec, ws: [Blk], sts: [LState], positions: [u64], pos_dev: u64,
+    gdn_items: u64, item_bytes: u64, gbfs: u64, attn_rows_dev: u64,
+    attn_sess_dev: u64, sess_bytes: u64, b: u64, w: u64, graph_sparse: u32,
+    h: Head, tok_host: u64, sync_eager: bool
+) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk } fails { std.Malformed } {
+    batch_decode_layers(d, ws, sts, positions, pos_dev, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w, graph_sparse)?
+    decode_heads(d, h, tok_host)?
+    if sync_eager {
+        sync()?
+    }
+}
+
 /// Multi-stream batched greedy decode of `b` independent sessions (`1 <= b <= 8`),
 /// each prefilled to a distinct length `n - s * 16`, then decoded together for `k`
 /// steps. Verifies every session against teacher-forced prefill.
@@ -360,15 +540,14 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
     // Size `buf` for `n + k` so the teacher-forced check at the end fits too.
     let buf = alloc_bufs(prefill_rows(n + k))?
     let seqs: Vec<Vec<u8>> = Vec.new()
-    let lens: Vec<u64> = Vec.new()
+    let lens = batch_session_lens(n, b)
     let positions: Vec<u64> = Vec.new()
     let look_ws: Vec<u64> = Vec.new()
     let look_offs: Vec<u64> = Vec.new()
     let look_drafts: Vec<Vec<u32>> = Vec.new()
     s_idx = 0
     while s_idx < b {
-        let len_s = n - s_idx * 16
-        lens.push(len_s)
+        let len_s = lens[s_idx]
         let seq_s = copy_tokens(prompt[..], len_s)
         let base = s_idx * LAYERS
         let last = prefill_all_src(buf, ws[..], sts[base..base + LAYERS], src, seq_s[..], len_s, 0)?
@@ -414,8 +593,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
             wall0 = std.sys.Clock.now()
         }
         let p0 = std.sys.Clock.now()
-        stage_lookahead_hints(src, d, seqs[..], look_drafts[..], positions[..], look_ws[..], look_offs[..], b, b, pos_dev, p0)?
-        stage_lookahead_rows(src, d, seqs[..], look_drafts[..], positions[..], look_ws[..], look_offs[..], b, b)?
+        stage_lookahead_batch(src, d, seqs[..], look_drafts[..], positions[..], look_ws[..], look_offs[..], b, b, pos_dev, p0)?
         let a = std.sys.Clock.now()
         prep_ns.push(a - p0)
 
@@ -423,32 +601,22 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
             if j == 0 {
                 // Warm mmq scratch pools eagerly, then capture + instantiate the graph
                 // before j == 1 starts wall0 so graph instantiation stays out of timing.
-                decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b)?
+                batch_decode_layers(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, 1u64, 0u32)?
                 decode_heads(d, h, tok_host)?
                 hip_ok(Graph.hipStreamSynchronize(st), 98)?
                 step_ns.push(std.sys.Clock.now() - a)
                 Dk.prefetch_enable(0i32)
                 hip_ok(Graph.hipStreamBeginCapture(st, 1i32), 93)?
                 let captured = try {
-                    decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b)?
+                    batch_decode_layers(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, 1u64, 0u32)?
                     true
                 } catch {
                     std.Malformed { .. } => false
                 }
-                let gp = host_mem(8)?
-                let end_e = Graph.hipStreamEndCapture(st, gp)
-                let g = std.ffi.Ptr<u64>.from_raw(gp).read_at(0)
-                CMem.free(std.ffi.Ptr<u8>.from_raw(gp))
                 if !captured {
                     fail std.Malformed { at: 94u64 }
                 }
-                hip_ok(end_e, 94)?
-                let ep = host_mem(8)?
-                let inst_e = Graph.hipGraphInstantiate(ep, g, 0u64, 0u64, 0u64)
-                exec = std.ffi.Ptr<u64>.from_raw(ep).read_at(0)
-                CMem.free(std.ffi.Ptr<u8>.from_raw(ep))
-                hip_ok(Graph.hipGraphDestroy(g), 96)?
-                hip_ok(inst_e, 95)?
+                exec = graph_finish_capture(st, slot)?
             } else {
                 let ga = std.sys.Clock.now()
                 hip_ok(Graph.hipGraphLaunch(exec, st), 97)?
@@ -457,9 +625,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
                 step_ns.push(std.sys.Clock.now() - ga)
             }
         } else {
-            decode_layers_batch(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b)?
-            decode_heads(d, h, tok_host)?
-            sync()?
+            batch_decode_step(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, 1u64, 0u32, h, tok_host, true)?
             step_ns.push(std.sys.Clock.now() - a)
         }
 
@@ -488,14 +654,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
     let rows_logits = dev(k * VOCAB * 4)?
     let total_agree: u64 = 0
     let o = "batch-gen N=$n B=$b K=$k graph=$graph\n"
-    o.push("generated:")
-    j = 0
-    while j < k {
-        let want0 = std.bytes.load_u32_le(seqs[0][..], (lens[0] + j) * 4).to_u64()
-        o.push(" $want0")
-        j += 1
-    }
-    o.push("\n")
+    push_generated(mut o, seqs[0][..], lens[0], k)
     s_idx = 0
     while s_idx < b {
         let len_s = lens[s_idx]
@@ -812,18 +971,7 @@ pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u
     let si: u64 = 0
 
     // Build `b` distinct prompt slices of length `n`.
-    let flat: Vec<u8> = Vec.new()
-    let seq_offs: Vec<u64> = Vec.new()
-    let lens: Vec<u64> = Vec.new()
-    let slack = file_toks - n
-    si = 0
-    while si < b {
-        let start_tok = if file_toks >= total { si * n } else if b > 1 { si * slack / (b - 1) } else { 0u64 }
-        seq_offs.push(si * n)
-        lens.push(n)
-        push_tokens(mut flat, file_bytes[..], start_tok * 4, n)
-        si += 1
-    }
+    let (flat, seq_offs, lens) = build_packed_prompts(file_bytes[..], file_toks, n, b)
 
     let cap = if total > MAX_TOKENS { MAX_TOKENS } else { total }
     let buf = alloc_bufs(cap)?
@@ -1164,6 +1312,40 @@ priv fn batch_report(
     std.sys.Stdio.write_out(o)?
 }
 
+test "batch_session_lens and width_partition share batch geometry" {
+    let lens = batch_session_lens(128u64, 3u64)
+    assert lens.len() == 3u64
+    assert lens[0] == 128u64 && lens[1] == 112u64 && lens[2] == 96u64
+    let k_sess: Vec<u64> = [2u64, 0u64, 3u64]
+    let (ws_sess, offs, r) = width_partition(k_sess[..], 3u64)
+    assert r == 8u64
+    assert ws_sess[0] == 3u64 && ws_sess[1] == 1u64 && ws_sess[2] == 4u64
+    assert offs[0] == 0u64 && offs[1] == 3u64 && offs[2] == 4u64
+}
+
+test "build_packed_prompts slices distinct prompts with fallback slack" {
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < 9u64 {
+        push_u32(mut bytes, i.to_u32())
+        i += 1u64
+    }
+    let (flat, seq_offs, lens) = build_packed_prompts(bytes[..], 9u64, 2u64, 2u64)
+    assert lens[0] == 2u64 && lens[1] == 2u64
+    assert seq_offs[0] == 0u64 && seq_offs[1] == 2u64
+    assert std.bytes.load_u32_le(flat[..], 0u64) == 0u32
+    assert std.bytes.load_u32_le(flat[..], 4u64) == 1u32
+    assert std.bytes.load_u32_le(flat[..], 8u64) == 2u32
+    assert std.bytes.load_u32_le(flat[..], 12u64) == 3u32
+    let (flat2, offs2, lens2) = build_packed_prompts(bytes[..], 5u64, 2u64, 3u64)
+    assert lens2[0] == 2u64 && lens2[2] == 2u64
+    assert offs2[0] == 0u64 && offs2[1] == 2u64 && offs2[2] == 4u64
+    assert std.bytes.load_u32_le(flat2[..], 4u64) == 1u32
+    assert std.bytes.load_u32_le(flat2[..], 8u64) == 1u32
+    assert std.bytes.load_u32_le(flat2[..], 12u64) == 2u32
+    assert std.bytes.load_u32_le(flat2[..], 16u64) == 3u32
+}
+
 test "batch_rates computes per-pass and per-session rates" {
     let r = batch_rates(200u64, 5u64, 120u64, 4u64, 2_000_000u64, 1_000_000u64, 1_000_000_000u64)
     assert r.agg_tps == 200.0
@@ -1289,13 +1471,12 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
     // Prefill each session and catch up its MTP block, then draft initial `depth` tokens.
     let buf = alloc_bufs(prefill_rows(n + k + w))?
     let seqs: Vec<Vec<u8>> = Vec.new()
-    let lens: Vec<u64> = Vec.new()
+    let lens = batch_session_lens(n, b)
     let positions: Vec<u64> = Vec.new()
     let drafts: Vec<Vec<u32>> = Vec.new()
     s_idx = 0
     while s_idx < b {
-        let len_s = n - s_idx * 16
-        lens.push(len_s)
+        let len_s = lens[s_idx]
         let seq_s = copy_tokens(prompt[..], len_s)
         let base = s_idx * LAYERS
         let x_s = x
@@ -1399,38 +1580,28 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
             wall0 = std.sys.Clock.now()
         }
         let p0 = std.sys.Clock.now()
-        stage_lookahead_hints(src, d, seqs[..], drafts[..], positions[..], w_sess[..], offs[..], b, r, pos_dev, p0)?
-        stage_lookahead_rows(src, d, seqs[..], drafts[..], positions[..], w_sess[..], offs[..], b, r)?
+        stage_lookahead_batch(src, d, seqs[..], drafts[..], positions[..], w_sess[..], offs[..], b, r, pos_dev, p0)?
         let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
         let hpos = src.hres + r * 4 + 64
         let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
 
         let v0 = std.sys.Clock.now()
         if passes == 0 {
-            decode_layers_batch_spec(d, ws[..], sts[..], gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w, positions[..], pos_dev, graph_sparse)?
+            batch_decode_layers(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w, graph_sparse)?
             decode_heads(d, h, tok_host)?
             hip_ok(Graph.hipStreamSynchronize(st), 98)?
             if use_graph {
                 Dk.prefetch_enable(0i32)
                 hip_ok(Graph.hipStreamBeginCapture(st, 1i32), 93)?
-                decode_layers_batch_spec(d, ws[..], sts[..], gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w, positions[..], pos_dev, graph_sparse)?
-                let gp = host_mem(8)?
-                hip_ok(Graph.hipStreamEndCapture(st, gp), 94)?
-                let g = std.ffi.Ptr<u64>.from_raw(gp).read_at(0)
-                CMem.free(std.ffi.Ptr<u8>.from_raw(gp))
-                let ep = host_mem(8)?
-                hip_ok(Graph.hipGraphInstantiate(ep, g, 0u64, 0u64, 0u64), 95)?
-                exec = std.ffi.Ptr<u64>.from_raw(ep).read_at(0)
-                CMem.free(std.ffi.Ptr<u8>.from_raw(ep))
-                hip_ok(Graph.hipGraphDestroy(g), 96)?
+                batch_decode_layers(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w, graph_sparse)?
+                exec = graph_finish_capture(st, slot)?
             }
         } else if use_graph {
             hip_ok(Graph.hipGraphLaunch(exec, st), 97)?
             decode_heads(d, h, tok_host)?
             hip_ok(Graph.hipStreamSynchronize(st), 98)?
         } else {
-            decode_layers_batch_spec(d, ws[..], sts[..], gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w, positions[..], pos_dev, graph_sparse)?
-            decode_heads(d, h, tok_host)?
+            batch_decode_step(d, ws[..], sts[..], positions[..], pos_dev, gdn_items, item_bytes, gbfs, attn_rows_dev, attn_sess_dev, sess_bytes, b, w, graph_sparse, h, tok_host, false)?
         }
         let v1 = std.sys.Clock.now()
 
@@ -1750,14 +1921,13 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
     let buf = alloc_bufs(p_rows)?
     buf.d2_feats = dev(p_rows * 5 * HID * 2)?
     let seqs: Vec<Vec<u8>> = Vec.new()
-    let lens: Vec<u64> = Vec.new()
+    let lens = batch_session_lens(n, b)
     let positions: Vec<u64> = Vec.new()
     let drafts: Vec<Vec<u32>> = Vec.new()
     let confs_v: Vec<Vec<f32>> = Vec.new()
     s_idx = 0
     while s_idx < b {
-        let len_s = n - s_idx * 16
-        lens.push(len_s)
+        let len_s = lens[s_idx]
         let seq_s = copy_tokens(prompt[..], len_s)
         let base = s_idx * LAYERS
         let d2h = d2hs[s_idx]
@@ -1889,63 +2059,13 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
             wall0 = std.sys.Clock.now()
         }
         let p0 = std.sys.Clock.now()
-        let w_sess: Vec<u64> = Vec.new()
-        let offs: Vec<u64> = Vec.new()
-        let r: u64 = 0
-        s_idx = 0
-        while s_idx < b {
-            let w_s = 1u64 + k_sess[s_idx]
-            w_sess.push(w_s)
-            offs.push(r)
-            r = r + w_s
-            s_idx += 1
-        }
+        let (w_sess, offs, r) = width_partition(k_sess[..], b)
         d.n = r
         stage_lookahead_hints(src, d, seqs[..], drafts[..], positions[..], w_sess[..], offs[..], b, r, pos_dev, p0)?
 
         // Stage per-pass GDN / attention tables for this width partition.
-        il = 0
-        while il < LAYERS {
-            if ws[il].linear {
-                let s: u64 = 0
-                while s < b {
-                    let w_s = w_sess[s]
-                    let off_s = offs[s]
-                    let v = seg_view(d, off_s, w_s, 4096)
-                    let st_l = sts[s * LAYERS + il]
-                    let sc = d.scratch + s * (max_w + 4) * HC * 4
-                    Dk.gdn_batch_set_host(gdn_host + il * b * item_bytes, s.to_u32(), v.qkvz, v.qkvz + 8192 * 4, v.ab, st_l.conv, sc, v.qn, v.kn, v.raw, st_l.state, v.gout, st_l.snap_state, st_l.snap_conv, w_s.to_u32())
-                    s += 1
-                }
-            }
-            il += 1
-        }
-        hip_ok(Hip.copy_async(gdn_items, gdn_host, gdn_bytes, 1i32), 83)?
-        s_idx = 0
-        while s_idx < b {
-            let w_s = w_sess[s_idx]
-            let off_s = offs[s_idx]
-            let loc: u64 = 0
-            while loc < w_s {
-                Dk.attn_batch_set_row_host(attn_rows_host, (off_s + loc).to_u32(), pos_dev + s_idx * 8, loc.to_u32(), s_idx.to_u32())
-                loc += 1
-            }
-            s_idx += 1
-        }
-        hip_ok(Hip.copy_async(attn_rows_dev, attn_rows_host, r * Dk.attn_batch_row_bytes(), 1i32), 83)?
-        il = 0
-        while il < LAYERS {
-            if !ws[il].linear {
-                let s2: u64 = 0
-                while s2 < b {
-                    let st_l = sts[s2 * LAYERS + il]
-                    Dk.attn_batch_set_sess_host(attn_sess_host + il * b * sess_bytes, s2.to_u32(), st_l.keys, st_l.values, st_l.ring, st_l.blocks, pos_dev + s2 * 8, pos_dev + s2 * 8 + 4, w_sess[s2].to_u32())
-                    s2 += 1
-                }
-            }
-            il += 1
-        }
-        hip_ok(Hip.copy_async(attn_sess_dev, attn_sess_host, attn_sess_bytes, 1i32), 83)?
+        stage_gdn_batch_host(ws[..], sts[..], d, w_sess[..], offs[..], b, item_bytes, max_w + 4u64, true, gdn_host, gdn_items)?
+        stage_attn_batch_host(ws[..], sts[..], w_sess[..], offs[..], pos_dev, b, r, sess_bytes, attn_rows_host, attn_rows_dev, attn_sess_host, attn_sess_dev)?
 
         // Queue layer 0 first, then overlap n-gram row reads with layer 0's GPU
         // execution before queuing the PLE layer (layer 1) and the rest.
@@ -1957,18 +2077,7 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
             if ws[il].ple_key != 0 && !ng_done {
                 s_idx = 0
                 while s_idx < b {
-                    let t0 = positions[s_idx]
-                    let w_s = w_sess[s_idx]
-                    let off_s = offs[s_idx]
-                    let li: u64 = 0
-                    while li < w_s {
-                        let t = t0 + li
-                        let x0 = look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t)
-                        let x1 = if t >= 1 { look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t - 1) } else { src.ng.eos }
-                        let x2 = if t >= 2 && x1 != src.ng.eos { look_id(seqs[s_idx][..], drafts[s_idx][..], t0, t - 2) } else { src.ng.eos }
-                        ngram_row(src.ng, x0, x1, x2, src.hple + (off_s + li) * HID * 4)?
-                        li += 1
-                    }
+                    stage_lookahead_session_rows(src, seqs[s_idx][..], drafts[s_idx][..], positions[s_idx], offs[s_idx], w_sess[s_idx])?
                     s_idx += 1
                 }
                 hip_ok(Hip.copy_async(d.ple_emb, src.hple, r * HID * 4, 1i32), 83)?

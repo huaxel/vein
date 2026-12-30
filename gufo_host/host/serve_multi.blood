@@ -1455,27 +1455,70 @@ priv fn m_copy_prompt_state_usr(
     }
 }
 
-/// Fill the host GDN batch table for the compact active slots `act` and upload it.
+/// Collect the active slot indices into `act` and return their count.
+priv fn m_collect_active(slots: [MSlot], mut act: Vec<u64>) -> u64 {
+    act.clear()
+    let b: u64 = 0
+    let sc: u64 = 0
+    while sc < MSLOTS {
+        if slots[sc].active {
+            act.push(sc)
+            b += 1u64
+        }
+        sc += 1u64
+    }
+    b
+}
+
+/// Whether the active slot list differs from the last staged one.
+priv fn m_active_changed(last: [u64], act: [u64], b: u64) -> bool {
+    if last.len() != b {
+        return true
+    }
+    let cc: u64 = 0
+    while cc < b {
+        if last[cc] != act[cc] {
+            return true
+        }
+        cc += 1u64
+    }
+    false
+}
+
+/// Record the active slot list and their compact state slices for a batch pass.
+priv fn m_fill_active_states(
+    sts_all: [LState], act: [u64], b: u64,
+    mut last_act: Vec<u64>, mut act_sts: Vec<LState>
+) {
+    last_act.clear()
+    act_sts.clear()
+    let j: u64 = 0
+    while j < b {
+        let si = act[j]
+        last_act.push(si)
+        let l: u64 = 0
+        while l < LAYERS {
+            act_sts.push(sts_all[si * LAYERS + l])
+            l += 1u64
+        }
+        j += 1u64
+    }
+}
+
+/// Fill the host GDN batch table for the compact active states and upload it.
 priv fn m_restage_gdn(
-    ws: [Blk], sts_all: [LState], act: [u64], b: u64,
+    ws: [Blk], sts: [LState], b: u64,
     d: Dec, ghost: u64, gdn_items: u64, item_bytes: u64
 ) needs { std.Unsafe, Hip, Dk, Gufo } fails { std.Malformed } {
-    let il: u64 = 0
-    while il < LAYERS {
-        if ws[il].linear {
-            let j: u64 = 0
-            while j < b {
-                let si = act[j]
-                let st_l = sts_all[si * LAYERS + il]
-                let v = seg_view(d, j, 1, 4096)
-                let sc = d.scratch + j * 5 * HC * 4
-                Dk.gdn_batch_set_host(ghost + il * b * item_bytes, j.to_u32(), v.qkvz, v.qkvz + 8192 * 4, v.ab, st_l.conv, sc, v.qn, v.kn, v.raw, st_l.state, v.gout, 0u64, 0u64, 1u32)
-                j += 1
-            }
-        }
-        il += 1
+    let ws_sess: Vec<u64> = Vec.new()
+    let offs: Vec<u64> = Vec.new()
+    let j: u64 = 0
+    while j < b {
+        ws_sess.push(1u64)
+        offs.push(j)
+        j += 1u64
     }
-    hip_ok(Hip.copy_async(gdn_items, ghost, LAYERS * b * item_bytes, 1i32), 83)?
+    stage_gdn_batch_host(ws, sts, d, ws_sess[..], offs[..], b, item_bytes, 5u64, false, ghost, gdn_items)?
 }
 
 
@@ -3410,28 +3453,9 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     }
     let d2h: u64 = 0u64
     let h: Head = if dflash_path.len() > 0u64 {
-        let h_norm = dev_from(fetch(cat, "output_hc_norm.weight", 0u32)?)?
-        let h_down = dev_from(fetch(cat, "output_hc_down.weight", 8u32)?)?
-        let h_up = dev_from(fetch(cat, "output_hc_up.weight", 8u32)?)?
-        let h_out = dev_from(fetch(cat, "output.weight", 14u32)?)?
-        let tlayers = host_mem(20)?
-        d2h = D2.open(std.bytes.of_str(dflash_path)[..], src.toktab, h_out, 1i32, VOCAB.to_i32(), 98304i32, tlayers)
-        CMem.free(std.ffi.Ptr<u8>.from_raw(tlayers))
-        if d2h == 0u64 {
-            fail std.Malformed { at: 151u64 }
-        }
-        let pl = Model.head_planarize(h_out, VOCAB.to_i32(), HID.to_i32())
-        if pl < 0 {
-            fail std.Malformed { at: 138u64 }
-        }
-        let screened = false
-        if pl == 1 {
-            if Model.head_screen_prep(VOCAB.to_i32(), HID.to_i32()) != 0 {
-                fail std.Malformed { at: 139u64 }
-            }
-            screened = true
-        }
-        Head { norm: h_norm, down: h_down, up: h_up, out: h_out, screened }
+        let dh = load_dflash_head(cat, dflash_path, src.toktab, 98304u64)?
+        d2h = dh.d2h
+        dh.h
     } else {
         load_head(cat)?
     }
@@ -3761,17 +3785,8 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             continue
         }
         // ---- compact active list and stage the batch inputs ----
-        act.clear()
         positions.clear()
-        b_act = 0u64
-        let sc: u64 = 0
-        while sc < MSLOTS {
-            if slots[sc].active {
-                act.push(sc)
-                b_act += 1u64
-            }
-            sc += 1u64
-        }
+        b_act = m_collect_active(slots, mut act)
         let b = b_act
         let pc: u64 = 0
         while pc < b {
@@ -3945,22 +3960,8 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         if all_df && (all_full || all_screened) {
             // Batched DFlash2: screened head for greedy/no-penalty slots; full
             // head logits (penalties + sampling/argmax per row) otherwise.
-            last_act.clear()
-            act_sts.clear()
-            let acj: u64 = 0
-            while acj < b {
-                let si = act[acj]
-                last_act.push(si)
-                let l: u64 = 0
-                while l < LAYERS {
-                    act_sts.push(sts_all[si * LAYERS + l])
-                    l += 1u64
-                }
-                acj += 1u64
-            }
+            m_fill_active_states(sts_all[..], act[..], b, mut last_act, mut act_sts)
             let depth_v: u64 = 7u64
-            let ws_sess: Vec<u64> = Vec.new()
-            let offs_df: Vec<u64> = Vec.new()
             positions.clear()
             let bhp = std.ffi.MutPtr<u64>.from_raw(b_handles_df)
             let bap = std.ffi.MutPtr<i32>.from_raw(b_anchors_df)
@@ -4051,99 +4052,33 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                 jp1b += 1u64
             }
             let ks_df = choose_dflash_widths(b, depth_v, confs_flat[..], cal_seen_flat[..], cal_hit_flat[..], is_copy_flat[..], copy_lens_flat[..], ctx_max)
-            let r_df: u64 = 0u64
+            let k_eff: Vec<u64> = Vec.new()
             let jp1d: u64 = 0
             while jp1d < b {
                 let t0 = positions[jp1d]
                 let room = if t0 + 1u64 >= CACHE { 0u64 } else { CACHE - t0 - 1u64 }
                 let want = ks_df[jp1d]
-                let k_s = if want > room { room } else { want }
-                let w_s = 1u64 + k_s
-                ws_sess.push(w_s)
-                offs_df.push(r_df)
-                r_df = r_df + w_s
+                k_eff.push(if want > room { room } else { want })
                 jp1d += 1u64
             }
-            let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
+            let (ws_sess, offs_df, r_df) = width_partition(k_eff[..], b)
             let hpos = src.hres + r_df * 4 + 64
-            let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
             let p0 = std.sys.Clock.now()
             let jp2: u64 = 0
             while jp2 < b {
                 let si = act[jp2]
-                let t0 = positions[jp2]
-                let off = offs_df[jp2]
-                hpp.write_at(jp2 * 2, t0.to_u32())
-                hpp.write_at(jp2 * 2 + 1, (t0 / 4).to_u32())
-                let li: u64 = 0
-                while li < ws_sess[jp2] {
-                    let t = t0 + li
-                    let x0 = look_id(slots[si].seq[..], drafts[jp2][..], t0, t)
-                    let x1 = if t >= 1u64 { look_id(slots[si].seq[..], drafts[jp2][..], t0, t - 1u64) } else { src.ng.eos }
-                    let x2 = if t >= 2u64 && x1 != src.ng.eos { look_id(slots[si].seq[..], drafts[jp2][..], t0, t - 2u64) } else { src.ng.eos }
-                    ngram_hint(src.ng, x0, x1, x2, p0)?
-                    hidp.write_at(off + li, x0.to_u32())
-                    li += 1u64
-                }
+                stage_lookahead_session_hints(src, slots[si].seq[..], drafts[jp2][..], positions[jp2], offs_df[jp2], ws_sess[jp2], jp2, r_df, p0)?
                 jp2 += 1u64
             }
             hip_ok(Hip.copy_async(src.ids, src.hres, r_df * 4, 1i32), 83)?
             hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, r_df.to_u32(), 4u32), 134)?
             hip_ok(Hip.copy_async(pos_dev, hpos, b * 8, 1i32), 83)?
-            let il: u64 = 0
-            while il < LAYERS {
-                if ws[il].linear {
-                    let jg: u64 = 0
-                    while jg < b {
-                        let si = act[jg]
-                        let v = seg_view(d, offs_df[jg], ws_sess[jg], 4096)
-                        let st_l = sts_all[si * LAYERS + il]
-                        let sc = d.scratch + jg * 12u64 * HC * 4
-                        Dk.gdn_batch_set_host(ghost + il * b * item_bytes, jg.to_u32(), v.qkvz, v.qkvz + 8192 * 4, v.ab, st_l.conv, sc, v.qn, v.kn, v.raw, st_l.state, v.gout, st_l.snap_state, st_l.snap_conv, ws_sess[jg].to_u32())
-                        jg += 1u64
-                    }
-                }
-                il += 1u64
-            }
-            hip_ok(Hip.copy_async(gdn_items, ghost, LAYERS * b * item_bytes, 1i32), 83)?
-            let jr: u64 = 0
-            while jr < b {
-                let off = offs_df[jr]
-                let loc: u64 = 0
-                while loc < ws_sess[jr] {
-                    Dk.attn_batch_set_row_host(attn_rows_host, (off + loc).to_u32(), pos_dev + jr * 8, loc.to_u32(), jr.to_u32())
-                    loc += 1u64
-                }
-                jr += 1u64
-            }
-            hip_ok(Hip.copy_async(attn_rows_dev, attn_rows_host, r_df * Dk.attn_batch_row_bytes(), 1i32), 83)?
-            let il2: u64 = 0
-            while il2 < LAYERS {
-                if !ws[il2].linear {
-                    let s2: u64 = 0
-                    while s2 < b {
-                        let st_l = sts_all[act[s2] * LAYERS + il2]
-                        Dk.attn_batch_set_sess_host(attn_sess_host + il2 * b * sess_bytes, s2.to_u32(), st_l.keys, st_l.values, st_l.ring, st_l.blocks, pos_dev + s2 * 8, pos_dev + s2 * 8 + 4, ws_sess[s2].to_u32())
-                        s2 += 1u64
-                    }
-                }
-                il2 += 1u64
-            }
-            hip_ok(Hip.copy_async(attn_sess_dev, attn_sess_host, LAYERS * b * sess_bytes, 1i32), 83)?
+            stage_gdn_batch_host(ws[..], act_sts[..], d, ws_sess[..], offs_df[..], b, item_bytes, 12u64, true, ghost, gdn_items)?
+            stage_attn_batch_host(ws[..], act_sts[..], ws_sess[..], offs_df[..], pos_dev, b, r_df, sess_bytes, attn_rows_host, attn_rows_dev, attn_sess_host, attn_sess_dev)?
             let jp3: u64 = 0
             while jp3 < b {
                 let si = act[jp3]
-                let t0 = positions[jp3]
-                let off = offs_df[jp3]
-                let li: u64 = 0
-                while li < ws_sess[jp3] {
-                    let t = t0 + li
-                    let x0 = look_id(slots[si].seq[..], drafts[jp3][..], t0, t)
-                    let x1 = if t >= 1u64 { look_id(slots[si].seq[..], drafts[jp3][..], t0, t - 1u64) } else { src.ng.eos }
-                    let x2 = if t >= 2u64 && x1 != src.ng.eos { look_id(slots[si].seq[..], drafts[jp3][..], t0, t - 2u64) } else { src.ng.eos }
-                    ngram_row(src.ng, x0, x1, x2, src.hple + (off + li) * HID * 4)?
-                    li += 1u64
-                }
+                stage_lookahead_session_rows(src, slots[si].seq[..], drafts[jp3][..], positions[jp3], offs_df[jp3], ws_sess[jp3])?
                 jp3 += 1u64
             }
             hip_ok(Hip.copy_async(d.ple_emb, src.hple, r_df * HID * 4, 1i32), 83)?
@@ -4239,66 +4174,31 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             }
             apj += 1u64
         }
-        let hp = std.ffi.MutPtr<u32>.from_raw(src.hres)
-        let hpp = std.ffi.MutPtr<u32>.from_raw(src.hres + 64)
+        let none: Vec<u32> = Vec.new()
         let jj: u64 = 0
         while jj < b {
             let si = act[jj]
             let t = slots[si].seq.len() / 4 - 1
-            let id = std.bytes.load_u32_le(slots[si].seq[..], t * 4).to_u64()
-            let x1 = if t >= 1 { std.bytes.load_u32_le(slots[si].seq[..], (t - 1) * 4).to_u64() } else { src.ng.eos }
-            let x2 = if t >= 2 && x1 != src.ng.eos { std.bytes.load_u32_le(slots[si].seq[..], (t - 2) * 4).to_u64() } else { src.ng.eos }
-            ngram_hint(src.ng, id, x1, x2, std.sys.Clock.now())?
-            hp.write_at(jj, id.to_u32())
-            hpp.write_at(jj * 2, t.to_u32())
-            hpp.write_at(jj * 2 + 1, (t / 4).to_u32())
+            stage_lookahead_session_hints(src, slots[si].seq[..], none[..], t, jj, 1u64, jj, b, std.sys.Clock.now())?
             positions.push(t)
             jj += 1u64
         }
         hip_ok(Hip.copy_async(src.ids, src.hres, b * 4, 1i32), 83)?
         hip_ok(Dk.embed_tokens(src.toktab, src.ids, d.res, b.to_u32(), 4u32), 134)?
-        hip_ok(Hip.copy_async(pos_dev, src.hres + 64, b * 8, 1i32), 83)?
+        hip_ok(Hip.copy_async(pos_dev, src.hres + b * 4 + 64, b * 8, 1i32), 83)?
         jj = 0
         while jj < b {
             let si = act[jj]
             let t = slots[si].seq.len() / 4 - 1
-            let id = std.bytes.load_u32_le(slots[si].seq[..], t * 4).to_u64()
-            let x1 = if t >= 1 { std.bytes.load_u32_le(slots[si].seq[..], (t - 1) * 4).to_u64() } else { src.ng.eos }
-            let x2 = if t >= 2 && x1 != src.ng.eos { std.bytes.load_u32_le(slots[si].seq[..], (t - 2) * 4).to_u64() } else { src.ng.eos }
-            ngram_row(src.ng, id, x1, x2, src.hple + jj * HID * 4)?
+            stage_lookahead_session_rows(src, slots[si].seq[..], none[..], t, jj, 1u64)?
             jj += 1u64
         }
         hip_ok(Hip.copy_async(d.ple_emb, src.hple, b * HID * 4, 1i32), 83)?
         d.n = b
         d.start = 0u64
-        let changed = if last_act.len() != b {
-            true
-        } else {
-            let cc: u64 = 0
-            let diff = false
-            while cc < b {
-                if last_act[cc] != act[cc] {
-                    diff = true
-                }
-                cc += 1u64
-            }
-            diff
-        }
-        if changed {
-            last_act.clear()
-            act_sts.clear()
-            let j: u64 = 0
-            while j < b {
-                let si = act[j]
-                last_act.push(si)
-                let l: u64 = 0
-                while l < LAYERS {
-                    act_sts.push(sts_all[si * LAYERS + l])
-                    l += 1u64
-                }
-                j += 1u64
-            }
-            m_restage_gdn(ws[..], sts_all[..], act[..], b, d, ghost, gdn_items, item_bytes)?
+        if m_active_changed(last_act[..], act[..], b) {
+            m_fill_active_states(sts_all[..], act[..], b, mut last_act, mut act_sts)
+            m_restage_gdn(ws[..], act_sts[..], b, d, ghost, gdn_items, item_bytes)?
         }
         let all_forced = true
         let afi: u64 = 0
@@ -4447,6 +4347,26 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         std.sys.IoError { .. } => false,
     }
 
+}
+
+test "m_collect_active and m_active_changed track active slots" {
+    let slots: Vec<MSlot> = Vec.new()
+    let i: u64 = 0
+    while i < MSLOTS {
+        slots.push(m_slot_new())
+        i += 1u64
+    }
+    slots[2].active = true
+    slots[5].active = true
+    let act: Vec<u64> = Vec.new()
+    let b = m_collect_active(slots[..], mut act)
+    assert b == 2u64
+    assert act[0] == 2u64 && act[1] == 5u64
+    let last: Vec<u64> = [2u64, 5u64]
+    assert !m_active_changed(last[..], act[..], 2u64)
+    let other: Vec<u64> = [2u64, 4u64]
+    assert m_active_changed(last[..], other[..], 2u64)
+    assert m_active_changed(last[..], act[..], 1u64)
 }
 
 test "m_pack_policy requires a pair when idle and allows one busy prompt" {
