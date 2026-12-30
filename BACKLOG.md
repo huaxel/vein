@@ -250,15 +250,15 @@ is a proposal, not a measured claim; pick them by expected value and keep
   command reports driver, Vulkan device, kernel build/spill status, free GTT/RAM,
   and a smoke token, with a nonzero exit on failure; release artifacts remain
   blocked on explicit publishing approval.
-- **Independent quant oracle in CI:** add `JellyPork/blood-ggmlq` (MIT) or a
-  checked-in ggml oracle as a GPU-free gate for `libs/gguf_quant` decode, plus
-  dot products where available. Verified peer coverage: ggmlq decodes
-  Q4_K/Q5_K/Q6_K but only multiplies Q8_0/Q4_0/Q4_K (`can_dot`), so Q5_K/Q6_K
-  matvec would still need a separate oracle; its offline tests compare against
-  checked-in ggml-derived hashes, and it was checked on Blood 0.0.26 while vein
-  uses 0.0.28 (compat needs a check). Include adversarial NaN/Inf and
-  scale-range inputs. Acceptance: the oracle runs in `just check` without GPU
-  and catches a deliberately broken scale decode.
+- **Independent quant oracle in CI (done 2026-12-30):** added Q5_K/Q6_K
+  decode and row dots to `libs/gguf_quant` plus an independent checked-in ggml
+  oracle (`libs/gguf_quant/quant_oracle.blood`, mirrored by the standalone
+  stdlib Python `tools/quant_oracle.py` with pinned cross-language fixtures).
+  `quant_oracle_tests.blood` differentially checks Q4_K/Q5_K/Q6_K/Q8_0 decode
+  and dot products over deterministic blocks, scale boundaries, and NaN/Inf
+  scale inputs. `just check` now runs `blood test libs/gguf_quant --engine vm`
+  (GPU-free) and the Python oracle tests; a deliberately broken scale decode
+  fails the gate. No peer code copied or network dependency added.
 - **Differential fuzzing and scheduler determinism:** `dsengine-blood` pairs an
   FP64 oracle with a fused-vs-unfused differential fuzzer; `blood-inference-engine`
   (MIT) asserts concurrent requests return their solo results. Acceptance:

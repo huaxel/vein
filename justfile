@@ -1,13 +1,14 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# GPU-free gate: static check, host package check + VM tests, Python/shell syntax,
-# and whitespace errors in tracked edits.
+# GPU-free gate: static check, quant oracle VM tests, host package check + VM
+# tests, Python/shell syntax, and whitespace errors in tracked edits.
 check:
     PATH="$HOME/.blood/bin:$PATH" blood check
     PATH="$HOME/.blood/bin:$PATH" blood lint
     PATH="$HOME/.blood/bin:$PATH" blood lint shared
     PATH="$HOME/.blood/bin:$PATH" blood lint libs
     PATH="$HOME/.blood/bin:$PATH" blood lint gufo_host/host
+    PATH="$HOME/.blood/bin:$PATH" blood test libs/gguf_quant --engine vm
     (cd blood_gpu/check_spills && PATH="$HOME/.blood/bin:$PATH" blood check)
     (cd blood_gpu/check_spills && PATH="$HOME/.blood/bin:$PATH" blood test --engine vm)
     gufo_host/check.sh

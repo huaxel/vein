@@ -1,0 +1,227 @@
+/// Independent ggml dequantization oracle for the pure-Blood quant math.
+///
+/// Deliberately does not call any production decode/f16/scale helper in this
+/// package: it re-derives IEEE half decoding, the packed Q4_K/Q5_K scale/min
+/// unpack, Q4_K/Q5_K/Q6_K/Q8_0 element formulas, and row dot accumulation for
+/// the GPU-free gate. The colocated tests compare every production decode and
+/// dot routine against this oracle over deterministic, scale-boundary, and
+/// non-finite inputs.
+namespace vein.gguf_quant
+
+priv fn oracle_pow2(n: i64) -> f64 {
+    let v: f64 = 1.0
+    let i: i64 = 0
+    if n >= 0i64 {
+        while i < n {
+            v = v * 2.0
+            i += 1i64
+        }
+    } else {
+        while i > n {
+            v = v * 0.5
+            i -= 1i64
+        }
+    }
+    v
+}
+
+priv fn oracle_abs(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+/// Independent IEEE binary16 decode; Inf/NaN fail like the production decoder.
+pub fn oracle_f16_value(h: u32) -> f64 fails { std.Malformed } {
+    let sign = (h >> 15) & 1u32
+    let exp = (h >> 10) & 31u32
+    let frac = h & 1023u32
+    if exp == 31u32 {
+        fail std.Malformed { at: h.to_u64() }
+    }
+    let mag = if exp == 0u32 {
+        frac.to_f64() * oracle_pow2(-24)
+    } else {
+        (1024.0 + frac.to_f64()) * oracle_pow2(exp.to_i64() - 25)
+    }
+    if sign == 1u32 { 0.0 - mag } else { mag }
+}
+
+/// Independent unpack of the 12-byte packed Q4_K/Q5_K sub-block scale/min.
+pub fn oracle_q4k_scale_min(scales: [u8], j: u64) -> (u32, u32) {
+    if j < 4u64 {
+        (scales[j].to_u32() & 63u32, scales[j + 4u64].to_u32() & 63u32)
+    } else {
+        let lo = scales[j + 4u64].to_u32()
+        let a = scales[j - 4u64].to_u32()
+        let b = scales[j].to_u32()
+        let d = (lo & 15u32) | ((a >> 6) << 4)
+        let m = (lo >> 4) | ((b >> 6) << 4)
+        (d, m)
+    }
+}
+
+/// Independent Q4_K element decode (144-byte block, 256 values).
+pub fn oracle_q4k_dequant(block: [u8], k: u64) -> f64 fails { std.Malformed } {
+    if block.len < 144u64 || k >= 256u64 {
+        fail std.Malformed { at: k }
+    }
+    let d = oracle_f16_value(block[0].to_u32() | (block[1].to_u32() << 8))?
+    let dmin = oracle_f16_value(block[2].to_u32() | (block[3].to_u32() << 8))?
+    let sub = k / 32u64
+    let l = k % 32u64
+    let (sc, mn) = oracle_q4k_scale_min(block[4..16], sub)
+    let qb = block[16u64 + 32u64 * (sub / 2u64) + l].to_u32()
+    let nibble = if sub % 2u64 == 0u64 { qb & 15u32 } else { qb >> 4 }
+    d * sc.to_f64() * nibble.to_f64() - dmin * mn.to_f64()
+}
+
+/// Independent Q5_K element decode (176-byte block, 256 values).
+pub fn oracle_q5k_dequant(block: [u8], k: u64) -> f64 fails { std.Malformed } {
+    if block.len < 176u64 || k >= 256u64 {
+        fail std.Malformed { at: k }
+    }
+    let d = oracle_f16_value(block[0].to_u32() | (block[1].to_u32() << 8))?
+    let dmin = oracle_f16_value(block[2].to_u32() | (block[3].to_u32() << 8))?
+    let sub = k / 32u64
+    let l = k % 32u64
+    let (sc, mn) = oracle_q4k_scale_min(block[4..16], sub)
+    let qb = block[48u64 + 32u64 * (sub / 2u64) + l].to_u32()
+    let low = if sub % 2u64 == 0u64 { qb & 15u32 } else { qb >> 4 }
+    let high = (block[16u64 + l].to_u32() >> sub.to_u32()) & 1u32
+    d * sc.to_f64() * (low + 16u32 * high).to_f64() - dmin * mn.to_f64()
+}
+
+/// Independent Q6_K element decode (210-byte block, 256 values).
+pub fn oracle_q6k_dequant(block: [u8], k: u64) -> f64 fails { std.Malformed } {
+    if block.len < 210u64 || k >= 256u64 {
+        fail std.Malformed { at: k }
+    }
+    let d = oracle_f16_value(block[208].to_u32() | (block[209].to_u32() << 8))?
+    let hb = k / 128u64
+    let kk = k % 128u64
+    let g = kk / 32u64
+    let l = kk % 32u64
+    let is = l / 16u64
+    let qb = block[hb * 64u64 + 32u64 * (g % 2u64) + l]
+    let raw_nibble = if g < 2u64 { qb.to_u32() } else { qb.to_u32() >> 4 }
+    let qh = block[128u64 + hb * 32u64 + l].to_u32()
+    let q = (raw_nibble & 15u32) | (((qh >> (2u32 * g.to_u32())) & 3u32) << 4)
+    let sc_raw = block[192u64 + hb * 8u64 + 2u64 * g + is].to_i64()
+    let sc = if sc_raw >= 128i64 { sc_raw - 256i64 } else { sc_raw }
+    let qs = q.to_i64() - 32i64
+    d * sc.to_f64() * qs.to_f64()
+}
+
+/// Independent Q8_0 element decode (34-byte block, 32 values).
+pub fn oracle_q8_0_dequant(block: [u8], k: u64) -> f64 fails { std.Malformed } {
+    if block.len < 34u64 || k >= 32u64 {
+        fail std.Malformed { at: k }
+    }
+    let d = oracle_f16_value(block[0].to_u32() | (block[1].to_u32() << 8))?
+    let raw = block[2u64 + k].to_i64()
+    let code = if raw >= 128i64 { raw - 256i64 } else { raw }
+    d * code.to_f64()
+}
+
+/// Independent Q4_K row dot with magnitude.
+pub fn oracle_q4k_row_dot_abs(weights: [u8], row_at: u64, x_bits: [u16], x_at: u64, k_dim: u64) -> (f64, f64) fails { std.Malformed } {
+    let blocks = k_dim / 256u64
+    if k_dim % 256u64 != 0u64 || row_at > weights.len || blocks > (weights.len - row_at) / 144u64 || x_at > x_bits.len || blocks > (x_bits.len - x_at) / 256u64 {
+        fail std.Malformed { at: k_dim }
+    }
+    let acc = 0.0
+    let mag = 0.0
+    let b: u64 = 0
+    while b < blocks {
+        let start = row_at + b * 144u64
+        let blk = weights[start..start + 144u64]
+        let k: u64 = 0
+        while k < 256u64 {
+            let w = oracle_q4k_dequant(blk, k)?
+            let x = oracle_f16_value(x_bits[x_at + b * 256u64 + k].to_u32())?
+            let p = w * x
+            acc = acc + p
+            mag = mag + oracle_abs(p)
+            k += 1u64
+        }
+        b += 1u64
+    }
+    (acc, mag)
+}
+
+/// Independent Q5_K row dot with magnitude.
+pub fn oracle_q5k_row_dot_abs(weights: [u8], row_at: u64, x_bits: [u16], x_at: u64, k_dim: u64) -> (f64, f64) fails { std.Malformed } {
+    let blocks = k_dim / 256u64
+    if k_dim % 256u64 != 0u64 || row_at > weights.len || blocks > (weights.len - row_at) / 176u64 || x_at > x_bits.len || blocks > (x_bits.len - x_at) / 256u64 {
+        fail std.Malformed { at: k_dim }
+    }
+    let acc = 0.0
+    let mag = 0.0
+    let b: u64 = 0
+    while b < blocks {
+        let start = row_at + b * 176u64
+        let blk = weights[start..start + 176u64]
+        let k: u64 = 0
+        while k < 256u64 {
+            let w = oracle_q5k_dequant(blk, k)?
+            let x = oracle_f16_value(x_bits[x_at + b * 256u64 + k].to_u32())?
+            let p = w * x
+            acc = acc + p
+            mag = mag + oracle_abs(p)
+            k += 1u64
+        }
+        b += 1u64
+    }
+    (acc, mag)
+}
+
+/// Independent Q6_K row dot with magnitude.
+pub fn oracle_q6k_row_dot_abs(weights: [u8], row_at: u64, x_bits: [u16], x_at: u64, k_dim: u64) -> (f64, f64) fails { std.Malformed } {
+    let blocks = k_dim / 256u64
+    if k_dim % 256u64 != 0u64 || row_at > weights.len || blocks > (weights.len - row_at) / 210u64 || x_at > x_bits.len || blocks > (x_bits.len - x_at) / 256u64 {
+        fail std.Malformed { at: k_dim }
+    }
+    let acc = 0.0
+    let mag = 0.0
+    let b: u64 = 0
+    while b < blocks {
+        let start = row_at + b * 210u64
+        let blk = weights[start..start + 210u64]
+        let k: u64 = 0
+        while k < 256u64 {
+            let w = oracle_q6k_dequant(blk, k)?
+            let x = oracle_f16_value(x_bits[x_at + b * 256u64 + k].to_u32())?
+            let p = w * x
+            acc = acc + p
+            mag = mag + oracle_abs(p)
+            k += 1u64
+        }
+        b += 1u64
+    }
+    (acc, mag)
+}
+
+/// Independent Q8_0 row dot with magnitude.
+pub fn oracle_q8_0_row_dot_abs(weights: [u8], row_at: u64, x_bits: [u16], x_at: u64, k_dim: u64) -> (f64, f64) fails { std.Malformed } {
+    let blocks = k_dim / 32u64
+    if k_dim % 32u64 != 0u64 || row_at > weights.len || blocks > (weights.len - row_at) / 34u64 || x_at > x_bits.len || blocks > (x_bits.len - x_at) / 32u64 {
+        fail std.Malformed { at: k_dim }
+    }
+    let acc = 0.0
+    let mag = 0.0
+    let b: u64 = 0
+    while b < blocks {
+        let start = row_at + b * 34u64
+        let blk = weights[start..start + 34u64]
+        let k: u64 = 0
+        while k < 32u64 {
+            let w = oracle_q8_0_dequant(blk, k)?
+            let x = oracle_f16_value(x_bits[x_at + b * 32u64 + k].to_u32())?
+            let p = w * x
+            acc = acc + p
+            mag = mag + oracle_abs(p)
+            k += 1u64
+        }
+        b += 1u64
+    }
+    (acc, mag)
+}
