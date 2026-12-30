@@ -830,8 +830,16 @@ the pinned state and prefill only their suffix. For a chat system prompt, send
 a system-only warmup with `add_generation_prompt: false`; agent requests with
 the same system message and thinking settings then share it. Unpin with
 `POST /slots/unpin` (`{}` or `{"id": N}`). See `docs/server-api.md` for the
-ring-size and busy-slot limits. Branching at an arbitrary shorter prefix that
-was not pinned still needs per-block prefix snapshots.
+ring-size and busy-slot limits. Cache-enabled chat requests also capture the
+leading system-prompt boundary into host memory (aligned down to four tokens),
+so later requests with the same system prompt and different user text reuse
+that prefix without an explicit pinned warmup; the suffix runs through
+prefill when long enough or the decode path when short. Verified live on a
+1-slot Qwen4-35B-A3B server without DFlash: a 234-token request reported
+`cache_n=0`, a different-user request sharing the 220-token system prefix
+reported `cache_n=220`, `prompt_n=14`, and the exact system-only prompt
+reported `cache_n=220`, `prompt_n=1`. Arbitrary non-system prefixes still need
+per-block snapshots.
 
 Shared-prefix benchmark (2026-12-29): `tools/shared_prefix_bench.py` has a
 `cold` baseline mode using the same prompts with `cache_prompt: false` and no

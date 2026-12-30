@@ -59,6 +59,16 @@ struct MSlot {
     snap_state: Vec<u64>,
     snap_ple: Vec<u64>,
     snap_logits: u64,
+    /// Leading system prompt boundary captured during prefill for shorter
+    /// shared-prefix reuse. Host pointers avoid extra GPU allocation.
+    sys_capture_n: u64,
+    sys_captured: bool,
+    sys_snap_valid: bool,
+    sys_pcache: Vec<u8>,
+    sys_snap_conv: Vec<u64>,
+    sys_snap_state: Vec<u64>,
+    sys_snap_ple: Vec<u64>,
+    sys_snap_logits: u64,
     full_logits: bool,
     d2_ready: bool,
     d2_avail: bool,
@@ -97,6 +107,8 @@ priv fn m_slot_new() -> MSlot {
         cache: Vec.new(), cache_valid: false, cache_prompt: true, disk_dir: "", disk_max: 0u64, pcache: Vec.new(), pcache_valid: false,
         pin_requested: false, pinned_prefix: false,
         snap_conv: Vec.new(), snap_state: Vec.new(), snap_ple: Vec.new(), snap_logits: 0u64,
+        sys_capture_n: 0u64, sys_captured: false, sys_snap_valid: false, sys_pcache: Vec.new(),
+        sys_snap_conv: Vec.new(), sys_snap_state: Vec.new(), sys_snap_ple: Vec.new(), sys_snap_logits: 0u64,
         full_logits: false, d2_ready: false, d2_avail: false,
         d2_seen: Vec.new(), d2_hit: Vec.new(), d2_resume: NO_RESUME, d2_copy_trust: 1.0f64,
         repeat_penalty: 1.0f32, presence_penalty: 0.0f32, frequency_penalty: 0.0f32,
@@ -444,6 +456,7 @@ priv fn m_unpin_prefix_slots(mut slots: Vec<MSlot>, id: i64) -> u64 {
             slots[i].pin_requested = false
             slots[i].pcache_valid = false
             slots[i].cache_valid = false
+            slots[i].sys_snap_valid = false
             n += 1u64
         }
         i += 1u64
@@ -950,6 +963,98 @@ priv fn m_copy_prompt_state(
     }
 }
 
+/// Allocate host-side recurrent snapshot buffers for slot `si` once. Only
+/// linear-layer state and PLE buffers are allocated; full-attention layers
+/// keep zero placeholders.
+priv fn m_sys_snapshot_alloc(
+    si: u64, sts_all: [LState], mut slots: Vec<MSlot>
+) -> () needs { CMem, Hip, std.Unsafe } fails { std.Malformed } {
+    if slots[si].sys_snap_conv.len() > 0u64 { return () }
+    let l: u64 = 0
+    let base = si * LAYERS
+    while l < LAYERS {
+        let st = sts_all[base + l]
+        slots[si].sys_snap_conv.push(if st.conv != 0u64 { host_mem(3u64 * HC * 4u64)? } else { 0u64 })
+        slots[si].sys_snap_state.push(if st.state != 0u64 { host_mem(32u64 * 128u64 * 128u64 * 4u64)? } else { 0u64 })
+        slots[si].sys_snap_ple.push(if st.ple != 0u64 { host_mem(9u64 * HC * 4u64)? } else { 0u64 })
+        l += 1u64
+    }
+}
+
+/// Capture the recurrent state and raw logits at the system-prefix boundary
+/// `n` tokens into slot `si`'s host snapshot.
+priv fn m_capture_sys_state(
+    si: u64, sts_all: [LState], mut slots: Vec<MSlot>, logits_dev: u64,
+    tokens: [u8], n: u64
+) -> () needs { CMem, Hip, std.Unsafe } fails { std.Malformed } {
+    m_sys_snapshot_alloc(si, sts_all[..], mut slots)?
+    let l: u64 = 0
+    let base = si * LAYERS
+    while l < LAYERS {
+        let st = sts_all[base + l]
+        if slots[si].sys_snap_conv[l] != 0u64 && st.conv != 0u64 {
+            hip_ok(Hip.hipMemcpy(slots[si].sys_snap_conv[l], st.conv, 3u64 * HC * 4u64, 2i32), 176)?
+        }
+        if slots[si].sys_snap_state[l] != 0u64 && st.state != 0u64 {
+            hip_ok(Hip.hipMemcpy(slots[si].sys_snap_state[l], st.state, 32u64 * 128u64 * 128u64 * 4u64, 2i32), 177)?
+        }
+        if slots[si].sys_snap_ple[l] != 0u64 && st.ple != 0u64 {
+            hip_ok(Hip.hipMemcpy(slots[si].sys_snap_ple[l], st.ple, 9u64 * HC * 4u64, 2i32), 178)?
+        }
+        l += 1u64
+    }
+    hip_ok(Hip.hipMemcpy(slots[si].sys_snap_logits, logits_dev, VOCAB * 4, 3i32), 179)?
+    slots[si].sys_pcache.clear()
+    let j: u64 = 0
+    let lim = n * 4u64
+    while j < lim {
+        slots[si].sys_pcache.push(tokens[j])
+        j += 1u64
+    }
+    slots[si].sys_captured = true
+    slots[si].sys_snap_valid = true
+}
+
+/// Copy a donor slot's system-prefix recurrent snapshot (host) and live KV
+/// rows into recipient slot `si`. Used when a prompt shares a shorter leading
+/// system prefix than any full cached prompt.
+priv fn m_copy_prompt_state_sys(
+    si: u64, donor: u64, cached_n: u64, sts_all: [LState], slots: [MSlot]
+) -> () needs { std.Unsafe, Hip } fails { std.Malformed } {
+    let sz = m_prefix_copy_bytes(cached_n)
+    let l: u64 = 0
+    let base_s = si * LAYERS
+    let base_d = donor * LAYERS
+    while l < LAYERS {
+        let st_s = sts_all[base_s + l]
+        let st_d = sts_all[base_d + l]
+        if slots[donor].sys_snap_conv[l] != 0u64 && st_s.conv != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.conv, slots[donor].sys_snap_conv[l], 3u64 * HC * 4u64, 1i32), 180)?
+        }
+        if slots[donor].sys_snap_state[l] != 0u64 && st_s.state != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.state, slots[donor].sys_snap_state[l], 32u64 * 128u64 * 128u64 * 4u64, 1i32), 181)?
+        }
+        if slots[donor].sys_snap_ple[l] != 0u64 && st_s.ple != 0u64 {
+            hip_ok(Hip.hipMemcpy(st_s.ple, slots[donor].sys_snap_ple[l], 9u64 * HC * 4u64, 1i32), 182)?
+        }
+        if donor != si {
+            if st_s.keys != 0u64 && st_d.keys != 0u64 && sz.kv > 0u64 {
+                hip_ok(Hip.hipMemcpy(st_s.keys, st_d.keys, sz.kv, 3i32), 183)?
+            }
+            if st_s.values != 0u64 && st_d.values != 0u64 && sz.kv > 0u64 {
+                hip_ok(Hip.hipMemcpy(st_s.values, st_d.values, sz.kv, 3i32), 184)?
+            }
+            if st_s.ring != 0u64 && st_d.ring != 0u64 && sz.ring > 0u64 {
+                hip_ok(Hip.hipMemcpy(st_s.ring, st_d.ring, sz.ring, 3i32), 185)?
+            }
+            if st_s.blocks != 0u64 && st_d.blocks != 0u64 && sz.blocks > 0u64 {
+                hip_ok(Hip.hipMemcpy(st_s.blocks, st_d.blocks, sz.blocks, 3i32), 186)?
+            }
+        }
+        l += 1u64
+    }
+}
+
 /// Fill the host GDN batch table for the compact active slots `act` and upload it.
 priv fn m_restage_gdn(
     ws: [Blk], sts_all: [LState], act: [u64], b: u64,
@@ -1382,6 +1487,27 @@ priv fn m_handle_request(
         m_close_raw(raw)
         return false
     }
+    let sys_prefix_n: u64 = if is_chat && cache_prompt {
+        let sp = chat_qwen4_system_prefix(req_root.clone())?
+        if sp.len() > 0u64 {
+            let spids = lbt.tokenize_text(tok, std.bytes.of_str(sp)[..], true, true)?
+            let k = spids.len()
+            // Sparse prefill requires whole 4-row query groups; capture at the
+            // largest aligned system-prefix boundary.
+            let ka = (k / 4u64) * 4u64
+            let spbytes: Vec<u8> = Vec.new()
+            let sj: u64 = 0
+            while sj < ka {
+                push_u32(mut spbytes, spids[sj])
+                sj += 1u64
+            }
+            if ka > 0u64 && ka < n_prompt && sr_cache_prefix(spbytes[..], pids[..]) == ka { ka } else { 0u64 }
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
     if mt == 0u64 {
         let empty: Vec<u8> = Vec.new()
         m_send_final(raw, is_chat, thinking_open, empty[..], "length", "", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false, has_tools, is_anthropic, AnthStream { open: false, kind: 0u64, idx: 0u64 }, req.origin, rid.clone())
@@ -1413,6 +1539,7 @@ priv fn m_handle_request(
     // Share a prompt prefix cached by another slot when this prompt extends it.
     let donor_slot = MSLOTS
     let donor_cp: u64 = 0u64
+    let donor_sys = false
     let dk: u64 = 0u64
     while cache_prompt && dk < MSLOTS {
         if dk != si && slots[dk].pcache_valid {
@@ -1420,13 +1547,31 @@ priv fn m_handle_request(
             if cp > donor_cp {
                 donor_slot = dk
                 donor_cp = cp
+                donor_sys = false
+            }
+            if slots[dk].sys_snap_valid {
+                let scp = sr_cache_prefix(slots[dk].sys_pcache[..], pids[..])
+                if scp > donor_cp {
+                    donor_slot = dk
+                    donor_cp = scp
+                    donor_sys = true
+                }
             }
         }
         dk += 1u64
     }
+    // The selected free slot may itself hold a shorter system-prefix snapshot.
+    if cache_prompt && si < MSLOTS && slots[si].pcache_valid && slots[si].sys_snap_valid {
+        let scp = sr_cache_prefix(slots[si].sys_pcache[..], pids[..])
+        if scp > donor_cp {
+            donor_slot = si
+            donor_cp = scp
+            donor_sys = true
+        }
+    }
     if donor_slot < MSLOTS && donor_cp > best_cached {
         best_cached = donor_cp
-        best_mode = 3u64
+        best_mode = if donor_sys { 5u64 } else { 3u64 }
     }
     let (disk_cp, disk_path) = if cache_prompt && cache_dir.len() > 0u64 {
         m_disk_find(cache_dir.clone(), pids[..])
@@ -1451,19 +1596,27 @@ priv fn m_handle_request(
         }
     }
     let cached_n = best_cached
-    let pbase = if best_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64 { cached_n } else if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
+    let pbase = if best_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64 || best_mode == 5u64 { cached_n } else if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
     // Resume even when the uncached suffix is under 96 tokens: that tail runs
     // through the 8-row decode path from the cached state instead of
     // re-prefilling the whole conversation (the cached and fresh paths differ
     // only by decode vs prefill kernel rounding).
     let base = pbase
-    let pf_exact = (best_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64) && cached_n == n_prompt
+    let pf_exact = (best_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64 || best_mode == 5u64) && cached_n == n_prompt
     let st_lo = si * LAYERS
     let st_slice = sts_all[st_lo..st_lo + LAYERS]
     if best_mode == 3u64 {
         m_copy_prompt_state(si, donor_slot, cached_n, sts_all[..], slots)?
         if cached_n == n_prompt {
             hip_ok(Hip.hipMemcpy(slots[si].snap_logits, slots[donor_slot].snap_logits, VOCAB * 4, 3i32), 175)?
+        }
+        if d2_here != 0u64 {
+            D2.truncate(d2_here, cached_n)
+        }
+    } else if best_mode == 5u64 {
+        m_copy_prompt_state_sys(si, donor_slot, cached_n, sts_all[..], slots)?
+        if cached_n == n_prompt {
+            hip_ok(Hip.hipMemcpy(slots[si].snap_logits, slots[donor_slot].sys_snap_logits, VOCAB * 4, 3i32), 187)?
         }
         if d2_here != 0u64 {
             D2.truncate(d2_here, cached_n)
@@ -1493,9 +1646,36 @@ priv fn m_handle_request(
     } else if base == 0u64 {
         sr_reset_states(st_slice)?
     }
+    let keep_sys = best_mode == 5u64 && donor_slot == si && slots[si].sys_snap_valid &&
+        slots[si].sys_pcache.len() > 0u64 && base >= slots[si].sys_pcache.len() / 4u64
     let t0 = std.sys.Clock.now()
     slots[si].pending = true
     slots[si].prefilling = false
+    slots[si].sys_snap_valid = keep_sys
+    slots[si].sys_captured = false
+    let sys_cap = if sys_prefix_n > base && sys_prefix_n < n_prompt { sys_prefix_n } else { 0u64 }
+    if sys_cap > 0u64 {
+        // Prefill passes need at least 96 rows. If the boundary falls near the
+        // end of a non-last pass, move it back so the remainder stays valid.
+        let passes = prefill_passes(n_prompt - base)
+        let rel = sys_cap - base
+        let pi = 0u64
+        while pi < passes.len() {
+            let pp = passes[pi]
+            let at0 = pp.0
+            let pend = at0 + pp.1
+            if rel > at0 && rel < pend && pi + 1u64 < passes.len() && pend - rel < 96u64 {
+                let nrel = pend - 96u64
+                sys_cap = if nrel > 0u64 { base + nrel } else { 0u64 }
+            }
+            pi += 1u64
+        }
+        if sys_cap <= base { sys_cap = 0u64 }
+    }
+    slots[si].sys_capture_n = sys_cap
+    if !keep_sys {
+        slots[si].sys_pcache.clear()
+    }
     slots[si].pf_exact = pf_exact
     slots[si].pf_base = base
     slots[si].pf_at = base
@@ -1757,7 +1937,7 @@ priv fn m_admit_pending(
     if allow_pack {
         let si0: u64 = 0
         while si0 < MSLOTS {
-            if !slots[si0].pending {
+            if !slots[si0].pending || slots[si0].sys_capture_n > 0u64 {
                 si0 += 1u64
                 continue
             }
@@ -1767,7 +1947,7 @@ priv fn m_admit_pending(
                 let total: u64 = 0
                 let j = si0
                 while j < MSLOTS {
-                    if slots[j].pending && m_pack_eligible(slots[j].base, slots[j].n_prompt, total) {
+                    if slots[j].pending && slots[j].sys_capture_n == 0u64 && m_pack_eligible(slots[j].base, slots[j].n_prompt, total) {
                         group.push(j)
                         lens.push(slots[j].n_prompt)
                         total += slots[j].n_prompt
@@ -2035,7 +2215,9 @@ priv fn m_prefill_step(
     if slots[si].pf_short {
         let at0 = slots[si].pf_at
         while at0 < n_prompt {
-            let cnt = if n_prompt - at0 < SEG { n_prompt - at0 } else { SEG }
+            let cnt0 = if n_prompt - at0 < SEG { n_prompt - at0 } else { SEG }
+            let ksn = slots[si].sys_capture_n
+            let cnt = if ksn > 0u64 && !slots[si].sys_captured && at0 < ksn && at0 + cnt0 > ksn { ksn - at0 } else { cnt0 }
             d.n = cnt
             d.start = at0
             spec_input(d, src, ub[..], at0)?
@@ -2044,6 +2226,11 @@ priv fn m_prefill_step(
                 hip_ok(D2.inject(slots[si].pf_d2, d.feats, at0, cnt.to_u32()), 152)?
             }
             at0 += cnt
+            if ksn > 0u64 && !slots[si].sys_captured && at0 == ksn {
+                decode_head_logits(d, h)?
+                sync()?
+                m_capture_sys_state(si, sts_all[..], mut slots, d.logits + (cnt - 1u64) * VOCAB * 4, ub[..], ksn)?
+            }
         }
         slots[si].pf_at = n_prompt
         decode_head_logits(d, h)?
@@ -2087,8 +2274,22 @@ priv fn m_prefill_step(
         }
     }
     if !found {
+        // A system-boundary capture can split a pass; resume the remainder of
+        // the same pass on the next tick.
+        for (at0, len) in prefill_passes(rem) {
+            if !found && at0 < rel && rel < at0 + len {
+                plen = at0 + len - rel
+                found = true
+            }
+        }
+    }
+    if !found {
         m_prefill_error(mut slots, si, 500u64, "prefill pass mismatch", true)
         return (next_rr, true)
+    }
+    let ksn = slots[si].sys_capture_n
+    if ksn > 0u64 && !slots[si].sys_captured && base + rel < ksn && base + rel + plen > ksn {
+        plen = ksn - (base + rel)
     }
     if slots[si].pf_use_d2 {
         pbuf.d2_feats = slots[si].pf_feats
@@ -2101,6 +2302,18 @@ priv fn m_prefill_step(
     }
     slots[si].pf_at = base + rel + plen
     slots[si].pf_last_len = plen
+    if ksn > 0u64 && !slots[si].sys_captured && slots[si].pf_at == ksn {
+        sync()?
+        run_head(pbuf, h, pbuf.res + (plen - 1u64) * HC * 4, 1, hq, plogits_dev)?
+        sync()?
+        m_capture_sys_state(si, sts_all[..], mut slots, plogits_dev, ub[..], ksn)?
+        if slots[si].pf_at < n_prompt {
+            if n_prompt - slots[si].pf_at < 96u64 {
+                slots[si].pf_short = true
+            }
+            return (next_rr, true)
+        }
+    }
     if slots[si].pf_at >= n_prompt {
         sync()?
         run_head(pbuf, h, pbuf.res + (plen - 1u64) * HC * 4, 1, hq, plogits_dev)?
@@ -2318,6 +2531,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             l0 += 1
         }
         sl.snap_logits = dev(VOCAB * 4)?
+        sl.sys_snap_logits = dev(VOCAB * 4)?
         slots.push(sl)
         si0 += 1
     }

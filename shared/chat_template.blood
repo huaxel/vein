@@ -399,6 +399,45 @@ pub fn chat_qwen4_request(root: std.json.Value) -> (str, bool) fails { std.Malfo
     (prompt, thinking_open)
 }
 
+/// Render only the leading Qwen4 system block: reasoning-effort system line,
+/// tools, and any initial consecutive system messages, without a generation
+/// prompt. This is the stable prefix shared by requests with the same thinking
+/// settings, tools, and leading system messages.
+pub fn chat_qwen4_system_prefix(root: std.json.Value) -> str fails { std.Malformed } {
+    if !j_is_object(root) { fail std.Malformed { at: 407u64 } }
+    let messages = match jget(root, "messages") {
+        .Some(v) => v,
+        .None => fail std.Malformed { at: 408u64 },
+    }
+    let items = match messages {
+        .List { items } => items,
+        _ => fail std.Malformed { at: 403u64 },
+    }
+    let sys_msgs = std.buf.new<std.json.Value>()
+    let i = 0u64
+    let scanning = true
+    while i < std.buf.len(items) && scanning {
+        let m = items[i].clone()
+        if j_role(m.clone()) == "system" {
+            std.buf.push(mut sys_msgs, m)
+            i += 1u64
+        } else {
+            scanning = false
+        }
+    }
+    let b = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    b.push("messages", .List { items: sys_msgs })
+    if jget(root.clone(), "tools") is .Some(v) { b.push("tools", v) }
+    if jget(root.clone(), "enable_thinking") is .Some(v) { b.push("enable_thinking", v) }
+    if jget(root.clone(), "reasoning_effort") is .Some(v) { b.push("reasoning_effort", v) }
+    if jget(root.clone(), "preserve_thinking") is .Some(v) { b.push("preserve_thinking", v) }
+    if jget(root.clone(), "chat_template_kwargs") is .Some(v) { b.push("chat_template_kwargs", v) }
+    if jget(root.clone(), "tool_choice") is .Some(v) { b.push("tool_choice", v) }
+    b.push("add_generation_prompt", .Bool { value: false })
+    let (prompt, _) = chat_qwen4_request((move b).finish())?
+    prompt
+}
+
 /// Same as `chat_qwen4_json` on an already parsed request object: messages,
 /// tools, and the template's thinking options are read from `root`.
 pub fn chat_qwen4_root(root: std.json.Value) -> str fails { std.Malformed } {

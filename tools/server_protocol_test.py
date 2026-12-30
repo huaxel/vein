@@ -1167,6 +1167,42 @@ class ServerProtocolTest(unittest.TestCase):
             'prompt': 'Say hello', 'max_tokens': 2, 'temperature': 0})
         self.assertEqual(st, 200)
 
+    def test_shared_system_prefix_branch(self):
+        system = ('shared-system-' + str(time.time_ns()) + ' ' +
+                  'Keep answers short and factual. ' * 30)
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': 'Say one word.'}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        first = json.loads(body)
+        self.assertGreater(first['usage']['prompt_tokens'], 96)
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': 'Name a color.'}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        branch = json.loads(body)
+        self.assertGreater(branch['timings']['cache_n'], 0)
+        self.assertLess(branch['timings']['cache_n'],
+                        branch['usage']['prompt_tokens'])
+        self.assertEqual(branch['timings']['cache_n'],
+                         branch['usage']['prompt_tokens'] -
+                         branch['timings']['prompt_n'])
+        # The exact system-only prompt should use the captured boundary logits.
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system}],
+            'add_generation_prompt': False,
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        exact = json.loads(body)
+        self.assertLessEqual(exact['timings']['prompt_n'], 3)
+        self.assertEqual(exact['timings']['cache_n'],
+                         exact['usage']['prompt_tokens'] -
+                         exact['timings']['prompt_n'])
+        self.assertTrue(exact['choices'][0]['message']['content'] or
+                        exact['choices'][0]['message'].get('reasoning_content'))
+
     def test_aborted_nonstream_cleans_up(self):
         req = json.dumps({'prompt': 'Write a long paragraph.',
                           'max_tokens': 256, 'temperature': 0}).encode()

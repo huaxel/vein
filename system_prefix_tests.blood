@@ -1,0 +1,26 @@
+namespace phase0
+
+test "qwen system prefix is a stable leading prompt prefix" {
+    let plain = "{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hi\"}],\"add_generation_prompt\":true}"
+    let root = std.json.Value.parse_bytes(std.bytes.of_str(plain)[..])?
+    let (full, _) = chat_qwen4_request(root.clone())?
+    let sp = chat_qwen4_system_prefix(root)?
+    assert sp.len() > 0u64
+    assert full.starts_with(sp)
+    let with_tools = "{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Weather?\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\",\"parameters\":{\"type\":\"object\"}}}],\"add_generation_prompt\":true}"
+    let tr = std.json.Value.parse_bytes(std.bytes.of_str(with_tools)[..])?
+    let (tfull, _) = chat_qwen4_request(tr.clone())?
+    let tsp = chat_qwen4_system_prefix(tr)?
+    assert tfull.starts_with(tsp)
+    let no_sys = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"add_generation_prompt\":true}"
+    let nr = std.json.Value.parse_bytes(std.bytes.of_str(no_sys)[..])?
+    let (nfull, _) = chat_qwen4_request(nr.clone())?
+    let nsp = chat_qwen4_system_prefix(nr)?
+    assert nsp.len() > 0u64
+    assert nfull.starts_with(nsp)
+    let none = "{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\"}}],\"tool_choice\":\"none\",\"add_generation_prompt\":true}"
+    let nr2 = std.json.Value.parse_bytes(std.bytes.of_str(none)[..])?
+    let (nfull2, _) = chat_qwen4_request(nr2.clone())?
+    let nsp2 = chat_qwen4_system_prefix(nr2)?
+    assert nfull2.starts_with(nsp2)
+}
