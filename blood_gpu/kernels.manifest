@@ -36,3 +36,4 @@ wmma k_q6kf16_moe_wmma
 wmma k_q6kf16_moe_wmma_h
 wmma k_q6kf16_moe_panel_h
 wmma k_moe_combine_slots_f32
+wmma k_gdn_prefill_h
