@@ -2,12 +2,12 @@
 
 `blood_gpu/pure/<kernel>/` holds every production kernel from
 `kernels.manifest` as a self-contained Blood package (`app.blood` +
-`package.blood`) using `@gpu_kernel`, `std.gpu`, `std.simd` and WMMA/wave
+`package.blood`) using `@kernel`, `std.gpu`, `std.simd` and WMMA/wave
 primitives. No Python IR rewrites, hand-written shims or C++ tile bodies are
 involved; the compiler emits gfx1151 HSACO and Vulkan SPIR-V directly.
 
 Requires a Blood compiler with the GPU targets (`--target amdgcn-amd-amdhsa`,
-`--target spirv-vulkan`), e.g. `~/.blood/pr-gpu/bin/blood` (`blood-pr`), or set
+`--target spirv-vulkan`), e.g. `~/.blood/bin/blood` (`blood-pr`), or set
 `BLOOD_PURE` to another GPU-capable compiler:
 
 ```sh
