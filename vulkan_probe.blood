@@ -7,6 +7,7 @@ pub extern service VkSys {
     fn vkCreateInstance(create_info: u64, allocator: u64, instance_out: u64) -> i32 = "vkCreateInstance";
     fn vkDestroyInstance(instance: u64, allocator: u64) = "vkDestroyInstance";
     fn vkEnumeratePhysicalDevices(instance: u64, count_ptr: u64, devices_ptr: u64) -> i32 = "vkEnumeratePhysicalDevices";
+    fn vkGetPhysicalDeviceProperties2(pd: u64, props_ptr: u64) = "vkGetPhysicalDeviceProperties2";
     fn vkGetPhysicalDeviceQueueFamilyProperties(pd: u64, count_ptr: u64, props_ptr: u64) = "vkGetPhysicalDeviceQueueFamilyProperties";
     fn vkCreateDevice(pd: u64, create_info: u64, allocator: u64, device_out: u64) -> i32 = "vkCreateDevice";
     fn vkDestroyDevice(device: u64, allocator: u64) = "vkDestroyDevice";

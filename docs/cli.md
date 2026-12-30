@@ -33,6 +33,7 @@ are treated as ledger paths.
 | `chat-format` | `REQUEST.json` | Renders the Qwen4 chat template. |
 | `tokenize` | `MODEL TEXT...` | |
 | `q4k-check` | `TENSOR...` | |
+| `doctor` | `[--kernels DIR] [--model MODEL] [--gpu-free]` | Linux/gfx1151 hardware and self-test entry point. Reports `driver` (sysfs DRM/amdgpu + kernel release), `vulkan` (physical device, API, driver name/info, vendor/device IDs), `kernel build` (manifest `.hsaco`/coop `.spv` presence), `kernel spill` (`llvm-readobj --notes` spill/private-segment gate), `memory` (free GTT from sysfs and RAM from `/proc/meminfo`), and `smoke token` (tokenizer round-trip using `--model`, `VEIN_DOCTOR_MODEL`, or the default Qwen4 GGUF). Kernel dir defaults to `VEIN_KERNELS_DIR`, `VEIN_BLOOD_FFN_DIR`, or `./kernels`; manifest defaults to `VEIN_KERNELS_MANIFEST` or `blood_gpu/kernels.manifest`; `llvm-readobj` can be overridden with `VEIN_LLVM_READOBJ`. Missing hardware, kernels, manifest, tool, or model is reported as `SKIP`, never `PASS`. Exits nonzero if any check fails or is skipped, unless `--gpu-free` explicitly allows skips. |
 | `gemma4` | `COMMAND ...` | macOS only; see table below. |
 | `qwen` | `COMMAND ...` | macOS only; see table below. |
 | `metal-probe` | `COMMAND ...` | macOS only; see table below. |
