@@ -97,6 +97,7 @@ done
 cc shim "$here/shim.cpp"
 cc blood_ffn "$here/blood_ffn.hip.cpp"
 cc blood_dense "$here/blood_dense.hip.cpp"
+cc blood_q4_0 "$here/blood_q4_0.hip.cpp"
 cc dflash2_shim "$here/dflash2_shim.cpp"
 cc kernels_embedded_stub "$here/kernels_embedded_stub.cpp"
 if [ "${#pids[@]}" -gt 0 ]; then

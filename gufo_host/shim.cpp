@@ -40,15 +40,67 @@ struct Q4DenseEntry {
 };
 std::unordered_map<const void*, Q4DenseEntry> g_q4_dense;
 thread_local void* g_grouped_scratch = nullptr;
+std::unordered_map<const void*, void*> g_q4_0_dense;
+std::unordered_map<const void*, void*> g_q6_k_dense;
+std::unordered_map<const void*, void*> g_gdn16;
+
+extern "C" int gk_q4_0_convert(const void* q8, void* q4, std::uint64_t rows,
+                               std::uint64_t cols, hipStream_t stream);
+extern "C" int gk_q4_0_dense_vec(const void* w, const void* xq, float* out,
+                                 int m, int n, int k, hipStream_t stream);
+extern "C" int gk_q6_k_convert(const void* q8, void* q6k, std::uint64_t rows,
+                               std::uint64_t cols, hipStream_t stream);
+extern "C" int gk_gdn_f32_to_f16(const void* src, void* dst, std::uint64_t n,
+                                 hipStream_t stream);
+extern "C" int gk_gdn_f16(const float* qkv, const float* z,
+                          const float* alpha_beta, const float* conv_w,
+                          const float* a, const float* dt, const float* norm_w,
+                          float* conv_state, float* conv_scratch, float* qn,
+                          float* kn, float* raw, __half* state, float* out,
+                          void* out_q8_1, const float* ab_x, float* ab_out,
+                          std::uint32_t n, float eps, hipStream_t stream);
 
 bool Q4DenseEnabled() {
   const char* v = std::getenv("VEIN_Q4_DENSE");
   return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
+bool GdnF16Enabled() {
+  const char* v = std::getenv("VEIN_GDN_F16");
+  return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+void* EnsureGdn16(const void* state) {
+  auto it = g_gdn16.find(state);
+  if (it != g_gdn16.end()) return it->second;
+  const std::size_t elems = std::size_t{32} * 128 * 128;
+  void* s16 = nullptr;
+  if (hipMalloc(&s16, elems * 2) != hipSuccess) return nullptr;
+  if (gk_gdn_f32_to_f16(state, s16, elems, g_stream) != 0) {
+    (void)hipFree(s16);
+    return nullptr;
+  }
+  if (hipStreamSynchronize(g_stream) != hipSuccess) {
+    (void)hipFree(s16);
+    return nullptr;
+  }
+  g_gdn16.emplace(state, s16);
+  return s16;
+}
+
+bool Q4ModeQ40() {
+  const char* v = std::getenv("VEIN_Q4_MODE");
+  return v != nullptr && std::strcmp(v, "q40") == 0;
+}
+
+bool Q4ModeQ6K() {
+  const char* v = std::getenv("VEIN_Q4_MODE");
+  return v != nullptr && std::strcmp(v, "q6k") == 0;
+}
+
 bool Q4GroupEnabled(unsigned group) {
   const char* v = std::getenv("VEIN_Q4_GROUPS");
-  if (v == nullptr || v[0] == '\0') return true;
+  if (v == nullptr || v[0] == '\0') return group < 2;  // safer default: ssm_in + qkv
   char* end = nullptr;
   const unsigned long mask = std::strtoul(v, &end, 0);
   return end != v && (mask & (1u << group)) != 0;
@@ -87,6 +139,22 @@ std::int32_t gk_quantize_q8_1(const void* x, void* out, std::uint64_t n, std::ui
 }
 std::int32_t gk_dense_q8_vec(const void* w, const void* w_gate, const void* xq, void* y,
                              std::uint64_t m, std::uint64_t n, std::uint64_t k) {
+  if (w_gate == nullptr && n <= 8) {
+    const auto it6 = g_q6_k_dense.find(w);
+    if (it6 != g_q6_k_dense.end()) {
+      const int rc = qwen4exp_mmq_q6_K_dense_vec_preq(
+          it6->second, xq, static_cast<float*>(y), static_cast<int>(m),
+          static_cast<int>(n), static_cast<int>(k), g_stream);
+      return rc == 0 ? 0 : -1;
+    }
+    const auto it0 = g_q4_0_dense.find(w);
+    if (it0 != g_q4_0_dense.end()) {
+      const int rc = gk_q4_0_dense_vec(it0->second, xq, static_cast<float*>(y),
+                                       static_cast<int>(m), static_cast<int>(n),
+                                       static_cast<int>(k), g_stream);
+      return rc == 0 ? 0 : -1;
+    }
+  }
   if (w_gate == nullptr && n <= 8 && (k % 256u) == 0) {
     const auto it = g_q4_dense.find(w);
     if (it != g_q4_dense.end()) {
@@ -108,6 +176,38 @@ extern "C" std::int32_t gk_q4_dense_convert(const void* w, std::uint64_t rows,
   if (!Q4DenseEnabled() || group >= 32u || !Q4GroupEnabled(static_cast<unsigned>(group))) return 0;
   if (w == nullptr || rows == 0 || cols == 0 || (cols % 256u) != 0) return -1;
   if (g_q4_dense.find(w) != g_q4_dense.end()) return 0;
+  if (Q4ModeQ6K()) {
+    if ((cols % 256u) != 0) return -1;
+    const std::size_t bytes = static_cast<std::size_t>(rows) * (cols / 256u) * 210u;
+    void* q6 = nullptr;
+    if (hipMalloc(&q6, bytes) != hipSuccess) return -1;
+    if (gk_q6_k_convert(w, q6, rows, cols, g_stream) != 0) {
+      (void)hipFree(q6);
+      return -1;
+    }
+    if (hipStreamSynchronize(g_stream) != hipSuccess) {
+      (void)hipFree(q6);
+      return -1;
+    }
+    g_q6_k_dense.emplace(w, q6);
+    return 0;
+  }
+  if (Q4ModeQ40()) {
+    if ((cols % 32u) != 0) return -1;
+    const std::size_t bytes = static_cast<std::size_t>(rows) * (cols / 32u) * 18u;
+    void* q4 = nullptr;
+    if (hipMalloc(&q4, bytes) != hipSuccess) return -1;
+    if (gk_q4_0_convert(w, q4, rows, cols, g_stream) != 0) {
+      (void)hipFree(q4);
+      return -1;
+    }
+    if (hipStreamSynchronize(g_stream) != hipSuccess) {
+      (void)hipFree(q4);
+      return -1;
+    }
+    g_q4_0_dense.emplace(w, q4);
+    return 0;
+  }
   const std::size_t bytes = static_cast<std::size_t>(rows) * (cols / 256u) * 144u;
   void* q4 = nullptr;
   if (hipMalloc(&q4, bytes) != hipSuccess) return -1;
@@ -1170,6 +1270,10 @@ std::int32_t gk_ple_rows(const F* key, const F* query, const F* value, F* gated,
 // GatedDeltaNet call): conv, recurrence, norm/gate epilogue and the
 // alpha/beta projection in one launch; out_q8_1 also receives the output's
 // Q8_1 rows for the next ssm_out projection.
+extern "C" std::int32_t gk_gdn_f16_init(const void* state) {
+  if (!GdnF16Enabled() || state == nullptr) return 0;
+  return EnsureGdn16(state) != nullptr ? 0 : -1;
+}
 std::uint64_t gk_gdn_fused_state_bytes() { return q::GdnFusedStateBytes(); }
 std::int32_t gk_gdn_fused(const F* qkv, const F* z, const F* alpha_beta, const F* conv_w, const F* a,
                           const F* dt, const F* norm_w, F* conv_state, F* conv_scratch, F* qn,
@@ -1177,6 +1281,15 @@ std::int32_t gk_gdn_fused(const F* qkv, const F* z, const F* alpha_beta, const F
                           const void* ab_w, std::uint32_t ab_type, const F* ab_x, F* ab_out,
                           std::uint32_t ab_k, std::uint32_t n, F eps, F* snap_state,
                           F* snap_conv) {
+  if (GdnF16Enabled() && snap_state == nullptr && snap_conv == nullptr && ab_w != nullptr) {
+    void* s16 = EnsureGdn16(state);
+    if (s16 == nullptr) return -1;
+    q::SmallGemm(ab_w, static_cast<q::WeightType>(ab_type), ab_x, ab_out, n, 2 * 32,
+                 ab_k, g_stream);
+    return gk_gdn_f16(qkv, z, ab_out, conv_w, a, dt, norm_w, conv_state,
+                      conv_scratch, qn, kn, raw, static_cast<__half*>(s16), out,
+                      out_q8_1, ab_x, ab_out, n, eps, g_stream);
+  }
   q::GdnAlphaBeta proj{};
   if (ab_w != nullptr)
     proj = q::GdnAlphaBeta{ab_w, static_cast<q::WeightType>(ab_type), ab_x, ab_out, ab_k};
