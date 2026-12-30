@@ -1,4 +1,4 @@
-namespace app;
+namespace i8gemm_wmma;
 
 /// Row-major INT8 GEMM using gfx1151 INT8 WMMA matrix units: y[m,n] = sum_k a[m,k] * b[n,k],
 /// with a and b stored as i8 bytes (k is a multiple of 16). One 32-lane wave computes a 32x32

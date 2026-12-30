@@ -1,4 +1,4 @@
-namespace app;
+namespace moe_combine_slots_f32;
 
 @overflow(wrap)
 @kernel("k_moe_combine_slots_f32_kernel")

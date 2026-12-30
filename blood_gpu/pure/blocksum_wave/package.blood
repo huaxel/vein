@@ -1,6 +1,6 @@
 Package {
     name: "blocksum_wave"
     version: "0.1.0"
-    entry: "app.main"
+    entry: "blocksum_wave.main"
     ffi: Ffi { symbols: ["__blood_gpu_*"] }
 }

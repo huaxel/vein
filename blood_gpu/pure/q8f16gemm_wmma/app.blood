@@ -1,4 +1,4 @@
-namespace app;
+namespace q8f16gemm_wmma;
 
 const S_ACT_C: i32 = 544
 const S_SCALE_H: i32 = 4096

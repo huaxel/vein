@@ -1,6 +1,6 @@
 Package {
     name: "rmsnorm"
     version: "0.1.0"
-    entry: "app.main"
+    entry: "rmsnorm.main"
     ffi: Ffi { symbols: ["__blood_gpu_*"] }
 }

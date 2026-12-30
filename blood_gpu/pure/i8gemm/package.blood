@@ -1,6 +1,6 @@
 Package {
     name: "i8gemm"
     version: "0.1.0"
-    entry: "app.main"
+    entry: "i8gemm.main"
     ffi: Ffi { symbols: ["k_*"] }
 }

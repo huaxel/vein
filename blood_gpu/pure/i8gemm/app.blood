@@ -1,4 +1,4 @@
-namespace app;
+namespace i8gemm;
 
 /// Loads a 4-byte little-endian chunk of an i8 matrix row into one u32 word: byte `c` of the row
 /// occupies bits 8*c..8*c+7. Reads outside `rows` x `width` are zero.

@@ -1,4 +1,4 @@
-namespace app;
+namespace f32sum;
 
 @overflow(wrap)
 @kernel("k_f32sum_kernel")

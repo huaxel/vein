@@ -1,6 +1,6 @@
 Package {
     name: "q4kgemm_wmma"
     version: "0.1.0"
-    entry: "app.main"
+    entry: "q4kgemm_wmma.main"
     ffi: Ffi { symbols: ["k_*"] }
 }

@@ -1,6 +1,6 @@
 Package {
     name: "f32sum"
     version: "0.1.0"
-    entry: "app.main"
+    entry: "f32sum.main"
     ffi: Ffi { symbols: ["__blood_gpu_*"] }
 }

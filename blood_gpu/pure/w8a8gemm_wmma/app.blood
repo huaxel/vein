@@ -1,4 +1,4 @@
-namespace app;
+namespace w8a8gemm_wmma;
 
 @inline(always) @overflow(wrap) @device priv fn w8a8_st4(byte_off: i32, v: simd<i32, 4>) {
     std.gpu.smem32_st_u32x4(byte_off >> 2, v)

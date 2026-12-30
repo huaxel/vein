@@ -1,6 +1,6 @@
 Package {
     name: "q4kf16_moe_wmma"
     version: "0.1.0"
-    entry: "app.main"
+    entry: "q4kf16_moe_wmma.main"
     ffi: Ffi { symbols: ["__blood_gpu_*"] }
 }

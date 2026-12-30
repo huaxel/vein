@@ -1,4 +1,4 @@
-namespace app;
+namespace q5kf16_moe_wmma_h;
 
 @inline(always) @overflow(wrap) @device priv fn dequant_word(rw: u32, scale2: simd<f16, 2>, bias2: simd<f16, 2>, magic2: simd<f16, 2>) -> (u32, u32) {
     let p0 = std.gpu.wave_perm_u32(rw, 1684300900u32, 17104900u32)

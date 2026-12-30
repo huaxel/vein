@@ -1,4 +1,4 @@
-namespace app;
+namespace q8q8gemm_wmma;
 
 const A_SCALE_H: i32 = 5120
 const B_CODES_I: i32 = 512

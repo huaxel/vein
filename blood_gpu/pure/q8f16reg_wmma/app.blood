@@ -1,4 +1,4 @@
-namespace app;
+namespace q8f16reg_wmma;
 
 const MAGIC2: u32 = 0xe480e480u32
 const X80: u32 = 0x80808080u32

@@ -1,4 +1,4 @@
-namespace app;
+namespace q4kf16_moe_wmma;
 
 @inline(always) @overflow(wrap) @device priv fn q4kf16_d(w: u32) -> f32 {
     std.f16.from_bits(w.to_u16()).to_f32()

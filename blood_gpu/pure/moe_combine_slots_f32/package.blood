@@ -1,6 +1,6 @@
 Package {
     name: "moe_combine_slots_f32"
     version: "0.1.0"
-    entry: "app.main"
+    entry: "moe_combine_slots_f32.main"
     ffi: Ffi { symbols: ["__blood_gpu_*"] }
 }

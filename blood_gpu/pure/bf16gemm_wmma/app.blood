@@ -1,4 +1,4 @@
-namespace app;
+namespace bf16gemm_wmma;
 
 /// Row-major BF16 GEMM using gfx1151 WMMA matrix units: y[m,n] = sum_k a[m,k] * b[n,k], with
 /// a and b stored as BF16 bit patterns (k is a multiple of 16). One 32-lane wave computes a

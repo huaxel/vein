@@ -1,4 +1,4 @@
-namespace app;
+namespace q8gemm_wmma;
 
 @inline(always) @overflow(wrap) @device priv fn q8_row_base(base_row: i32, i: i32, m: i32, stride: u64) -> u64 {
     let r = base_row + i * 2

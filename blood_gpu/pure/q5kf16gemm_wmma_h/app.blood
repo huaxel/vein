@@ -1,4 +1,4 @@
-namespace app;
+namespace q5kf16gemm_wmma_h;
 
 @inline(always) @overflow(wrap) @device priv fn q5kf16_d(w: u32) -> f32 {
     std.f16.from_bits(w.to_u16()).to_f32()

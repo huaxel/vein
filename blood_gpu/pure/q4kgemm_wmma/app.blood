@@ -1,4 +1,4 @@
-namespace app;
+namespace q4kgemm_wmma;
 
 @inline(always) @overflow(wrap) @device priv fn q4k_smem_load8(idx: i32) -> simd<f32, 8> {
     std.simd.f32x8.from_array([

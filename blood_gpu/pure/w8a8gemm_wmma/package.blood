@@ -1,6 +1,6 @@
 Package {
     name: "w8a8gemm_wmma"
     version: "0.1.0"
-    entry: "app.main"
+    entry: "w8a8gemm_wmma.main"
     ffi: Ffi { symbols: ["__blood_gpu_*"] }
 }

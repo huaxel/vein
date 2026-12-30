@@ -1,4 +1,4 @@
-namespace app;
+namespace rmsnorm;
 
 @overflow(wrap)
 @kernel("k_rmsnorm_kernel")

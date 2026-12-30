@@ -1,4 +1,4 @@
-namespace app;
+namespace blocksum;
 
 @overflow(wrap)
 @kernel("k_blocksum_kernel")

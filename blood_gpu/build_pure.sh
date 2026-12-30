@@ -58,7 +58,7 @@ while read -r kind name; do
   fi
   ( cd "$src"
     BLOOD_CC="$ROCM/clang" "$BLOOD" build --target amdgcn-amd-amdhsa --cpu gfx1151 \
-      --release app.main -o "$out/${outname}.hsaco" >/dev/null )
+      --release "${outname}.main" -o "$out/${outname}.hsaco" >/dev/null )
   HSACO+=("$out/${outname}.hsaco")
   BUILT+=("$out/${outname}.hsaco")
   case "$kind" in
@@ -66,7 +66,7 @@ while read -r kind name; do
       COOP_NAMES+=("$outname")
       ( cd "$src"
         env -u BLOOD_CC PATH="$LLVM22_CLANG:$LLVM22:$SPIRV_TOOLS:$PATH" "$BLOOD" build --target spirv-vulkan \
-          --release app.main -o "$out/${outname}.spv" >/dev/null )
+          --release "${outname}.main" -o "$out/${outname}.spv" >/dev/null )
       "$SPIRV_TOOLS/spirv-val" --target-env vulkan1.3 "$out/${outname}.spv"
       BUILT+=("$out/${outname}.spv")
       ;;

@@ -1,4 +1,4 @@
-namespace app;
+namespace f32gemm;
 
 @overflow(wrap)
 @kernel("k_f32gemm_kernel")
