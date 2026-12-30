@@ -1729,7 +1729,9 @@ priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, wan
                 [0u64, L.k_norm, 0u64], cfg.n_head_kv.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, akp[..])?
             q_dispatch(mut e, e.p_attn_v_b, [e.pre_vin.h, e.kv_v[il].h],
                 [0u64, 0u64], cfg.n_head_kv.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, akp[..])?
-            if t >= 64u64 {
+            // TensorOps attention starts K/V at 0, so only the first chunk can use it;
+            // later chunks and cached-prefix suffixes need the base_pos-aware scalar path.
+            if base_pos == 0u64 && t >= 64u64 {
                 let npad = ((t.to_u32() + 31u32) / 32u32) * 32u32
                 q_to_half_off_b(mut e, e.pre_qout, 0u64, e.pre_attn_h, 0u64, t * qrows)?
                 let qkp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), npad])
