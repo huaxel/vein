@@ -54,9 +54,12 @@ wrapper count keeps growing.
 - `serve_multi.blood` slot-state counting and the speculative benchmark
   timing/report helpers are shared; remaining duplication is the batch setup
   and staging tails tracked in item 2.
-- Track the upstream Blood work in [`upstream/README.md`](upstream/README.md)
-  (GPU targets, SPIR-V lowering, `std.gpu`, WMMA, `--cpu`). Until those land,
-  `retarget_llvm.cpp` remains the practical GPU backend.
+- Track the remaining upstream Blood work in [`upstream/README.md`](upstream/README.md)
+  (fork adoption, embedded AMDGCN/SPIR-V images, SPIR-V cooperative matrices,
+  AMDGCN SIMD-lane lowering). The pure-Blood kernels are now the default host
+  path (`gufo_host/build.sh` builds `OUT/kernels`; loaders fall back to
+  `kernels/` beside the binary), and `retarget_llvm.cpp` is the legacy A/B
+  pipeline.
 
 ### 11. Close the remaining prefill kernel gaps
 
