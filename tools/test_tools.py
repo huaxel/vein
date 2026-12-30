@@ -282,28 +282,6 @@ class ScriptTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 simd_shim.main()
 
-    def test_check_spills_parses_kernel_metadata(self):
-        check_spills = load_script('check_spills', 'blood_gpu/check_spills.py')
-        notes = (
-            'amdhsa.kernels:\n'
-            '  - .name: k_one\n'
-            '    .vgpr_count: 10\n'
-            '    .sgpr_count: 20\n'
-            '    .vgpr_spill_count: 0\n'
-            '    .sgpr_spill_count: 0\n'
-            '    .group_segment_fixed_size: 128\n'
-            '  - .name: k_two\n'
-            '    .vgpr_count: 4\n'
-        )
-        kernels = check_spills.parse_kernels(notes)
-        self.assertEqual([k['name'] for k in kernels], ['k_one', 'k_two'])
-        self.assertEqual(kernels[0]['group_segment_fixed_size'], '128')
-
-    def test_check_spills_reports_non_integer_field(self):
-        check_spills = load_script('check_spills', 'blood_gpu/check_spills.py')
-        with self.assertRaises(SystemExit):
-            check_spills._int_field({'vgpr_count': 'oops'}, 'vgpr_count', 'a.hsaco', 'k')
-
     def test_docs_relative_links_resolve(self):
         files = ['README.md', 'VISION.md', 'blood_gpu/README.md']
         for pattern in ('docs/*.md', 'hub/*/*.md'):

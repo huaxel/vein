@@ -1,0 +1,319 @@
+/// Register-spill gate for compiled AMDGPU (.hsaco) kernels.
+///
+/// Parses AMDGPU HSA metadata notes from each .hsaco, prints a compact resource
+/// summary (VGPR, SGPR, LDS, private/scratch, spills), and exits non-zero if
+/// any kernel has sgpr_spill_count > 0, vgpr_spill_count > 0, or
+/// private_segment_fixed_size > 0, or if no kernels are found in a .hsaco.
+namespace app
+
+pub struct KernelMeta {
+    pub name: str = ""
+    pub vgpr_count: Option<str> = .None
+    pub sgpr_count: Option<str> = .None
+    pub vgpr_spill_count: Option<str> = .None
+    pub sgpr_spill_count: Option<str> = .None
+    pub group_segment_fixed_size: Option<str> = .None
+    pub private_segment_fixed_size: Option<str> = .None
+}
+
+pub struct CheckError {
+    pub message: str
+}
+
+pub struct KernelCheck {
+    pub name: str
+    pub vgpr: i64
+    pub sgpr: i64
+    pub lds: i64
+    pub priv_bytes: i64
+    pub vgpr_spill: i64
+    pub sgpr_spill: i64
+    pub spill_bad: bool
+    pub private_bad: bool
+}
+
+priv fn is_word_char(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) ||
+        (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+priv fn is_word(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_word_char(s.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Split `body` at the first colon, trimming the value and requiring a word key.
+priv fn split_field(body: str) -> Option<(str, str)> {
+    let idx: Option<u64> = try {
+        .Some(body.find(":")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(at) = idx else { return .None }
+    let key = body[0..at].trim().clone()
+    if !is_word(key) {
+        return .None
+    }
+    .Some((key, body[at + 1..].trim().clone()))
+}
+
+/// Parse a kernel-start line (`  - .name: ...`) into `(field, value)`.
+priv fn parse_kernel_start(line: str) -> Option<(str, str)> {
+    if !line.starts_with("  -") {
+        return .None
+    }
+    let rest = line[3..].trim()
+    if !rest.starts_with(".") {
+        return .None
+    }
+    split_field(rest[1..])
+}
+
+/// Parse a kernel field line (`    .key: value`) into `(field, value)`.
+priv fn parse_kernel_field(line: str) -> Option<(str, str)> {
+    if !line.starts_with("    .") {
+        return .None
+    }
+    split_field(line[5..])
+}
+
+priv fn set_field(mut k: KernelMeta, key: str, value: str) {
+    if key == "name" {
+        k.name = value.clone()
+    } else if key == "vgpr_count" {
+        k.vgpr_count = .Some(value.clone())
+    } else if key == "sgpr_count" {
+        k.sgpr_count = .Some(value.clone())
+    } else if key == "vgpr_spill_count" {
+        k.vgpr_spill_count = .Some(value.clone())
+    } else if key == "sgpr_spill_count" {
+        k.sgpr_spill_count = .Some(value.clone())
+    } else if key == "group_segment_fixed_size" {
+        k.group_segment_fixed_size = .Some(value.clone())
+    } else if key == "private_segment_fixed_size" {
+        k.private_segment_fixed_size = .Some(value.clone())
+    }
+}
+
+pub fn parse_kernels(notes_text: str) -> Vec<KernelMeta> {
+    let kernels: Vec<KernelMeta> = Vec.new()
+    let cur: KernelMeta = KernelMeta {}
+    let has_cur = false
+    let in_kernels = false
+    for line in notes_text.lines() {
+        if line.trim() == "amdhsa.kernels:" {
+            in_kernels = true
+        } else if in_kernels && !line.is_empty() && !line.starts_with(" ") {
+            in_kernels = false
+        } else if in_kernels {
+            if parse_kernel_start(line) is .Some((key, value)) {
+                if has_cur {
+                    kernels.push(move cur)
+                    cur = KernelMeta {}
+                }
+                set_field(mut cur, key, value)
+                has_cur = true
+            } else if has_cur {
+                if parse_kernel_field(line) is .Some((key, value)) {
+                    set_field(mut cur, key, value)
+                }
+            }
+        }
+    }
+    if has_cur {
+        kernels.push(move cur)
+    }
+    kernels
+}
+
+priv fn int_field(raw: Option<str>, key: str, base: str, name: str) -> i64 fails { CheckError } {
+    let text = raw ?? "0"
+    let parsed = try {
+        std.num.parse_i64(text)?
+    } catch {
+        std.Malformed { .. } => fail CheckError { message: "check_spills: $base::$name has non-integer $key='$text'" },
+        std.Overflow { .. } => fail CheckError { message: "check_spills: $base::$name has non-integer $key='$text'" },
+    }
+    parsed
+}
+
+priv fn missing_fields(k: KernelMeta) -> Vec<str> {
+    let missing: Vec<str> = Vec.new()
+    if k.vgpr_count is .None {
+        missing.push("vgpr_count")
+    }
+    if k.sgpr_count is .None {
+        missing.push("sgpr_count")
+    }
+    if k.vgpr_spill_count is .None {
+        missing.push("vgpr_spill_count")
+    }
+    if k.sgpr_spill_count is .None {
+        missing.push("sgpr_spill_count")
+    }
+    missing
+}
+
+priv fn quote_list(items: Vec<str>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push("'")
+        out.push(items[i].clone())
+        out.push("'")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+priv fn check_kernel(k: KernelMeta, base: str) -> KernelCheck fails { CheckError } {
+    let name = if k.name.is_empty() { "<unknown>" } else { k.name.clone() }
+    let missing = missing_fields(k)
+    if !missing.is_empty() {
+        fail CheckError { message: "check_spills: $base::$name metadata missing ${quote_list(missing)}" }
+    }
+    let vgpr = int_field(k.vgpr_count, "vgpr_count", base, name)?
+    let sgpr = int_field(k.sgpr_count, "sgpr_count", base, name)?
+    let vspill = int_field(k.vgpr_spill_count, "vgpr_spill_count", base, name)?
+    let sspill = int_field(k.sgpr_spill_count, "sgpr_spill_count", base, name)?
+    let lds = int_field(k.group_segment_fixed_size, "group_segment_fixed_size", base, name)?
+    let priv_bytes = int_field(k.private_segment_fixed_size, "private_segment_fixed_size", base, name)?
+    KernelCheck {
+        name,
+        vgpr,
+        sgpr,
+        lds,
+        priv_bytes,
+        vgpr_spill: vspill,
+        sgpr_spill: sspill,
+        spill_bad: vspill > 0 || sspill > 0,
+        private_bad: priv_bytes > 0,
+    }
+}
+
+priv fn summary_line(base: str, k: KernelCheck) -> str {
+    let status = if k.spill_bad { "FAIL(spill)" } else if k.private_bad { "FAIL(private)" } else { "ok" }
+    let out = "spill-gate: $base::${k.name} vgpr="
+    std.text.push_i64(mut out, k.vgpr)
+    out.push(" sgpr=")
+    std.text.push_i64(mut out, k.sgpr)
+    out.push(" lds=")
+    std.text.push_i64(mut out, k.lds)
+    out.push("B priv=")
+    std.text.push_i64(mut out, k.priv_bytes)
+    out.push("B spill=(v:")
+    std.text.push_i64(mut out, k.vgpr_spill)
+    out.push(",s:")
+    std.text.push_i64(mut out, k.sgpr_spill)
+    out.push(") $status")
+    out
+}
+
+priv fn failure_detail(base: str, k: KernelCheck) -> str {
+    let out = "$base::${k.name}(vgpr_spill="
+    std.text.push_i64(mut out, k.vgpr_spill)
+    out.push(",sgpr_spill=")
+    std.text.push_i64(mut out, k.sgpr_spill)
+    out.push(",private=")
+    std.text.push_i64(mut out, k.priv_bytes)
+    out.push("B)")
+    out
+}
+
+priv fn base_name(path: str) -> str {
+    let name = try {
+        std.path.file_name_in(std.path.host_flavor(), path)?
+    } catch {
+        std.NotFound { .. } => path.clone(),
+    }
+    name
+}
+
+pub fn run_check(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: check_spills.blood LLVM_READOBJ HSACO [HSACO ...]")
+        return 1u8
+    }
+    let readobj = args[0].clone()
+    let failures: Vec<str> = Vec.new()
+    let i: u64 = 1
+    while i < args.len() {
+        let path = args[i].clone()
+        let exists = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            std.sys.Stdio.eprintln("check_spills: missing .hsaco file: $path")
+            return 1u8
+        }
+        let cmd = std.sys.command(readobj)
+        std.sys.arg(mut cmd, "--notes")
+        std.sys.arg(mut cmd, path)
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("check_spills: llvm-readobj failed to start on $path")
+                return 1u8
+            },
+        }
+        let ok = match out.status {
+            std.sys.Exit.Code { code } => code == 0,
+            std.sys.Exit.Signal { .. } => false,
+            _ => false,
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("check_spills: llvm-readobj failed on $path:\n${out.stderr}")
+            return 1u8
+        }
+        let kernels = parse_kernels(out.stdout)
+        if kernels.is_empty() {
+            std.sys.Stdio.eprintln("check_spills: no amdhsa.kernels metadata found in $path")
+            return 1u8
+        }
+        let base = base_name(path)
+        for k in kernels {
+            let checked = try {
+                check_kernel(k, base)?
+            } catch {
+                CheckError { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    return 1u8
+                },
+            }
+            std.sys.Stdio.eprintln(summary_line(base, checked))
+            if checked.spill_bad || checked.private_bad {
+                failures.push(failure_detail(base, checked))
+            }
+        }
+        i += 1
+    }
+    if !failures.is_empty() {
+        let detail = std.text.join(failures, ", ")
+        std.sys.Stdio.eprintln("check_spills: register spill gate failed: $detail")
+        return 1u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { std.sys.SystemProcess } {
+        run_check(args)
+    }
+}

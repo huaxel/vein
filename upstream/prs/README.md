@@ -1,7 +1,8 @@
 # Proposed PR sequence and test plan
 
-Nothing here is opened upstream. PR 1–8 are implemented and pushed to the fork branch
-`huaxel/blood:feat/cli-cpu-flag` (tip `b96874848`); each PR should remain small, land in
+Nothing here is opened upstream. PR 1–8 are implemented on the fork branch
+`huaxel/blood:feat/cli-cpu-flag` (rebased onto upstream `origin/dev` `d4d73b35a` at `44c4d8ae3`);
+each PR should remain small, land in
 order, and keep host builds unchanged. Upstream does not accept outside PRs; use the fork
 branch for review or split it into maintainer-owned PRs.
 
@@ -360,7 +361,7 @@ re-verified: all 36 pure-Blood kernels rebuild on gfx1151, `moe_gu verify` / `sy
   stack 528 B -> 16 B, 0 spills in the K loop, 11 epilogue VGPR spills, throughput
   ~13.8 -> ~24 TF on 2048x4096x4096 (within ~5% of the shim).
 - After the std.gpu overflow-wrap fix below, q8f16reg compiles with 196 VGPRs, 24 SGPRs,
-  0 spills and 0 private bytes; `check_spills.py` is strict (0 spills/private) for all kernels.
+  0 spills and 0 private bytes; `check_spills/main.blood` is strict (0 spills/private) for all kernels.
 
 ## smem16 vector helpers (2026-12-29)
 

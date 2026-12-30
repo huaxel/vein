@@ -150,7 +150,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
             decode_all(d, ws[..], sts[..], h)?
             if at0 + d.n == n {
                 let (g0, _) = argmax_dev(d.logits + (d.n - 1) * VOCAB * 4)?
-                push_u32(mut seq, g0.to_u32())
+                vein.api_core.push_u32(mut seq, g0.to_u32())
             }
             hip_ok(D2.inject(d2h, d.feats, at0, d.n.to_u32()), 152)?
             at0 += d.n
@@ -166,7 +166,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
                 run_head(s, h, s.res + (len - 1) * HC * 4, 1, hq, first_logits)?
                 sync()?
                 let (g0, _) = argmax_dev(first_logits)?
-                push_u32(mut seq, g0.to_u32())
+                vein.api_core.push_u32(mut seq, g0.to_u32())
             }
             let i0 = std.sys.Clock.now()
             hip_ok(D2.inject(d2h, s.d2_feats, at, len.to_u32()), 152)?
@@ -236,7 +236,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
         let (start, matched) = if copy { find_copy_min(seq[..], n, resume, min_match) } else { (0u64, 0u64) }
         if matched != 0 {
             while nd < copy_w - 1 && start + nd < pos + 1 {
-                push_u32(mut look, std.bytes.load_u32_le(seq, (start + nd) * 4))
+                vein.api_core.push_u32(mut look, std.bytes.load_u32_le(seq, (start + nd) * 4))
                 nd += 1
             }
         }
@@ -280,7 +280,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
             }
             di = 0
             while di < best_w {
-                push_u32(mut look, dtp.read_at(di))
+                vein.api_core.push_u32(mut look, dtp.read_at(di))
                 di += 1
             }
             nd = best_w
@@ -319,7 +319,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
         let ok = true
         while ok {
             let id = ids.read_at(keep)
-            push_u32(mut seq, id)
+            vein.api_core.push_u32(mut seq, id)
             keep += 1
             ok = keep <= nd && id == std.bytes.load_u32_le(look, (pos + keep) * 4)
         }

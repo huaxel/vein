@@ -68,7 +68,7 @@ priv fn read_http_response(port: u16, request: str) -> str needs { std.sys.Net }
         }
     }
     let text = std.bytes.to_str(rx.view_of())?
-    if split_owned(text, "\r\n\r\n") is .Some(p) {
+    if vein.ledger.split_owned(text, "\r\n\r\n") is .Some(p) {
         p.1
     } else {
         fail std.Malformed { at: 0 }
@@ -77,7 +77,7 @@ priv fn read_http_response(port: u16, request: str) -> str needs { std.sys.Net }
 
 priv fn http_post_prompt(port: u16, prompt: str) -> ProbeRequest needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let body = "{\"prompt\":"
-    body.push(jstr(prompt))
+    body.push(vein.ledger.jstr(prompt))
     body.push(",\"n_predict\":1,\"temperature\":0,\"cache_prompt\":true,\"stream\":false}")
     let req = "POST /completion HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: "
     req.push_u64(body.len())
@@ -163,7 +163,7 @@ pub fn run_prefix_probe(port: u16, model_path: str) -> PrefixProbe needs { std.s
     argv.push("--host")
     argv.push("127.0.0.1")
     argv.push("--port")
-    argv.push(ju(port.to_u64()))
+    argv.push(vein.ledger.ju(port.to_u64()))
     argv.push("--parallel")
     argv.push("4")
     argv.push("--ctx-size")

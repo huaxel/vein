@@ -599,7 +599,7 @@ against the Nix LLVM 22 dev/lib outputs before the kernel jobs start:
    semantics from SequentiallyConsistent (16) to AcquireRelease|WorkgroupMemory (0x108),
    and moves any `OpSelectionMerge`/`OpLoopMerge` scheduled before non-terminators to sit
    directly before the block's branch (required by Vulkan validation).
-6. `check_spills.py` runs in `build.sh` across every compiled `gfx1151` `.hsaco`
+6. `check_spills/main.blood` runs in `build.sh` and `build_pure.sh` across every compiled `gfx1151` `.hsaco`
    via `llvm-readobj --notes` and fails the build if any kernel reports
    `vgpr_spill_count > 0` or `sgpr_spill_count > 0`.
 

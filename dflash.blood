@@ -135,13 +135,13 @@ priv fn d4_mm(e: D4Engine, w: u64, x: MetalBuf, y: MetalBuf, m: u64, n: u64, k: 
     }
 }
 
-priv fn d4_tensor(tensors: Map<str, TensorInfo>, name: str) -> TensorInfo fails { std.Malformed } {
+priv fn d4_tensor(tensors: Map<str, vein.gguf_quant.TensorInfo>, name: str) -> vein.gguf_quant.TensorInfo fails { std.Malformed } {
     let t = tensors.get(name) ?? fail std.Malformed { at: 50_003u64 }
     t
 }
 
 priv fn d4_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
-    if meta_find(prefix, key) is .Some((ty, at)) {
+    if vein.gguf_quant.meta_find(prefix, key) is .Some((ty, at)) {
         if ty == 6u32 {
             return std.f32.from_bits(std.bytes.load_u32_le(prefix, at))
         }
@@ -156,7 +156,7 @@ priv fn d4_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
 }
 
 priv fn d4_ints(prefix: [u8], key: str) -> Vec<i64> fails { std.Malformed } {
-    if meta_get_ints(prefix, key)? is .Some(v) {
+    if vein.gguf_quant.meta_get_ints(prefix, key)? is .Some(v) {
         return v
     }
     fail std.Malformed { at: 50_010u64 }
@@ -208,7 +208,7 @@ pub fn d4_load(
     }
     let cfg = D4Config { n_layer, n_embd, n_ff, n_head, n_kv, hd, rope_base, eps, block, n_taps, taps: taps.clone(), swa: swa.clone(), window, mask_id, max_ctx }
 
-    let tensors: Map<str, TensorInfo> = Map.new()
+    let tensors: Map<str, vein.gguf_quant.TensorInfo> = Map.new()
     for t in read_tensors(draft_path)? {
         tensors.insert(t.name.clone(), t.clone())
     }
@@ -450,7 +450,7 @@ priv fn d4_read_ids(path: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.
 
 priv fn d4_read_mask_id(model_path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let prefix = read_prefix(model_path)?
-    if meta_get_ints(prefix[..], "tokenizer.ggml.mask_token_id")? is .Some(v) {
+    if vein.gguf_quant.meta_get_ints(prefix[..], "tokenizer.ggml.mask_token_id")? is .Some(v) {
         if v.len() > 0u64 {
             return v[0u64].to_u32()
         }
@@ -1085,6 +1085,6 @@ pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64,
 
 pub fn gemma4_spec_chat(model_path: str, draft_path: str, request_path: str, n_gen: u64, n_draft: u64, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError } {
     let body = std.sys.Fs.read(request_path)?
-    let text = chat_gemma4_json(body[..])?
+    let text = vein.chat_template.chat_gemma4_json(body[..])?
     gemma4_spec_text(model_path, draft_path, text, n_gen, n_draft, false, max_ctx, shader_path, dshader_path)?
 }

@@ -1,5 +1,5 @@
 /// Small deterministic JSON writer helpers for the Phase 0 ledger.
-namespace phase0
+namespace vein.ledger
 
 pub fn jstr(s: str) -> str {
     let v: std.json.Value = .Str { value: s.clone() }

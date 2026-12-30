@@ -1,0 +1,5 @@
+Package {
+    name: "bpe_gguf"
+    caps: []
+    deps: [Dep { name: "gguf_quant", source: .Path { path: "../gguf_quant" } }]
+}

@@ -1,0 +1,15 @@
+namespace vein.unicode_flags
+
+test "unicode tables keep their generated sizes" {
+    assert unicode_starts().len() == 3490
+    assert unicode_flags().len() == 3490
+    assert unicode_whitespace().len() == 25
+    assert UNICODE_ASCII_FLAGS.len() == 128
+}
+
+test "ascii flags mark letters, numbers and whitespace" {
+    assert (UNICODE_ASCII_FLAGS['a'].to_u32() & UNICODE_LETTER) != 0
+    assert (UNICODE_ASCII_FLAGS['0'].to_u32() & UNICODE_NUMBER) != 0
+    assert (UNICODE_ASCII_FLAGS[' '].to_u32() & UNICODE_WHITESPACE) != 0
+    assert (UNICODE_ASCII_FLAGS['!'].to_u32() & UNICODE_LETTER) == 0
+}

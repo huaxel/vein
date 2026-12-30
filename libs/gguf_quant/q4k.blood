@@ -4,7 +4,7 @@
 /// `block_q4_K` dequantization (same formulas as ggml's
 /// `dequantize_row_q4_K` / `get_scale_min_k4`), a deterministic routing
 /// generator, and the per-tile compaction the GPU kernel consumes.
-namespace phase0
+namespace vein.gguf_quant
 
 pub const Q4K_BLOCK_BYTES: u64 = 144
 pub const Q4K_BLOCK_ELEMS: u64 = 256

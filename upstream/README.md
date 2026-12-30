@@ -2,9 +2,9 @@
 
 Target machine: AMD Strix Halo (`gfx1151`), Vulkan/RADV and ROCm/HIP.
 A GPU-complete compiler implementation is on the public fork
-`huaxel/blood:feat/cli-cpu-flag` (tip `ad1b67cbd`, 33 commits ahead of
-`origin/dev` base `d756d1afc`, cherry-picking `#11844` and adding `--cpu`,
-AMDGCN/HSACO, Vulkan SPIR-V, and `@kernel` support). No PR was opened because
+`huaxel/blood:feat/cli-cpu-flag` (tip `44c4d8ae3`, rebased onto upstream
+`origin/dev` `d4d73b35a`, 34 commits, cherry-picking `#11844` and adding
+`--cpu`, AMDGCN/HSACO, Vulkan SPIR-V, and `@kernel` support). No PR was opened because
 `.github/PULL_REQUEST_TEMPLATE.md` says the repo is **not taking outside pull
 requests** ("please open an issue instead").
 
@@ -63,3 +63,5 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
 - Rechecked with `0cffc6192` toolchain (`blood 0.0.26 #77c6f74d`): lavapipe + RADV 12/12 `bad=0`, live server 31/31 tests OK.
 
 - Refreshed to rebased fork `ad1b67cbd` over `origin/dev` `d756d1afc` and rebuilt toolchain (`blood 0.0.26 #f1333db8`): compiler check ok, AMDGCN LTO + GPU/SPIR-V tests pass, pure kernels 36 HSACO + 6 SPIR-V with `verify_pure.sh` 45 PASS / `fails=0`, dev `k_blocksum_kernel` `bad=0`, lavapipe + RADV 12/12 `bad=0`.
+
+- Synced fork onto upstream `origin/dev` (`d4d73b35a`) on 2026-12-30: tip `44c4d8ae3` (34 commits; previous `v0.0.28` rebase tip `e816bc271` is in reflog). Rebuilt with the rebased compiler (392-file std-store): `blood check compiler/`, `blood check compiler/own/`, and `blood check std/gpu.blood` ok; targeted native compiler tests 34/34; native GPU tests 42/42; all 36 vein pure kernels build for gfx1151 with strict 0-spill/0-private spill gate and all 6 cooperative SPIR-V kernels pass `spirv-val --target-env vulkan1.3`.

@@ -196,7 +196,7 @@ pub fn make_penalties(vocab: u64, count: u64, seed: u64) -> Vec<Penalty> {
     let state = seed
     let picked: u64 = 0
     while picked < count {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         let t = r % vocab
         if !seen[t] {

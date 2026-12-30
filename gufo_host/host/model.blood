@@ -49,8 +49,8 @@ const EPS: f32 = 0.000001f32
 pub struct Catalog {
     pub path0: str,
     pub path1: str,
-    pub shard0: Vec<TensorInfo>,
-    pub shard1: Vec<TensorInfo>,
+    pub shard0: Vec<vein.gguf_quant.TensorInfo>,
+    pub shard1: Vec<vein.gguf_quant.TensorInfo>,
     pub ffn_ctx: u64,
 }
 
@@ -253,7 +253,7 @@ pub fn load_block(cat: Catalog, il: u64) -> Blk needs { std.Unsafe, CMem, Hip, L
         let p = std.ffi.MutPtr<f32>.from_raw(h)
         let i: u64 = 0
         while i < count {
-            p.write_at(i, f16_value(std.bytes.load_u16_le(taps, i * 2).to_u32())?.to_f32())
+            p.write_at(i, vein.gguf_quant.f16_value(std.bytes.load_u16_le(taps, i * 2).to_u32())?.to_f32())
             i += 1
         }
         b.ple_conv = dev(count * 4)?
@@ -626,10 +626,10 @@ priv fn meta_ints(buf: [u8], want: str) -> Vec<u64> fails { std.Malformed } {
     let out: Vec<u64> = Vec.new()
     if entry.value_type != .Array {
         if entry.value_type == .Float32 {
-            let p = need(buf, entry.value_offset, 4)?
+            let p = vein.gguf_quant.need(buf, entry.value_offset, 4)?
             out.push(std.bytes.load_u32_le(buf, p).to_u64())
         } else {
-            out.push(value_at_u64(buf, entry.value_offset, entry.value_type)?)
+            out.push(vein.gguf_quant.value_at_u64(buf, entry.value_offset, entry.value_type)?)
         }
         return out
     }
@@ -637,7 +637,7 @@ priv fn meta_ints(buf: [u8], want: str) -> Vec<u64> fails { std.Malformed } {
     let p: u64 = ai.data_offset
     let j: u64 = 0
     while j < ai.count {
-        out.push(value_at_u64(buf, p, ai.elem_type)?)
+        out.push(vein.gguf_quant.value_at_u64(buf, p, ai.elem_type)?)
         p = gguf.skip_value(buf, p, ai.elem_type) ?? fail std.Malformed { at: p }
         j += 1
     }

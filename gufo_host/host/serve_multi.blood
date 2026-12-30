@@ -4,9 +4,6 @@
 namespace phase0
 
 const MSLOTS: u64 = 8
-/// Rows processed in one synchronous prefill step. Long passes otherwise
-/// block HTTP handling for the whole pass; keep slices aligned to four rows.
-const PREFILL_SLICE: u64 = 512
 
 struct MSlot {
     active: bool,
@@ -31,7 +28,7 @@ struct MSlot {
     stop_bytes: Vec<Vec<u8>>,
     realtime: bool,
     stream: bool,
-    anth: AnthStream,
+    anth: vein.api_core.AnthStream,
     out_bytes: Vec<u8>,
     sent_bytes: u64,
     in_think: bool,
@@ -112,7 +109,7 @@ priv fn m_slot_new() -> MSlot {
         n_prompt: 0u64, base: 0u64, seq: Vec.new(), max_tokens: 0u64,
         temp: 0.0f32, top_k: 0i32, top_p: 1.0f32, min_p: 0.0f32,
         ignore_eos: false, stops: Vec.new(), stop_bytes: Vec.new(), realtime: false, stream: false,
-        anth: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        anth: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         out_bytes: Vec.new(), sent_bytes: 0u64, in_think: false, hold: 0u64,
         produced: 0u64, finish: "length", stop_seq: "", alive: true,
         prompt_ns: 0u64, decode_start_ns: 0u64, rng: 0u64,
@@ -160,11 +157,28 @@ priv fn m_method_ok(method: str, path: str, webui: bool) -> bool {
     false
 }
 
+priv fn m_webui_rel_path(path: str) -> Option<str> {
+    let b = std.bytes.of_str(path)
+    if b.len() == 0u64 || b[0] != 47u8 { return Option.None }
+    let end = b.len()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 63u8 || c == 35u8 { end = i; break }
+        if c == 0u8 || c == 92u8 || c < 32u8 || c == 127u8 { return Option.None }
+        i += 1u64
+    }
+    if end == 0u64 { return Option.None }
+    if vein.api_core.sr_find(b[0..end], "..") >= 0 { return Option.None }
+    if end == 1u64 { return Option.Some("/index.html") }
+    Option.Some(std.text.from_utf8_lossy(b[0..end]))
+}
+
 priv fn sr_err_for(anthropic: bool, status: u64, msg: str) -> str {
     if anthropic {
-        sr_anthropic_err_body(status, msg)
+        vein.api_core.sr_anthropic_err_body(status, msg)
     } else {
-        sr_json_error_body(msg)
+        vein.api_core.sr_json_error_body(msg)
     }
 }
 
@@ -217,37 +231,37 @@ priv fn m_send_final(
     model_id: str, n_prompt: u64, base: u64, n_comp: u64,
     prompt_ns: u64, decode_ns: u64, realtime: bool, stream: bool,
     alive: bool, sent_bytes: u64, in_think: bool, has_tools: bool, anthropic: bool,
-    anth: AnthStream, origin: str, request_id: str
+    anth: vein.api_core.AnthStream, origin: str, request_id: str
 ) needs { std.sys.Net } {
     if raw < 0i32 {
         return ()
     }
-    let (reasoning, shown) = sr_split_think(bytes, is_chat && thinking_open)
-    let calls: Vec<ToolCall> = Vec.new()
+    let (reasoning, shown) = vein.api_core.sr_split_think(bytes, is_chat && thinking_open)
+    let calls: Vec<vein.api_core.ToolCall> = Vec.new()
     if is_chat && has_tools {
-        let (cp, cc) = sr_parse_tool_calls(shown)
+        let (cp, cc) = vein.api_core.sr_parse_tool_calls(shown)
         shown = cp
         calls = cc
     }
     let finish_eff = if calls.len() > 0u64 { "tool_calls" } else { finish }
     let eval_n = if n_prompt > base { n_prompt - base } else { 0u64 }
     if anthropic {
-        let stop_reason = sr_anthropic_stop(finish, calls.len(), stop_seq.clone())
+        let stop_reason = vein.api_core.sr_anthropic_stop(finish, calls.len(), stop_seq)
         if stream && realtime {
             if alive {
                 let ast = anth
                 let _ = sr_anthropic_finish_stream(
                     raw, model_id, bytes, sent_bytes, in_think, is_chat && thinking_open,
-                    has_tools, shown, calls[..], stop_reason, stop_seq.clone(), n_comp, mut ast)
+                    has_tools, shown, calls[..], stop_reason, stop_seq, n_comp, mut ast)
             }
         } else if stream {
             if alive {
-                let sse = sr_anthropic_sse(reasoning, shown, calls[..], model_id, n_prompt, n_comp, stop_reason, stop_seq.clone())
-                let _ = sr_http_raw_rid(raw, 200u64, "text/event-stream", sse, origin, request_id.clone())
+                let sse = vein.api_core.sr_anthropic_sse(reasoning, shown, calls[..], model_id, n_prompt, n_comp, stop_reason, stop_seq)
+                let _ = sr_http_raw_rid(raw, 200u64, "text/event-stream", sse, origin, request_id)
             }
         } else {
-            let body = sr_anthropic_message(reasoning, shown, calls[..], model_id, n_prompt, n_comp, stop_reason, stop_seq.clone())
-            let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, origin, request_id.clone())
+            let body = vein.api_core.sr_anthropic_message(reasoning, shown, calls[..], model_id, n_prompt, n_comp, stop_reason, stop_seq)
+            let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, origin, request_id)
         }
         m_close_raw(raw)
         return ()
@@ -270,59 +284,59 @@ priv fn m_send_final(
         let st = "data: {"
         if is_chat {
             st.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
-            st.push(sr_json_str(model_id))
+            st.push(vein.api_core.sr_json_str(model_id))
             st.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-            st.push(sr_json_str(shown))
+            st.push(vein.api_core.sr_json_str(shown))
             st.push("},\"finish_reason\":null}]}")
             if calls.len() > 0u64 {
                 st.push("\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
-                st.push(sr_json_str(model_id))
+                st.push(vein.api_core.sr_json_str(model_id))
                 st.push(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":")
-                st.push(sr_tool_calls_delta_json(calls[..]))
+                st.push(vein.api_core.sr_tool_calls_delta_json(calls[..]))
                 st.push("},\"finish_reason\":null}]}")
             }
             st.push("\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":")
-            st.push(sr_json_str(model_id))
+            st.push(vein.api_core.sr_json_str(model_id))
             st.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
-            st.push(sr_json_str(finish_eff))
+            st.push(vein.api_core.sr_json_str(finish_eff))
             st.push("}]}\n\ndata: [DONE]\n\n")
         } else {
             st.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
-            st.push(sr_json_str(model_id))
+            st.push(vein.api_core.sr_json_str(model_id))
             st.push(",\"choices\":[{\"text\":")
-            st.push(sr_json_str(shown))
+            st.push(vein.api_core.sr_json_str(shown))
             st.push(",\"index\":0,\"finish_reason\":null,\"logprobs\":null}]}\n\ndata: {\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
-            st.push(sr_json_str(model_id))
+            st.push(vein.api_core.sr_json_str(model_id))
             st.push(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":")
-            st.push(sr_json_str(finish))
+            st.push(vein.api_core.sr_json_str(finish))
             st.push(",\"logprobs\":null}]}\n\ndata: [DONE]\n\n")
         }
-        let _ = sr_http_raw_rid(raw, 200u64, "text/event-stream", st, origin, request_id.clone())
+        let _ = sr_http_raw_rid(raw, 200u64, "text/event-stream", st, origin, request_id)
     } else {
         let body = "{"
         if is_chat {
             body.push("\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":0,\"model\":")
-            body.push(sr_json_str(model_id))
+            body.push(vein.api_core.sr_json_str(model_id))
             body.push(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
-            body.push(sr_json_str(shown))
+            body.push(vein.api_core.sr_json_str(shown))
             if reasoning.len() > 0u64 {
                 body.push(",\"reasoning_content\":")
-                body.push(sr_json_str(reasoning))
+                body.push(vein.api_core.sr_json_str(reasoning))
             }
             if calls.len() > 0u64 {
                 body.push(",\"tool_calls\":")
-                body.push(sr_tool_calls_json(calls[..]))
+                body.push(vein.api_core.sr_tool_calls_json(calls[..]))
             }
             body.push("},\"finish_reason\":")
-            body.push(sr_json_str(finish_eff))
+            body.push(vein.api_core.sr_json_str(finish_eff))
             body.push("}],")
         } else {
             body.push("\"id\":\"cmpl-1\",\"object\":\"text_completion\",\"created\":0,\"model\":")
-            body.push(sr_json_str(model_id))
+            body.push(vein.api_core.sr_json_str(model_id))
             body.push(",\"choices\":[{\"text\":")
-            body.push(sr_json_str(shown))
+            body.push(vein.api_core.sr_json_str(shown))
             body.push(",\"index\":0,\"finish_reason\":")
-            body.push(sr_json_str(finish))
+            body.push(vein.api_core.sr_json_str(finish))
             body.push(",\"logprobs\":null}],")
         }
         body.push("\"usage\":{\"prompt_tokens\":")
@@ -336,15 +350,15 @@ priv fn m_send_final(
         body.push(",\"prompt_n\":")
         body.push_u64(eval_n)
         body.push(",\"prompt_ms\":")
-        sr_push_ms(mut body, prompt_ns)
+        vein.api_core.sr_push_ms(mut body, prompt_ns)
         body.push(",\"predicted_n\":")
         body.push_u64(n_comp)
         body.push(",\"predicted_ms\":")
-        sr_push_ms(mut body, decode_ns)
+        vein.api_core.sr_push_ms(mut body, decode_ns)
         body.push(",\"predicted_per_second\":")
-        sr_push_rate(mut body, n_comp, decode_ns)
+        vein.api_core.sr_push_rate(mut body, n_comp, decode_ns)
         body.push("}}")
-        let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, origin, request_id.clone())
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, origin, request_id)
     }
     m_close_raw(raw)
 }
@@ -422,19 +436,19 @@ priv fn m_prefix_tokens_n(
     let spbytes: Vec<u8> = Vec.new()
     let sj: u64 = 0
     while sj < ka {
-        push_u32(mut spbytes, spids[sj])
+        vein.api_core.push_u32(mut spbytes, spids[sj])
         sj += 1u64
     }
-    if sr_cache_prefix(spbytes[..], pids) == ka { ka } else { 0u64 }
+    if vein.api_core.sr_cache_prefix(spbytes[..], pids) == ka { ka } else { 0u64 }
 }
 
 priv fn m_chat_prefix_n(
     root: std.json.Value, tok: u64, pids: [u32], n_prompt: u64, include_user: bool
 ) -> u64 needs { lbt.CAlloc, std.Unsafe } fails { std.Malformed } {
     let sp = if include_user {
-        chat_qwen4_user_prefix(root)?
+        vein.chat_template.chat_qwen4_user_prefix(root)?
     } else {
-        chat_qwen4_system_prefix(root)?
+        vein.chat_template.chat_qwen4_system_prefix(root)?
     }
     m_prefix_tokens_n(sp, tok, pids, n_prompt)?
 }
@@ -442,7 +456,7 @@ priv fn m_chat_prefix_n(
 priv fn m_chat_messages_prefix_n(
     root: std.json.Value, tok: u64, pids: [u32], n_prompt: u64, nmsgs: u64
 ) -> u64 needs { lbt.CAlloc, std.Unsafe } fails { std.Malformed } {
-    let sp = chat_qwen4_messages_prefix(root, nmsgs)?
+    let sp = vein.chat_template.chat_qwen4_messages_prefix(root, nmsgs)?
     m_prefix_tokens_n(sp, tok, pids, n_prompt)?
 }
 
@@ -460,7 +474,7 @@ priv fn m_slots_body(slots: Vec<MSlot>) -> str {
             b.push_u64(i)
             let st = if s.active || s.prefilling { "processing" } else if s.pending { "queued" } else { "pinned" }
             b.push(",\"state\":")
-            b.push(sr_json_str(st))
+            b.push(vein.api_core.sr_json_str(st))
             b.push(",\"n_ctx\":32768,\"is_processing\":")
             b.push(if s.active || s.prefilling { "true" } else { "false" })
             b.push(",\"n_past\":")
@@ -479,7 +493,7 @@ priv fn m_slots_body(slots: Vec<MSlot>) -> str {
             b.push(if s.pinned_prefix { "true" } else { "false" })
             if s.request_id.len() > 0u64 {
                 b.push(",\"request_id\":")
-                b.push(sr_json_str(s.request_id))
+                b.push(vein.api_core.sr_json_str(s.request_id))
             }
             b.push("}")
         }
@@ -600,8 +614,8 @@ priv fn m_prefix_copy_bytes(n: u64) -> PrefixCopyBytes {
 }
 
 priv fn m_push_u64_le(mut out: Vec<u8>, v: u64) {
-    push_u32(mut out, (v & 4294967295u64).to_u32())
-    push_u32(mut out, (v >> 32u64).to_u32())
+    vein.api_core.push_u32(mut out, (v & 4294967295u64).to_u32())
+    vein.api_core.push_u32(mut out, (v >> 32u64).to_u32())
 }
 
 priv fn m_prompt_hash(bytes: [u8]) -> u64 {
@@ -623,7 +637,7 @@ struct MDiskFile {
 priv fn m_disk_max_from_mb(raw: str) -> u64 {
     if raw.len() == 0u64 { return 512u64 * 1024u64 * 1024u64 }
     let mb = try {
-        std.num.parse_u64(raw.clone())?
+        std.num.parse_u64(raw)?
     } catch {
         std.Malformed { .. } => 512u64,
         std.Overflow { .. } => 512u64,
@@ -644,7 +658,7 @@ priv fn m_disk_stale_tmp(now_ns: i64, modified_ns: i64) -> bool {
 }
 
 priv fn m_disk_prune(dir: str, max_bytes: u64) needs { std.sys.Fs, std.sys.Clock } {
-    let entries = std.sys.Fs.list(dir.clone()) ?? Vec.new()
+    let entries = std.sys.Fs.list(dir) ?? Vec.new()
     let files: Vec<MDiskFile> = Vec.new()
     let total: u64 = 0u64
     let now_ns = std.sys.Clock.wall().ns
@@ -652,9 +666,9 @@ priv fn m_disk_prune(dir: str, max_bytes: u64) needs { std.sys.Fs, std.sys.Clock
     while i < entries.len() {
         let e = entries[i]
         if e.kind == std.sys.FileKind.File && e.name.ends_with(".bin") {
-            let path = std.path.join(dir, e.name.clone())
+            let path = std.path.join(dir, e.name)
             let st = try {
-                std.sys.Fs.stat(path.clone())?
+                std.sys.Fs.stat(path)?
             } catch {
                 std.sys.IoError { .. } => {
                     i += 1u64
@@ -664,9 +678,9 @@ priv fn m_disk_prune(dir: str, max_bytes: u64) needs { std.sys.Fs, std.sys.Clock
             files.push(MDiskFile { modified: st.modified.ns, size: st.len, path: path })
             total += st.len
         } else if e.kind == std.sys.FileKind.File && e.name.contains(".tmp") {
-            let path = std.path.join(dir, e.name.clone())
+            let path = std.path.join(dir, e.name)
             let st = try {
-                std.sys.Fs.stat(path.clone())?
+                std.sys.Fs.stat(path)?
             } catch {
                 std.sys.IoError { .. } => {
                     i += 1u64
@@ -675,7 +689,7 @@ priv fn m_disk_prune(dir: str, max_bytes: u64) needs { std.sys.Fs, std.sys.Clock
             }
             if m_disk_stale_tmp(now_ns, st.modified.ns) {
                 let _ = try {
-                    std.sys.Fs.remove(path.clone())?
+                    std.sys.Fs.remove(path)?
                     true
                 } catch {
                     std.sys.IoError { .. } => false,
@@ -701,9 +715,9 @@ priv fn m_disk_prune(dir: str, max_bytes: u64) needs { std.sys.Fs, std.sys.Clock
 priv fn m_model_key_from_parts(path0: str, path1: str, model_id: str, len0: u64, len1: u64) -> u64 {
     let s = path0.clone()
     s.push("\n")
-    s.push(path1.clone())
+    s.push(path1)
     s.push("\n")
-    s.push(model_id.clone())
+    s.push(model_id)
     s.push("\n")
     s.push_u64(len0)
     s.push(":")
@@ -713,12 +727,12 @@ priv fn m_model_key_from_parts(path0: str, path1: str, model_id: str, len0: u64,
 
 priv fn m_model_cache_key(path0: str, path1: str, model_id: str) -> u64 needs { std.sys.Fs } {
     let len0 = try {
-        std.sys.Fs.stat(path0.clone())?.len
+        std.sys.Fs.stat(path0)?.len
     } catch {
         std.sys.IoError { .. } => 0u64,
     }
     let len1 = try {
-        std.sys.Fs.stat(path1.clone())?.len
+        std.sys.Fs.stat(path1)?.len
     } catch {
         std.sys.IoError { .. } => 0u64,
     }
@@ -771,7 +785,7 @@ priv fn m_disk_geometry_ok(head: [u8]) -> bool {
 
 priv fn m_disk_probe(path: str, pids: [u32]) -> u64 needs { std.sys.Fs } {
     let fd = try {
-        std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadNonBlock)?
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
     } catch {
         std.sys.IoError { .. } => return 0u64,
     }
@@ -813,7 +827,7 @@ priv fn m_disk_probe(path: str, pids: [u32]) -> u64 needs { std.sys.Fs } {
         },
     }
     std.sys.Fs.close_quiet(move fd)
-    sr_cache_prefix(toks[..], pids[..])
+    vein.api_core.sr_cache_prefix(toks[..], pids[..])
 }
 
 priv fn m_disk_find(dir: str, pids: [u32]) -> (u64, str) needs { std.sys.Fs } {
@@ -825,8 +839,8 @@ priv fn m_disk_find(dir: str, pids: [u32]) -> (u64, str) needs { std.sys.Fs } {
     while i < entries.len() {
         let e = entries[i]
         if e.kind == std.sys.FileKind.File && e.name.ends_with(".bin") {
-            let path = std.path.join(dir, e.name.clone())
-            let cp = m_disk_probe(path.clone(), pids[..])
+            let path = std.path.join(dir, e.name)
+            let cp = m_disk_probe(path, pids[..])
             if cp > best_cp {
                 best_cp = cp
                 best_path = path
@@ -881,20 +895,20 @@ priv fn m_disk_save(si: u64, sts_all: [LState], slots: Vec<MSlot>) needs { std.U
     }
     ptrs.push(slots[si].snap_logits)
     sizes.push(VOCAB * 4u64)
-    let path = m_disk_path(dir.clone(), m_prompt_hash(slots[si].pcache[..]))
-    let tmp = m_disk_tmp_path(path.clone(), std.sys.Clock.now())
-    let pb = std.bytes.of_str(tmp.clone())
+    let path = m_disk_path(dir, m_prompt_hash(slots[si].pcache[..]))
+    let tmp = m_disk_tmp_path(path, std.sys.Clock.now())
+    let pb = std.bytes.of_str(tmp)
     let rc = Hip.write_device_segments(pb[..], header[..], ptrs[..], sizes[..])
     if rc == 0i32 {
         let renamed = try {
-            std.sys.Fs.rename(tmp.clone(), path.clone())?
+            std.sys.Fs.rename(tmp, path)?
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
         if !renamed {
             let _ = try {
-                std.sys.Fs.remove(tmp.clone())?
+                std.sys.Fs.remove(tmp)?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
@@ -902,7 +916,7 @@ priv fn m_disk_save(si: u64, sts_all: [LState], slots: Vec<MSlot>) needs { std.U
         }
     } else {
         let _ = try {
-            std.sys.Fs.remove(tmp.clone())?
+            std.sys.Fs.remove(tmp)?
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -915,7 +929,7 @@ priv fn m_disk_load(
     path: str, si: u64, cached_n: u64, pids: [u32], sts_all: [LState], slots: Vec<MSlot>
 ) -> bool needs { std.Unsafe, Hip, std.sys.Fs } {
     let data = try {
-        std.sys.Fs.read(path.clone())?
+        std.sys.Fs.read(path)?
     } catch {
         std.sys.IoError { .. } => return false,
     }
@@ -927,7 +941,7 @@ priv fn m_disk_load(
     let toks_off = 56u64
     let toks_end = toks_off + n * 4u64
     if data.len() < toks_end { return false }
-    if sr_cache_prefix(data[toks_off..toks_end], pids[..]) != n { return false }
+    if vein.api_core.sr_cache_prefix(data[toks_off..toks_end], pids[..]) != n { return false }
     let base = si * LAYERS
     let expected = toks_end
     let l: u64 = 0u64
@@ -989,7 +1003,7 @@ priv fn m_disk_load(
     }
     if Hip.upload(slots[si].snap_logits, data[off..off + VOCAB * 4u64], 1i32) != 0i32 { return false }
     let _ = try {
-        std.sys.Fs.set_times(path.clone(), std.sys.FileTime.Now, std.sys.FileTime.Now)?
+        std.sys.Fs.set_times(path, std.sys.FileTime.Now, std.sys.FileTime.Now)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -1271,7 +1285,7 @@ priv fn m_sample_row(mut sw: lbs.Work, logits_host: u64, seq: [u8], rep: f32, pr
 
 /// Append one decoded token to the slot and stream it when realtime mode is on.
 priv fn m_emit_token(tok: u64, si: u64, id: u32, think_end_id: u64, model_id: str, mut slots: Vec<MSlot>) needs { std.Unsafe, std.sys.Net } {
-    push_u32(mut slots[si].seq, id)
+    vein.api_core.push_u32(mut slots[si].seq, id)
     sr_append_piece(tok, id, think_end_id, slots[si].thinking_open, mut slots[si].out_bytes)
     slots[si].produced += 1u64
     if slots[si].pcache_valid && !m_prompt_cache_valid(slots[si].n_prompt, slots[si].produced) {
@@ -1307,13 +1321,13 @@ priv fn m_emit_and_stop(tok: u64, si: u64, id: u32, eos: u64, think_end_id: u64,
     m_emit_token(tok, si, id, think_end_id, model_id, mut slots)
     let e = id.to_u64() == eos && !slots[si].ignore_eos
     let stop_from = if stop_old >= slots[si].hold { stop_old - slots[si].hold + 1u64 } else { 0u64 }
-    let sp = sr_stop_at_from(slots[si].out_bytes[..], slots[si].stop_bytes[..], stop_from)
+    let sp = vein.api_core.sr_stop_at_from(slots[si].out_bytes[..], slots[si].stop_bytes[..], stop_from)
     if e || sp >= 0 || !slots[si].alive {
         slots[si].finish = "stop"
         if sp >= 0 {
             let j: u64 = 0
             while j < slots[si].stop_bytes.len() {
-                if slots[si].stop_seq.len() == 0u64 && sr_find(slots[si].out_bytes[sp.to_u64()..], slots[si].stop_bytes[j][..]) == 0 {
+                if slots[si].stop_seq.len() == 0u64 && vein.api_core.sr_find(slots[si].out_bytes[sp.to_u64()..], slots[si].stop_bytes[j][..]) == 0 {
                     slots[si].stop_seq = slots[si].stops[j].clone()
                 }
                 j += 1u64
@@ -1328,9 +1342,9 @@ priv fn m_emit_and_stop(tok: u64, si: u64, id: u32, eos: u64, think_end_id: u64,
 
 priv fn m_prompt_text(parsed: std.json.Value, is_chat: bool) -> (str, bool) fails { std.Malformed } {
     if is_chat {
-        chat_qwen4_request(parsed)?
+        vein.chat_template.chat_qwen4_request(parsed)?
     } else {
-        let pt = match jget(parsed, "prompt") {
+        let pt = match vein.chat_template.jget(parsed, "prompt") {
             .Some(v) => match v {
                 .Str { value } => value.clone(),
                 _ => fail std.Malformed { at: 530u64 },
@@ -1343,7 +1357,7 @@ priv fn m_prompt_text(parsed: std.json.Value, is_chat: bool) -> (str, bool) fail
 
 /// Handle one parsed request; static endpoints are answered directly.
 priv fn m_handle_request(
-    req: ServeRequest, raw: i32, tok: u64, eos: u64, think_end_id: u64, model_id: str,
+    req: vein.api_core.ServeRequest, raw: i32, tok: u64, eos: u64, think_end_id: u64, model_id: str,
     chat_tmpl: str, webui_path: str, cache_dir: str, cache_max: u64, ws: [Blk], sts_all: Vec<LState>, h: Head,
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
@@ -1352,23 +1366,23 @@ priv fn m_handle_request(
     let is_count = req.path == "/v1/messages/count_tokens"
     let is_anthropic = is_count || req.path == "/v1/messages"
     let rid = req.request_id.clone()
-    if sr_access_refusal(req.method, req.host, req.origin, req.content_type) is .Some(refused) {
-        let _ = sr_http_raw_rid(raw, refused.status, "application/json", sr_err_for(is_anthropic, refused.status, refused.message), "", rid.clone())
+    if vein.api_core.sr_access_refusal(req.method, req.host, req.origin, req.content_type) is .Some(refused) {
+        let _ = sr_http_raw_rid(raw, refused.status, "application/json", sr_err_for(is_anthropic, refused.status, refused.message), "", rid)
         m_close_raw(raw)
         return false
     }
-    if req.method == "OPTIONS" && sr_preflight_path(req.path) {
-        let _ = sr_preflight_raw_rid(raw, req.origin, req.acrh, rid.clone())
+    if req.method == "OPTIONS" && vein.api_core.sr_preflight_path(req.path) {
+        let _ = sr_preflight_raw_rid(raw, req.origin, req.acrh, rid)
         m_close_raw(raw)
         return false
     }
-    let allow = m_allow_for(req.path.clone(), webui_path.len() > 0u64)
-    if allow.len() > 0u64 && !m_method_ok(req.method.clone(), req.path.clone(), webui_path.len() > 0u64) {
+    let allow = m_allow_for(req.path, webui_path.len() > 0u64)
+    if allow.len() > 0u64 && !m_method_ok(req.method, req.path, webui_path.len() > 0u64) {
         let msg = sr_err_for(is_anthropic, 405u64, "method not allowed")
         let _ = if req.method == "HEAD" {
-            sr_http_raw_head_allow(raw, 405u64, "application/json", msg.len(), req.origin, rid.clone(), allow.clone())
+            sr_http_raw_head_allow(raw, 405u64, "application/json", msg.len(), req.origin, rid, allow)
         } else {
-            sr_http_raw_allow_rid(raw, 405u64, "application/json", msg, req.origin, rid.clone(), allow.clone())
+            sr_http_raw_allow_rid(raw, 405u64, "application/json", msg, req.origin, rid, allow)
         }
         m_close_raw(raw)
         return false
@@ -1376,21 +1390,21 @@ priv fn m_handle_request(
     if (req.method == "GET" || req.method == "HEAD") && req.path == "/health" {
         let body = "{\"status\":\"ok\"}"
         let _ = if req.method == "HEAD" {
-            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid)
         } else {
-            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
         }
         m_close_raw(raw)
         return false
     }
     if (req.method == "GET" || req.method == "HEAD") && req.path == "/v1/models" {
         let body = "{\"object\":\"list\",\"data\":[{\"id\":"
-        body.push(sr_json_str(model_id))
+        body.push(vein.api_core.sr_json_str(model_id))
         body.push(",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"vein\"}]}")
         let _ = if req.method == "HEAD" {
-            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid)
         } else {
-            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
         }
         m_close_raw(raw)
         return false
@@ -1398,9 +1412,9 @@ priv fn m_handle_request(
     if (req.method == "GET" || req.method == "HEAD") && req.path == "/props" {
         let body = sr_props(model_id, chat_tmpl, MSLOTS)
         let _ = if req.method == "HEAD" {
-            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid)
         } else {
-            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
         }
         m_close_raw(raw)
         return false
@@ -1408,9 +1422,9 @@ priv fn m_handle_request(
     if (req.method == "GET" || req.method == "HEAD") && req.path == "/slots" {
         let body = m_slots_body(slots)
         let _ = if req.method == "HEAD" {
-            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid.clone())
+            sr_http_raw_head(raw, 200u64, "application/json", body.len(), req.origin, rid)
         } else {
-            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+            sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
         }
         m_close_raw(raw)
         return false
@@ -1420,21 +1434,21 @@ priv fn m_handle_request(
             std.json.Value.parse_bytes(req.body[..])?
         } catch {
             std.json.Bad { .. } => {
-                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: malformed JSON body"), req.origin, rid.clone())
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: malformed JSON body"), req.origin, rid)
                 m_close_raw(raw)
                 return false
             },
         }
         let content = ""
         let have_content = false
-        match jget(parsed.clone(), "content") {
+        match vein.chat_template.jget(parsed, "content") {
             .Some(v) => match v {
                 .Str { value } => {
                     content = value
                     have_content = true
                 },
                 _ => {
-                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: content must be a string"), req.origin, rid.clone())
+                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: content must be a string"), req.origin, rid)
                     m_close_raw(raw)
                     return false
                 },
@@ -1442,18 +1456,18 @@ priv fn m_handle_request(
             .None => (),
         }
         if !have_content {
-            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: missing content"), req.origin, rid.clone())
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenize: missing content"), req.origin, rid)
             m_close_raw(raw)
             return false
         }
-        let add_special = sr_get_bool(parsed.clone(), "add_special", true)
+        let add_special = sr_get_bool(parsed, "add_special", true)
         let parse_special = sr_get_bool(parsed, "parse_special", true)
         let cb = std.bytes.of_str(content)
         let ids = try {
             lbt.tokenize_text(tok, cb[..], add_special, parse_special)?
         } catch {
             std.Malformed { .. } => {
-                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid.clone())
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid)
                 m_close_raw(raw)
                 return false
             },
@@ -1466,7 +1480,7 @@ priv fn m_handle_request(
             ti += 1
         }
         tb.push("]}")
-        let _ = sr_http_raw_rid(raw, 200u64, "application/json", tb, req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", tb, req.origin, rid)
         m_close_raw(raw)
         return false
     }
@@ -1477,7 +1491,7 @@ priv fn m_handle_request(
                 std.json.Value.parse_bytes(req.body[..])?
             } catch {
                 std.json.Bad { .. } => {
-                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid request"), req.origin, rid.clone())
+                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid request"), req.origin, rid)
                     m_close_raw(raw)
                     return false
                 },
@@ -1485,7 +1499,7 @@ priv fn m_handle_request(
             id = sr_get_i64(parsed, "id", -1i64)
         }
         if id < -1i64 || id >= MSLOTS.to_i64() {
-            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "slot id out of range"), req.origin, rid.clone())
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "slot id out of range"), req.origin, rid)
             m_close_raw(raw)
             return false
         }
@@ -1493,7 +1507,7 @@ priv fn m_handle_request(
         let body = "{\"unpinned\":"
         body.push_u64(n)
         body.push("}")
-        let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", body, req.origin, rid)
         m_close_raw(raw)
         return false
     }
@@ -1501,10 +1515,10 @@ priv fn m_handle_request(
     let is_chat_route = req.path == "/v1/chat/completions" || req.path == "/chat/completions" || is_anthropic
     if req.method != "POST" || (!is_completion && !is_chat_route) {
         if req.method == "GET" && webui_path.len() > 0u64 {
-            if sr_find(std.bytes.of_str(req.path)[..], "..") >= 0 {
-                let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin, rid.clone())
+            let rp = if req.path == "/" { "/index.html" } else { m_webui_rel_path(req.path) ?? "" }
+            if rp.len == 0u64 {
+                let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin, rid)
             } else {
-                let rp = if req.path == "/" { "/index.html" } else { req.path.clone() }
                 let fp = webui_path.clone()
                 fp.push(rp)
                 let fd = std.os.from_raw(raw)
@@ -1517,7 +1531,7 @@ priv fn m_handle_request(
                 let _ = std.os.into_raw(move fd)
             }
         } else {
-            let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin, rid.clone())
+            let _ = sr_http_raw_rid(raw, 404u64, "application/json", sr_err_for(is_anthropic, 404u64, "not found"), req.origin, rid)
         }
         m_close_raw(raw)
         return false
@@ -1530,16 +1544,16 @@ priv fn m_handle_request(
     }
     let ok_obj = parsed.is_object()
     if !ok_obj {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "request body must be a JSON object"), req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "request body must be a JSON object"), req.origin, rid)
         m_close_raw(raw)
         return false
     }
     let req_root = if is_anthropic {
         try {
-            anthropic_to_openai(parsed.clone())?
+            vein.chat_template.anthropic_to_openai(parsed)?
         } catch {
             std.Malformed { .. } => {
-                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid Anthropic request"), req.origin, rid.clone())
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid Anthropic request"), req.origin, rid)
                 m_close_raw(raw)
                 return false
             },
@@ -1548,10 +1562,10 @@ priv fn m_handle_request(
         parsed.clone()
     }
     let pt = try {
-        m_prompt_text(req_root.clone(), is_chat)?
+        m_prompt_text(req_root, is_chat)?
     } catch {
         std.Malformed { .. } => {
-            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid request"), req.origin, rid.clone())
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "invalid request"), req.origin, rid)
             m_close_raw(raw)
             return false
         },
@@ -1560,7 +1574,7 @@ priv fn m_handle_request(
     let thinking_open = pt.1
     let pb = std.bytes.of_str(prompt_text)
     if pb.len() > SR_MAX_PROMPT_BYTES {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt too large"), req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt too large"), req.origin, rid)
         m_close_raw(raw)
         return false
     }
@@ -1568,19 +1582,19 @@ priv fn m_handle_request(
         lbt.tokenize_text(tok, pb[..], true, true)?
     } catch {
         std.Malformed { .. } => {
-            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid.clone())
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "tokenization failed"), req.origin, rid)
             m_close_raw(raw)
             return false
         },
     }
     let n_prompt = pids.len()
     if n_prompt == 0u64 {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt must not be empty"), req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt must not be empty"), req.origin, rid)
         m_close_raw(raw)
         return false
     }
     if n_prompt >= 32768u64 {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt too long for the 32768-token context"), req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "prompt too long for the 32768-token context"), req.origin, rid)
         m_close_raw(raw)
         return false
     }
@@ -1588,11 +1602,11 @@ priv fn m_handle_request(
         let tb = "{\"input_tokens\":"
         tb.push_u64(n_prompt)
         tb.push("}")
-        let _ = sr_http_raw_rid(raw, 200u64, "application/json", tb, req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 200u64, "application/json", tb, req.origin, rid)
         m_close_raw(raw)
         return false
     }
-    let m_tok = sr_get_i64(req_root.clone(), "max_tokens", sr_get_i64(req_root.clone(), "n_predict", 128i64))
+    let m_tok = sr_get_i64(req_root, "max_tokens", sr_get_i64(req_root, "n_predict", 128i64))
     let max_fit = 32768u64 - n_prompt - 1
     let mt = if m_tok < 0i64 {
         max_fit
@@ -1602,29 +1616,29 @@ priv fn m_handle_request(
         let u = m_tok.to_u64()
         if u > max_fit { max_fit } else { u }
     }
-    let temp = sr_get_f64(req_root.clone(), "temperature", 1.0).to_f32()
-    let top_k64 = sr_get_i64(req_root.clone(), "top_k", 0i64)
+    let temp = sr_get_f64(req_root, "temperature", 1.0).to_f32()
+    let top_k64 = sr_get_i64(req_root, "top_k", 0i64)
     let top_k = if top_k64 > 2147483647i64 { 2147483647i32 } else if top_k64 < -2147483648i64 { -2147483648i32 } else { top_k64.to_i32() }
-    let top_p = sr_get_f64(req_root.clone(), "top_p", 1.0).to_f32()
-    let min_p = sr_get_f64(req_root.clone(), "min_p", 0.0).to_f32()
-    let repeat_penalty = sr_get_f64(req_root.clone(), "repeat_penalty", 1.0).to_f32()
-    let presence_penalty = sr_get_f64(req_root.clone(), "presence_penalty", 0.0).to_f32()
-    let frequency_penalty = sr_get_f64(req_root.clone(), "frequency_penalty", 0.0).to_f32()
-    let penalty_last_n = sr_get_i64(req_root.clone(), "repeat_last_n", sr_get_i64(req_root.clone(), "penalty_last_n", 64i64))
+    let top_p = sr_get_f64(req_root, "top_p", 1.0).to_f32()
+    let min_p = sr_get_f64(req_root, "min_p", 0.0).to_f32()
+    let repeat_penalty = sr_get_f64(req_root, "repeat_penalty", 1.0).to_f32()
+    let presence_penalty = sr_get_f64(req_root, "presence_penalty", 0.0).to_f32()
+    let frequency_penalty = sr_get_f64(req_root, "frequency_penalty", 0.0).to_f32()
+    let penalty_last_n = sr_get_i64(req_root, "repeat_last_n", sr_get_i64(req_root, "penalty_last_n", 64i64))
     let penalties_on = repeat_penalty != 1.0f32 || presence_penalty != 0.0f32 || frequency_penalty != 0.0f32
-    let seed_in = sr_get_i64(req_root.clone(), "seed", -1i64)
+    let seed_in = sr_get_i64(req_root, "seed", -1i64)
     let seed = if seed_in < 0i64 { std.sys.Clock.now() } else { seed_in.to_u64() }
-    let ignore_eos = sr_get_bool(req_root.clone(), "ignore_eos", false)
-    let stream = sr_get_bool(req_root.clone(), "stream", false)
-    let stops = sr_stops(req_root.clone())
+    let ignore_eos = sr_get_bool(req_root, "ignore_eos", false)
+    let stream = sr_get_bool(req_root, "stream", false)
+    let stops = vein.api_core.sr_stops(req_root)
     let stop_bytes: Vec<Vec<u8>> = Vec.new()
     let sb_i: u64 = 0
     while sb_i < stops.len() {
         stop_bytes.push(std.bytes.of_str(stops[sb_i]))
         sb_i += 1u64
     }
-    let has_tools = if is_chat && !chat_tool_choice_none(req_root.clone()) {
-        match jget(req_root.clone(), "tools") {
+    let has_tools = if is_chat && !vein.chat_template.chat_tool_choice_none(req_root) {
+        match vein.chat_template.jget(req_root, "tools") {
             .Some(v) => match v {
                 .List { items } => std.buf.len(items) > 0u64,
                 _ => false,
@@ -1634,52 +1648,36 @@ priv fn m_handle_request(
     } else {
         false
     }
-    let cache_prompt = sr_get_bool(req_root.clone(), "cache_prompt", true)
-    let pin_prefix = sr_get_bool(req_root.clone(), "pin_prefix", false)
+    let cache_prompt = sr_get_bool(req_root, "cache_prompt", true)
+    let pin_prefix = sr_get_bool(req_root, "pin_prefix", false)
     if pin_prefix && !cache_prompt {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "pin_prefix requires cache_prompt"), req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "pin_prefix requires cache_prompt"), req.origin, rid)
         m_close_raw(raw)
         return false
     }
     if pin_prefix && n_prompt + 1u64 > RING.to_u64() {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "pin_prefix prompt must leave room in the indexer ring"), req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "pin_prefix prompt must leave room in the indexer ring"), req.origin, rid)
         m_close_raw(raw)
         return false
     }
     if pin_prefix && mt != 1u64 {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "pin_prefix requires max_tokens: 1"), req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "pin_prefix requires max_tokens: 1"), req.origin, rid)
         m_close_raw(raw)
         return false
     }
-    let cache_prefix_messages = sr_get_i64(req_root.clone(), "cache_prefix_messages", -1i64)
+    let cache_prefix_messages = sr_get_i64(req_root, "cache_prefix_messages", -1i64)
     if cache_prefix_messages == 0i64 || cache_prefix_messages < -1i64 {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages must be a positive integer"), req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages must be a positive integer"), req.origin, rid)
         m_close_raw(raw)
         return false
     }
     if cache_prefix_messages > 0i64 && !cache_prompt {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages requires cache_prompt"), req.origin, rid.clone())
-        m_close_raw(raw)
-        return false
-    }
-    let cache_prefix_tokens = sr_get_i64(req_root.clone(), "cache_prefix_tokens", -1i64)
-    if cache_prefix_tokens == 0i64 || cache_prefix_tokens < -1i64 {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_tokens must be a positive integer"), req.origin, rid.clone())
-        m_close_raw(raw)
-        return false
-    }
-    if cache_prefix_tokens > 0i64 && !cache_prompt {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_tokens requires cache_prompt"), req.origin, rid.clone())
-        m_close_raw(raw)
-        return false
-    }
-    if cache_prefix_tokens > 0i64 && cache_prefix_messages > 0i64 {
-        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages and cache_prefix_tokens are mutually exclusive"), req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages requires cache_prompt"), req.origin, rid)
         m_close_raw(raw)
         return false
     }
     if cache_prefix_messages > 0i64 {
-        let msg_count = match jget(req_root.clone(), "messages") {
+        let msg_count = match vein.chat_template.jget(req_root, "messages") {
             .Some(v) => match v {
                 .List { items } => std.buf.len(items),
                 _ => 0u64,
@@ -1687,13 +1685,29 @@ priv fn m_handle_request(
             .None => 0u64,
         }
         if cache_prefix_messages.to_u64() > msg_count {
-            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages exceeds message count"), req.origin, rid.clone())
+            let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages exceeds message count"), req.origin, rid)
             m_close_raw(raw)
             return false
         }
     }
+    let cache_prefix_tokens = sr_get_i64(req_root, "cache_prefix_tokens", -1i64)
+    if cache_prefix_tokens == 0i64 || cache_prefix_tokens < -1i64 {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_tokens must be a positive integer"), req.origin, rid)
+        m_close_raw(raw)
+        return false
+    }
+    if cache_prefix_tokens > 0i64 && !cache_prompt {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_tokens requires cache_prompt"), req.origin, rid)
+        m_close_raw(raw)
+        return false
+    }
+    if cache_prefix_tokens > 0i64 && cache_prefix_messages > 0i64 {
+        let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages and cache_prefix_tokens are mutually exclusive"), req.origin, rid)
+        m_close_raw(raw)
+        return false
+    }
     let sys_prefix_n: u64 = if is_chat && cache_prompt {
-        m_chat_prefix_n(req_root.clone(), tok, pids[..], n_prompt, false)?
+        m_chat_prefix_n(req_root, tok, pids[..], n_prompt, false)?
     } else {
         0u64
     }
@@ -1702,7 +1716,7 @@ priv fn m_handle_request(
         if cache_prefix_tokens > 0i64 {
             let aligned = (cache_prefix_tokens.to_u64() / 4u64) * 4u64
             if aligned == 0u64 || aligned >= n_prompt {
-                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_tokens must leave at least one uncached prompt token"), req.origin, rid.clone())
+                let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_tokens must leave at least one uncached prompt token"), req.origin, rid)
                 m_close_raw(raw)
                 return false
             }
@@ -1713,9 +1727,9 @@ priv fn m_handle_request(
             }
         } else if is_chat {
             if cache_prefix_messages > 0i64 {
-                let custom = m_chat_messages_prefix_n(req_root.clone(), tok, pids[..], n_prompt, cache_prefix_messages.to_u64())?
+                let custom = m_chat_messages_prefix_n(req_root, tok, pids[..], n_prompt, cache_prefix_messages.to_u64())?
                 if custom == 0u64 {
-                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages cannot be captured"), req.origin, rid.clone())
+                    let _ = sr_http_raw_rid(raw, 400u64, "application/json", sr_err_for(is_anthropic, 400u64, "cache_prefix_messages cannot be captured"), req.origin, rid)
                     m_close_raw(raw)
                     return false
                 }
@@ -1725,13 +1739,13 @@ priv fn m_handle_request(
                     sys_prefix_n = custom
                 }
             } else {
-                usr_prefix_n = m_chat_prefix_n(req_root.clone(), tok, pids[..], n_prompt, true)?
+                usr_prefix_n = m_chat_prefix_n(req_root, tok, pids[..], n_prompt, true)?
             }
         }
     }
     if mt == 0u64 {
         let empty: Vec<u8> = Vec.new()
-        m_send_final(raw, is_chat, thinking_open, empty[..], "length", "", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false, has_tools, is_anthropic, AnthStream { open: false, kind: 0u64, idx: 0u64 }, req.origin, rid.clone())
+        m_send_final(raw, is_chat, thinking_open, empty[..], "length", "", model_id, n_prompt, 0u64, 0u64, 0u64, 0u64, false, stream, true, 0u64, false, has_tools, is_anthropic, vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 }, req.origin, rid)
         return false
     }
     let si = MSLOTS
@@ -1740,8 +1754,8 @@ priv fn m_handle_request(
     let k: u64 = 0
     while k < MSLOTS {
         if !slots[k].active && !slots[k].prefilling && !slots[k].pending && !slots[k].pinned_prefix {
-            let cp_full = if cache_prompt && slots[k].cache_valid { sr_cache_prefix(slots[k].cache[..], pids[..]) } else { 0u64 }
-            let cp_prompt = if cache_prompt && slots[k].pcache_valid { sr_cache_prefix(slots[k].pcache[..], pids[..]) } else { 0u64 }
+            let cp_full = if cache_prompt && slots[k].cache_valid { vein.api_core.sr_cache_prefix(slots[k].cache[..], pids[..]) } else { 0u64 }
+            let cp_prompt = if cache_prompt && slots[k].pcache_valid { vein.api_core.sr_cache_prefix(slots[k].pcache[..], pids[..]) } else { 0u64 }
             let cp = if cp_full > cp_prompt { cp_full } else { cp_prompt }
             let mode = if cp == 0u64 { 0u64 } else if cp_full >= cp_prompt { 1u64 } else { 2u64 }
             if si == MSLOTS || cp > best_cached || (cp == best_cached && mode == 1u64 && best_mode == 2u64) {
@@ -1753,7 +1767,7 @@ priv fn m_handle_request(
         k += 1
     }
     if si == MSLOTS {
-        let _ = sr_http_raw_rid(raw, 503u64, "application/json", sr_err_for(is_anthropic, 503u64, "busy: all slots in use"), req.origin, rid.clone())
+        let _ = sr_http_raw_rid(raw, 503u64, "application/json", sr_err_for(is_anthropic, 503u64, "busy: all slots in use"), req.origin, rid)
         m_close_raw(raw)
         return false
     }
@@ -1765,14 +1779,14 @@ priv fn m_handle_request(
     let dk: u64 = 0u64
     while cache_prompt && dk < MSLOTS {
         if dk != si && slots[dk].pcache_valid {
-            let cp = sr_cache_prefix(slots[dk].pcache[..], pids[..])
+            let cp = vein.api_core.sr_cache_prefix(slots[dk].pcache[..], pids[..])
             if cp > donor_cp {
                 donor_slot = dk
                 donor_cp = cp
                 donor_kind = 0u64
             }
             if slots[dk].sys_snap_valid {
-                let scp = sr_cache_prefix(slots[dk].sys_pcache[..], pids[..])
+                let scp = vein.api_core.sr_cache_prefix(slots[dk].sys_pcache[..], pids[..])
                 if scp > donor_cp {
                     donor_slot = dk
                     donor_cp = scp
@@ -1780,7 +1794,7 @@ priv fn m_handle_request(
                 }
             }
             if slots[dk].usr_snap_valid {
-                let ucp = sr_cache_prefix(slots[dk].usr_pcache[..], pids[..])
+                let ucp = vein.api_core.sr_cache_prefix(slots[dk].usr_pcache[..], pids[..])
                 if ucp > donor_cp {
                     donor_slot = dk
                     donor_cp = ucp
@@ -1793,7 +1807,7 @@ priv fn m_handle_request(
     // The selected free slot may itself hold a shorter system or first-user snapshot.
     if cache_prompt && si < MSLOTS && slots[si].pcache_valid {
         if slots[si].sys_snap_valid {
-            let scp = sr_cache_prefix(slots[si].sys_pcache[..], pids[..])
+            let scp = vein.api_core.sr_cache_prefix(slots[si].sys_pcache[..], pids[..])
             if scp > donor_cp {
                 donor_slot = si
                 donor_cp = scp
@@ -1801,7 +1815,7 @@ priv fn m_handle_request(
             }
         }
         if slots[si].usr_snap_valid {
-            let ucp = sr_cache_prefix(slots[si].usr_pcache[..], pids[..])
+            let ucp = vein.api_core.sr_cache_prefix(slots[si].usr_pcache[..], pids[..])
             if ucp > donor_cp {
                 donor_slot = si
                 donor_cp = ucp
@@ -1814,7 +1828,7 @@ priv fn m_handle_request(
         best_mode = if donor_kind == 2u64 { 6u64 } else if donor_kind == 1u64 { 5u64 } else { 3u64 }
     }
     let (disk_cp, disk_path) = if cache_prompt && cache_dir.len() > 0u64 {
-        m_disk_find(cache_dir.clone(), pids[..])
+        m_disk_find(cache_dir, pids[..])
     } else {
         (0u64, "")
     }
@@ -1825,16 +1839,6 @@ priv fn m_handle_request(
     let d2_here = if si < d2_slots.len() { d2_slots[si] } else { 0u64 }
     let use_d2_prompt = d2_here != 0u64
     let realtime = stream && mt > 0u64 && n_prompt > 0u64
-    if realtime {
-        if !sr_sse_headers_raw_rid(raw, req.origin, rid.clone()) {
-            m_close_raw(raw)
-            return false
-        }
-        if is_anthropic && !sr_anthropic_start(raw, model_id, n_prompt) {
-            m_close_raw(raw)
-            return false
-        }
-    }
     let cached_n = best_cached
     let pbase = if best_mode == 2u64 || best_mode == 3u64 || best_mode == 4u64 || best_mode == 5u64 || best_mode == 6u64 { cached_n } else if cached_n > 1u64 { cached_n - 1u64 } else { 0u64 }
     // Resume even when the uncached suffix is under 96 tokens: that tail runs
@@ -1875,14 +1879,14 @@ priv fn m_handle_request(
             D2.truncate(d2_here, cached_n)
         }
     } else if best_mode == 4u64 {
-        let ok = m_disk_load(disk_path.clone(), si, cached_n, pids[..], sts_all[..], slots)
+        let ok = m_disk_load(disk_path, si, cached_n, pids[..], sts_all[..], slots)
         if ok {
             if d2_here != 0u64 {
                 D2.truncate(d2_here, cached_n)
             }
         } else {
             let _ = try {
-                std.sys.Fs.remove(disk_path.clone())?
+                std.sys.Fs.remove(disk_path)?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
@@ -1893,6 +1897,17 @@ priv fn m_handle_request(
         }
     } else if base == 0u64 {
         sr_reset_states(st_slice)?
+    }
+    // State restore/copy above can fail; only commit the SSE response once it succeeds.
+    if realtime {
+        if !sr_sse_headers_raw_rid(raw, req.origin, rid) {
+            m_close_raw(raw)
+            return false
+        }
+        if is_anthropic && !sr_anthropic_start(raw, model_id, n_prompt) {
+            m_close_raw(raw)
+            return false
+        }
     }
     let keep_sys = (best_mode == 5u64 || best_mode == 6u64) && donor_slot == si &&
         slots[si].sys_snap_valid && slots[si].sys_pcache.len() > 0u64 &&
@@ -1940,7 +1955,7 @@ priv fn m_handle_request(
     slots[si].seq = Vec.new()
     let pi: u64 = 0
     while pi < n_prompt {
-        push_u32(mut slots[si].seq, pids[pi])
+        vein.api_core.push_u32(mut slots[si].seq, pids[pi])
         pi += 1
     }
     slots[si].max_tokens = mt
@@ -1958,11 +1973,11 @@ priv fn m_handle_request(
     slots[si].stop_bytes = stop_bytes
     slots[si].realtime = realtime
     slots[si].stream = stream
-    slots[si].anth = AnthStream { open: false, kind: 0u64, idx: 0u64 }
+    slots[si].anth = vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 }
     slots[si].out_bytes = Vec.new()
     slots[si].sent_bytes = 0u64
     slots[si].in_think = is_chat && thinking_open
-    slots[si].hold = sr_stream_hold(slots[si].stops[..])
+    slots[si].hold = vein.api_core.sr_stream_hold(slots[si].stops[..])
     slots[si].produced = 0u64
     slots[si].finish = "length"
     slots[si].stop_seq = ""
@@ -2154,15 +2169,13 @@ priv fn m_pack_step(
 /// `pbuf`; require a pair when idle, but allow a single fresh prompt while
 /// decode is active so busy servers can overlap prefill with decode.
 priv fn m_pack_policy(active: u64, prefilling: u64) -> (bool, u64) {
-    let allow = prefilling == 0u64
-    let min_group = if active > 0u64 { 1u64 } else { 2u64 }
-    (allow, min_group)
+    vein.pack_policy.pack_policy(active, prefilling)
 }
 
 /// A fresh prompt fits a packed pass if it is within the 96..MAX_TOKENS
 /// eligibility window and the group still fits one MAX_TOKENS pass.
 priv fn m_pack_eligible(base: u64, n_prompt: u64, total: u64) -> bool {
-    base == 0u64 && n_prompt >= 96u64 && n_prompt <= MAX_TOKENS && total + n_prompt <= MAX_TOKENS
+    vein.pack_policy.pack_eligible(base, n_prompt, total)
 }
 
 /// Prefill pending completions. Fresh prompts of 96..4096 tokens are packed
@@ -2370,7 +2383,19 @@ priv fn m_step_conns(
                     std.sys.IoError { .. } => false,
                 }
                 sr_prepare_write(c.raw)
-                let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, cache_dir, cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
+                let close_needed = try {
+                    let _ = m_handle_request(req, c.raw, tok, eos, think_end_id, model_id, chat_tmpl, webui_path, cache_dir, cache_max, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, d2_slots, mut sw)?
+                    false
+                } catch {
+                    std.Malformed { .. } => {
+                        let _ = sr_http_raw(c.raw, 500u64, "application/json", vein.api_core.sr_json_error_body("internal error"), "")
+                        true
+                    },
+                    std.sys.IoError { .. } => true,
+                }
+                if close_needed {
+                    m_close_raw(c.raw)
+                }
                 did = true
             },
             .Bad => {
@@ -2381,7 +2406,7 @@ priv fn m_step_conns(
                     std.sys.IoError { .. } => false,
                 }
                 sr_prepare_write(c.raw)
-                let _ = sr_http_raw(c.raw, 400u64, "application/json", sr_json_error_body("malformed request"), "")
+                let _ = sr_http_raw(c.raw, 400u64, "application/json", vein.api_core.sr_json_error_body("malformed request"), "")
                 m_close_raw(c.raw)
                 did = true
             },
@@ -2550,9 +2575,6 @@ priv fn m_prefill_step(
     if end < end0 {
         plen = end - cur
     }
-    if plen > PREFILL_SLICE {
-        plen = PREFILL_SLICE
-    }
     if slots[si].pf_use_d2 {
         pbuf.d2_feats = slots[si].pf_feats
     } else {
@@ -2595,9 +2617,6 @@ priv fn m_prefill_step(
         hip_ok(Hip.hipMemcpy(logits_host, plogits_dev, VOCAB * 4, 2i32), 85)?
         return (next_rr, m_prefill_finalize(tok, si, eos, think_end_id, model_id, logits_host, sts_all[..], mut slots, mut pen_counts, mut pen_touched, mut sw)?)
     }
-    if n_prompt - slots[si].pf_at < 96u64 {
-        slots[si].pf_short = true
-    }
     (next_rr, true)
 }
 
@@ -2606,7 +2625,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     let prompt_cache_dir = if prompt_cache_root.len() > 0u64 {
         let d = prompt_cache_root.clone()
         d.push("/m")
-        d.push_u64(m_model_cache_key(path0.clone(), path1.clone(), model_id.clone()))
+        d.push_u64(m_model_cache_key(path0, path1, model_id))
         d
     } else {
         ""
@@ -2614,7 +2633,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     let prompt_cache_max = m_disk_max_from_mb(std.sys.Env.var("VEIN_PROMPT_CACHE_MAX_MB") ?? "")
     if prompt_cache_dir.len() > 0u64 {
         let _ = try {
-            std.sys.Fs.make_dir_all(prompt_cache_dir.clone())?
+            std.sys.Fs.make_dir_all(prompt_cache_dir)?
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -2980,7 +2999,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             if matched != 0u64 {
                 let cc: u64 = 0
                 while cc < df_copy_w - 1u64 && cstart + cc < pos + 1u64 {
-                    push_u32(mut look, std.bytes.load_u32_le(slots[si].seq[..], (cstart + cc) * 4))
+                    vein.api_core.push_u32(mut look, std.bytes.load_u32_le(slots[si].seq[..], (cstart + cc) * 4))
                     cc += 1u64
                 }
                 copied = cc
@@ -2998,7 +3017,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                 nd = d2_width_at_rate(pv[..], 7u64, df_seen[..], df_hit[..], df_rate, pos)
                 di = 0
                 while di < nd {
-                    push_u32(mut look, dtp.read_at(di))
+                    vein.api_core.push_u32(mut look, dtp.read_at(di))
                     di += 1u64
                 }
             }
@@ -3510,8 +3529,8 @@ test "m_prompt_cache_valid keeps snapshots inside the indexer ring" {
 
 test "m_disk_header round trips geometry and prompt tokens" {
     let prompt: Vec<u8> = Vec.new()
-    push_u32(mut prompt, 11u32)
-    push_u32(mut prompt, 22u32)
+    vein.api_core.push_u32(mut prompt, 11u32)
+    vein.api_core.push_u32(mut prompt, 22u32)
     let h = m_disk_header(prompt[..], 2u64)
     assert h.len() == 56u64 + 8u64
     assert m_disk_geometry_ok(h[..])
@@ -3519,7 +3538,7 @@ test "m_disk_header round trips geometry and prompt tokens" {
     assert std.bytes.load_u64_le(h[..], 16u64) == LAYERS
     assert m_prompt_hash(prompt[..]) == m_prompt_hash(prompt[..])
     let p1: Vec<u8> = Vec.new()
-    push_u32(mut p1, 11u32)
+    vein.api_core.push_u32(mut p1, 11u32)
     assert m_prompt_hash(prompt[..]) != m_prompt_hash(p1[..])
     assert m_disk_path("/tmp/cache", 42u64) == "/tmp/cache/p42.bin"
 }
@@ -3653,6 +3672,17 @@ test "m_model_key_from_parts separates models and shard sizes" {
     assert a != b
     assert a != c
     assert a == m_model_key_from_parts("/a.gguf", "/b.gguf", "qwen4", 10u64, 20u64)
+}
+
+
+test "m_webui_rel_path validates paths and strips queries" {
+    assert m_webui_rel_path("/") is .Some("/index.html")
+    assert m_webui_rel_path("/app.js?v=1") is .Some("/app.js")
+    assert m_webui_rel_path("/assets/logo.svg") is .Some("/assets/logo.svg")
+    assert m_webui_rel_path("/../secret") is .None
+    assert m_webui_rel_path("/a/../b") is .None
+    assert m_webui_rel_path("relative") is .None
+    assert m_webui_rel_path("/a\\b") is .None
 }
 
 

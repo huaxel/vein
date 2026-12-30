@@ -454,8 +454,8 @@ priv fn attn_keys(d: Dec, w: Blk, st: LState) needs { Gufo, Dk } fails { std.Mal
 /// Position bytes for the device: [position, first incomplete block].
 priv fn pos_bytes(t: u64) -> Vec<u8> {
     let pb: Vec<u8> = Vec.new()
-    push_u32(mut pb, t.to_u32())
-    push_u32(mut pb, (t / 4).to_u32())
+    vein.api_core.push_u32(mut pb, t.to_u32())
+    vein.api_core.push_u32(mut pb, (t / 4).to_u32())
     pb
 }
 
@@ -1041,7 +1041,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
     for x in prompt.view_of() {
         seq.push(x)
     }
-    push_u32(mut seq, g0.to_u32())
+    vein.api_core.push_u32(mut seq, g0.to_u32())
     let d = alloc_dec()?
     // one staged GatedDeltaNetBatch record per recurrent layer
     let staged: Vec<LState> = Vec.new()
@@ -1155,7 +1155,7 @@ pub fn run_decode_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, 
         ph[1].push(a - q1)
         ph[2].push(q5 - a)
         ph[3].push(q6 - q5)
-        push_u32(mut seq, g.to_u32())
+        vein.api_core.push_u32(mut seq, g.to_u32())
         wall_ns.push(std.sys.Clock.now() - p0)
         j += 1
     }

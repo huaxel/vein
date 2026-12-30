@@ -334,7 +334,7 @@ priv fn q_i64(v: Vec<i64>, i: u64) -> i64 fails { std.Malformed } {
 }
 
 priv fn q_ints(prefix: [u8], key: str) -> Vec<i64> fails { std.Malformed } {
-    if meta_get_ints(prefix, key)? is .Some(v) { return v }
+    if vein.gguf_quant.meta_get_ints(prefix, key)? is .Some(v) { return v }
     fail std.Malformed { at: 52_002u64 }
 }
 
@@ -343,7 +343,7 @@ priv fn q_int(prefix: [u8], key: str) -> u64 fails { std.Malformed } {
 }
 
 priv fn q_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
-    if meta_find(prefix, key) is .Some((ty, at)) {
+    if vein.gguf_quant.meta_find(prefix, key) is .Some((ty, at)) {
         if ty == 6u32 { return std.f32.from_bits(std.bytes.load_u32_le(prefix, at)) }
         if ty == 12u32 { return std.f64.from_bits(std.bytes.load_u64_le(prefix, at)).to_f32() }
         if ty == 4u32 { return std.bytes.load_u32_le(prefix, at).to_f32() }
@@ -352,7 +352,7 @@ priv fn q_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
 }
 
 priv fn q_strs(prefix: [u8], key: str) -> Vec<str> fails { std.Malformed } {
-    if meta_get_strs(prefix, key)? is .Some(v) { return v }
+    if vein.gguf_quant.meta_get_strs(prefix, key)? is .Some(v) { return v }
     fail std.Malformed { at: 52_004u64 }
 }
 
@@ -384,7 +384,7 @@ priv fn q_dispatch(
     }
 }
 
-priv fn q_tensor(tensors: Map<str, TensorInfo>, name: str) -> TensorInfo fails { std.Malformed } {
+priv fn q_tensor(tensors: Map<str, vein.gguf_quant.TensorInfo>, name: str) -> vein.gguf_quant.TensorInfo fails { std.Malformed } {
     tensors.get(name) ?? fail std.Malformed { at: 52_005u64 }
 }
 
@@ -445,13 +445,13 @@ priv fn q_moe_pipe(e: QEngine, q: u64) -> u64 {
 pub fn q_load_config(model_path: str) -> QConfig needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let prefix = read_prefix(model_path)?
     let block_count = q_int(prefix[..], "qwen35moe.block_count")?
-    let nextn = if meta_get_ints(prefix[..], "qwen35moe.nextn_predict_layers")? is .Some(_) { q_int(prefix[..], "qwen35moe.nextn_predict_layers")? } else { 1u64 }
+    let nextn = if vein.gguf_quant.meta_get_ints(prefix[..], "qwen35moe.nextn_predict_layers")? is .Some(_) { q_int(prefix[..], "qwen35moe.nextn_predict_layers")? } else { 1u64 }
     let n_layer = block_count - nextn
     let n_embd = q_int(prefix[..], "qwen35moe.embedding_length")?
     let n_head = q_int(prefix[..], "qwen35moe.attention.head_count")?
     let n_head_kv = q_int(prefix[..], "qwen35moe.attention.head_count_kv")?
     let head_dim = q_int(prefix[..], "qwen35moe.attention.key_length")?
-    let n_rot = if meta_get_ints(prefix[..], "qwen35moe.rope.dimension_count")? is .Some(_) { q_int(prefix[..], "qwen35moe.rope.dimension_count")? } else { head_dim }
+    let n_rot = if vein.gguf_quant.meta_get_ints(prefix[..], "qwen35moe.rope.dimension_count")? is .Some(_) { q_int(prefix[..], "qwen35moe.rope.dimension_count")? } else { head_dim }
     let rope_base = q_f32(prefix[..], "qwen35moe.rope.freq_base")?.to_f64()
     let eps = q_f32(prefix[..], "qwen35moe.attention.layer_norm_rms_epsilon")?
     let n_expert = q_int(prefix[..], "qwen35moe.expert_count")?
@@ -463,7 +463,7 @@ pub fn q_load_config(model_path: str) -> QConfig needs { std.sys.Fs, std.sys.Env
     let ssm_k_heads = q_int(prefix[..], "qwen35moe.ssm.group_count")?
     let ssm_v_heads = q_int(prefix[..], "qwen35moe.ssm.time_step_rank")?
     let ssm_conv = q_int(prefix[..], "qwen35moe.ssm.conv_kernel")?
-    let full_interval = if meta_get_ints(prefix[..], "qwen35moe.full_attention_interval")? is .Some(_) { q_int(prefix[..], "qwen35moe.full_attention_interval")? } else { 4u64 }
+    let full_interval = if vein.gguf_quant.meta_get_ints(prefix[..], "qwen35moe.full_attention_interval")? is .Some(_) { q_int(prefix[..], "qwen35moe.full_attention_interval")? } else { 4u64 }
     let n_vocab = q_strs(prefix[..], "tokenizer.ggml.tokens")?.len()
     let q4_mask = std.num.parse_u64(std.sys.Env.var("VEIN_Q4") ?? "31") ?? 31u64
     let head_q4 = (std.sys.Env.var("VEIN_HEAD") ?? "q4") == "q4"
@@ -473,7 +473,7 @@ pub fn q_load_config(model_path: str) -> QConfig needs { std.sys.Fs, std.sys.Env
 
 pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
     let cfg = q_load_config(model_path)?
-    let tensors: Map<str, TensorInfo> = Map.new()
+    let tensors: Map<str, vein.gguf_quant.TensorInfo> = Map.new()
     for t in read_tensors(model_path)? {
         tensors.insert(t.name.clone(), t.clone())
     }
@@ -2372,7 +2372,7 @@ pub fn qwen_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, m
 /// tokenize and generate greedy text (up to EOS or `n_gen` tokens).
 pub fn qwen_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     let body = std.sys.Fs.read(request_path)?
-    let text = chat_qwen4_json(body[..])?
+    let text = vein.chat_template.chat_qwen4_json(body[..])?
     qwen_text_gen(model_path, text, n_gen, shader_path, max_ctx)?
 }
 
@@ -2694,7 +2694,7 @@ pub struct QStreamSink {
     pub in_think: bool,
     pub thinking_open: bool,
     pub has_tools: bool,
-    pub st: AnthStream,
+    pub st: vein.api_core.AnthStream,
     pub generated: u64,
     pub prompt_n: u64,
     pub stops: Vec<str>,
@@ -2724,7 +2724,7 @@ fn q_find_sub(hay: [u8], needle: [u8]) -> i64 {
 
 fn q_stops(root: std.json.Value) -> Vec<str> {
     let out: Vec<str> = Vec.new()
-    match jget(root, "stop") {
+    match vein.chat_template.jget(root, "stop") {
         .Some(v) => match v {
             .Str { value } => if value.len() > 0u64 { out.push(value.clone()) },
             .List { items } => {
@@ -2792,7 +2792,7 @@ fn q_stream_check_stop(mut sink: QStreamSink) -> bool {
 
 fn q_stream_anth_advance(mut sink: QStreamSink) -> str {
     let hold = if sink.stopped { 0u64 } else { sink.hold }
-    let (nfrom, nthink, out, nst) = sr_anthropic_step(
+    let (nfrom, nthink, out, nst) = vein.api_core.sr_anthropic_step(
         sink.bytes[..], sink.from, hold, sink.in_think, sink.has_tools, mut sink.st)
     sink.from = nfrom
     sink.in_think = nthink
@@ -2802,17 +2802,17 @@ fn q_stream_anth_advance(mut sink: QStreamSink) -> str {
 
 fn q_stream_anth_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
     if sink.dead { return "" }
-    let (reasoning, shown) = sr_split_think(sink.bytes[..], sink.thinking_open)
-    let calls: Vec<ToolCall> = Vec.new()
+    let (reasoning, shown) = vein.api_core.sr_split_think(sink.bytes[..], sink.thinking_open)
+    let calls: Vec<vein.api_core.ToolCall> = Vec.new()
     let rest = shown.clone()
     if sink.has_tools {
-        let (cp, cc) = sr_parse_tool_calls(shown)
+        let (cp, cc) = vein.api_core.sr_parse_tool_calls(shown)
         rest = cp
         calls = cc
     }
     let finish = if sink.stopped { "stop" } else if sink.generated >= n_gen { "length" } else { "stop" }
-    let stop_reason = sr_anthropic_stop(finish, calls.len(), sink.stop_seq.clone())
-    let (out, nst) = sr_anthropic_finish_frames(
+    let stop_reason = vein.api_core.sr_anthropic_stop(finish, calls.len(), sink.stop_seq)
+    let (out, nst) = vein.api_core.sr_anthropic_finish_frames(
         sink.bytes[..], sink.from, sink.in_think, sink.thinking_open, sink.has_tools,
         rest, calls[..], stop_reason, sink.stop_seq.clone(), sink.generated, mut sink.st)
     sink.st = nst
@@ -2821,7 +2821,7 @@ fn q_stream_anth_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
 
 fn q_stream_completion_advance(mut sink: QStreamSink) -> str {
     let hold = if sink.stopped { 0u64 } else { sink.hold }
-    let safe = sr_safe_stream_len(sink.bytes[..], hold)
+    let safe = vein.api_core.sr_safe_stream_len(sink.bytes[..], hold)
     if safe > sink.from {
         let txt = std.text.from_utf8_lossy(sink.bytes[sink.from..safe])
         sink.from = safe
@@ -2845,15 +2845,15 @@ fn q_stream_completion_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
 }
 
 fn q_has_tools(root: std.json.Value) -> bool {
-    if chat_tool_choice_none(root.clone()) { return false }
-    match jget(root, "tools") {
+    if vein.chat_template.chat_tool_choice_none(root) { return false }
+    match vein.chat_template.jget(root, "tools") {
         .Some(v) => match v { .List { items } => std.buf.len(items) > 0u64, _ => false },
         .None => false,
     }
 }
 
 fn q_stream_oai_advance(mut sink: QStreamSink, hold: u64) -> str {
-    let (nfrom, nthink, out) = sr_openai_step(
+    let (nfrom, nthink, out) = vein.api_core.sr_openai_step(
         true, sink.model, sink.bytes[..], sink.from, hold, sink.in_think, sink.has_tools)
     sink.from = nfrom
     sink.in_think = nthink
@@ -2862,16 +2862,16 @@ fn q_stream_oai_advance(mut sink: QStreamSink, hold: u64) -> str {
 
 fn q_stream_oai_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
     if sink.dead { return "" }
-    let (reasoning, shown) = sr_split_think(sink.bytes[..], sink.thinking_open)
-    let calls: Vec<ToolCall> = Vec.new()
+    let (reasoning, shown) = vein.api_core.sr_split_think(sink.bytes[..], sink.thinking_open)
+    let calls: Vec<vein.api_core.ToolCall> = Vec.new()
     let rest = shown.clone()
     if sink.has_tools {
-        let (cp, cc) = sr_parse_tool_calls(shown)
+        let (cp, cc) = vein.api_core.sr_parse_tool_calls(shown)
         rest = cp
         calls = cc
     }
     let finish = if calls.len() > 0u64 { "tool_calls" } else if sink.stopped { "stop" } else if sink.generated >= n_gen { "length" } else { "stop" }
-    sr_openai_finish_frames(
+    vein.api_core.sr_openai_finish_frames(
         true, sink.model, sink.bytes[..], sink.from, sink.in_think, sink.thinking_open,
         sink.has_tools, rest, calls[..], finish, sink.prompt_n, 0u64, sink.generated, 0u64, 0u64)
 }
@@ -3190,7 +3190,7 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
     (ids.len(), generated, sink.dead)
 }
 
-pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 52_200u64 } }
@@ -3219,7 +3219,7 @@ pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) ->
     q_free(mut e)
 }
 
-priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     let req_opt: Option<HttpRequest> = try {
         .Some(http_read_request(fd)?)
     } catch {
@@ -3252,7 +3252,7 @@ priv fn q_serve_conn(fd: std.os.Fd, mut e: QEngine, st: u64, max_ctx: u64, chat_
             let _ = try {
                 if !hs.headers_sent {
                     if hs.anthropic {
-                        q_send_json_req(fd, "400", sr_anthropic_err_body(400u64, msg), hs.origin, hs.request_id, false)?
+                        q_send_json_req(fd, "400", vein.api_core.sr_anthropic_err_body(400u64, msg), hs.origin, hs.request_id, false)?
                     } else {
                         q_send_error_req(fd, "400", msg, hs.origin, hs.request_id)?
                     }
@@ -3317,27 +3317,27 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
     }
     if m_str == "POST" && p_str == "/v1/messages/count_tokens" {
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
-        let conv = anthropic_to_openai(root)?
-        let prompt = chat_qwen4_root(conv)?
+        let conv = vein.chat_template.anthropic_to_openai(root)?
+        let prompt = vein.chat_template.chat_qwen4_root(conv)?
         let ids = lbt.tokenize_text(st, prompt[..], false, true)?
         q_send_json_req(fd, "200", q_count_tokens_body(ids.len()), origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && p_str == "/v1/messages" {
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
-        let conv = anthropic_to_openai(root)?
-        let (prompt, thinking_open) = chat_qwen4_request(conv.clone())?
-        let mt = q_json_u64(conv.clone(), "max_tokens", 128u64)
+        let conv = vein.chat_template.anthropic_to_openai(root)?
+        let (prompt, thinking_open) = vein.chat_template.chat_qwen4_request(conv)?
+        let mt = q_json_u64(conv, "max_tokens", 128u64)
         let n_gen = if mt == 0u64 { 128u64 } else if mt > 512u64 { 512u64 } else { mt }
-        let sp = q_gen_sample(conv.clone())
-        let has_tools = q_has_tools(conv.clone())
-        let stops = q_stops(conv.clone())
-        if q_json_bool(conv.clone(), "stream") {
+        let sp = q_gen_sample(conv)
+        let has_tools = q_has_tools(conv)
+        let stops = q_stops(conv)
+        if q_json_bool(conv, "stream") {
             let ids = lbt.tokenize_text(st, prompt[..], false, true)?
             if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 52_203u64 } }
-            sse_headers(fd, origin, hs.request_id.clone())?
+            sse_headers(fd, origin, hs.request_id)?
             hs.headers_sent = true
-            q_send_raw_str(fd, sr_anth_start_frame("qwen3.6-35b-a3b", ids.len()))?
+            q_send_raw_str(fd, vein.api_core.sr_anth_start_frame("qwen3.6-35b-a3b", ids.len()))?
             let sink = QStreamSink {
                 anthropic: true,
                 completion: false,
@@ -3348,7 +3348,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
                 in_think: thinking_open,
                 thinking_open: thinking_open,
                 has_tools: has_tools,
-                st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+                st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
                 generated: 0u64,
                 prompt_n: ids.len(),
                 stops: stops.clone(),
@@ -3366,23 +3366,23 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)? } else { qwen_generate_text(mut e, st, prompt, n_gen)? }
         let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
         let rb = std.bytes.of_str(trimmed)
-        let (reasoning, shown0) = sr_split_think(rb[..], thinking_open)
-        let calls: Vec<ToolCall> = Vec.new()
+        let (reasoning, shown0) = vein.api_core.sr_split_think(rb[..], thinking_open)
+        let calls: Vec<vein.api_core.ToolCall> = Vec.new()
         let shown = shown0
         if has_tools {
-            let (rest, cs) = sr_parse_tool_calls(shown)
+            let (rest, cs) = vein.api_core.sr_parse_tool_calls(shown)
             shown = rest
             calls = cs
         }
         let finish = if stop_seq.len() > 0u64 { "stop" } else if r.generated_tokens >= n_gen { "length" } else { "stop" }
-        let stop_reason = sr_anthropic_stop(finish, calls.len(), stop_seq.clone())
-        let resp = sr_anthropic_message(reasoning, shown, calls[..], "qwen3.6-35b-a3b", r.prompt_tokens, r.generated_tokens, stop_reason, stop_seq)
+        let stop_reason = vein.api_core.sr_anthropic_stop(finish, calls.len(), stop_seq)
+        let resp = vein.api_core.sr_anthropic_message(reasoning, shown, calls[..], "qwen3.6-35b-a3b", r.prompt_tokens, r.generated_tokens, stop_reason, stop_seq)
         q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && (p_str == "/v1/chat/completions" || p_str == "/chat/completions") {
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 52_202u64 } }
-        let (text, thinking_open) = chat_qwen4_request(root)?
+        let (text, thinking_open) = vein.chat_template.chat_qwen4_request(root)?
         let has_tools = q_has_tools(root)
         let mt = q_json_u64(root, "max_tokens", 128u64)
         let mt2 = q_json_u64(root, "n_predict", mt)
@@ -3392,7 +3392,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         if q_json_bool(root, "stream") {
             let ids = lbt.tokenize_text(st, text[..], false, true)?
             if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 52_203u64 } }
-            sse_headers(fd, origin, hs.request_id.clone())?
+            sse_headers(fd, origin, hs.request_id)?
             hs.headers_sent = true
             sse_role(fd, "qwen3.6-35b-a3b")?
             let sink = QStreamSink {
@@ -3405,7 +3405,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
                 in_think: thinking_open,
                 thinking_open: thinking_open,
                 has_tools: has_tools,
-                st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+                st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
                 generated: 0u64,
                 prompt_n: ids.len(),
                 stops: stops.clone(),
@@ -3423,25 +3423,25 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, text, n_gen, sp)? } else { qwen_generate_text(mut e, st, text, n_gen)? }
         if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
         let (trimmed, _stop_seq) = q_apply_stops(r.text, stops[..])
-        let calls: Vec<ToolCall> = Vec.new()
+        let calls: Vec<vein.api_core.ToolCall> = Vec.new()
         let shown = trimmed.clone()
         if has_tools {
             let rb = std.bytes.of_str(trimmed)
-            let (reasoning, shown0) = sr_split_think(rb[..], thinking_open)
-            let (rest, cs) = sr_parse_tool_calls(shown0)
+            let (reasoning, shown0) = vein.api_core.sr_split_think(rb[..], thinking_open)
+            let (rest, cs) = vein.api_core.sr_parse_tool_calls(shown0)
             if cs.len() > 0u64 {
                 shown = rest
                 calls = cs
             }
         }
         let resp = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion\",\"model\":\"qwen3.6-35b-a3b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-        resp.push(jstr(shown))
+        resp.push(vein.ledger.jstr(shown))
         if calls.len() > 0u64 {
             resp.push(",\"tool_calls\":")
-            resp.push(sr_tool_calls_json(calls[..]))
+            resp.push(vein.api_core.sr_tool_calls_json(calls[..]))
         }
         resp.push("},\"finish_reason\":")
-        resp.push(jstr(if calls.len() > 0u64 { "tool_calls" } else { "stop" }))
+        resp.push(vein.ledger.jstr(if calls.len() > 0u64 { "tool_calls" } else { "stop" }))
         resp.push("}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
@@ -3460,12 +3460,12 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
         let sp = q_gen_sample(root)
         let stops = q_stops(root)
-        let streaming = q_json_bool(root.clone(), "stream")
+        let streaming = q_json_bool(root, "stream")
         if streaming {
             let ids = lbt.tokenize_text(st, prompt[..], false, true)?
             if ids.len() == 0u64 { fail std.Malformed { at: 52_101u64 } }
             if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_470u64 } }
-            sse_headers(fd, origin, hs.request_id.clone())?
+            sse_headers(fd, origin, hs.request_id)?
             hs.headers_sent = true
             let sink = QStreamSink {
                 anthropic: false,
@@ -3477,7 +3477,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
                 in_think: false,
                 thinking_open: false,
                 has_tools: false,
-                st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+                st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
                 generated: 0u64,
                 prompt_n: ids.len(),
                 stops: stops.clone(),
@@ -3496,7 +3496,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
         let (trimmed, _stop_seq) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"cmpl-vein\",\"object\":\"text_completion\",\"model\":\"qwen3.6-35b-a3b\",\"choices\":[{\"index\":0,\"text\":"
-        resp.push(jstr(trimmed))
+        resp.push(vein.ledger.jstr(trimmed))
         resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
@@ -3530,7 +3530,7 @@ test "q_stream_anth_advance and finish hold back tool calls" {
         in_think: false,
         thinking_open: false,
         has_tools: true,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 1u64,
         prompt_n: 5u64,
         stops: Vec.new(),
@@ -3567,7 +3567,7 @@ test "q_stream_oai_advance and finish hold back tool calls" {
         in_think: false,
         thinking_open: false,
         has_tools: true,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 1u64,
         prompt_n: 5u64,
         stops: Vec.new(),
@@ -3604,7 +3604,7 @@ test "q_stream_anth_advance holds a split tool marker" {
         in_think: false,
         thinking_open: false,
         has_tools: true,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 1u64,
         prompt_n: 5u64,
         stops: Vec.new(),
@@ -3658,7 +3658,7 @@ test "q_stream_check_stop truncates and records stop" {
         in_think: false,
         thinking_open: false,
         has_tools: false,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 1u64,
         prompt_n: 5u64,
         stops: stops,
@@ -3691,7 +3691,7 @@ test "stream stop finish reports stop_sequence and flush prefix" {
         in_think: false,
         thinking_open: false,
         has_tools: false,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 2u64,
         prompt_n: 5u64,
         stops: stops,
@@ -3717,7 +3717,7 @@ test "stream stop finish reports stop_sequence and flush prefix" {
         in_think: false,
         thinking_open: false,
         has_tools: false,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 2u64,
         prompt_n: 5u64,
         stops: stops2,
@@ -3752,13 +3752,13 @@ test "stop helpers ignore empty entries and keep earliest duplicate match" {
 
 test "tool parser handles multiple adjacent and truncated trailing blocks" {
     let raw = "<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=b>\n<parameter=y>\n2\n</parameter>\n</function>\n</tool_call>"
-    let (rest, calls) = sr_parse_tool_calls(raw)
+    let (rest, calls) = vein.api_core.sr_parse_tool_calls(raw)
     assert rest == ""
     assert calls.len() == 2u64
     assert calls[0].name == "a" && calls[0].arguments == "{\"x\":1}"
     assert calls[1].name == "b" && calls[1].arguments == "{\"y\":2}"
     let raw2 = "before <tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call> mid <tool_call>\n<function=bad>"
-    let (rest2, calls2) = sr_parse_tool_calls(raw2)
+    let (rest2, calls2) = vein.api_core.sr_parse_tool_calls(raw2)
     assert calls2.len() == 1u64
     assert rest2.contains("before ") && rest2.contains(" mid <tool_call>") && rest2.contains("<function=bad>")
 
@@ -3776,7 +3776,7 @@ test "tool parser handles multiple adjacent and truncated trailing blocks" {
         in_think: false,
         thinking_open: false,
         has_tools: true,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 1u64,
         prompt_n: 5u64,
         stops: Vec.new(),
@@ -3807,7 +3807,7 @@ test "tool parser handles multiple adjacent and truncated trailing blocks" {
         in_think: false,
         thinking_open: false,
         has_tools: true,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 1u64,
         prompt_n: 5u64,
         stops: Vec.new(),
@@ -3835,7 +3835,7 @@ test "stream stops handle UTF-8 splits, split tokens, and tool holdback" {
         in_think: false,
         thinking_open: false,
         has_tools: false,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 0u64,
         prompt_n: 1u64,
         stops: Vec.new(),
@@ -3870,7 +3870,7 @@ test "stream stops handle UTF-8 splits, split tokens, and tool holdback" {
         in_think: false,
         thinking_open: false,
         has_tools: false,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 0u64,
         prompt_n: 1u64,
         stops: stops.clone(),
@@ -3902,7 +3902,7 @@ test "stream stops handle UTF-8 splits, split tokens, and tool holdback" {
         in_think: false,
         thinking_open: false,
         has_tools: true,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 1u64,
         prompt_n: 1u64,
         stops: stops.clone(),
@@ -3920,8 +3920,8 @@ test "stream stops handle UTF-8 splits, split tokens, and tool holdback" {
 }
 
 test "Anthropic SSE emits ordered blocks and usage totals" {
-    let calls: [ToolCall] = [ToolCall { name: "weather", arguments: "{\"city\":\"Paris\"}" }]
-    let sse = sr_anthropic_sse("think", "hello", calls[..], "model-x", 7u64, 11u64, "tool_use", "")
+    let calls: [vein.api_core.ToolCall] = [vein.api_core.ToolCall { name: "weather", arguments: "{\"city\":\"Paris\"}" }]
+    let sse = vein.api_core.sr_anthropic_sse("think", "hello", calls[..], "model-x", 7u64, 11u64, "tool_use", "")
     let a = sse.split_once("event: message_start")?
     assert a.before.len() == 0u64
     assert a.after.contains("\"input_tokens\":7") && a.after.contains("\"output_tokens\":0")
@@ -3970,7 +3970,7 @@ test "dead stream sink suppresses finish frames and disconnect stops output" {
         in_think: false,
         thinking_open: false,
         has_tools: false,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 1u64,
         prompt_n: 5u64,
         stops: Vec.new(),
@@ -3990,7 +3990,7 @@ test "dead stream sink suppresses finish frames and disconnect stops output" {
         in_think: false,
         thinking_open: false,
         has_tools: false,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 1u64,
         prompt_n: 5u64,
         stops: Vec.new(),
@@ -4021,7 +4021,7 @@ test "q_stream_completion_finish_frames flushes text and done" {
         in_think: false,
         thinking_open: false,
         has_tools: false,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         generated: 1u64,
         prompt_n: 1u64,
         stops: Vec.new(),

@@ -242,7 +242,7 @@ for k in "${COOP_KERNELS[@]}" "${WMMA_KERNELS[@]}"; do
 done
 HSACO+=("$out/blood.hsaco" "$out/simd8.hsaco" "$out/escape8.hsaco")
 # Automated register-spill gate across every gfx1151 code object just built
-python3 -I "$here/check_spills.py" "$ROCM/llvm-readobj" "${HSACO[@]}"
+blood run "$here/check_spills/main.blood" -- "$ROCM/llvm-readobj" "${HSACO[@]}"
 built=("$out/saxpy_blood.spv")
 for k in "${COOP_KERNELS[@]}"; do
   outname=${k##*:}

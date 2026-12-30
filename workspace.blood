@@ -1,7 +1,7 @@
-/// Workspace members: the root CLI, the host-specific package, and the shared
-/// Blood modules both compile against.
+/// Workspace members: the root CLI, pure capability-free libraries under `libs/`,
+/// the shared Blood modules, and the host-specific package.
 Workspace {
-    members: [".", "shared", "gufo_host/host"]
+    members: [".", "libs/*", "shared", "gufo_host/host"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

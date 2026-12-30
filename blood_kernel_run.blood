@@ -21,7 +21,7 @@ pub fn run_blood_saxpy(spv: str, n: u64, placement: u64) -> str needs { std.Unsa
     let state = 0xB100Du64
     let i: u64 = 0
     while i < n {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         // values with full mantissas so a fused multiply-add would differ
         let xv = ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 8.0 - 4.0).to_f32()
@@ -100,7 +100,7 @@ pub fn run_blood_simd8(spv: str, groups: u64, placement: u64, sum_only: bool) ->
     let state = 0x51D8u64
     let i: u64 = 0
     while i < n {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         // a few groups are all zero (eps path) and some lanes are huge or tiny
         let scale = if (i / 8) % 97 == 0 { 0.0 } else if (r & 31u64) == 0 { 1.0e6 } else if (r & 31u64) == 1 { 1.0e-6 } else { 1.0 }
@@ -360,7 +360,7 @@ pub fn run_blood_q8(spv: str, blocks: u64, placement: u64) -> str needs { std.Un
     let state = 0x0A8Bu64
     let i: u64 = 0
     while i < n {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         let b = i / 32
         // block kinds: all zero, one huge outlier, exact half-steps, wide random
@@ -452,7 +452,7 @@ pub fn run_blood_blocksum(spv: str, n: u64, placement: u64) -> str needs { std.U
     let state = 0xB10C5u64
     let i: u64 = 0
     while i < n {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         xp.write_at(i, (r >> 40).to_u32())
         i += 1
@@ -519,14 +519,14 @@ pub fn run_blood_i8gemm(spv: str, m: u64, n: u64, k: u64, placement: u64) -> str
     let state = 0x1A8E5u64
     let i: u64 = 0
     while i < m * k {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         ap.write_at(i, (r & 255u64).to_u8())
         i += 1
     }
     i = 0
     while i < n * k {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         wp.write_at(i, (r & 255u64).to_u8())
         i += 1
@@ -591,7 +591,7 @@ pub fn run_blood_f32sum(spv: str, n: u64, placement: u64) -> str needs { std.Uns
     let state = 0xF325u64
     let i: u64 = 0
     while i < n {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         let v = ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 8.0 - 4.0).to_f32()
         xp.write_at(i, v)
@@ -657,14 +657,14 @@ pub fn run_blood_f32gemm(spv: str, m: u64, n: u64, k: u64, placement: u64) -> st
     let state = 0xF86E1u64
     let i: u64 = 0
     while i < m * k {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         ap.write_at(i, ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 4.0 - 2.0).to_f32())
         i += 1
     }
     i = 0
     while i < n * k {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         wp.write_at(i, ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 4.0 - 2.0).to_f32())
         i += 1
@@ -728,14 +728,14 @@ pub fn run_blood_rmsnorm(spv: str, rows: u64, eps: f32, placement: u64) -> str n
     let state = 0x5253u64
     let i: u64 = 0
     while i < rows * h {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         xp.write_at(i, ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 4.0 - 2.0).to_f32())
         i += 1
     }
     i = 0
     while i < h {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
         wp.write_at(i, ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 2.0 - 1.0).to_f32())
         i += 1

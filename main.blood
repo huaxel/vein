@@ -31,9 +31,9 @@ pub fn root_usage() -> str {
 
 priv fn model_json(
     path: str,
-    geom: ModelGeom,
-    dec: BenchValue,
-    pp: BenchValue,
+    geom: vein.gguf_quant.ModelGeom,
+    dec: vein.ledger.BenchValue,
+    pp: vein.ledger.BenchValue,
     ceiling: f64,
     best: f64,
     peak: f64,
@@ -47,103 +47,103 @@ priv fn model_json(
     let prefill_headroom = peak / prefill_tflops
     let out = "{"
     out.push("\"active_bytes_GB\":")
-    out.push(jf(geom.active_bytes_GB))
+    out.push(vein.ledger.jf(geom.active_bytes_GB))
     out.push(",\"active_params_B\":")
-    out.push(jf(geom.active_params_B))
+    out.push(vein.ledger.jf(geom.active_params_B))
     out.push(",\"arch\":")
-    out.push(jstr(geom.arch))
+    out.push(vein.ledger.jstr(geom.arch))
     out.push(",\"block_count\":")
-    out.push(ju(geom.block_count))
+    out.push(vein.ledger.ju(geom.block_count))
     out.push(",\"decode_bw_GBps\":")
-    out.push(jf(decode_bw))
+    out.push(vein.ledger.jf(decode_bw))
     out.push(",\"decode_headroom_512\":")
-    out.push(jf(decode_headroom))
+    out.push(vein.ledger.jf(decode_headroom))
     out.push(",\"decode_pct_memcpy_512\":")
-    out.push(jf(decode_pct))
+    out.push(vein.ledger.jf(decode_pct))
     out.push(",\"decode_pct_memcpy_best\":")
-    out.push(jf(decode_pct_best))
+    out.push(vein.ledger.jf(decode_pct_best))
     out.push(",\"decode_sd\":")
-    out.push(jf(dec.sd))
+    out.push(vein.ledger.jf(dec.sd))
     out.push(",\"decode_tps\":")
-    out.push(jf(dec.tps))
+    out.push(vein.ledger.jf(dec.tps))
     out.push(",\"expert_count\":")
-    out.push(jopt_u64(geom.expert_count))
+    out.push(vein.ledger.jopt_u64(geom.expert_count))
     out.push(",\"expert_used_count\":")
-    out.push(jopt_u64(geom.expert_used_count))
+    out.push(vein.ledger.jopt_u64(geom.expert_used_count))
     out.push(",\"file_size\":")
-    out.push(ju(geom.file_size))
+    out.push(vein.ledger.ju(geom.file_size))
     out.push(",\"path\":")
-    out.push(jstr(path))
+    out.push(vein.ledger.jstr(path))
     out.push(",\"prefill_headroom\":")
-    out.push(jf(prefill_headroom))
+    out.push(vein.ledger.jf(prefill_headroom))
     out.push(",\"prefill_pct_practical_peak\":")
-    out.push(jf(prefill_pct))
+    out.push(vein.ledger.jf(prefill_pct))
     out.push(",\"prefill_sd\":")
-    out.push(jf(pp.sd))
+    out.push(vein.ledger.jf(pp.sd))
     out.push(",\"prefill_tflops\":")
-    out.push(jf(prefill_tflops))
+    out.push(vein.ledger.jf(prefill_tflops))
     out.push(",\"prefill_tps\":")
-    out.push(jf(pp.tps))
+    out.push(vein.ledger.jf(pp.tps))
     out.push(",\"total_bytes_GB\":")
-    out.push(jf(geom.total_bytes_GB))
+    out.push(vein.ledger.jf(geom.total_bytes_GB))
     out.push(",\"total_params_B\":")
-    out.push(jf(geom.total_params_B))
+    out.push(vein.ledger.jf(geom.total_params_B))
     out.push("}")
     out
 }
 
-priv fn trace_json(tr: TraceSummary) -> str {
+priv fn trace_json(tr: vein.ledger.TraceSummary) -> str {
     let out = "{"
     out.push("\"blocks\":")
-    out.push(jnum_list(tr.blocks))
+    out.push(vein.ledger.jnum_list(tr.blocks))
     out.push(",\"calls_per_token\":")
-    out.push(ju(tr.calls_per_token))
+    out.push(vein.ledger.ju(tr.calls_per_token))
     out.push(",\"dispatch_floor_est_us\":")
-    out.push(jf(tr.dispatch_floor_est_us))
+    out.push(vein.ledger.jf(tr.dispatch_floor_est_us))
     out.push(",\"dispatch_floor_frac\":")
-    out.push(jf(tr.dispatch_floor_frac))
+    out.push(vein.ledger.jf(tr.dispatch_floor_frac))
     out.push(",\"min_op_avg_us\":")
-    out.push(jf(tr.min_op_avg_us))
+    out.push(vein.ledger.jf(tr.min_op_avg_us))
     out.push(",\"op_groups\":")
-    out.push(ju(tr.op_groups))
+    out.push(vein.ledger.ju(tr.op_groups))
     out.push(",\"small_le6_calls\":")
-    out.push(ju(tr.small_le6_calls))
+    out.push(vein.ledger.ju(tr.small_le6_calls))
     out.push(",\"small_le6_frac_us\":")
-    out.push(jf(tr.small_le6_frac_us))
+    out.push(vein.ledger.jf(tr.small_le6_frac_us))
     out.push(",\"small_le6_us\":")
-    out.push(jf(tr.small_le6_us))
+    out.push(vein.ledger.jf(tr.small_le6_us))
     out.push(",\"total_us\":")
-    out.push(jf(tr.total_us))
+    out.push(vein.ledger.jf(tr.total_us))
     out.push("}")
     out
 }
 
-priv fn prefix_json(p: PrefixSummary) -> str {
+priv fn prefix_json(p: vein.ledger.PrefixSummary) -> str {
     let out = "{\"cohorts\":{"
     let first = true
     for c in p.cohorts {
         if !first {
             out.push(",")
         }
-        out.push(jstr(c.hash))
+        out.push(vein.ledger.jstr(c.hash))
         out.push(":{\"engines\":[")
         let efirst = true
         for e in c.engines {
             if !efirst {
                 out.push(",")
             }
-            out.push(jstr(e))
+            out.push(vein.ledger.jstr(e))
             efirst = false
         }
         out.push("],\"files\":")
-        out.push(ju(c.files))
+        out.push(vein.ledger.ju(c.files))
         out.push(",\"hash\":")
-        out.push(jstr(c.hash))
+        out.push(vein.ledger.jstr(c.hash))
         out.push("}")
         first = false
     }
     out.push("},\"files_with_prefix_sha\":")
-    out.push(ju(p.files_with_prefix_sha))
+    out.push(vein.ledger.ju(p.files_with_prefix_sha))
     out.push(",\"sessions\":[")
     let sfirst = true
     for s in p.sessions {
@@ -151,70 +151,70 @@ priv fn prefix_json(p: PrefixSummary) -> str {
             out.push(",")
         }
         out.push("{\"engine\":")
-        out.push(jstr(s.engine))
+        out.push(vein.ledger.jstr(s.engine))
         out.push(",\"file\":")
-        out.push(jstr(s.file))
+        out.push(vein.ledger.jstr(s.file))
         out.push(",\"intra_shared_frac\":")
-        out.push(jf(s.intra_shared_frac))
+        out.push(vein.ledger.jf(s.intra_shared_frac))
         out.push(",\"model\":")
-        out.push(jstr(s.model))
+        out.push(vein.ledger.jstr(s.model))
         out.push(",\"multi_session_shared\":{\"1\":")
-        out.push(jf(s.shared1))
+        out.push(vein.ledger.jf(s.shared1))
         out.push(",\"2\":")
-        out.push(jf(s.shared2))
+        out.push(vein.ledger.jf(s.shared2))
         out.push(",\"4\":")
-        out.push(jf(s.shared4))
+        out.push(vein.ledger.jf(s.shared4))
         out.push("},\"prefix_sha256\":")
-        out.push(jstr(s.prefix_sha256))
+        out.push(vein.ledger.jstr(s.prefix_sha256))
         out.push(",\"prompt_tokens\":")
-        out.push(ju_list(s.prompt_tokens))
+        out.push(vein.ledger.ju_list(s.prompt_tokens))
         out.push(",\"recorded_ttft_s\":")
-        out.push(jnum_list_opt(s.recorded_ttft_s))
+        out.push(vein.ledger.jnum_list_opt(s.recorded_ttft_s))
         out.push(",\"tail_tokens\":")
-        out.push(ju(s.tail_tokens))
+        out.push(vein.ledger.ju(s.tail_tokens))
         out.push(",\"total\":")
-        out.push(ju(s.total))
+        out.push(vein.ledger.ju(s.total))
         out.push(",\"turns\":")
-        out.push(ju(s.turns))
+        out.push(vein.ledger.ju(s.turns))
         out.push(",\"unique\":")
-        out.push(ju(s.unique))
+        out.push(vein.ledger.ju(s.unique))
         out.push("}")
         sfirst = false
     }
     out.push("],\"unique_prefix_hashes\":")
-    out.push(ju(p.unique_prefix_hashes))
+    out.push(vein.ledger.ju(p.unique_prefix_hashes))
     out.push("}")
     out
 }
 
-priv fn op_json(r: OpRow) -> str {
+priv fn op_json(r: vein.ledger.OpRow) -> str {
     let out = "{\"flops_per_run_gflop\":"
-    out.push(jf(r.flops_per_run_gflop))
+    out.push(vein.ledger.jf(r.flops_per_run_gflop))
     match r.label {
         .Some(label) => {
             out.push(",\"label\":")
-            out.push(jstr(label))
+            out.push(vein.ledger.jstr(label))
         },
         .None => (),
     }
     out.push(",\"op\":")
-    out.push(jstr(r.op))
+    out.push(vein.ledger.jstr(r.op))
     out.push(",\"params\":")
-    out.push(jstr(r.params))
+    out.push(vein.ledger.jstr(r.params))
     out.push(",\"runs\":")
-    out.push(ju(r.runs))
+    out.push(vein.ledger.ju(r.runs))
     out.push(",\"shape\":")
-    out.push(jstr(r.shape))
+    out.push(vein.ledger.jstr(r.shape))
     out.push(",\"tflops\":")
-    out.push(jf(r.tflops))
+    out.push(vein.ledger.jf(r.tflops))
     out.push(",\"total_gbps\":")
-    out.push(jf(r.total_gbps))
+    out.push(vein.ledger.jf(r.total_gbps))
     out.push(",\"type\":")
-    out.push(jstr(r.type_name))
+    out.push(vein.ledger.jstr(r.type_name))
     out.push(",\"us\":")
-    out.push(jf(r.us))
+    out.push(vein.ledger.jf(r.us))
     out.push(",\"weight_gbps\":")
-    out.push(jf(r.weight_gbps))
+    out.push(vein.ledger.jf(r.weight_gbps))
     out.push("}")
     out
 }
@@ -226,7 +226,7 @@ priv fn path_join2(a: str, b: str) -> str {
     p
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Poll } {
     try {
         let args = std.os.args()
     if cli_help_requested(args[..]) {
@@ -273,11 +273,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let n_exp = g0.expert_count ?? 1u64
         let n_used = g0.expert_used_count ?? 1u64
         let frac = n_used.to_f64() / n_exp.to_f64()
-        let g = PrefillGeom { routed_params: 0.0, dense_params: 0.0, head_params: 0.0, mtp_params: 0.0, vector_params: 0.0, lookup_params: 0.0 }
+        let g = vein.gguf_quant.PrefillGeom { routed_params: 0.0, dense_params: 0.0, head_params: 0.0, mtp_params: 0.0, vector_params: 0.0, lookup_params: 0.0 }
         let i: u64 = 1
         while i < args.len() {
             for t in read_tensors(args[i].clone())? {
-                prefill_classify(t.name, t.dims, frac, mut g)
+                vein.gguf_quant.prefill_classify(t.name, t.dims, frac, mut g)
             }
             i += 1
         }
@@ -348,27 +348,27 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let g = read_geometry(args[1].clone())?
         let i: u64 = 2
         while i < args.len() {
-            g = merge_geometry(g, read_geometry(args[i].clone())?)
+            g = vein.gguf_quant.merge_geometry(g, read_geometry(args[i].clone())?)
             i += 1
         }
         let out = "{\"arch\":"
-        out.push(jstr(g.arch))
+        out.push(vein.ledger.jstr(g.arch))
         out.push(",\"block_count\":")
-        out.push(ju(g.block_count))
+        out.push(vein.ledger.ju(g.block_count))
         out.push(",\"expert_count\":")
-        out.push(jopt_u64(g.expert_count))
+        out.push(vein.ledger.jopt_u64(g.expert_count))
         out.push(",\"expert_used_count\":")
-        out.push(jopt_u64(g.expert_used_count))
+        out.push(vein.ledger.jopt_u64(g.expert_used_count))
         out.push(",\"total_params_B\":")
-        out.push(jf(g.total_params_B))
+        out.push(vein.ledger.jf(g.total_params_B))
         out.push(",\"active_params_B\":")
-        out.push(jf(g.active_params_B))
+        out.push(vein.ledger.jf(g.active_params_B))
         out.push(",\"total_bytes_GB\":")
-        out.push(jf(g.total_bytes_GB))
+        out.push(vein.ledger.jf(g.total_bytes_GB))
         out.push(",\"active_bytes_GB\":")
-        out.push(jf(g.active_bytes_GB))
+        out.push(vein.ledger.jf(g.active_bytes_GB))
         out.push(",\"file_size\":")
-        out.push(ju(g.file_size))
+        out.push(vein.ledger.ju(g.file_size))
         out.push("}\n")
         std.sys.Stdio.write_out(out)?
         return 0u8
@@ -430,7 +430,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     if args.len() >= 2 && args[0] == "chat-format" {
         // chat-format REQUEST.json: render an OpenAI-style request with the Qwen4 template
         let body = std.sys.Fs.read(args[1].clone())?
-        let text = chat_qwen4_json(body[..])?
+        let text = vein.chat_template.chat_qwen4_json(body[..])?
         std.sys.Stdio.write_out(text)?
         return 0u8
     }
@@ -461,7 +461,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     if k > 0u64 {
                         o.push(", ")
                     }
-                    o.push(ju(ids[k].to_u64()))
+                    o.push(vein.ledger.ju(ids[k].to_u64()))
                     k += 1
                 }
                 o.push("]\n")
@@ -481,7 +481,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 let fd = std.sys.Fs.open(args[1].clone(), std.sys.OpenHow.ReadNonBlock)?
                 defer std.sys.Fs.close_quiet(move fd)
                 let data = std.sys.Fs.read_exact_at(fd, t.offset, t.nbytes)?
-                let (blocks, bad, max_d, max_m) = q4k_scan(data)
+                let (blocks, bad, max_d, max_m) = vein.gguf_quant.q4k_scan(data)
                 let out = t.name.clone()
                 out.push(" type=")
                 out.push_u64(t.ggml_type.to_u64())
@@ -780,7 +780,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             }
             if what == "format" && args.len() >= 4 {
                 let body = std.sys.Fs.read(args[3].clone())?
-                let text = chat_gemma4_json(body[..])?
+                let text = vein.chat_template.chat_gemma4_json(body[..])?
                 std.sys.Stdio.write_out(text)?
                 return 0u8
             }
@@ -1268,7 +1268,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     let path_like = first.contains("/") || first == "." || first == ".."
     if !path_like {
         let is_dir = try {
-            let st = std.sys.Fs.stat(first.clone())?
+            let st = std.sys.Fs.stat(first)?
             st.kind is .Dir
         } catch {
             std.sys.IoError { .. } => false,
@@ -1304,13 +1304,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         if !first_size {
             sizes_body.push(",")
         }
-        sizes_body.push(jstr(ju(s.size_mib)))
+        sizes_body.push(vein.ledger.jstr(vein.ledger.ju(s.size_mib)))
         sizes_body.push(":{\"max\":")
-        sizes_body.push(jf(s.max))
+        sizes_body.push(vein.ledger.jf(s.max))
         sizes_body.push(",\"median\":")
-        sizes_body.push(jf(s.median))
+        sizes_body.push(vein.ledger.jf(s.median))
         sizes_body.push(",\"min\":")
-        sizes_body.push(jf(s.min))
+        sizes_body.push(vein.ledger.jf(s.min))
         sizes_body.push("}")
         first_size = false
     }
@@ -1318,11 +1318,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     if ceiling == 0.0 {
         fail std.Malformed { at: 0 }
     }
-    mem_out.push(jf(best))
+    mem_out.push(vein.ledger.jf(best))
     mem_out.push(",\"ceiling_512MiB\":")
-    mem_out.push(jf(ceiling))
+    mem_out.push(vein.ledger.jf(ceiling))
     mem_out.push(",\"read_sum_rows_GBps\":")
-    mem_out.push(jf(read_gbps))
+    mem_out.push(vein.ledger.jf(read_gbps))
     mem_out.push(",\"sizes\":")
     mem_out.push(sizes_body)
     mem_out.push("}")
@@ -1385,7 +1385,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         if !mfirst {
             models.push(",")
         }
-        models.push(jstr(label.clone()))
+        models.push(vein.ledger.jstr(label.clone()))
         models.push(":")
         models.push(model_json(model_path.clone(), geom, dec, pp, ceiling, best, peak))
         mfirst = false
@@ -1462,7 +1462,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         }
     }
     ledger.push("{\"practical_coopmat_tflops\":")
-    ledger.push(jf(peak))
+    ledger.push(vein.ledger.jf(peak))
     ledger.push("}\n")
     std.sys.write_text(path_join2(exp_dir, "ledger.jsonl"), ledger)?
 
@@ -1487,7 +1487,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         i += 1
     }
     analysis.push(",\"practical_coopmat_tflops\":")
-    analysis.push(jf(peak))
+    analysis.push(vein.ledger.jf(peak))
     analysis.push("}")
     std.sys.write_text(path_join2(runs, "analysis.json"), analysis)?
 

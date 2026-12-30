@@ -1,0 +1,5 @@
+Package {
+    name: "gguf_quant"
+    caps: []
+    deps: [Dep { name: "gguf", source: .Blood }]
+}

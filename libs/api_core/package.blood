@@ -1,0 +1,7 @@
+Package {
+    name: "api_core"
+    caps: []
+    deps: [
+        Dep { name: "chat_template", source: .Path { path: "../chat_template" } }
+    ]
+}

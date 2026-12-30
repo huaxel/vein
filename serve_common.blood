@@ -33,6 +33,7 @@ pub const Q_HTTP_MAX_BODY: u64 = 4_194_304u64
 pub const Q_HTTP_MAX_HEADERS: u64 = 256u64
 pub const Q_HTTP_MAX_METHOD: u64 = 16u64
 pub const Q_HTTP_MAX_PATH: u64 = 2048u64
+pub const Q_HTTP_READ_TIMEOUT_NS: u64 = 5_000_000_000u64
 
 pub struct QHttpScan {
     pub complete: bool,
@@ -163,7 +164,7 @@ pub fn http_malformed_status_message(at: u64) -> str {
 }
 
 pub fn q_json_u64(v: std.json.Value, key: str, default: u64) -> u64 {
-    match jget(v, key) {
+    match vein.chat_template.jget(v, key) {
         .Some(x) => match x {
             .Number { value } => std.num.parse_u64(value.text) ?? default,
             _ => default,
@@ -173,7 +174,7 @@ pub fn q_json_u64(v: std.json.Value, key: str, default: u64) -> u64 {
 }
 
 pub fn q_json_str(v: std.json.Value, key: str) -> str {
-    match jget(v, key) {
+    match vein.chat_template.jget(v, key) {
         .Some(x) => match x {
             .Str { value } => value,
             _ => "",
@@ -183,7 +184,7 @@ pub fn q_json_str(v: std.json.Value, key: str) -> str {
 }
 
 pub fn q_json_f64(v: std.json.Value, key: str, default: f64) -> f64 {
-    match jget(v, key) {
+    match vein.chat_template.jget(v, key) {
         .Some(x) => match x {
             .Number { value } => std.num.parse_f64(value.text) ?? default,
             _ => default,
@@ -269,7 +270,7 @@ pub fn q_sample_next(mut w: lbs.Work, ptr: u64, n: u64, sp: GenSample, rng: u64)
 }
 
 pub fn q_json_bool(v: std.json.Value, key: str) -> bool {
-    match jget(v, key) {
+    match vein.chat_template.jget(v, key) {
         .Some(x) => match x {
             .Bool { value } => value,
             _ => false,
@@ -279,7 +280,7 @@ pub fn q_json_bool(v: std.json.Value, key: str) -> bool {
 }
 
 pub fn q_json_bool_or(v: std.json.Value, key: str, default: bool) -> bool {
-    match jget(v, key) {
+    match vein.chat_template.jget(v, key) {
         .Some(x) => match x {
             .Bool { value } => value,
             _ => default,
@@ -292,16 +293,16 @@ pub const Q_MODEL_CREATED: u64 = 1_700_000_000u64
 pub const Q_REQUEST_ID_MAX: u64 = 128u64
 
 pub fn q_request_id(raw: str) -> str {
-    sr_request_id(raw)
+    vein.api_core.sr_request_id(raw)
 }
 
 pub fn q_models_body(model_id: str, owned_by: str) -> str {
     let b = "{\"object\":\"list\",\"data\":[{\"id\":"
-    b.push(jstr(model_id))
+    b.push(vein.ledger.jstr(model_id))
     b.push(",\"object\":\"model\",\"created\":")
     b.push_u64(Q_MODEL_CREATED)
     b.push(",\"owned_by\":")
-    b.push(jstr(owned_by))
+    b.push(vein.ledger.jstr(owned_by))
     b.push("}]}")
     b
 }
@@ -316,7 +317,7 @@ pub fn q_parse_tokenize_body(body: [u8]) -> QTokenizeReq fails { std.Malformed }
     let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 54_003u64 } }
     let content = ""
     let have = false
-    match jget(root.clone(), "content") {
+    match vein.chat_template.jget(root, "content") {
         .Some(x) => match x {
             .Str { value } => {
                 content = value
@@ -329,7 +330,7 @@ pub fn q_parse_tokenize_body(body: [u8]) -> QTokenizeReq fails { std.Malformed }
     if !have { fail std.Malformed { at: 54_001u64 } }
     QTokenizeReq {
         content: content,
-        add_special: q_json_bool_or(root.clone(), "add_special", true),
+        add_special: q_json_bool_or(root, "add_special", true),
         parse_special: q_json_bool_or(root, "parse_special", true),
     }
 }
@@ -348,20 +349,7 @@ pub fn sse_send(fd: std.os.Fd, data: str) -> () needs { std.sys.Net } fails { st
 }
 
 pub fn q_sse_headers(origin: str, request_id: str) -> str {
-    let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store"
-    let rid = q_request_id(request_id)
-    if rid.len() > 0u64 {
-        h.push("\r\nX-Request-Id: ")
-        h.push(rid)
-    }
-    let co = http_cors_origin(origin)
-    if co.len() > 0u64 {
-        h.push("\r\nAccess-Control-Allow-Origin: ")
-        h.push(co)
-        h.push("\r\nVary: Origin")
-    }
-    h.push("\r\nConnection: close\r\n\r\n")
-    h
+    vein.api_core.sr_sse_head_rid(origin, request_id)
 }
 
 pub fn sse_headers(fd: std.os.Fd, origin: str, request_id: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
@@ -372,14 +360,14 @@ pub fn sse_headers(fd: std.os.Fd, origin: str, request_id: str) -> () needs { st
 
 pub fn sse_role(fd: std.os.Fd, model: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-    ev.push(jstr(model))
+    ev.push(vein.ledger.jstr(model))
     ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}")
     sse_send(fd, ev)?
 }
 
 pub fn sse_finish(fd: std.os.Fd, model: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-    ev.push(jstr(model))
+    ev.push(vein.ledger.jstr(model))
     ev.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}")
     sse_send(fd, ev)?
     sse_send(fd, "[DONE]")?
@@ -390,9 +378,9 @@ pub fn sse_emit_token(st: u64, tok: u32, fd: std.os.Fd, model: str, mut pending:
     let txt = std.text.from_utf8_slice(pending[..]) ?? ""
     if txt.len() > 0u64 {
         let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-        ev.push(jstr(model))
+        ev.push(vein.ledger.jstr(model))
         ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-        ev.push(jstr(txt))
+        ev.push(vein.ledger.jstr(txt))
         ev.push("},\"finish_reason\":null}]}")
         sse_send(fd, ev)?
         pending.clear()
@@ -404,9 +392,9 @@ pub fn sse_emit_pending(fd: std.os.Fd, model: str, pending: Vec<u8>) needs { std
         let txt = std.text.from_utf8_lossy(pending[..])
         if txt.len() > 0u64 {
             let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-            ev.push(jstr(model))
+            ev.push(vein.ledger.jstr(model))
             ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-            ev.push(jstr(txt))
+            ev.push(vein.ledger.jstr(txt))
             ev.push("},\"finish_reason\":null}]}")
             sse_send(fd, ev)?
         }
@@ -417,9 +405,9 @@ pub fn sse_emit_pending(fd: std.os.Fd, model: str, pending: Vec<u8>) needs { std
 pub fn sse_emit_text(fd: std.os.Fd, model: str, txt: str) needs { std.sys.Net } fails { std.sys.IoError } {
     if txt.len() == 0u64 { return () }
     let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
-    ev.push(jstr(model))
+    ev.push(vein.ledger.jstr(model))
     ev.push(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
-    ev.push(jstr(txt))
+    ev.push(vein.ledger.jstr(txt))
     ev.push("},\"finish_reason\":null}]}")
     sse_send(fd, ev)?
 }
@@ -427,9 +415,9 @@ pub fn sse_emit_text(fd: std.os.Fd, model: str, txt: str) needs { std.sys.Net } 
 /// OpenAI text-completion SSE payload for a non-empty delta.
 pub fn sse_completion_chunk(model: str, txt: str) -> str {
     let ev = "{\"id\":\"cmpl-vein\",\"object\":\"text_completion\",\"model\":"
-    ev.push(jstr(model))
+    ev.push(vein.ledger.jstr(model))
     ev.push(",\"choices\":[{\"index\":0,\"text\":")
-    ev.push(jstr(txt))
+    ev.push(vein.ledger.jstr(txt))
     ev.push(",\"finish_reason\":null}]}")
     ev
 }
@@ -437,7 +425,7 @@ pub fn sse_completion_chunk(model: str, txt: str) -> str {
 /// Final OpenAI text-completion SSE payload before `[DONE]`.
 pub fn sse_completion_stop(model: str) -> str {
     let ev = "{\"id\":\"cmpl-vein\",\"object\":\"text_completion\",\"model\":"
-    ev.push(jstr(model))
+    ev.push(vein.ledger.jstr(model))
     ev.push(",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}")
     ev
 }
@@ -495,7 +483,7 @@ pub struct G4StreamSink {
     pub anthropic: bool,
     pub has_tools: bool,
     pub prompt_n: u64,
-    pub st: AnthStream,
+    pub st: vein.api_core.AnthStream,
     pub dead: bool,
     pub stop_seq: str,
     pub think_sent: u64,
@@ -518,7 +506,7 @@ pub fn g4_stream_new(stops: [str], opts: G4StreamOpts) -> G4StreamSink {
         stopped: false, hold: hold, generated: 0u64,
         completion: opts.completion, anthropic: opts.anthropic,
         has_tools: opts.has_tools, prompt_n: opts.prompt_n,
-        st: AnthStream { open: false, kind: 0u64, idx: 0u64 },
+        st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         dead: false, stop_seq: "", think_sent: 0u64, text_sent: 0u64, n_gen: 0u64,
     }
 }
@@ -559,7 +547,7 @@ fn g4_anth_stop_match(bytes: [u8], stops: [str]) -> str {
     let i: u64 = 0u64
     while i < stops.len() {
         let nb = std.bytes.of_str(stops[i])
-        let p = sr_find(bytes, nb[..])
+        let p = vein.api_core.sr_find(bytes, nb[..])
         if p >= 0 && (best < 0 || p < best) {
             best = p
             matched = stops[i].clone()
@@ -572,7 +560,7 @@ fn g4_anth_stop_match(bytes: [u8], stops: [str]) -> str {
 pub fn g4_anth_advance(mut sink: G4StreamSink) -> str {
     if sink.dead { return "" }
     if !sink.stopped && sink.stops.len() > 0u64 {
-        let pos = sr_stop_at(sink.bytes[..], sink.stops[..])
+        let pos = vein.api_core.sr_stop_at(sink.bytes[..], sink.stops[..])
         if pos >= 0 {
             sink.stop_seq = g4_anth_stop_match(sink.bytes[..], sink.stops[..])
             sink.stopped = true
@@ -596,32 +584,32 @@ pub fn g4_anth_advance(mut sink: G4StreamSink) -> str {
     let (reasoning, shown_full, thinking_open) = q_g4_split_think_bytes(raw)
     let rb = std.bytes.of_str(reasoning)
     let sb = std.bytes.of_str(shown_full)
-    let stop_hold = sr_stream_hold(sink.stops[..])
+    let stop_hold = vein.api_core.sr_stream_hold(sink.stops[..])
     let out = ""
     let safe_r: u64 = if thinking_open {
         let h = if stop_hold > 10u64 { stop_hold } else { 10u64 }
-        sr_safe_stream_len(rb[..], h)
+        vein.api_core.sr_safe_stream_len(rb[..], h)
     } else { rb.len() }
     if safe_r > sink.think_sent {
         let txt = std.text.from_utf8_lossy(rb[sink.think_sent..safe_r])
-        sink.st = sr_anthropic_append_text(mut out, mut sink.st, txt, true)
+        sink.st = vein.api_core.sr_anthropic_append_text(mut out, mut sink.st, txt, true)
         sink.think_sent = safe_r
     }
     let safe_s: u64 = if sink.has_tools {
         let marker = std.bytes.of_str("<|tool_call>")
-        let mp = sr_find(sb[..], marker[..])
+        let mp = vein.api_core.sr_find(sb[..], marker[..])
         if mp >= 0 {
             mp.to_u64()
         } else {
             let h = if stop_hold > 12u64 { stop_hold } else { 12u64 }
-            sr_safe_stream_len(sb[..], h)
+            vein.api_core.sr_safe_stream_len(sb[..], h)
         }
     } else {
-        sr_safe_stream_len(sb[..], stop_hold)
+        vein.api_core.sr_safe_stream_len(sb[..], stop_hold)
     }
     if safe_s > sink.text_sent {
         let txt = std.text.from_utf8_lossy(sb[sink.text_sent..safe_s])
-        sink.st = sr_anthropic_append_text(mut out, mut sink.st, txt, false)
+        sink.st = vein.api_core.sr_anthropic_append_text(mut out, mut sink.st, txt, false)
         sink.text_sent = safe_s
     }
     out
@@ -630,7 +618,7 @@ pub fn g4_anth_advance(mut sink: G4StreamSink) -> str {
 pub fn g4_anth_finish(mut sink: G4StreamSink) -> str {
     if sink.dead { return "" }
     if !sink.stopped && sink.stops.len() > 0u64 {
-        let pos = sr_stop_at(sink.bytes[..], sink.stops[..])
+        let pos = vein.api_core.sr_stop_at(sink.bytes[..], sink.stops[..])
         if pos >= 0 {
             sink.stop_seq = g4_anth_stop_match(sink.bytes[..], sink.stops[..])
             sink.stopped = true
@@ -640,7 +628,7 @@ pub fn g4_anth_finish(mut sink: G4StreamSink) -> str {
     let raw = sink.bytes[..]
     let (reasoning, shown_full, _open) = q_g4_split_think_bytes(raw)
     let rb = std.bytes.of_str(reasoning)
-    let calls: Vec<ToolCall> = Vec.new()
+    let calls: Vec<vein.api_core.ToolCall> = Vec.new()
     let shown = shown_full.clone()
     if sink.has_tools {
         let (rest, cs) = q_g4_parse_tool_calls(shown_full)
@@ -651,34 +639,34 @@ pub fn g4_anth_finish(mut sink: G4StreamSink) -> str {
     let out = ""
     if sink.think_sent < rb.len() {
         let txt = std.text.from_utf8_lossy(rb[sink.think_sent..])
-        sink.st = sr_anthropic_append_text(mut out, mut sink.st, txt, true)
+        sink.st = vein.api_core.sr_anthropic_append_text(mut out, mut sink.st, txt, true)
         sink.think_sent = rb.len()
     }
     let ts = if sink.text_sent > sb.len() { sb.len() } else { sink.text_sent }
     if ts < sb.len() {
         let txt = std.text.from_utf8_lossy(sb[ts..])
-        sink.st = sr_anthropic_append_text(mut out, mut sink.st, txt, false)
+        sink.st = vein.api_core.sr_anthropic_append_text(mut out, mut sink.st, txt, false)
         sink.text_sent = sb.len()
     }
     if sink.st.open {
-        out.push(sr_anth_stop_frame(sink.st.idx - 1u64))
+        out.push(vein.api_core.sr_anth_stop_frame(sink.st.idx - 1u64))
         sink.st.open = false
         sink.st.kind = 0u64
     }
     if calls.len() == 0u64 && sink.st.idx == 0u64 {
-        out.push(sr_anth_open_frame(0u64, 2u64))
-        out.push(sr_anth_stop_frame(0u64))
+        out.push(vein.api_core.sr_anth_open_frame(0u64, 2u64))
+        out.push(vein.api_core.sr_anth_stop_frame(0u64))
         sink.st.idx = 1u64
     }
     let ci: u64 = 0u64
     while ci < calls.len() {
-        out.push(sr_anth_tool_frames(sink.st.idx, calls[ci]))
+        out.push(vein.api_core.sr_anth_tool_frames(sink.st.idx, calls[ci]))
         sink.st.idx += 1u64
         ci += 1u64
     }
     let finish = if sink.stopped { "stop" } else if sink.generated >= sink.n_gen { "length" } else { "stop" }
-    let stop_reason = sr_anthropic_stop(finish, calls.len(), sink.stop_seq.clone())
-    out.push(sr_anth_end_frames(stop_reason, sink.stop_seq.clone(), sink.generated))
+    let stop_reason = vein.api_core.sr_anthropic_stop(finish, calls.len(), sink.stop_seq)
+    out.push(vein.api_core.sr_anth_end_frames(stop_reason, sink.stop_seq, sink.generated))
     out
 }
 
@@ -711,14 +699,14 @@ pub fn g4_stream_emit(
         return ()
     }
     if sink.stops.len() > 0u64 {
-        let pos = sr_stop_at(sink.bytes[..], sink.stops[..])
+        let pos = vein.api_core.sr_stop_at(sink.bytes[..], sink.stops[..])
         if pos >= 0i64 {
             sink.bytes.truncate(pos.to_u64())
             sink.stopped = true
         }
     }
     let hold = if sink.stopped { 0u64 } else { sink.hold }
-    let safe = sr_safe_stream_len(sink.bytes[..], hold)
+    let safe = vein.api_core.sr_safe_stream_len(sink.bytes[..], hold)
     if safe > sink.from {
         let txt = std.text.from_utf8_lossy(sink.bytes[sink.from..safe])
         if sink.completion {
@@ -768,9 +756,9 @@ pub fn q_props(model_id: str, chat_tmpl: str, total_slots: u64, n_ctx: u64) -> s
     b.push("\"total_slots\":")
     b.push_u64(total_slots)
     b.push(",\"model_path\":")
-    b.push(jstr(model_id))
+    b.push(vein.ledger.jstr(model_id))
     b.push(",\"role\":\"model\",\"modalities\":{\"vision\":false,\"audio\":false,\"video\":false},\"chat_template\":")
-    b.push(jstr(chat_tmpl))
+    b.push(vein.ledger.jstr(chat_tmpl))
     b.push(",\"chat_template_caps\":{\"reasoning_effort_levels\":[\"low\",\"high\",\"xhigh\"]},\"bos_token\":\"\",\"eos_token\":\"\",\"build_info\":\"vein\",\"ui_settings\":{}}")
     b
 }
@@ -868,77 +856,19 @@ pub struct HttpRefusal {
     pub message: str,
 }
 
-fn q_printable_header(s: str) -> bool {
-    let b = std.bytes.of_str(s)[..]
-    let i: u64 = 0
-    while i < b.len {
-        let c = b[i]
-        if c < 32u8 || c > 126u8 { return false }
-        i += 1u64
-    }
-    true
-}
-
-fn q_host_name_ok(host: str, name: str) -> bool {
-    if host == name { return true }
-    let p = name.clone()
-    p.push(":")
-    if !host.starts_with(p) { return false }
-    let hb = std.bytes.of_str(host)
-    let start = p.len()
-    if hb.len() <= start || hb.len() - start > 5u64 { return false }
-    let v = 0u64
-    let i = start
-    while i < hb.len() {
-        let c = hb[i]
-        if c < 48u8 || c > 57u8 { return false }
-        v = v * 10u64 + (c - 48u8).to_u64()
-        i += 1u64
-    }
-    v >= 1u64 && v <= 65535u64
-}
-
-pub fn http_loopback_host(host: str) -> bool {
-    let h = std.text.lower(host)
-    q_host_name_ok(h, "127.0.0.1") || q_host_name_ok(h, "localhost") || q_host_name_ok(h, "[::1]")
-}
-
-fn q_origin_host_ok(o: str, prefix: str) -> bool {
-    if o == prefix { return true }
-    if !o.starts_with(prefix) { return false }
-    let ob = std.bytes.of_str(o)[..]
-    let next = ob[prefix.len()]
-    next == 58u8 || next == 47u8
-}
-
-pub fn http_loopback_origin(origin: str) -> bool {
-    if origin.len() == 0u64 { return true }
-    if !q_printable_header(origin) { return false }
-    let o = std.text.lower(origin)
-    q_origin_host_ok(o, "http://127.0.0.1") || q_origin_host_ok(o, "http://localhost") || q_origin_host_ok(o, "http://[::1]")
-}
-
 pub fn http_cors_origin(origin: str) -> str {
-    if origin.len() == 0u64 || !http_loopback_origin(origin) { return "" }
-    origin.clone()
+    vein.api_core.sr_cors_origin(origin)
 }
 
 /// Reject DNS-rebinding hosts, cross-origin browser requests, and non-JSON POSTs.
 pub fn http_access_refusal(method: str, host: str, origin: str, content_type: str) -> Option<HttpRefusal> {
-    if !http_loopback_host(host) {
-        return .Some(HttpRefusal { status: "403", message: "Host header must name 127.0.0.1 or localhost" })
+    match vein.api_core.sr_access_refusal(method, host, origin, content_type) {
+        .Some(r) => .Some(HttpRefusal {
+            status: if r.status == 403u64 { "403" } else { "415" },
+            message: r.message,
+        }),
+        .None => .None,
     }
-    if !http_loopback_origin(origin) {
-        return .Some(HttpRefusal { status: "403", message: "this Origin is not allowed" })
-    }
-    if method == "POST" {
-        let ct = std.text.lower(content_type)
-        let parts = std.text.split(ct, ";")
-        if parts[0].trim() != "application/json" {
-            return .Some(HttpRefusal { status: "415", message: "Content-Type must be application/json" })
-        }
-    }
-    .None
 }
 
 pub fn http_preflight_path(path: str) -> bool {
@@ -976,7 +906,7 @@ pub fn http_preflight_head(origin: str, acrh: str) -> str {
         head.push("Access-Control-Allow-Origin: ")
         head.push(co)
         head.push("\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
-        let allow = if acrh.len() > 0u64 && q_printable_header(acrh) {
+        let allow = if acrh.len() > 0u64 && vein.api_core.sr_printable_header(acrh) {
             acrh.trim()
         } else {
             "Content-Type, Authorization"
@@ -1075,10 +1005,12 @@ pub fn http_parse_request(raw: [u8]) -> HttpRequest fails { std.Malformed } {
         if hb[i] < 33u8 || hb[i] > 126u8 { fail std.Malformed { at: 53_004u64 } }
         i += 1u64
     }
-    let path_end = i
-    if path_end == path_start { fail std.Malformed { at: 53_003u64 } }
-    if path_end - path_start > Q_HTTP_MAX_PATH { fail std.Malformed { at: 53_004u64 } }
+    let raw_end = i
+    if raw_end == path_start { fail std.Malformed { at: 53_003u64 } }
+    if raw_end - path_start > Q_HTTP_MAX_PATH { fail std.Malformed { at: 53_004u64 } }
     if hb[path_start] != 47u8 { fail std.Malformed { at: 53_004u64 } }
+    let path_end = path_start
+    while path_end < raw_end && hb[path_end] != 63u8 && hb[path_end] != 35u8 { path_end += 1u64 }
     while i < rl_end && hb[i] == 32u8 { i += 1u64 }
     if i < rl_end {
         if rl_end - i < 5u64 || hb[i] != 72u8 || hb[i + 1u64] != 84u8 || hb[i + 2u64] != 84u8 || hb[i + 3u64] != 80u8 || hb[i + 4u64] != 47u8 {
@@ -1114,12 +1046,34 @@ pub fn http_parse_request(raw: [u8]) -> HttpRequest fails { std.Malformed } {
     }
 }
 
-/// Read one request from `fd` until header terminator + Content-Length bytes.
-pub fn http_read_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+/// Read one request from `fd` until header terminator + Content-Length bytes,
+/// waiting at most [[Q_HTTP_READ_TIMEOUT_NS]] for each readiness event.
+pub fn http_read_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
     let rx = std.bytes.Bytes.new()
     let scan = QHttpScan { complete: false, header_end: 0u64, clen: 0u64 }
+    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    let p: std.sys.Poller = std.sys.Poll.open()?
+    defer {
+        let _ = try {
+            std.sys.Poll.close(mut p)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    std.sys.Poll.register(mut p, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let deadline = std.sys.Clock.now().saturating_add(Q_HTTP_READ_TIMEOUT_NS)
     while !scan.complete {
-        let n = std.sys.Net.recv(fd, mut rx)?
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "") }
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+        let ready = std.sys.Poll.wait(mut p, mut evs, Option.Some(deadline - now))?
+        if ready == 0u64 { continue }
+        let n = try {
+            std.sys.Net.recv(fd, mut rx)?
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock || kind is .TimedOut { 0u64 } else { fail std.sys.io(kind, "") },
+        }
         if n == 0u64 { break }
         scan = q_http_scan(rx.view_of())?
     }
@@ -1133,7 +1087,7 @@ pub fn http_read_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fai
 /// Mac JSON error body (`{"error":"..."}`) shared by every error response.
 pub fn q_error_body(message: str) -> str {
     let body = "{\"error\":"
-    body.push(jstr(message))
+    body.push(vein.ledger.jstr(message))
     body.push("}")
     body
 }
@@ -1158,19 +1112,28 @@ pub fn sse_error(fd: std.os.Fd, message: str) -> () needs { std.sys.Net } fails 
 }
 
 
+test "http_parse_request strips query strings from request paths" {
+    let raw = std.bytes.of_str("GET /v1/chat/completions?foo=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    let req = http_parse_request(raw[..])?
+    assert req.method == "GET" && req.path == "/v1/chat/completions"
+    let raw2 = std.bytes.of_str("POST /tokenize?a=b HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}")
+    let req2 = http_parse_request(raw2[..])?
+    assert req2.path == "/tokenize"
+}
+
 test "http_access_refusal and preflight headers enforce loopback JSON requests" {
-    assert http_loopback_host("127.0.0.1") == true
-    assert http_loopback_host("127.0.0.1:8080") == true
-    assert http_loopback_host("LOCALHOST:65535") == true
-    assert http_loopback_host("[::1]:80") == true
-    assert http_loopback_host("127.0.0.1:") == false
-    assert http_loopback_host("127.0.0.1:0") == false
-    assert http_loopback_host("127.0.0.1:65536") == false
-    assert http_loopback_host("127.0.0.1:abc") == false
-    assert http_loopback_host("127.0.0.1:80:90") == false
-    assert http_loopback_host("evil.test") == false
-    assert http_loopback_origin("http://localhost:3000") == true
-    assert http_loopback_origin("https://evil.test") == false
+    assert vein.api_core.sr_loopback_host("127.0.0.1") == true
+    assert vein.api_core.sr_loopback_host("127.0.0.1:8080") == true
+    assert vein.api_core.sr_loopback_host("LOCALHOST:65535") == true
+    assert vein.api_core.sr_loopback_host("[::1]:80") == true
+    assert vein.api_core.sr_loopback_host("127.0.0.1:") == false
+    assert vein.api_core.sr_loopback_host("127.0.0.1:0") == false
+    assert vein.api_core.sr_loopback_host("127.0.0.1:65536") == false
+    assert vein.api_core.sr_loopback_host("127.0.0.1:abc") == false
+    assert vein.api_core.sr_loopback_host("127.0.0.1:80:90") == false
+    assert vein.api_core.sr_loopback_host("evil.test") == false
+    assert vein.api_core.sr_loopback_origin("http://localhost:3000") == true
+    assert vein.api_core.sr_loopback_origin("https://evil.test") == false
     assert http_access_refusal("GET", "127.0.0.1:8080", "", "") is .None
     let bad_host = http_access_refusal("GET", "evil.test", "", "") ?? HttpRefusal { status: "", message: "" }
     assert bad_host.status == "403"
@@ -1192,8 +1155,8 @@ test "q_props and q_tokenize_body render client-compatible payloads" {
     assert p.contains("\"n_ctx\":1024") && p.contains("\"total_slots\":1")
     let pj = std.json.Value.parse_bytes(std.bytes.of_str(p)[..])?
     assert pj.is_object()
-    assert q_json_str(pj.clone(), "chat_template") == tmpl
-    assert q_json_u64(pj.clone(), "total_slots", 0u64) == 1u64
+    assert q_json_str(pj, "chat_template") == tmpl
+    assert q_json_u64(pj, "total_slots", 0u64) == 1u64
     let p_enc = std.json.Value.encode(pj)
     let pj2 = std.json.Value.parse_bytes(std.bytes.of_str(p_enc)[..])?
     assert q_json_str(pj2, "chat_template") == tmpl
@@ -1327,9 +1290,9 @@ fn q_g4_parse_value(b: [u8], start: u64) -> (std.json.Value, u64) fails { std.Ma
 }
 
 /// Parse Gemma4 `<|tool_call>call:NAME{args}<tool_call|>` blocks.
-pub fn q_g4_parse_tool_calls(text: str) -> (str, Vec<ToolCall>) {
+pub fn q_g4_parse_tool_calls(text: str) -> (str, Vec<vein.api_core.ToolCall>) {
     let b = std.bytes.of_str(text)
-    let calls: Vec<ToolCall> = Vec.new()
+    let calls: Vec<vein.api_core.ToolCall> = Vec.new()
     let content: Vec<u8> = Vec.new()
     let cur = 0u64
     let scanning = true
@@ -1362,7 +1325,7 @@ pub fn q_g4_parse_tool_calls(text: str) -> (str, Vec<ToolCall>) {
         }
         if parse_ok && nm.len() > 0u64 {
             let args = std.json.Value.encode(v)
-            calls.push(ToolCall { name: nm, arguments: args })
+            calls.push(vein.api_core.ToolCall { name: nm, arguments: args })
         } else {
             let ci2 = s
             while ci2 < e + 12u64 {
@@ -1384,7 +1347,7 @@ test "q_g4_parse_tool_calls parses gemma4 tool blocks" {
     assert rest == "before  after"
     assert calls.len() == 1u64 && calls[0].name == "weather"
     let v = std.json.Value.parse_bytes(std.bytes.of_str(calls[0].arguments)[..])?
-    let city = match jget(v.clone(), "city") { .Some(.Str { value }) => value, _ => "" }
+    let city = match vein.chat_template.jget(v, "city") { .Some(.Str { value }) => value, _ => "" }
     assert city == "Paris"
     assert calls[0].arguments.contains("\"days\":3") || calls[0].arguments.contains("\"days\": 3")
 }
@@ -1574,7 +1537,7 @@ test "Mac models and props payloads expose stable metadata and template" {
     assert p.contains("\"n_ctx\":4096")
     assert p.contains("\"total_slots\":1")
     let parsed = std.json.Value.parse_bytes(std.bytes.of_str(p)[..])?
-    assert q_json_str(parsed.clone(), "chat_template") == tmpl
+    assert q_json_str(parsed, "chat_template") == tmpl
     assert q_json_u64(parsed, "total_slots", 0u64) == 1u64
 }
 

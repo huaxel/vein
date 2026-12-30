@@ -1,77 +1,20 @@
-/// Build a llama.cpp-equivalent tokenizer from a GGUF metadata prefix
-/// (`gguf.blood`'s `read_prefix`). Only the Qwen4 / Qwen35 byte-level GPT-2
-/// BPE vocabularies are covered by the ported pre-tokenizer (`lbt`).
+/// C-ABI tokenizer state adapters over the pure `vein.bpe_gguf` metadata reader.
+/// Only raw-pointer state creation and file prefix reads stay here.
 namespace phase0
 
 /// Handle to the tokenizer built from `prefix`, or 0 when the file is not a
 /// supported `gpt2` vocab with `tokenizer.ggml.pre` = "qwen4" / "qwen35".
 pub fn tokenizer_open(prefix: [u8]) -> u64 needs { std.Unsafe, lbt.CAlloc } fails { std.Malformed } {
-    let mut_model = ""
-    if meta_get_str(prefix, "tokenizer.ggml.model")? is .Some(model) {
-        mut_model = model
-    } else {
-        return 0u64
+    let v = match vein.bpe_gguf.parse_vocab(prefix)? {
+        .Some(x) => x,
+        .None => return 0u64,
     }
-    let is_gemma = mut_model == "gemma4"
-    if mut_model != "gpt2" && !is_gemma {
-        return 0u64
-    }
-    let pre = ""
-    if meta_get_str(prefix, "tokenizer.ggml.pre")? is .Some(p) {
-        pre = p
-    }
-    if !is_gemma && pre != "qwen4" && pre != "qwen35" {
-        return 0u64
-    }
-    let tokens: Vec<str> = Vec.new()
-    if meta_get_strs(prefix, "tokenizer.ggml.tokens")? is .Some(xs) {
-        tokens = xs
-    }
-    if tokens.len() == 0u64 {
-        fail std.Malformed { at: 62u64 }
-    }
-    let merges: Vec<str> = Vec.new()
-    if meta_get_strs(prefix, "tokenizer.ggml.merges")? is .Some(xs) {
-        merges = xs
-    }
-    let types: Vec<i64> = Vec.new()
-    if meta_get_ints(prefix, "tokenizer.ggml.token_type")? is .Some(xs) {
-        types = xs
-    }
-    let bos: u64 = 0xFFFF_FFFFu64
-    if meta_get_ints(prefix, "tokenizer.ggml.bos_token_id")? is .Some(xs) {
-        if xs.len() > 0u64 {
-            if xs[0] < 0i64 {
-                fail std.Malformed { at: 43u64 }
-            }
-            bos = xs[0].to_u64()
-        }
-    }
-    let eos: u64 = 0xFFFF_FFFFu64
-    if meta_get_ints(prefix, "tokenizer.ggml.eos_token_id")? is .Some(xs) {
-        if xs.len() > 0u64 {
-            if xs[0] < 0i64 {
-                fail std.Malformed { at: 44u64 }
-            }
-            eos = xs[0].to_u64()
-        }
-    }
-    let add_bos = false
-    if meta_get_bool(prefix, "tokenizer.ggml.add_bos_token")? is .Some(v) {
-        add_bos = v
-    }
-    let add_eos = false
-    if meta_get_bool(prefix, "tokenizer.ggml.add_eos_token")? is .Some(v) {
-        add_eos = v
-    }
-    if is_gemma {
-        let st = lbt.create(tokens[..], merges[..], types[..], false, false, bos, eos, add_bos, add_eos)?
-        lbt.set_gemma(st)
-        st
-    } else {
-        let ignore_merges = pre == "qwen4"
-        lbt.create(tokens[..], merges[..], types[..], ignore_merges, true, bos, eos, add_bos, add_eos)?
-    }
+    let st = lbt.create(
+        v.tokens[..], v.merges[..], v.types[..],
+        v.ignore_merges, v.byte_encode, v.bos, v.eos, v.add_bos, v.add_eos,
+    )?
+    if v.is_gemma { lbt.set_gemma(st) }
+    st
 }
 
 /// Same as `tokenizer_open`, reading the first shard's metadata from disk.
@@ -82,11 +25,7 @@ pub fn tokenizer_open_file(path: str) -> u64 needs { std.sys.Fs, std.Unsafe, lbt
 
 /// Read the chat template from a GGUF metadata prefix (empty if absent or not a string).
 pub fn tokenizer_chat_template_prefix(prefix: [u8]) -> str fails { std.Malformed } {
-    if meta_get_str(prefix, "tokenizer.chat_template")? is .Some(s) {
-        s
-    } else {
-        ""
-    }
+    vein.bpe_gguf.chat_template(prefix)?
 }
 
 /// Read the model's chat template string from the first shard's metadata (empty if absent).

@@ -1,0 +1,106 @@
+namespace vein.bpe_gguf
+
+priv fn push_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 255u32).to_u8())
+    b.push(((v >> 8) & 255u32).to_u8())
+    b.push(((v >> 16) & 255u32).to_u8())
+    b.push(((v >> 24) & 255u32).to_u8())
+}
+
+priv fn push_u64(mut b: Vec<u8>, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        b.push(((v >> (i * 8)) & 255u64).to_u8())
+        i += 1
+    }
+}
+
+priv fn push_str(mut b: Vec<u8>, s: str) {
+    let bytes = std.bytes.of_str(s)
+    push_u64(mut b, bytes.len())
+    for x in bytes.view_of() { b.push(x) }
+}
+
+priv fn header(mut b: Vec<u8>, kv_count: u64) {
+    push_u32(mut b, 0x4655_4747u32)
+    push_u32(mut b, 3u32)
+    push_u64(mut b, 0u64)
+    push_u64(mut b, kv_count)
+}
+
+test "parse_vocab reads qwen4 gpt2 metadata without host access" {
+    let b: Vec<u8> = Vec.new()
+    header(mut b, 6u64)
+    push_str(mut b, "tokenizer.ggml.model")
+    push_u32(mut b, 8u32)
+    push_str(mut b, "gpt2")
+    push_str(mut b, "tokenizer.ggml.pre")
+    push_u32(mut b, 8u32)
+    push_str(mut b, "qwen4")
+    push_str(mut b, "tokenizer.ggml.tokens")
+    push_u32(mut b, 9u32)
+    push_u32(mut b, 8u32)
+    push_u64(mut b, 2u64)
+    push_str(mut b, "hello")
+    push_str(mut b, "world")
+    push_str(mut b, "tokenizer.ggml.eos_token_id")
+    push_u32(mut b, 4u32)
+    push_u32(mut b, 7u32)
+    push_str(mut b, "tokenizer.ggml.add_eos_token")
+    push_u32(mut b, 7u32)
+    b.push(1u8)
+    push_str(mut b, "tokenizer.chat_template")
+    push_u32(mut b, 8u32)
+    push_str(mut b, "<|im_start|>{{ messages }}")
+
+    let v = match parse_vocab(b[..])? {
+        .Some(x) => x,
+        .None => fail std.Malformed { at: 1u64 },
+    }
+    assert v.tokens.len() == 2u64 && v.tokens[0] == "hello" && v.tokens[1] == "world"
+    assert v.eos == 7u64 && v.add_eos && !v.add_bos
+    assert v.ignore_merges && v.byte_encode && !v.is_gemma
+    assert chat_template(b[..])? == "<|im_start|>{{ messages }}"
+}
+
+test "parse_vocab refuses unsupported models and reads missing template as empty" {
+    let b: Vec<u8> = Vec.new()
+    header(mut b, 1u64)
+    push_str(mut b, "tokenizer.ggml.model")
+    push_u32(mut b, 8u32)
+    push_str(mut b, "llama")
+    assert parse_vocab(b[..])? is .None
+    assert chat_template(b[..])? == ""
+}
+
+priv fn q_survives_mutated_prefix() -> bool needs { std.Gen } {
+    let len = std.Gen.below(256u64)
+    let buf: Vec<u8> = Vec.new()
+    if std.Gen.below(2u64) == 0u64 && len >= 24u64 {
+        push_u32(mut buf, 0x4655_4747u32)
+        push_u32(mut buf, 3u32)
+        push_u64(mut buf, 0u64)
+        push_u64(mut buf, std.Gen.below(6u64))
+        for _ in 24..len {
+            buf.push(std.Gen.any<u8>())
+        }
+    } else {
+        for _ in 0..len {
+            buf.push(std.Gen.any<u8>())
+        }
+    }
+    let s = buf.view_of()
+    try {
+        let _ = parse_vocab(s)?
+        let _ = chat_template(s)?
+        true
+    } catch {
+        std.Malformed { .. } => true,
+    }
+}
+
+@trials(512)
+@seed(11400714819323198485)
+prop "bpe_gguf survives 512 deterministic mutated prefixes without trapping" {
+    assert q_survives_mutated_prefix()
+}

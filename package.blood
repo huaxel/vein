@@ -14,5 +14,11 @@ Package {
             frameworks: ["Foundation", "Metal"]
         }
     }
-    deps: [Dep { name: "shared", source: .Path { path: "shared" }, allow_ffi: true }]
+    deps: [
+        Dep { name: "shared", source: .Path { path: "shared" }, allow_ffi: true }
+        Dep { name: "gguf_quant", source: .Path { path: "libs/gguf_quant" } }
+        Dep { name: "ledger", source: .Path { path: "libs/ledger" } }
+        Dep { name: "chat_template", source: .Path { path: "libs/chat_template" } }
+        Dep { name: "api_core", source: .Path { path: "libs/api_core" } }
+    ]
 }

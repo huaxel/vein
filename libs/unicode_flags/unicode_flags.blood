@@ -2,7 +2,7 @@
 /// llama.cpp's src/unicode-data.cpp (scripts/gen-unicode-data.py there).
 /// Range i covers [UNICODE_STARTS[i], UNICODE_STARTS[i+1]) with UNICODE_FLAGS[i];
 /// the last range extends to 0x110000. Look up with `flags_of`.
-namespace lbt
+namespace vein.unicode_flags
 
 pub const UNICODE_NUMBER: u32 = 0x0002
 pub const UNICODE_LETTER: u32 = 0x0004

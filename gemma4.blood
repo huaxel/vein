@@ -229,13 +229,13 @@ priv fn g4_dispatch(
     }
 }
 
-priv fn g4_tensor(tensors: Map<str, TensorInfo>, name: str) -> TensorInfo fails { std.Malformed } {
+priv fn g4_tensor(tensors: Map<str, vein.gguf_quant.TensorInfo>, name: str) -> vein.gguf_quant.TensorInfo fails { std.Malformed } {
     let t = tensors.get(name) ?? fail std.Malformed { at: 34_003u64 }
     t
 }
 
 priv fn g4_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
-    if meta_find(prefix, key) is .Some((ty, at)) {
+    if vein.gguf_quant.meta_find(prefix, key) is .Some((ty, at)) {
         if ty == 6u32 {
             return std.f32.from_bits(std.bytes.load_u32_le(prefix, at))
         }
@@ -250,14 +250,14 @@ priv fn g4_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed } {
 }
 
 priv fn g4_ints(prefix: [u8], key: str) -> Vec<i64> fails { std.Malformed } {
-    if meta_get_ints(prefix, key)? is .Some(v) {
+    if vein.gguf_quant.meta_get_ints(prefix, key)? is .Some(v) {
         return v
     }
     fail std.Malformed { at: 34_010u64 }
 }
 
 priv fn g4_strs(prefix: [u8], key: str) -> Vec<str> fails { std.Malformed } {
-    if meta_get_strs(prefix, key)? is .Some(v) {
+    if vein.gguf_quant.meta_get_strs(prefix, key)? is .Some(v) {
         return v
     }
     fail std.Malformed { at: 34_026u64 }
@@ -305,7 +305,7 @@ pub fn g4_load_config(model_path: str) -> G4Config needs { std.sys.Fs } fails { 
 
 pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
     let cfg = g4_load_config(model_path)?
-    let tensors: Map<str, TensorInfo> = Map.new()
+    let tensors: Map<str, vein.gguf_quant.TensorInfo> = Map.new()
     for t in read_tensors(model_path)? {
         tensors.insert(t.name.clone(), t.clone())
     }
@@ -1416,7 +1416,7 @@ pub fn gemma4_gemm_test(model_path: str, shader_path: str, n_tokens: u64, reps: 
         let b: u64 = 0
         while b < nb {
             let blk = base + b * 18u64
-            let d = f16_value(std.ffi.Ptr<u16>.from_raw(blk).read().to_u32())?
+            let d = vein.gguf_quant.f16_value(std.ffi.Ptr<u16>.from_raw(blk).read().to_u32())?
             let j: u64 = 0
             while j < 16u64 {
                 let q = std.ffi.Ptr<u8>.from_raw(blk + 2u64 + j).read()
@@ -2014,7 +2014,7 @@ pub fn gemma4_prefill(model_path: str, ids_path: str, out_path: str, shader_path
 pub fn gemma4_gemm_tensor(model_path: str, tensor_name: str, shader_path: str, n_tokens: u64, reps: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
     let e = g4_load(model_path, shader_path, 512u64)?
     let tensors = read_tensors(model_path)?
-    let found: Vec<TensorInfo> = Vec.new()
+    let found: Vec<vein.gguf_quant.TensorInfo> = Vec.new()
     for t in tensors {
         if t.name == tensor_name {
             found.push(t.clone())
@@ -2253,7 +2253,7 @@ pub fn gemma4_text(model_path: str, prompt_path: str, n_gen: u64, shader_path: s
 
 pub fn gemma4_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError } {
     let body = std.sys.Fs.read(request_path)?
-    let text = chat_gemma4_json(body[..])?
+    let text = vein.chat_template.chat_gemma4_json(body[..])?
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 40_011u64 } }
@@ -2378,7 +2378,7 @@ pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, a
 
 // ---- local OpenAI-compatible HTTP server -----------------------------------
 
-pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, draft_path: str, dshader_path: str, n_draft: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, draft_path: str, dshader_path: str, n_draft: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 40_100u64 } }
@@ -2435,19 +2435,19 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
 }
 
 priv fn g4_has_tools(root: std.json.Value) -> bool {
-    if chat_tool_choice_none(root.clone()) { return false }
-    match jget(root, "tools") {
+    if vein.chat_template.chat_tool_choice_none(root) { return false }
+    match vein.chat_template.jget(root, "tools") {
         .Some(v) => match v { .List { items } => std.buf.len(items) > 0u64, _ => false },
         .None => false,
     }
 }
 
 priv fn g4_anthropic_result(r: QGenText, conv: std.json.Value, model_id: str, n_gen: u64, stream: bool) -> str {
-    let has_tools = g4_has_tools(conv.clone())
-    let stops = q_stops(conv.clone())
+    let has_tools = g4_has_tools(conv)
+    let stops = q_stops(conv)
     let (trimmed, stop_seq) = q_apply_stops(r.text, stops[..])
     let (reasoning, rest0) = q_g4_split_think(trimmed)
-    let calls: Vec<ToolCall> = Vec.new()
+    let calls: Vec<vein.api_core.ToolCall> = Vec.new()
     let shown = rest0.clone()
     if has_tools {
         let (rest, cs) = q_g4_parse_tool_calls(rest0)
@@ -2455,15 +2455,15 @@ priv fn g4_anthropic_result(r: QGenText, conv: std.json.Value, model_id: str, n_
         calls = cs
     }
     let finish = if stop_seq.len() > 0u64 { "stop" } else if r.generated_tokens >= n_gen { "length" } else { "stop" }
-    let stop_reason = sr_anthropic_stop(finish, calls.len(), stop_seq.clone())
+    let stop_reason = vein.api_core.sr_anthropic_stop(finish, calls.len(), stop_seq)
     if stream {
-        sr_anthropic_sse(reasoning, shown, calls[..], model_id, r.prompt_tokens, r.generated_tokens, stop_reason, stop_seq)
+        vein.api_core.sr_anthropic_sse(reasoning, shown, calls[..], model_id, r.prompt_tokens, r.generated_tokens, stop_reason, stop_seq)
     } else {
-        sr_anthropic_message(reasoning, shown, calls[..], model_id, r.prompt_tokens, r.generated_tokens, stop_reason, stop_seq)
+        vein.api_core.sr_anthropic_message(reasoning, shown, calls[..], model_id, r.prompt_tokens, r.generated_tokens, stop_reason, stop_seq)
     }
 }
 
-priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
     let req_opt: Option<HttpRequest> = try {
         .Some(http_read_request(fd)?)
     } catch {
@@ -2496,7 +2496,7 @@ priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str) -
             let _ = try {
                 if !hs.headers_sent {
                     if hs.anthropic {
-                        q_send_json_req(fd, "400", sr_anthropic_err_body(400u64, msg), hs.origin, hs.request_id, false)?
+                        q_send_json_req(fd, "400", vein.api_core.sr_anthropic_err_body(400u64, msg), hs.origin, hs.request_id, false)?
                     } else {
                         q_send_error_req(fd, "400", msg, hs.origin, hs.request_id)?
                     }
@@ -2561,29 +2561,29 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
     }
     if m_str == "POST" && p_str == "/v1/messages/count_tokens" {
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_105u64 } }
-        let conv = anthropic_to_openai(root)?
-        let prompt = chat_gemma4_root(conv)?
+        let conv = vein.chat_template.anthropic_to_openai(root)?
+        let prompt = vein.chat_template.chat_gemma4_root(conv)?
         let ids = lbt.tokenize_text(st, prompt[..], false, true)?
         q_send_json_req(fd, "200", q_count_tokens_body(ids.len()), origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && p_str == "/v1/messages" {
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_106u64 } }
-        let conv = anthropic_to_openai(root)?
-        let prompt = chat_gemma4_root(conv.clone())?
-        let mt = q_json_u64(conv.clone(), "max_tokens", 128u64)
+        let conv = vein.chat_template.anthropic_to_openai(root)?
+        let prompt = vein.chat_template.chat_gemma4_root(conv)?
+        let mt = q_json_u64(conv, "max_tokens", 128u64)
         let n_gen = if mt == 0u64 { 128u64 } else if mt > 512u64 { 512u64 } else { mt }
-        let sp = q_gen_sample(conv.clone())
-        let stops = q_stops(conv.clone())
-        let has_tools = g4_has_tools(conv.clone())
-        let stream = q_json_bool(conv.clone(), "stream")
+        let sp = q_gen_sample(conv)
+        let stops = q_stops(conv)
+        let has_tools = g4_has_tools(conv)
+        let stream = q_json_bool(conv, "stream")
         if stream {
             let ids = lbt.tokenize_text(st, prompt[..], false, true)?
             if ids.len() == 0u64 { fail std.Malformed { at: 40_507u64 } }
             if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_508u64 } }
-            sse_headers(fd, origin, hs.request_id.clone())?
+            sse_headers(fd, origin, hs.request_id)?
             hs.headers_sent = true
-            q_send_raw_str(fd, sr_anth_start_frame("gemma-4-26b-a4b", ids.len()))?
+            q_send_raw_str(fd, vein.api_core.sr_anth_start_frame("gemma-4-26b-a4b", ids.len()))?
             let (p_tok, g_tok) = gemma4_stream_generate(mut e, st, prompt, n_gen, false, sp, stops[..], g4_opts_anthropic(has_tools, ids.len()), fd, "gemma-4-26b-a4b")?
             let _ = p_tok
             let _ = g_tok
@@ -2595,17 +2595,17 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         return ()
     }
     if m_str == "POST" && (p_str == "/v1/chat/completions" || p_str == "/chat/completions") {
-        let text = chat_gemma4_json(body)?
+        let text = vein.chat_template.chat_gemma4_json(body)?
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_102u64 } }
         let mt = q_json_u64(root, "max_tokens", 128u64)
         let mt2 = q_json_u64(root, "n_predict", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
-        let stops = q_stops(root.clone())
+        let stops = q_stops(root)
         let sp = q_gen_sample(root)
         if q_json_bool(root, "stream") {
             let ids = lbt.tokenize_text(st, text[..], false, true)?
             if ids.len() == 0u64 || ids.len() >= e.max_ctx { fail std.Malformed { at: 40_104u64 } }
-            sse_headers(fd, origin, hs.request_id.clone())?
+            sse_headers(fd, origin, hs.request_id)?
             hs.headers_sent = true
             sse_role(fd, "gemma-4-26b-a4b")?
             let (p_tok, g_tok) = gemma4_stream_generate(mut e, st, text, n_gen, false, sp, stops[..], g4_opts_chat(), fd, "gemma-4-26b-a4b")?
@@ -2616,7 +2616,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         let r = if sp.temperature > 0.0f32 { gemma4_generate_text_sampled(mut e, st, text, n_gen, false, sp)? } else { gemma4_generate_text(mut e, st, text, n_gen, false)? }
         let (trimmed, _) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-        resp.push(jstr(trimmed))
+        resp.push(vein.ledger.jstr(trimmed))
         resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
@@ -2633,14 +2633,14 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         let mt = q_json_u64(root, "n_predict", 128u64)
         let mt2 = q_json_u64(root, "max_tokens", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
-        let stops = q_stops(root.clone())
-        let streaming = q_json_bool(root.clone(), "stream")
+        let stops = q_stops(root)
+        let streaming = q_json_bool(root, "stream")
         let sp = q_gen_sample(root)
         if streaming {
             let ids = lbt.tokenize_text(st, prompt[..], true, true)?
             if ids.len() == 0u64 { fail std.Malformed { at: 40_511u64 } }
             if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_515u64 } }
-            sse_headers(fd, origin, hs.request_id.clone())?
+            sse_headers(fd, origin, hs.request_id)?
             hs.headers_sent = true
             let (p_tok, g_tok) = gemma4_stream_generate(mut e, st, prompt, n_gen, true, sp, stops[..], g4_opts_completion(), fd, "gemma-4-26b-a4b")?
             let _ = p_tok
@@ -2650,7 +2650,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         let r = if sp.temperature > 0.0f32 { gemma4_generate_text_sampled(mut e, st, prompt, n_gen, true, sp)? } else { gemma4_generate_text(mut e, st, prompt, n_gen, true)? }
         let (trimmed, _) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
-        resp.push(jstr(trimmed))
+        resp.push(vein.ledger.jstr(trimmed))
         resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
@@ -2664,7 +2664,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
     q_send_error_req(fd, "404", "not found", origin, hs.request_id)?
 }
 
-priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
+priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64, chat_tmpl: str) -> () needs { MetalSys, std.Unsafe, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError } {
     let req_opt: Option<HttpRequest> = try {
         .Some(http_read_request(fd)?)
     } catch {
@@ -2697,7 +2697,7 @@ priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: 
             let _ = try {
                 if !hs.headers_sent {
                     if hs.anthropic {
-                        q_send_json_req(fd, "400", sr_anthropic_err_body(400u64, msg), hs.origin, hs.request_id, false)?
+                        q_send_json_req(fd, "400", vein.api_core.sr_anthropic_err_body(400u64, msg), hs.origin, hs.request_id, false)?
                     } else {
                         q_send_error_req(fd, "400", msg, hs.origin, hs.request_id)?
                     }
@@ -2749,8 +2749,8 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         q_send_json_req(fd, "200", q_props("gemma-4-26b-a4b", chat_tmpl, 1u64, e.max_ctx), origin, hs.request_id, m_str == "HEAD")?
         return ()
     }
-    if m_str == "GET" && p_str == "/slots" {
-        q_send_json_req(fd, "200", "[]", origin, hs.request_id, false)?
+    if (m_str == "GET" || m_str == "HEAD") && p_str == "/slots" {
+        q_send_json_req(fd, "200", "[]", origin, hs.request_id, m_str == "HEAD")?
         return ()
     }
     if m_str == "POST" && p_str == "/tokenize" {
@@ -2762,29 +2762,29 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
     }
     if m_str == "POST" && p_str == "/v1/messages/count_tokens" {
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_505u64 } }
-        let conv = anthropic_to_openai(root)?
-        let prompt = chat_gemma4_root(conv)?
+        let conv = vein.chat_template.anthropic_to_openai(root)?
+        let prompt = vein.chat_template.chat_gemma4_root(conv)?
         let ids = lbt.tokenize_text(st, prompt[..], false, true)?
         q_send_json_req(fd, "200", q_count_tokens_body(ids.len()), origin, hs.request_id, false)?
         return ()
     }
     if m_str == "POST" && p_str == "/v1/messages" {
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_506u64 } }
-        let conv = anthropic_to_openai(root)?
-        let prompt = chat_gemma4_root(conv.clone())?
-        let mt = q_json_u64(conv.clone(), "max_tokens", 128u64)
+        let conv = vein.chat_template.anthropic_to_openai(root)?
+        let prompt = vein.chat_template.chat_gemma4_root(conv)?
+        let mt = q_json_u64(conv, "max_tokens", 128u64)
         let n_gen = if mt == 0u64 { 128u64 } else if mt > 512u64 { 512u64 } else { mt }
-        let stops = q_stops(conv.clone())
-        let sp = q_gen_sample(conv.clone())
-        let has_tools = g4_has_tools(conv.clone())
-        let stream = q_json_bool(conv.clone(), "stream")
+        let stops = q_stops(conv)
+        let sp = q_gen_sample(conv)
+        let has_tools = g4_has_tools(conv)
+        let stream = q_json_bool(conv, "stream")
         let ids = lbt.tokenize_text(st, prompt[..], false, true)?
         if ids.len() == 0u64 { fail std.Malformed { at: 40_507u64 } }
         if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_508u64 } }
         if stream {
-            sse_headers(fd, origin, hs.request_id.clone())?
+            sse_headers(fd, origin, hs.request_id)?
             hs.headers_sent = true
-            q_send_raw_str(fd, sr_anth_start_frame("gemma-4-26b-a4b", ids.len()))?
+            q_send_raw_str(fd, vein.api_core.sr_anth_start_frame("gemma-4-26b-a4b", ids.len()))?
             let opts = g4_opts_anthropic(has_tools, ids.len())
             if sp.temperature > 0.0f32 {
                 let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], opts, true, fd, "gemma-4-26b-a4b")?
@@ -2805,12 +2805,12 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         return ()
     }
     if m_str == "POST" && (p_str == "/v1/chat/completions" || p_str == "/chat/completions") {
-        let text = chat_gemma4_json(body)?
+        let text = vein.chat_template.chat_gemma4_json(body)?
         let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_502u64 } }
         let mt = q_json_u64(root, "max_tokens", 128u64)
         let mt2 = q_json_u64(root, "n_predict", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
-        let stops = q_stops(root.clone())
+        let stops = q_stops(root)
         let sp = q_gen_sample(root)
         let streaming = q_json_bool(root, "stream")
         if sp.temperature > 0.0f32 {
@@ -2818,7 +2818,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             if ids.len() == 0u64 { fail std.Malformed { at: 40_510u64 } }
             if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_512u64 } }
             if streaming {
-                sse_headers(fd, origin, hs.request_id.clone())?
+                sse_headers(fd, origin, hs.request_id)?
                 hs.headers_sent = true
                 sse_role(fd, "gemma-4-26b-a4b")?
                 let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], g4_opts_chat(), true, fd, "gemma-4-26b-a4b")?
@@ -2829,7 +2829,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
             let (trimmed, _) = q_apply_stops(r.text, stops[..])
             let resp = "{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-            resp.push(jstr(trimmed))
+            resp.push(vein.ledger.jstr(trimmed))
             resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
             resp.push_u64(r.prompt_tokens)
             resp.push(",\"completion_tokens\":")
@@ -2844,7 +2844,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         if ids.len() == 0u64 { fail std.Malformed { at: 40_513u64 } }
         if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_514u64 } }
         if streaming {
-            sse_headers(fd, origin, hs.request_id.clone())?
+            sse_headers(fd, origin, hs.request_id)?
             hs.headers_sent = true
             sse_role(fd, "gemma-4-26b-a4b")?
             let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], g4_opts_chat(), true, fd, "gemma-4-26b-a4b")?
@@ -2854,7 +2854,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], g4_opts_chat(), false, fd, "")?
         let (trimmed, _) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-        resp.push(jstr(trimmed))
+        resp.push(vein.ledger.jstr(trimmed))
         resp.push("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")
@@ -2871,14 +2871,14 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         let mt = q_json_u64(root, "n_predict", 128u64)
         let mt2 = q_json_u64(root, "max_tokens", mt)
         let n_gen = if mt2 == 0u64 { 128u64 } else if mt2 > 512u64 { 512u64 } else { mt2 }
-        let stops = q_stops(root.clone())
-        let streaming = q_json_bool(root.clone(), "stream")
+        let stops = q_stops(root)
+        let streaming = q_json_bool(root, "stream")
         let sp = q_gen_sample(root)
         if streaming {
             let ids = lbt.tokenize_text(st, prompt[..], true, true)?
             if ids.len() == 0u64 { fail std.Malformed { at: 40_516u64 } }
             if ids.len() >= e.max_ctx { fail std.Malformed { at: 40_517u64 } }
-            sse_headers(fd, origin, hs.request_id.clone())?
+            sse_headers(fd, origin, hs.request_id)?
             hs.headers_sent = true
             if sp.temperature > 0.0f32 {
                 let r = gemma4_spec_run_sampled(mut e, mut d, st, ids[..], n_gen, n_draft, sp, stops[..], g4_opts_completion(), true, fd, "gemma-4-26b-a4b")?
@@ -2897,7 +2897,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             if r.stats.len() > 0u64 { std.sys.Stdio.eprintln(r.stats) }
             let (trimmed, _) = q_apply_stops(r.text, stops[..])
             let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
-            resp.push(jstr(trimmed))
+            resp.push(vein.ledger.jstr(trimmed))
             resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
             resp.push_u64(r.prompt_tokens)
             resp.push(",\"completion_tokens\":")
@@ -2914,7 +2914,7 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         let r = gemma4_spec_run(mut e, mut d, st, ids[..], n_gen, n_draft, stops[..], g4_opts_chat(), false, fd, "")?
         let (trimmed, _) = q_apply_stops(r.text, stops[..])
         let resp = "{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":"
-        resp.push(jstr(trimmed))
+        resp.push(vein.ledger.jstr(trimmed))
         resp.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
         resp.push_u64(r.prompt_tokens)
         resp.push(",\"completion_tokens\":")

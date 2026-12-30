@@ -1,0 +1,179 @@
+/// Pure, capability-free packed-prefill admission policy for Vein's serving loop.
+///
+/// Mirrors `m_pack_policy` and `m_pack_eligible` in `gufo_host/host/serve_multi.blood`:
+/// packed prefill never runs while the chunked path owns `pbuf`; an idle server requires
+/// a pair of fresh prompts, while a busy server (active decode) may overlap a single
+/// packed prompt with decode. A finite `verify.Model` checks the same rules exhaustively.
+namespace vein.pack_policy
+
+pub const MAX_TOKENS: u64 = 4096
+pub const MIN_PROMPT: u64 = 96
+
+/// `(allow_pack, min_group)` for `active` decoding slots and `prefilling` chunked passes.
+pub fn pack_policy(active: u64, prefilling: u64) -> (bool, u64) {
+    let allow = prefilling == 0u64
+    let min_group = if active > 0u64 { 1u64 } else { 2u64 }
+    (allow, min_group)
+}
+
+/// A fresh prompt of `n_prompt` tokens fits a packed pass with `total` tokens already staged.
+pub fn pack_eligible(base: u64, n_prompt: u64, total: u64) -> bool {
+    base == 0u64
+        && n_prompt >= MIN_PROMPT
+        && n_prompt <= MAX_TOKENS
+        && total + n_prompt <= MAX_TOKENS
+}
+
+/// Configurable bounds for the finite model (`max_tokens` stands in for `MAX_TOKENS`,
+/// `min_prompt` for `MIN_PROMPT`). `m` carries configuration only.
+@derive(Copy, Eq)
+pub struct PolicyModel {
+    pub max_tokens: u64 = 8
+    pub min_prompt: u64 = 2
+    /// Test-only mutation: drop the pass-budget check in `eligible`.
+    pub bug: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub struct State {
+    pub active: u64
+    pub chunked: bool
+    pub pending: u64
+    pub prompt_len: u64
+    pub packed: u64
+    pub pass_tokens: u64
+}
+
+@derive(Copy, Eq)
+pub enum Action {
+    Arrive { len: u64 }
+    DecodeStart
+    DecodeEnd
+    ChunkedStart
+    ChunkedEnd
+    PackOne
+    FinishPass
+}
+
+impl verify.Model<State, Action> for PolicyModel {
+    fn init(_m: Self, mut out: Vec<State>) {
+        out.push(State { active: 0, chunked: false, pending: 0, prompt_len: 0, packed: 0, pass_tokens: 0 })
+    }
+
+    fn actions(m: Self, s: State, mut out: Vec<Action>) {
+        let len: u64 = 1
+        while len <= m.max_tokens {
+            out.push(Action.Arrive { len })
+            len += 1
+        }
+        if s.active == 0u64 { out.push(Action.DecodeStart) }
+        if s.active > 0u64 { out.push(Action.DecodeEnd) }
+        if !s.chunked && s.packed == 0u64 && s.pending > 0u64 {
+            out.push(Action.ChunkedStart)
+        }
+        if s.chunked { out.push(Action.ChunkedEnd) }
+        let (allow_pack, _min_group) = pack_policy(s.active, if s.chunked { 1u64 } else { 0u64 })
+        if allow_pack && !s.chunked && s.pending > 0u64
+            && (s.active > 0u64 || s.packed > 0u64 || s.pending >= 2u64)
+            && eligible(m, s.prompt_len, s.pass_tokens)
+        {
+            out.push(Action.PackOne)
+        }
+        // Once a pass is formed it always drains; `min_group` gates only admission.
+        if !s.chunked && s.packed > 0u64 {
+            out.push(Action.FinishPass)
+        }
+    }
+
+    fn step(m: Self, s: State, a: Action) -> Option<State> {
+        match a {
+            .Arrive { len } => {
+                if s.pending >= 2u64 || len > m.max_tokens || len < m.min_prompt {
+                    return Option<State>.None
+                }
+                if s.pending > 0u64 && len != s.prompt_len {
+                    return Option<State>.None
+                }
+                Option.Some(State { pending: s.pending + 1u64, prompt_len: len, ..s })
+            },
+            .DecodeStart => if s.active == 0u64 {
+                Option.Some(State { active: 1u64, ..s })
+            } else {
+                Option<State>.None
+            },
+            .DecodeEnd => if s.active > 0u64 {
+                Option.Some(State { active: 0u64, ..s })
+            } else {
+                Option<State>.None
+            },
+            .ChunkedStart => if !s.chunked && s.packed == 0u64 && s.pending > 0u64 {
+                Option.Some(State { chunked: true, ..s })
+            } else {
+                Option<State>.None
+            },
+            .ChunkedEnd => {
+                if !s.chunked || s.pending == 0u64 { return Option<State>.None }
+                let left = s.pending - 1u64
+                let plen = if left == 0u64 { 0u64 } else { s.prompt_len }
+                Option.Some(State { chunked: false, pending: left, prompt_len: plen, ..s })
+            },
+            .PackOne => {
+                let (allow, _min_group) = pack_policy(s.active, if s.chunked { 1u64 } else { 0u64 })
+                if !allow || s.chunked || s.pending == 0u64
+                    || !(s.active > 0u64 || s.packed > 0u64 || s.pending >= 2u64)
+                    || !eligible(m, s.prompt_len, s.pass_tokens)
+                {
+                    return Option<State>.None
+                }
+                let left = s.pending - 1u64
+                let plen = if left == 0u64 { 0u64 } else { s.prompt_len }
+                Option.Some(State {
+                    pending: left,
+                    prompt_len: plen,
+                    packed: s.packed + 1u64,
+                    pass_tokens: s.pass_tokens + s.prompt_len,
+                    ..s
+                })
+            },
+            .FinishPass => {
+                if s.chunked || s.packed == 0u64 {
+                    return Option<State>.None
+                }
+                Option.Some(State { packed: 0u64, pass_tokens: 0u64, ..s })
+            },
+        }
+    }
+
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.pass_tokens > m.max_tokens {
+            broken.push(verify.FailureId.invariant("pass_budget", verify.FailureKind.Custom("pass over budget")))
+        }
+        if s.chunked && s.packed > 0u64 {
+            broken.push(verify.FailureId.invariant("pbuf_exclusive", verify.FailureKind.Custom("chunked and packed overlap")))
+        }
+        if s.packed > 0u64 && s.pass_tokens < m.min_prompt {
+            broken.push(verify.FailureId.invariant("pack_consistency", verify.FailureKind.Custom("formed pass below min_prompt")))
+        }
+    }
+}
+
+impl verify.Named<Action> for PolicyModel {
+    fn action_name(_m: Self, a: Action) -> str {
+        match a {
+            .Arrive { len } => "arrive ${len}",
+            .DecodeStart => "decode_start",
+            .DecodeEnd => "decode_end",
+            .ChunkedStart => "chunked_start",
+            .ChunkedEnd => "chunked_end",
+            .PackOne => "pack_one",
+            .FinishPass => "finish_pass",
+        }
+    }
+}
+
+priv fn eligible(m: PolicyModel, n_prompt: u64, total: u64) -> bool {
+    if m.bug {
+        return n_prompt >= m.min_prompt && n_prompt <= m.max_tokens
+    }
+    n_prompt >= m.min_prompt && n_prompt <= m.max_tokens && total + n_prompt <= m.max_tokens
+}

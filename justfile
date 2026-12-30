@@ -6,7 +6,10 @@ check:
     PATH="$HOME/.blood/bin:$PATH" blood check
     PATH="$HOME/.blood/bin:$PATH" blood lint
     PATH="$HOME/.blood/bin:$PATH" blood lint shared
+    PATH="$HOME/.blood/bin:$PATH" blood lint libs
     PATH="$HOME/.blood/bin:$PATH" blood lint gufo_host/host
+    (cd blood_gpu/check_spills && PATH="$HOME/.blood/bin:$PATH" blood check)
+    (cd blood_gpu/check_spills && PATH="$HOME/.blood/bin:$PATH" blood test --engine vm)
     gufo_host/check.sh
     python3 -m py_compile tools/*.py blood_gpu/*.py \
       hub/vein-q4-gemv/tests/*.py hub/vein-q4-gemv/benchmarks/*.py \

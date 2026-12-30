@@ -104,7 +104,7 @@ pub fn cli_version_line(prog: str, version: str) -> str {
 /// not a regular file (for example a directory).
 pub fn cli_file_status(path: str) -> u8 needs { std.sys.Fs } {
     try {
-        let st = std.sys.Fs.stat(path.clone())?
+        let st = std.sys.Fs.stat(path)?
         if st.kind is .File {
             0u8
         } else {

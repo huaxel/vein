@@ -28,7 +28,7 @@ pub fn host_usage() -> str {
 }
 
 priv fn host_file_ok(path: str, label: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    let st = cli_file_status(path.clone())
+    let st = cli_file_status(path)
     if st == 0u8 {
         return true
     }
@@ -278,11 +278,11 @@ priv fn dense_ref(w: [u8], row_at: u64, x_bits: [u16], codes: u64, tok: u64, k: 
         while i < 32 {
             let c = std.ffi.Ptr<u8>.from_raw(tile + i / 16 * 256 + tl * 16 + i % 16).read()
             let q = if c >= 128u8 { c.to_f64() - 256.0 } else { c.to_f64() }
-            let e = abs(q - f16_value(x_bits[tok * k + b * 32 + i].to_u32())? / d)
+            let e = abs(q - vein.gguf_quant.f16_value(x_bits[tok * k + b * 32 + i].to_u32())? / d)
             if e > step {
                 step = e
             }
-            let p = q8_0_dequant(blk, i)? * q * d
+            let p = vein.gguf_quant.q8_0_dequant(blk, i)? * q * d
             acc = acc + p
             mag = mag + abs(p)
             i += 1
@@ -303,9 +303,9 @@ priv fn run_dense(path: str, name: str, m: u64, k: u64, n: u64, reps: u64) needs
     let s = 0x5EEDu64
     let i: u64 = 0
     while i < n * k {
-        let (s2, r) = splitmix64(s)
+        let (s2, r) = vein.gguf_quant.splitmix64(s)
         s = s2
-        let h = activation_bits(r)
+        let h = vein.gguf_quant.activation_bits(r)
         bits.push(h)
         push_u32(mut xb, half_to_f32_bits(h))
         i += 1
@@ -347,7 +347,7 @@ priv fn run_dense(path: str, name: str, m: u64, k: u64, n: u64, reps: u64) needs
     let wrong: u64 = 0
     let c: u64 = 0
     while c < 4096 {
-        let (s2, r) = splitmix64(s)
+        let (s2, r) = vein.gguf_quant.splitmix64(s)
         s = s2
         let tok = r % n
         let feat = (r >> 32) % m
@@ -398,9 +398,9 @@ priv fn run_moe(path: str, layer: str, n: u64, reps: u64) needs { std.Unsafe, CM
     let s = 0x5EEDu64
     let i: u64 = 0
     while i < n * k {
-        let (s2, r) = splitmix64(s)
+        let (s2, r) = vein.gguf_quant.splitmix64(s)
         s = s2
-        let h = activation_bits(r)
+        let h = vein.gguf_quant.activation_bits(r)
         bits.push(h)
         xb.push((h & 255u16).to_u8())
         xb.push((h >> 8).to_u8())
@@ -418,7 +418,7 @@ priv fn run_moe(path: str, layer: str, n: u64, reps: u64) needs { std.Unsafe, CM
     while t < n {
         let have: u64 = 0
         while have < used {
-            let (s2, r) = splitmix64(s)
+            let (s2, r) = vein.gguf_quant.splitmix64(s)
             s = s2
             let e = (r % experts).to_u32()
             let dup = false
@@ -501,16 +501,16 @@ priv fn run_moe(path: str, layer: str, n: u64, reps: u64) needs { std.Unsafe, CM
     let wrong: u64 = 0
     let c: u64 = 0
     while c < 4096 {
-        let (s2, r) = splitmix64(s)
+        let (s2, r) = vein.gguf_quant.splitmix64(s)
         s = s2
         let slot = r % slots
         let feat = (r >> 32) % m
         let at = (ids[slot].to_u64() * m + feat) * row
-        let (g, gm) = q4k_row_dot_abs(wg, at, bits, slot / used * k, k)?
-        let (u, um) = q4k_row_dot_abs(wu, at, bits, slot / used * k, k)?
+        let (g, gm) = vein.gguf_quant.q4k_row_dot_abs(wg, at, bits, slot / used * k, k)?
+        let (u, um) = vein.gguf_quant.q4k_row_dot_abs(wu, at, bits, slot / used * k, k)?
         let sig = 1.0 / (1.0 + LibM.exp(0.0 - g))
         let want = g * sig * u
-        let got = f16_value(y.read_at(slot * m + feat).to_u32())?
+        let got = vein.gguf_quant.f16_value(y.read_at(slot * m + feat).to_u32())?
         // d(silu)/dg is at most 1.1; a small floor covers f16 subnormals
         let scale = 1.1 * gm * abs(u) + abs(g * sig) * um + abs(want) + 1.0e-4
         let rel = abs(got - want) / scale
@@ -523,8 +523,8 @@ priv fn run_moe(path: str, layer: str, n: u64, reps: u64) needs { std.Unsafe, CM
         // negative control: the next feature's reference must not match
         if c < 256 {
             let at2 = (ids[slot].to_u64() * m + (feat + 1) % m) * row
-            let (g2, gm2) = q4k_row_dot_abs(wg, at2, bits, slot / used * k, k)?
-            let (u2, um2) = q4k_row_dot_abs(wu, at2, bits, slot / used * k, k)?
+            let (g2, gm2) = vein.gguf_quant.q4k_row_dot_abs(wg, at2, bits, slot / used * k, k)?
+            let (u2, um2) = vein.gguf_quant.q4k_row_dot_abs(wu, at2, bits, slot / used * k, k)?
             let sig2 = 1.0 / (1.0 + LibM.exp(0.0 - g2))
             let w2 = g2 * sig2 * u2
             if abs(got - w2) / (1.1 * gm2 * abs(u2) + abs(g2 * sig2) * um2 + abs(w2) + 1.0e-4) < 1.0 / 4096.0 {
@@ -690,9 +690,9 @@ priv fn run_chain(path: str, tokens: u64, graph: bool) needs { std.Unsafe, CMem,
     let seed = 0x5EEDu64
     let i: u64 = 0
     while i < 2048 {
-        let (s2, rnd) = splitmix64(seed)
+        let (s2, rnd) = vein.gguf_quant.splitmix64(seed)
         seed = s2
-        push_u32(mut xb, half_to_f32_bits(activation_bits(rnd)))
+        push_u32(mut xb, half_to_f32_bits(vein.gguf_quant.activation_bits(rnd)))
         i += 1
     }
     let x = dev_from(xb)?
@@ -818,17 +818,17 @@ priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, G
     let xb: Vec<u8> = Vec.new()
     let i: u64 = 0
     while i < 8 * 2048 {
-        let (s2, r) = splitmix64(seed)
+        let (s2, r) = vein.gguf_quant.splitmix64(seed)
         seed = s2
-        push_u32(mut xb, half_to_f32_bits(activation_bits(r)))
+        push_u32(mut xb, half_to_f32_bits(vein.gguf_quant.activation_bits(r)))
         i += 1
     }
     let x2b: Vec<u8> = Vec.new()
     i = 0
     while i < 8 * 4096 {
-        let (s2, r) = splitmix64(seed)
+        let (s2, r) = vein.gguf_quant.splitmix64(seed)
         seed = s2
-        push_u32(mut x2b, half_to_f32_bits(activation_bits(r)))
+        push_u32(mut x2b, half_to_f32_bits(vein.gguf_quant.activation_bits(r)))
         i += 1
     }
     let idb: Vec<u8> = Vec.new()
@@ -836,7 +836,7 @@ priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, G
     while row < 8 {
         let used: Vec<u64> = Vec.new()
         while used.len() < 8 {
-            let (s2, r) = splitmix64(seed)
+            let (s2, r) = vein.gguf_quant.splitmix64(seed)
             seed = s2
             let e = r % 256
             let dup = false
@@ -957,7 +957,7 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         let dpath = if args.len() >= 6 && args[5] != "-" { args[5].clone() } else { "" }
         let wpath = if args.len() >= 7 && args[6] != "-" { args[6].clone() } else { "" }
         if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") { return 1u8 }
-        if dpath.len() > 0u64 && !host_file_ok(dpath.clone(), "dflash model") { return 1u8 }
+        if dpath.len() > 0u64 && !host_file_ok(dpath, "dflash model") { return 1u8 }
         run_serve_multi(args[1].clone(), args[2].clone(), port, mid, dpath, wpath)?
         return 0u8
     }

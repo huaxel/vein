@@ -52,11 +52,11 @@ pub fn q5k_as_q8_0(src: [u8]) -> Vec<u8> fails { std.Malformed } {
     let out: Vec<u8> = Vec.with_capacity(src.len / 176 * 8 * 34)
     let b: u64 = 0
     while b < src.len {
-        let d = f16_value(src[b].to_u32() | (src[b + 1].to_u32() << 8))?.to_f32()
-        let dmin = f16_value(src[b + 2].to_u32() | (src[b + 3].to_u32() << 8))?.to_f32()
+        let d = vein.gguf_quant.f16_value(src[b].to_u32() | (src[b + 1].to_u32() << 8))?.to_f32()
+        let dmin = vein.gguf_quant.f16_value(src[b + 2].to_u32() | (src[b + 3].to_u32() << 8))?.to_f32()
         let j: u64 = 0
         while j < 8 {
-            let (sc, mn) = q4k_scale_min(src[b + 4..b + 16], j)
+            let (sc, mn) = vein.gguf_quant.q4k_scale_min(src[b + 4..b + 16], j)
             let scale = d * sc.to_f32()
             let low = dmin * mn.to_f32()
             let v: Vec<f32> = Vec.with_capacity(32)
@@ -398,7 +398,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         decode_all(d, ws[..], sts[..], h)?
         if at0 + d.n == n {
             let (g0, _) = argmax_dev(d.logits + (d.n - 1) * VOCAB * 4)?
-            push_u32(mut seq, g0.to_u32())
+            vein.api_core.push_u32(mut seq, g0.to_u32())
         }
         m.n = d.n
         mtp_pass(m, x, src, d.res, seq[..], at0 + 1, at0)?
@@ -419,7 +419,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
             run_head(s, h, s.res + (len - 1) * HC * 4, 1, hq, first_logits)?
             sync()?
             let (g0, _) = argmax_dev(first_logits)?
-            push_u32(mut seq, g0.to_u32())
+            vein.api_core.push_u32(mut seq, g0.to_u32())
         }
         // the draft block reads the prompt too: position i takes the target's
         // residual i and token i + 1; a pass's last row waits for that token
@@ -469,7 +469,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         let (start, matched) = if copy { find_copy(seq[..], n, resume) } else { (0u64, 0u64) }
         if matched != 0 {
             while nd < copy_w - 1 && start + nd < pos + 1 {
-                push_u32(mut look, std.bytes.load_u32_le(seq, (start + nd) * 4))
+                vein.api_core.push_u32(mut look, std.bytes.load_u32_le(seq, (start + nd) * 4))
                 nd += 1
             }
         }
@@ -497,7 +497,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
             draft_warmed = true
             // Keep the proposal we already paid to compute, then end the chain
             // once a proposal falls below the confidence gate (Gufo's solo-greedy rule).
-            push_u32(mut look, id)
+            vein.api_core.push_u32(mut look, id)
             nd += 1
             if prob.to_f64() * 100.0 < conf.to_f64() {
                 break
@@ -537,7 +537,7 @@ pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, de
         let ok = true
         while ok {
             let id = ids.read_at(keep)
-            push_u32(mut seq, id)
+            vein.api_core.push_u32(mut seq, id)
             keep += 1
             ok = keep <= nd && id == std.bytes.load_u32_le(look, (pos + keep) * 4)
         }

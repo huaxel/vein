@@ -24,7 +24,7 @@ pub fn logit_row(vocab: u64, row: u64, seed: u64) -> Vec<f32> {
         let s = 0.0
         let i: u64 = 0
         while i < 12 {
-            let (s2, r) = splitmix64(state)
+            let (s2, r) = vein.gguf_quant.splitmix64(state)
             state = s2
             s = s + unit(r)
             i += 1
@@ -35,9 +35,9 @@ pub fn logit_row(vocab: u64, row: u64, seed: u64) -> Vec<f32> {
     // 32 plausible tokens 12..20 above zero
     let j: u64 = 0
     while j < 32 {
-        let (s2, r) = splitmix64(state)
+        let (s2, r) = vein.gguf_quant.splitmix64(state)
         state = s2
-        let (s3, r2) = splitmix64(state)
+        let (s3, r2) = vein.gguf_quant.splitmix64(state)
         state = s3
         out[r % vocab] = (12.0 + 8.0 * unit(r2)).to_f32()
         j += 1

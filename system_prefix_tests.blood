@@ -3,33 +3,33 @@ namespace phase0
 test "qwen system prefix is a stable leading prompt prefix" {
     let plain = "{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hi\"}],\"add_generation_prompt\":true}"
     let root = std.json.Value.parse_bytes(std.bytes.of_str(plain)[..])?
-    let (full, _) = chat_qwen4_request(root.clone())?
-    let sp = chat_qwen4_system_prefix(root)?
+    let (full, _) = vein.chat_template.chat_qwen4_request(root)?
+    let sp = vein.chat_template.chat_qwen4_system_prefix(root)?
     assert sp.len() > 0u64
     assert full.starts_with(sp)
     let with_tools = "{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Weather?\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\",\"parameters\":{\"type\":\"object\"}}}],\"add_generation_prompt\":true}"
     let tr = std.json.Value.parse_bytes(std.bytes.of_str(with_tools)[..])?
-    let (tfull, _) = chat_qwen4_request(tr.clone())?
-    let tsp = chat_qwen4_system_prefix(tr)?
+    let (tfull, _) = vein.chat_template.chat_qwen4_request(tr)?
+    let tsp = vein.chat_template.chat_qwen4_system_prefix(tr)?
     assert tfull.starts_with(tsp)
     let no_sys = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"add_generation_prompt\":true}"
     let nr = std.json.Value.parse_bytes(std.bytes.of_str(no_sys)[..])?
-    let (nfull, _) = chat_qwen4_request(nr.clone())?
-    let nsp = chat_qwen4_system_prefix(nr)?
+    let (nfull, _) = vein.chat_template.chat_qwen4_request(nr)?
+    let nsp = vein.chat_template.chat_qwen4_system_prefix(nr)?
     assert nsp.len() > 0u64
     assert nfull.starts_with(nsp)
     let none = "{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\"}}],\"tool_choice\":\"none\",\"add_generation_prompt\":true}"
     let nr2 = std.json.Value.parse_bytes(std.bytes.of_str(none)[..])?
-    let (nfull2, _) = chat_qwen4_request(nr2.clone())?
-    let nsp2 = chat_qwen4_system_prefix(nr2)?
+    let (nfull2, _) = vein.chat_template.chat_qwen4_request(nr2)?
+    let nsp2 = vein.chat_template.chat_qwen4_system_prefix(nr2)?
     assert nfull2.starts_with(nsp2)
 }
 
 test "qwen4 first-user prefix is an exact prefix of the full prompt" {
     let req = std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Rules.\"},{\"role\":\"user\",\"content\":\"Shared context.\"},{\"role\":\"user\",\"content\":\"Question A?\"}],\"enable_thinking\":false,\"reasoning_effort\":\"off\",\"add_generation_prompt\":true}"))?
-    let sysp = chat_qwen4_system_prefix(req.clone())?
-    let usrp = chat_qwen4_user_prefix(req.clone())?
-    let full = chat_qwen4_root(req)?
+    let sysp = vein.chat_template.chat_qwen4_system_prefix(req)?
+    let usrp = vein.chat_template.chat_qwen4_user_prefix(req)?
+    let full = vein.chat_template.chat_qwen4_root(req)?
     assert sysp.len() < usrp.len()
     assert usrp.len() < full.len()
     assert full.starts_with(sysp)
@@ -40,9 +40,9 @@ test "qwen4 first-user prefix is an exact prefix of the full prompt" {
 
 test "qwen4 user prefix handles developer messages tools and missing user" {
     let req = std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[{\"role\":\"developer\",\"content\":\"Dev rules.\"},{\"role\":\"user\",\"content\":\"Hi.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],\"enable_thinking\":false,\"reasoning_effort\":\"off\"}"))?
-    let sysp = chat_qwen4_system_prefix(req.clone())?
-    let usrp = chat_qwen4_user_prefix(req.clone())?
-    let full = chat_qwen4_root(req)?
+    let sysp = vein.chat_template.chat_qwen4_system_prefix(req)?
+    let usrp = vein.chat_template.chat_qwen4_user_prefix(req)?
+    let full = vein.chat_template.chat_qwen4_root(req)?
     assert sysp.contains("Dev rules.")
     assert sysp.contains("get_weather")
     assert usrp.contains("Dev rules.")
@@ -50,17 +50,17 @@ test "qwen4 user prefix handles developer messages tools and missing user" {
     assert full.starts_with(usrp)
     assert sysp.len() < usrp.len()
     let sysonly = std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Only system.\"}],\"enable_thinking\":false,\"reasoning_effort\":\"off\",\"add_generation_prompt\":true}"))?
-    let usr_only = chat_qwen4_user_prefix(sysonly.clone())?
-    let sys_only = chat_qwen4_system_prefix(sysonly)?
+    let usr_only = vein.chat_template.chat_qwen4_user_prefix(sysonly)?
+    let sys_only = vein.chat_template.chat_qwen4_system_prefix(sysonly)?
     assert usr_only == sys_only
 }
 
 test "qwen4 messages prefix supports multi-turn conversation boundaries" {
     let req = std.json.Value.parse_bytes(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Rules.\"},{\"role\":\"user\",\"content\":\"First question?\"},{\"role\":\"assistant\",\"content\":\"First answer.\"},{\"role\":\"user\",\"content\":\"Follow-up?\"}],\"enable_thinking\":false,\"reasoning_effort\":\"off\",\"add_generation_prompt\":true}"))?
-    let full = chat_qwen4_root(req.clone())?
-    let p2 = chat_qwen4_messages_prefix(req.clone(), 2u64)?
-    let p3 = chat_qwen4_messages_prefix(req.clone(), 3u64)?
-    let p4 = chat_qwen4_messages_prefix(req.clone(), 4u64)?
+    let full = vein.chat_template.chat_qwen4_root(req)?
+    let p2 = vein.chat_template.chat_qwen4_messages_prefix(req, 2u64)?
+    let p3 = vein.chat_template.chat_qwen4_messages_prefix(req, 3u64)?
+    let p4 = vein.chat_template.chat_qwen4_messages_prefix(req, 4u64)?
     assert full.starts_with(p2)
     assert full.starts_with(p3)
     assert full.starts_with(p4)

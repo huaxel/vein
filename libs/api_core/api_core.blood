@@ -1,5 +1,5 @@
 /// Shared HTTP streaming and OpenAI/Anthropic protocol helpers used by both the root CLI and gufo host servers.
-namespace phase0
+namespace vein.api_core
 
 pub struct ServeRequest {
     pub method: str,
@@ -17,11 +17,26 @@ pub struct SrRefusal {
     pub message: str,
 }
 
+priv fn sr_port_ok(ob: [u8], start: u64, end: u64) -> bool {
+    if end <= start || end - start > 5u64 { return false }
+    let v = 0u64
+    let i = start
+    while i < end {
+        let c = ob[i]
+        if c < 48u8 || c > 57u8 { return false }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    v >= 1u64 && v <= 65535u64
+}
+
 pub fn sr_host_name_ok(host: str, name: str) -> bool {
     if host == name { return true }
     let p = name.clone()
     p.push(":")
-    host.starts_with(p)
+    if !host.starts_with(p) { return false }
+    let hb = std.bytes.of_str(host)[..]
+    sr_port_ok(hb, p.len(), hb.len)
 }
 
 pub fn sr_loopback_host(host: str) -> bool {
@@ -33,8 +48,14 @@ pub fn sr_origin_host_ok(o: str, prefix: str) -> bool {
     if o == prefix { return true }
     if !o.starts_with(prefix) { return false }
     let ob = std.bytes.of_str(o)[..]
-    let next = ob[prefix.len()]
-    next == 58u8 || next == 47u8
+    let at = prefix.len()
+    if at >= ob.len { return false }
+    if ob[at] == 47u8 { return true }
+    if ob[at] != 58u8 { return false }
+    let end = at + 1u64
+    while end < ob.len && ob[end] != 47u8 { end += 1u64 }
+    if !sr_port_ok(ob, at + 1u64, end) { return false }
+    end == ob.len || ob[end] == 47u8
 }
 
 pub fn sr_loopback_origin(origin: str) -> bool {
@@ -333,7 +354,7 @@ pub fn sr_json_str(s: str) -> str {
 
 pub fn sr_stops(root: std.json.Value) -> Vec<str> {
     let out: Vec<str> = Vec.new()
-    match jget(root, "stop") {
+    match vein.chat_template.jget(root, "stop") {
         .Some(v) => match v {
             .Str { value } => out.push(value.clone()),
             .List { items } => {
@@ -1297,12 +1318,20 @@ test "sr_access_refusal enforces loopback Host, same-origin, and JSON POST" {
     assert sr_loopback_host("127.0.0.1:8000") == true
     assert sr_loopback_host("LocalHost:8000") == true
     assert sr_loopback_host("[::1]:8000") == true
+    assert sr_loopback_host("127.0.0.1:0") == false
+    assert sr_loopback_host("127.0.0.1:65536") == false
+    assert sr_loopback_host("127.0.0.1:abc") == false
+    assert sr_loopback_host("127.0.0.1:80:90") == false
+    assert sr_loopback_host("127.0.0.1:") == false
     assert sr_loopback_host("evil.test:8000") == false
     assert sr_loopback_host("127.0.0.1.evil.test") == false
     assert sr_loopback_host("") == false
     assert sr_loopback_origin("") == true
     assert sr_loopback_origin("http://127.0.0.1:8000") == true
     assert sr_loopback_origin("http://localhost:8000") == true
+    assert sr_loopback_origin("http://localhost:0") == false
+    assert sr_loopback_origin("http://localhost:65536") == false
+    assert sr_loopback_origin("http://localhost:abc") == false
     assert sr_loopback_origin("https://evil.test") == false
     assert sr_loopback_origin("null") == false
     assert sr_loopback_origin("http://localhost.evil.test") == false

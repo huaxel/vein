@@ -49,7 +49,7 @@ pub struct SrConn {
 
 pub enum SrConnStep {
     More,
-    Whole { req: ServeRequest },
+    Whole { req: vein.api_core.ServeRequest },
     Bad,
 }
 
@@ -72,7 +72,7 @@ pub fn sr_prepare_write(raw: i32) needs { std.sys.Net, Sock } {
     let _ = Sock.set_send_timeout(raw, SR_SEND_TIMEOUT_MS)
 }
 
-priv fn sr_serve_request(v: [u8], req: http.WireRequest) -> ServeRequest {
+priv fn sr_serve_request(v: [u8], req: http.WireRequest) -> vein.api_core.ServeRequest {
     let method = http.method_name(req.head.method)
     let path = http.path(v, req.head)
     let body: Vec<u8> = Vec.with_capacity(req.body.len.to_u64())
@@ -85,8 +85,8 @@ priv fn sr_serve_request(v: [u8], req: http.WireRequest) -> ServeRequest {
     let origin = http.request_header(req, v, "origin") ?? ""
     let content_type = http.request_header(req, v, "content-type") ?? ""
     let acrh = http.request_header(req, v, "access-control-request-headers") ?? ""
-    let request_id = sr_request_id(http.request_header(req, v, "x-request-id") ?? "")
-    ServeRequest { method, path, body, host, origin, content_type, acrh, request_id }
+    let request_id = vein.api_core.sr_request_id(http.request_header(req, v, "x-request-id") ?? "")
+    vein.api_core.ServeRequest { method, path, body, host, origin, content_type, acrh, request_id }
 }
 
 /// Advance one nonblocking connection read by one recv; returns the updated
@@ -132,7 +132,7 @@ pub fn sr_conn_step(raw: i32, mut rx: std.bytes.Bytes, last_scan_in: u64) -> (u6
 
 
 priv fn sr_send(fd: std.os.Fd, code: u64, ctype: str, body: str, origin: str) needs { std.sys.Net } fails { std.sys.IoError } {
-    let head = sr_http_head(code, ctype, body.len(), origin)
+    let head = vein.api_core.sr_http_head(code, ctype, body.len(), origin)
     std.sys.Net.send(fd, head)?
     std.sys.Net.send(fd, body)?
 }
@@ -148,7 +148,7 @@ priv fn sr_http_raw(raw: i32, code: u64, ctype: str, body: str, origin: str) -> 
 }
 
 priv fn sr_http_raw_rid(raw: i32, code: u64, ctype: str, body: str, origin: str, request_id: str) -> bool needs { std.sys.Net } {
-    let head = sr_http_head_rid(code, ctype, body.len(), origin, request_id)
+    let head = vein.api_core.sr_http_head_rid(code, ctype, body.len(), origin, request_id)
     if !sr_send_raw(raw, head) {
         return false
     }
@@ -156,7 +156,7 @@ priv fn sr_http_raw_rid(raw: i32, code: u64, ctype: str, body: str, origin: str,
 }
 
 priv fn sr_http_raw_allow_rid(raw: i32, code: u64, ctype: str, body: str, origin: str, request_id: str, allow: str) -> bool needs { std.sys.Net } {
-    let head = sr_http_head_allow_rid(code, ctype, body.len(), origin, request_id, allow)
+    let head = vein.api_core.sr_http_head_allow_rid(code, ctype, body.len(), origin, request_id, allow)
     if !sr_send_raw(raw, head) {
         return false
     }
@@ -164,11 +164,11 @@ priv fn sr_http_raw_allow_rid(raw: i32, code: u64, ctype: str, body: str, origin
 }
 
 priv fn sr_http_raw_head_allow(raw: i32, code: u64, ctype: str, body_len: u64, origin: str, request_id: str, allow: str) -> bool needs { std.sys.Net } {
-    sr_send_raw(raw, sr_http_head_allow_rid(code, ctype, body_len, origin, request_id, allow))
+    sr_send_raw(raw, vein.api_core.sr_http_head_allow_rid(code, ctype, body_len, origin, request_id, allow))
 }
 
 priv fn sr_http_raw_head(raw: i32, code: u64, ctype: str, body_len: u64, origin: str, request_id: str) -> bool needs { std.sys.Net } {
-    sr_send_raw(raw, sr_http_head_rid(code, ctype, body_len, origin, request_id))
+    sr_send_raw(raw, vein.api_core.sr_http_head_rid(code, ctype, body_len, origin, request_id))
 }
 
 /// Start an SSE response on a borrowed socket number.
@@ -177,7 +177,7 @@ priv fn sr_sse_headers_raw(raw: i32, origin: str) -> bool needs { std.sys.Net } 
 }
 
 priv fn sr_sse_headers_raw_rid(raw: i32, origin: str, request_id: str) -> bool needs { std.sys.Net } {
-    sr_send_raw(raw, sr_sse_head_rid(origin, request_id))
+    sr_send_raw(raw, vein.api_core.sr_sse_head_rid(origin, request_id))
 }
 
 /// Answer a CORS preflight request on a borrowed socket number.
@@ -186,7 +186,7 @@ priv fn sr_preflight_raw(raw: i32, origin: str, acrh: str) -> bool needs { std.s
 }
 
 priv fn sr_preflight_raw_rid(raw: i32, origin: str, acrh: str, request_id: str) -> bool needs { std.sys.Net } {
-    sr_send_raw(raw, sr_preflight_head_rid(origin, acrh, request_id))
+    sr_send_raw(raw, vein.api_core.sr_preflight_head_rid(origin, acrh, request_id))
 }
 
 /// Send one raw byte buffer to a borrowed socket number without taking ownership.
@@ -208,31 +208,31 @@ priv fn sr_sse_delta(raw: i32, chat: bool, model_id: str, text: str, reasoning: 
     if text.len() == 0u64 {
         return true
     }
-    sr_send_raw(raw, sr_sse_delta_frame(chat, model_id, text, reasoning))
+    sr_send_raw(raw, vein.api_core.sr_sse_delta_frame(chat, model_id, text, reasoning))
 }
 
 
 priv fn sr_sse_final(raw: i32, chat: bool, model_id: str, finish: str, prompt_n: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) needs { std.sys.Net } {
-    let _ = sr_send_raw(raw, sr_sse_final_frame(chat, model_id, finish, prompt_n, cache_n, pred_n, prompt_ns, decode_ns))
+    let _ = sr_send_raw(raw, vein.api_core.sr_sse_final_frame(chat, model_id, finish, prompt_n, cache_n, pred_n, prompt_ns, decode_ns))
 }
 
 
 priv fn sr_get_f64(root: std.json.Value, key: str, def: f64) -> f64 {
-    match jget(root, key) {
+    match vein.chat_template.jget(root, key) {
         .Some(v) => std.json.Value.as_f64(v) ?? def,
         .None => def,
     }
 }
 
 priv fn sr_get_i64(root: std.json.Value, key: str, def: i64) -> i64 {
-    match jget(root, key) {
+    match vein.chat_template.jget(root, key) {
         .Some(v) => std.json.Value.as_i64(v) ?? def,
         .None => def,
     }
 }
 
 priv fn sr_get_bool(root: std.json.Value, key: str, def: bool) -> bool {
-    match jget(root, key) {
+    match vein.chat_template.jget(root, key) {
         .Some(v) => match v {
             .Bool { value } => value,
             _ => def,
@@ -252,7 +252,7 @@ priv fn sr_sample(mut sw: lbs.Work, logits_host: u64, temp: f32, top_k: i32, top
 /// `reasoning_content` vs `content` for chat responses. Returns
 /// `(new_from, new_in_think, client_alive)`.
 priv fn sr_stream_push(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, hold: u64, in_think: bool, has_tools: bool) -> (u64, bool, bool) needs { std.sys.Net } {
-    let (nfrom, nthink, out) = sr_openai_step(chat, model_id, bytes, from, hold, in_think, has_tools)
+    let (nfrom, nthink, out) = vein.api_core.sr_openai_step(chat, model_id, bytes, from, hold, in_think, has_tools)
     let ok = if out.len() > 0u64 { sr_send_raw(raw, out) } else { true }
     (nfrom, nthink, ok)
 }
@@ -260,10 +260,10 @@ priv fn sr_stream_push(raw: i32, chat: bool, model_id: str, bytes: [u8], from: u
 
 pub fn sr_openai_finish_stream(
     raw: i32, chat: bool, model_id: str, bytes: [u8], from: u64, in_think: bool,
-    thinking_open: bool, has_tools: bool, rest: str, calls: [ToolCall], finish: str,
+    thinking_open: bool, has_tools: bool, rest: str, calls: [vein.api_core.ToolCall], finish: str,
     prompt_n: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64
 ) -> bool needs { std.sys.Net } {
-    let frames = sr_openai_finish_frames(
+    let frames = vein.api_core.sr_openai_finish_frames(
         chat, model_id, bytes, from, in_think, thinking_open, has_tools,
         rest, calls, finish, prompt_n, cache_n, pred_n, prompt_ns, decode_ns)
     sr_send_raw(raw, frames)
@@ -276,7 +276,7 @@ priv fn sr_stream_flush(raw: i32, chat: bool, model_id: str, bytes: [u8], from: 
     if !chat || !in_think {
         return sr_sse_delta(raw, chat, model_id, std.text.from_utf8_lossy(bytes[from..]), false)
     }
-    let rel = sr_find(bytes[from..], "</think>")
+    let rel = vein.api_core.sr_find(bytes[from..], "</think>")
     if rel >= 0 {
         let end_r = from + rel.to_u64()
         if end_r > from {
@@ -313,7 +313,7 @@ priv fn sr_mime_for(path: str) -> str {
 /// Serve one static file from the Web UI directory, or 404.
 priv fn sr_serve_file(fd: std.os.Fd, path: str, origin: str) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
     let data = try {
-        std.sys.Fs.read_regular_bounded(path, 16_777_216u64)?
+        std.sys.Fs.read_regular_bounded_nofollow(path, 16_777_216u64)?
     } catch {
         std.sys.IoError { .. } => {
             sr_send(fd, 404u64, "text/plain", "not found", origin)?
@@ -321,7 +321,7 @@ priv fn sr_serve_file(fd: std.os.Fd, path: str, origin: str) needs { std.sys.Fs,
         },
     }
     let v = data.view_of()
-    let head = sr_static_head(sr_mime_for(path), v.len, origin)
+    let head = vein.api_core.sr_static_head(sr_mime_for(path), v.len, origin)
     std.sys.Net.send(fd, head)?
     std.sys.Net.send(fd, v)?
 }
@@ -343,25 +343,25 @@ priv fn sr_append_piece(tok: u64, id: u32, think_end_id: u64, thinking_open: boo
 
 pub fn sr_anthropic_stream_push(
     raw: i32, model_id: str, bytes: [u8], from: u64, hold: u64, in_think: bool,
-    has_tools: bool, mut st: AnthStream
-) -> (u64, bool, bool, AnthStream) needs { std.sys.Net } {
-    let (nfrom, nthink, out, nst) = sr_anthropic_step(
+    has_tools: bool, mut st: vein.api_core.AnthStream
+) -> (u64, bool, bool, vein.api_core.AnthStream) needs { std.sys.Net } {
+    let (nfrom, nthink, out, nst) = vein.api_core.sr_anthropic_step(
         bytes, from, hold, in_think, has_tools, mut st)
     let ok = if out.len() > 0u64 { sr_send_raw(raw, out) } else { true }
     (nfrom, nthink, ok, nst)
 }
 
 pub fn sr_anthropic_start(raw: i32, model_id: str, n_prompt: u64) -> bool needs { std.sys.Net } {
-    sr_send_raw(raw, sr_anth_start_frame(model_id, n_prompt))
+    sr_send_raw(raw, vein.api_core.sr_anth_start_frame(model_id, n_prompt))
 }
 
 
 pub fn sr_anthropic_finish_stream(
     raw: i32, model_id: str, bytes: [u8], from: u64, in_think: bool,
-    thinking_open: bool, has_tools: bool, rest: str, calls: [ToolCall],
-    stop_reason: str, stop_seq: str, n_comp: u64, mut st: AnthStream
-) -> AnthStream needs { std.sys.Net } {
-    let (out, nst) = sr_anthropic_finish_frames(
+    thinking_open: bool, has_tools: bool, rest: str, calls: [vein.api_core.ToolCall],
+    stop_reason: str, stop_seq: str, n_comp: u64, mut st: vein.api_core.AnthStream
+) -> vein.api_core.AnthStream needs { std.sys.Net } {
+    let (out, nst) = vein.api_core.sr_anthropic_finish_frames(
         bytes, from, in_think, thinking_open, has_tools, rest, calls,
         stop_reason, stop_seq, n_comp, mut st)
     let _ = sr_send_raw(raw, out)
@@ -382,9 +382,9 @@ priv fn sr_props(model_id: str, chat_tmpl: str, total_slots: u64) -> str {
     b.push("\"total_slots\":")
     b.push_u64(total_slots)
     b.push(",\"model_path\":")
-    b.push(sr_json_str(model_id))
+    b.push(vein.api_core.sr_json_str(model_id))
     b.push(",\"role\":\"model\",\"modalities\":{\"vision\":false,\"audio\":false,\"video\":false},\"chat_template\":")
-    b.push(sr_json_str(chat_tmpl))
+    b.push(vein.api_core.sr_json_str(chat_tmpl))
     b.push(",\"chat_template_caps\":{\"reasoning_effort_levels\":[\"low\",\"high\",\"xhigh\"]},\"bos_token\":\"\",\"eos_token\":\"\",\"build_info\":\"vein\",\"ui_settings\":{}}")
     b
 }

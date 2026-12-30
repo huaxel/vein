@@ -27,7 +27,7 @@ pub fn make_q8_0(m: u64, k: u64, seed: u64) -> Vec<u8> {
     while row < m {
         let b: u64 = 0
         while b < blocks {
-            let (s1, r1) = splitmix64(s)
+            let (s1, r1) = vein.gguf_quant.splitmix64(s)
             s = s1
             // d = 2^-6 * (1 + (r1 & 0xFFF) / 4096) in f16
             let d = f16_bits_of(0.015625 * (1.0 + (r1 & 0xFFFu64).to_f64() / 4096.0))
@@ -35,7 +35,7 @@ pub fn make_q8_0(m: u64, k: u64, seed: u64) -> Vec<u8> {
             out.push((d >> 8).to_u8())
             let j: u64 = 0
             while j < 32 {
-                let (s2, r2) = splitmix64(s)
+                let (s2, r2) = vein.gguf_quant.splitmix64(s)
                 s = s2
                 out.push((r2 & 255u64).to_u8())
                 j += 1
@@ -92,7 +92,7 @@ pub fn make_x(n: u64, k: u64, seed: u64) -> Vec<u16> {
     let s = seed
     let i: u64 = 0
     while i < n * k {
-        let (s2, r) = splitmix64(s)
+        let (s2, r) = vein.gguf_quant.splitmix64(s)
         s = s2
         let v = ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 16.0) - 8.0
         out.push(f16_bits_of(if v < 0.0 { 0.0 - v } else { v }) | (if v < 0.0 { 0x8000u16 } else { 0u16 }))
@@ -164,7 +164,7 @@ pub fn run_dense_probe(m: u64, k: u64, n: u64, reps: u64, spv: str, placement: u
     while tok < n {
         let mm: u64 = 0
         while mm < m {
-            let (acc, mag) = q8_0_row_dot_abs(w[..], mm * (kp / 32 * 34), x[..], tok * kp, kp)?
+            let (acc, mag) = vein.gguf_quant.q8_0_row_dot_abs(w[..], mm * (kp / 32 * 34), x[..], tok * kp, kp)?
             let got = y.read_at(tok * m + mm).to_f64()
             let err = if got > acc { got - acc } else { acc - got }
             let rel = if mag > 0.0 { err / mag } else { err }

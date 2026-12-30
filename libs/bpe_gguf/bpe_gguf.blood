@@ -1,0 +1,99 @@
+/// Pure GGUF tokenizer metadata reader for llama.cpp-compatible BPE vocabularies.
+///
+/// Parses vocab, merges, token types, special IDs and chat template from a GGUF
+/// metadata prefix with no host access, no FFI and no raw pointers. The C-ABI
+/// tokenizer state (`lbt`) in `shared/tokenizer.blood` is a thin adapter over
+/// `Vocab`; tests can check metadata parsing with `provide`-free VM tests.
+namespace vein.bpe_gguf
+
+pub struct Vocab {
+    pub tokens: Vec<str>
+    pub merges: Vec<str>
+    pub types: Vec<i64>
+    pub bos: u64
+    pub eos: u64
+    pub add_bos: bool
+    pub add_eos: bool
+    pub is_gemma: bool
+    pub ignore_merges: bool
+    pub byte_encode: bool
+}
+
+/// `.None` when the prefix is not a supported `gpt2`/`gemma4` vocabulary.
+pub fn parse_vocab(prefix: [u8]) -> Option<Vocab> fails { std.Malformed } {
+    let model = ""
+    if vein.gguf_quant.meta_get_str(prefix, "tokenizer.ggml.model")? is .Some(m) {
+        model = m
+    } else {
+        return Option<Vocab>.None
+    }
+    let is_gemma = model == "gemma4"
+    if model != "gpt2" && !is_gemma {
+        return Option<Vocab>.None
+    }
+    let pre = ""
+    if vein.gguf_quant.meta_get_str(prefix, "tokenizer.ggml.pre")? is .Some(p) {
+        pre = p
+    }
+    if !is_gemma && pre != "qwen4" && pre != "qwen35" {
+        return Option<Vocab>.None
+    }
+    let tokens: Vec<str> = Vec.new()
+    if vein.gguf_quant.meta_get_strs(prefix, "tokenizer.ggml.tokens")? is .Some(xs) {
+        tokens = xs
+    }
+    if tokens.len() == 0u64 {
+        fail std.Malformed { at: 62u64 }
+    }
+    let merges: Vec<str> = Vec.new()
+    if vein.gguf_quant.meta_get_strs(prefix, "tokenizer.ggml.merges")? is .Some(xs) {
+        merges = xs
+    }
+    let types: Vec<i64> = Vec.new()
+    if vein.gguf_quant.meta_get_ints(prefix, "tokenizer.ggml.token_type")? is .Some(xs) {
+        types = xs
+    }
+    let bos: u64 = 0xFFFF_FFFFu64
+    if vein.gguf_quant.meta_get_ints(prefix, "tokenizer.ggml.bos_token_id")? is .Some(xs) {
+        if xs.len() > 0u64 {
+            if xs[0] < 0i64 { fail std.Malformed { at: 43u64 } }
+            bos = xs[0].to_u64()
+        }
+    }
+    let eos: u64 = 0xFFFF_FFFFu64
+    if vein.gguf_quant.meta_get_ints(prefix, "tokenizer.ggml.eos_token_id")? is .Some(xs) {
+        if xs.len() > 0u64 {
+            if xs[0] < 0i64 { fail std.Malformed { at: 44u64 } }
+            eos = xs[0].to_u64()
+        }
+    }
+    let add_bos = false
+    if vein.gguf_quant.meta_get_bool(prefix, "tokenizer.ggml.add_bos_token")? is .Some(v) {
+        add_bos = v
+    }
+    let add_eos = false
+    if vein.gguf_quant.meta_get_bool(prefix, "tokenizer.ggml.add_eos_token")? is .Some(v) {
+        add_eos = v
+    }
+    .Some(Vocab {
+        tokens,
+        merges,
+        types,
+        bos,
+        eos,
+        add_bos,
+        add_eos,
+        is_gemma,
+        ignore_merges: pre == "qwen4",
+        byte_encode: !is_gemma,
+    })
+}
+
+/// Chat template string from a GGUF metadata prefix (empty if absent or wrong type).
+pub fn chat_template(prefix: [u8]) -> str fails { std.Malformed } {
+    if vein.gguf_quant.meta_get_str(prefix, "tokenizer.chat_template")? is .Some(s) {
+        s
+    } else {
+        ""
+    }
+}

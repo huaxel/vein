@@ -4,5 +4,10 @@ Package {
     ffi: Ffi {
         symbols: ["malloc", "free", "exp", "expf", "logf"]
     }
-    deps: [Dep { name: "gguf", source: .Blood }]
+    deps: [
+        Dep { name: "gguf_quant", source: .Path { path: "../libs/gguf_quant" } }
+        Dep { name: "bpe_gguf", source: .Path { path: "../libs/bpe_gguf" } }
+        Dep { name: "unicode_flags", source: .Path { path: "../libs/unicode_flags" } }
+        Dep { name: "chat_template", source: .Path { path: "../libs/chat_template" } }
+    ]
 }

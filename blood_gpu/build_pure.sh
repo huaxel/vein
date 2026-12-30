@@ -72,5 +72,5 @@ while read -r kind name; do
   esac
 done < "$here/kernels.manifest"
 
-python3 -I "$here/check_spills.py" "$ROCM/llvm-readobj" "${HSACO[@]}"
+"$BLOOD" run "$here/check_spills/main.blood" -- "$ROCM/llvm-readobj" "${HSACO[@]}"
 echo "built ${BUILT[*]}"

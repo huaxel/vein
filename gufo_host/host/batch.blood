@@ -375,7 +375,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
         run_head(buf, h, buf.res + (last - 1) * HC * 4, 1, hq, first_logits)?
         sync()?
         let (g0, _) = argmax_dev(first_logits)?
-        push_u32(mut seq_s, g0.to_u32())
+        vein.api_core.push_u32(mut seq_s, g0.to_u32())
         seqs.push(seq_s)
         positions.push(len_s)
         look_ws.push(1u64)
@@ -466,7 +466,7 @@ pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k
         let tp = std.ffi.Ptr<u32>.from_raw(tok_host)
         s_idx = 0
         while s_idx < b {
-            push_u32(mut seqs[s_idx], tp.read_at(s_idx))
+            vein.api_core.push_u32(mut seqs[s_idx], tp.read_at(s_idx))
             positions[s_idx] = positions[s_idx] + 1
             s_idx += 1
         }
@@ -691,8 +691,8 @@ priv fn prefill_packed_start(s: Bufs, src: SpecSrc, flat_tokens: [u8], seq_offs:
     while si < b {
         offs.push(total)
         starts.push(0u64)
-        push_u32(mut pb, 0u32)
-        push_u32(mut pb, 0u32)
+        vein.api_core.push_u32(mut pb, 0u32)
+        vein.api_core.push_u32(mut pb, 0u32)
         let base = seq_offs[si] * 4
         let nbytes = lens[si] * 4
         let bi: u64 = 0
@@ -1307,7 +1307,7 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
                 run_head(buf, h, buf.res + (plen - 1) * HC * 4, 1, hq, first_logits)?
                 sync()?
                 let (g0, _) = argmax_dev(first_logits)?
-                push_u32(mut seq_s, g0.to_u32())
+                vein.api_core.push_u32(mut seq_s, g0.to_u32())
             }
             let tail = if at + plen == len_s { SEG } else { 0u64 }
             mtp_prompt(buf, x_s, src, seq_s[..], at, plen - tail)?
@@ -1328,7 +1328,7 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
                 mtp_pass(m, x_s, src, from, look[..], len_s + di, len_s + di - 1)?
             }
             let (id, _) = mtp_draft(m, x_s)?
-            push_u32(mut look, id)
+            vein.api_core.push_u32(mut look, id)
             ds.push(id)
             di += 1
         }
@@ -1450,7 +1450,7 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
             let ok = true
             while ok {
                 let id = tp.read_at(s_idx * w + keep)
-                push_u32(mut seqs[s_idx], id)
+                vein.api_core.push_u32(mut seqs[s_idx], id)
                 keep += 1
                 ok = keep <= depth && id == drafts[s_idx][keep - 1]
             }
@@ -1508,7 +1508,7 @@ pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u
             s_idx = 0
             while s_idx < b {
                 let id = dip.read_at(s_idx)
-                push_u32(mut lks[s_idx], id)
+                vein.api_core.push_u32(mut lks[s_idx], id)
                 drafts[s_idx].push(id)
                 s_idx += 1
             }
@@ -1768,7 +1768,7 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
                 run_head(buf, h, buf.res + (plen - 1) * HC * 4, 1, hq, first_logits)?
                 sync()?
                 let (g0, _) = argmax_dev(first_logits)?
-                push_u32(mut seq_s, g0.to_u32())
+                vein.api_core.push_u32(mut seq_s, g0.to_u32())
             }
             hip_ok(D2.inject(d2h, buf.d2_feats, at, plen.to_u32()), 152)?
             sync()?
@@ -1993,7 +1993,7 @@ pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_pat
             let ok = true
             while ok {
                 let id = tp.read_at(off_s + keep)
-                push_u32(mut seqs[s_idx], id)
+                vein.api_core.push_u32(mut seqs[s_idx], id)
                 keep += 1
                 ok = keep <= k_s && id == drafts[s_idx][keep - 1]
             }

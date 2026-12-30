@@ -124,7 +124,7 @@ priv fn put_cpt(out: u64, at: u64, cpt: u32) -> u64 needs { std.Unsafe } {
 /// copied into the state at creation.
 pub fn flags_of(st: u64, cpt: u32) -> u32 needs { std.Unsafe } {
     if cpt < 128u32 {
-        return UNICODE_ASCII_FLAGS[cpt.to_u64()].to_u32()
+        return vein.unicode_flags.UNICODE_ASCII_FLAGS[cpt.to_u64()].to_u32()
     }
     let starts = get_u64(st, S_U_STARTS)
     let flags = get_u64(st, S_U_FLAGS)
@@ -1014,8 +1014,8 @@ pub fn impl_lbt_new(tokens: u64, n_tokens: u64, merges: u64, n_merges: u64, igno
         set_u64(st, S_IGNORE_MERGES, ignore_merges.to_u64())
         set_u64(st, S_BYTE_ENCODE, byte_encode.to_u64())
         build_byte_map(st)?
-        let starts = unicode_starts()
-        let flags = unicode_flags()
+        let starts = vein.unicode_flags.unicode_starts()
+        let flags = vein.unicode_flags.unicode_flags()
         let n = starts.len
         let sb = alloc(n * 4)?
         set_u64(st, S_U_STARTS, sb)
@@ -1027,7 +1027,7 @@ pub fn impl_lbt_new(tokens: u64, n_tokens: u64, merges: u64, n_merges: u64, igno
             set_u16(fb, i, flags[i])
             i += 1
         }
-        let wsl = unicode_whitespace()
+        let wsl = vein.unicode_flags.unicode_whitespace()
         let wn = wsl.len
         let wb = alloc(wn * 4)?
         set_u64(st, S_WS_LIST, wb)

@@ -1,0 +1,61 @@
+namespace app
+
+test "parses kernel metadata notes" {
+    let notes = "amdhsa.kernels:\n  - .name: k_one\n    .vgpr_count: 10\n    .sgpr_count: 20\n    .vgpr_spill_count: 0\n    .sgpr_spill_count: 0\n    .group_segment_fixed_size: 128\n  - .name: k_two\n    .vgpr_count: 4\n.amdgpu.hsaco:\n  .version: [1, 0]\n"
+    let kernels = parse_kernels(notes)
+    assert kernels.len() == 2
+    assert kernels[0].name == "k_one"
+    assert kernels[0].group_segment_fixed_size is .Some(v) && v == "128"
+    assert kernels[1].name == "k_two"
+    assert kernels[1].vgpr_count is .Some(v) && v == "4"
+}
+
+test "reports non-integer spill fields" {
+    let k = KernelMeta {
+        name: "k_bad",
+        vgpr_count: .Some("oops"),
+        sgpr_count: .Some("8"),
+        vgpr_spill_count: .Some("0"),
+        sgpr_spill_count: .Some("0"),
+    }
+    let msg = try {
+        let _ = check_kernel(k, "a.hsaco")?
+        ""
+    } catch {
+        CheckError { message } => message,
+    }
+    assert msg.contains("non-integer vgpr_count='oops'")
+}
+
+test "reports missing required metadata fields" {
+    let k = KernelMeta { name: "k_short" }
+    let msg = try {
+        let _ = check_kernel(k, "a.hsaco")?
+        ""
+    } catch {
+        CheckError { message } => message,
+    }
+    assert msg.contains("metadata missing")
+    assert msg.contains("vgpr_count")
+    assert msg.contains("sgpr_spill_count")
+}
+
+test "flags spills and private segment bytes" {
+    let k = KernelMeta {
+        name: "k_bad",
+        vgpr_count: .Some("32"),
+        sgpr_count: .Some("16"),
+        vgpr_spill_count: .Some("2"),
+        sgpr_spill_count: .Some("0"),
+        group_segment_fixed_size: .Some("1024"),
+        private_segment_fixed_size: .Some("12"),
+    }
+    let checked = try {
+        check_kernel(k, "a.hsaco")?
+    } catch {
+        CheckError { .. } => { assert false; return }
+    }
+    assert checked.spill_bad
+    assert checked.private_bad
+    assert summary_line("a.hsaco", checked) == "spill-gate: a.hsaco::k_bad vgpr=32 sgpr=16 lds=1024B priv=12B spill=(v:2,s:0) FAIL(spill)"
+}

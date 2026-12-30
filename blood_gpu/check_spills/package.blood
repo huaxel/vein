@@ -1,0 +1,5 @@
+Package {
+    name: "checkspills"
+    version: "0.1.0"
+    entry: "app.main"
+}

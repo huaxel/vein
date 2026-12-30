@@ -1,7 +1,7 @@
 /// Qwen4 chat template in Blood, following the Jinja template shipped in the
 /// model's `tokenizer.chat_template` metadata (same validation rules, ordering,
 /// tool-call format and `tojson` spacing as llama.cpp's minja renderer).
-namespace phase0
+namespace vein.chat_template
 
 pub struct ChatOpts {
     pub add_generation_prompt: bool,
@@ -279,13 +279,13 @@ pub fn chat_validate_tool_choice(root: std.json.Value) -> bool fails { std.Malfo
                 else { fail std.Malformed { at: 519u64 } }
             },
             _ => {
-                if !j_is_object(v.clone()) { fail std.Malformed { at: 519u64 } }
-                if j_get_str(v.clone(), "type") != "function" { fail std.Malformed { at: 519u64 } }
+                if !j_is_object(v) { fail std.Malformed { at: 519u64 } }
+                if j_get_str(v, "type") != "function" { fail std.Malformed { at: 519u64 } }
                 let fnv = match jget(v, "function") {
                     .Some(f) => f,
                     .None => fail std.Malformed { at: 519u64 },
                 }
-                if !j_is_object(fnv.clone()) { fail std.Malformed { at: 519u64 } }
+                if !j_is_object(fnv) { fail std.Malformed { at: 519u64 } }
                 if j_get_str(fnv, "name").len() == 0u64 { fail std.Malformed { at: 519u64 } }
                 true
             },
@@ -321,8 +321,8 @@ pub fn chat_qwen4_request(root: std.json.Value) -> (str, bool) fails { std.Malfo
         .Some(v) => v,
         .None => fail std.Malformed { at: 408u64 },
     }
-    let _ = chat_validate_tool_choice(root.clone())?
-    let tools = if chat_tool_choice_none(root.clone()) {
+    let _ = chat_validate_tool_choice(root)?
+    let tools = if chat_tool_choice_none(root) {
         std.json.Value.Null
     } else {
         match jget(root, "tools") {
@@ -421,7 +421,7 @@ priv fn chat_qwen4_leading_prefix(root: std.json.Value, include_user: bool) -> s
     let got_user = false
     while i < std.buf.len(items) && scanning {
         let m = items[i].clone()
-        let role = j_role(m.clone())
+        let role = j_role(m)
         if role == "system" || role == "developer" {
             std.buf.push(mut keep, m)
             i += 1u64
@@ -435,12 +435,12 @@ priv fn chat_qwen4_leading_prefix(root: std.json.Value, include_user: bool) -> s
     }
     let b = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
     b.push("messages", .List { items: keep })
-    if jget(root.clone(), "tools") is .Some(v) { b.push("tools", v) }
-    if jget(root.clone(), "enable_thinking") is .Some(v) { b.push("enable_thinking", v) }
-    if jget(root.clone(), "reasoning_effort") is .Some(v) { b.push("reasoning_effort", v) }
-    if jget(root.clone(), "preserve_thinking") is .Some(v) { b.push("preserve_thinking", v) }
-    if jget(root.clone(), "chat_template_kwargs") is .Some(v) { b.push("chat_template_kwargs", v) }
-    if jget(root.clone(), "tool_choice") is .Some(v) { b.push("tool_choice", v) }
+    if jget(root, "tools") is .Some(v) { b.push("tools", v) }
+    if jget(root, "enable_thinking") is .Some(v) { b.push("enable_thinking", v) }
+    if jget(root, "reasoning_effort") is .Some(v) { b.push("reasoning_effort", v) }
+    if jget(root, "preserve_thinking") is .Some(v) { b.push("preserve_thinking", v) }
+    if jget(root, "chat_template_kwargs") is .Some(v) { b.push("chat_template_kwargs", v) }
+    if jget(root, "tool_choice") is .Some(v) { b.push("tool_choice", v) }
     b.push("add_generation_prompt", .Bool { value: false })
     let (prompt, _) = chat_qwen4_request((move b).finish())?
     prompt
@@ -469,12 +469,12 @@ pub fn chat_qwen4_messages_prefix(root: std.json.Value, nmsgs: u64) -> str fails
     }
     let b = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
     b.push("messages", .List { items: keep })
-    if jget(root.clone(), "tools") is .Some(v) { b.push("tools", v) }
-    if jget(root.clone(), "enable_thinking") is .Some(v) { b.push("enable_thinking", v) }
-    if jget(root.clone(), "reasoning_effort") is .Some(v) { b.push("reasoning_effort", v) }
-    if jget(root.clone(), "preserve_thinking") is .Some(v) { b.push("preserve_thinking", v) }
-    if jget(root.clone(), "chat_template_kwargs") is .Some(v) { b.push("chat_template_kwargs", v) }
-    if jget(root.clone(), "tool_choice") is .Some(v) { b.push("tool_choice", v) }
+    if jget(root, "tools") is .Some(v) { b.push("tools", v) }
+    if jget(root, "enable_thinking") is .Some(v) { b.push("enable_thinking", v) }
+    if jget(root, "reasoning_effort") is .Some(v) { b.push("reasoning_effort", v) }
+    if jget(root, "preserve_thinking") is .Some(v) { b.push("preserve_thinking", v) }
+    if jget(root, "chat_template_kwargs") is .Some(v) { b.push("chat_template_kwargs", v) }
+    if jget(root, "tool_choice") is .Some(v) { b.push("tool_choice", v) }
     b.push("add_generation_prompt", .Bool { value: false })
     let (prompt, _) = chat_qwen4_request((move b).finish())?
     prompt
@@ -520,7 +520,7 @@ fn a_text_of(v: std.json.Value) -> str fails { std.Malformed } {
                         first = false
                     },
                     .Object { .. } => {
-                        let ty = j_get_str(p.clone(), "type")
+                        let ty = j_get_str(p, "type")
                         if ty == "text" {
                             if !first { out.push("\n") }
                             out.push(j_text_default(jget(p, "text")))
@@ -562,13 +562,13 @@ fn a_tool_message(id: str, content: str) -> std.json.Value {
 /// an empty array yields a system-only converted request, while empty content
 /// arrays otherwise contribute no message text.
 pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.Malformed } {
-    if !j_is_object(root.clone()) {
+    if !j_is_object(root) {
         fail std.Malformed { at: 503u64 }
     }
     let msgs = std.buf.new<std.json.Value>()
 
-    if jget(root.clone(), "system") is .Some(sys) {
-        if !j_is_null(sys.clone()) {
+    if jget(root, "system") is .Some(sys) {
+        if !j_is_null(sys) {
             let stxt = a_text_of(sys)?
             if stxt.len() > 0u64 {
                 std.buf.push(mut msgs, a_message("system", stxt))
@@ -576,7 +576,7 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
         }
     }
 
-    let msg_items = match jget(root.clone(), "messages") {
+    let msg_items = match jget(root, "messages") {
         .Some(v) => match v {
             .List { items } => items,
             _ => fail std.Malformed { at: 504u64 },
@@ -589,11 +589,11 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
     let mi = 0u64
     while mi < std.buf.len(msg_items) {
         let m = msg_items[mi].clone()
-        if !j_is_object(m.clone()) {
+        if !j_is_object(m) {
             fail std.Malformed { at: 507u64 }
         }
-        let role = j_get_str(m.clone(), "role")
-        let content = jget(m.clone(), "content") ?? std.json.Value.Null
+        let role = j_get_str(m, "role")
+        let content = jget(m, "content") ?? std.json.Value.Null
         if role == "assistant" {
             let text = ""
             let thinking = ""
@@ -607,29 +607,29 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
                     let ci = 0u64
                     while ci < std.buf.len(items) {
                         let b = items[ci].clone()
-                        if !j_is_object(b.clone()) {
+                        if !j_is_object(b) {
                             fail std.Malformed { at: 508u64 }
                         }
-                        let ty = j_get_str(b.clone(), "type")
+                        let ty = j_get_str(b, "type")
                         if ty == "text" {
                             if had_text { text.push("\n") }
-                            text.push(j_text_default(jget(b.clone(), "text")))
+                            text.push(j_text_default(jget(b, "text")))
                             had_text = true
                         } else if ty == "thinking" {
                             if thinking.len() > 0u64 { thinking.push("\n") }
-                            thinking.push(j_text_default(jget(b.clone(), "thinking")))
+                            thinking.push(j_text_default(jget(b, "thinking")))
                         } else if ty == "redacted_thinking" {
                             ()
                         } else if ty == "tool_use" {
-                            let cid = j_get_str(b.clone(), "id")
+                            let cid = j_get_str(b, "id")
                             if cid.len() == 0u64 { fail std.Malformed { at: 519u64 } }
-                            let name = j_get_str(b.clone(), "name")
+                            let name = j_get_str(b, "name")
                             if name.len() == 0u64 { fail std.Malformed { at: 520u64 } }
-                            let input = match jget(b.clone(), "input") {
+                            let input = match jget(b, "input") {
                                 .Some(v) => v,
                                 .None => fail std.Malformed { at: 521u64 },
                             }
-                            if !j_is_object(input.clone()) { fail std.Malformed { at: 522u64 } }
+                            if !j_is_object(input) { fail std.Malformed { at: 522u64 } }
                             let fnv = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
                             fnv.push("name", a_json_str(name))
                             fnv.push("arguments", a_json_str(j_tojson(input)))
@@ -669,18 +669,18 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
                     let ci = 0u64
                     while ci < std.buf.len(items) {
                         let b = items[ci].clone()
-                        if !j_is_object(b.clone()) {
+                        if !j_is_object(b) {
                             fail std.Malformed { at: 511u64 }
                         }
-                        let ty = j_get_str(b.clone(), "type")
+                        let ty = j_get_str(b, "type")
                         if ty == "text" {
                             if had_text { text.push("\n") }
-                            text.push(j_text_default(jget(b.clone(), "text")))
+                            text.push(j_text_default(jget(b, "text")))
                             had_text = true
                         } else if ty == "tool_result" {
-                            let cid = j_get_str(b.clone(), "tool_use_id")
+                            let cid = j_get_str(b, "tool_use_id")
                             if cid.len() == 0u64 { fail std.Malformed { at: 523u64 } }
-                            let rc = jget(b.clone(), "content") ?? std.json.Value.Null
+                            let rc = jget(b, "content") ?? std.json.Value.Null
                             let rtext = a_text_of(rc)?
                             std.buf.push(mut msgs, a_tool_message(cid, rtext))
                         } else {
@@ -707,9 +707,9 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
     rb.push("messages", .List { items: msgs })
 
     let tools_off = false
-    if jget(root.clone(), "tool_choice") is .Some(tc) {
-        if !j_is_object(tc.clone()) { fail std.Malformed { at: 517u64 } }
-        let tcty = j_get_str(tc.clone(), "type")
+    if jget(root, "tool_choice") is .Some(tc) {
+        if !j_is_object(tc) { fail std.Malformed { at: 517u64 } }
+        let tcty = j_get_str(tc, "type")
         if tcty == "none" {
             tools_off = true
         } else if tcty == "auto" || tcty == "any" {
@@ -722,8 +722,8 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
         }
     }
     if !tools_off {
-        if jget(root.clone(), "tools") is .Some(tv) {
-            if !j_is_null(tv.clone()) {
+        if jget(root, "tools") is .Some(tv) {
+            if !j_is_null(tv) {
                 let titems = match tv {
                     .List { items } => items,
                     _ => fail std.Malformed { at: 515u64 },
@@ -732,17 +732,17 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
                 let ti = 0u64
                 while ti < std.buf.len(titems) {
                     let t = titems[ti].clone()
-                    if !j_is_object(t.clone()) {
+                    if !j_is_object(t) {
                         fail std.Malformed { at: 516u64 }
                     }
-                    let name = j_get_str(t.clone(), "name")
+                    let name = j_get_str(t, "name")
                     if name.len() == 0u64 { fail std.Malformed { at: 524u64 } }
-                    let desc = j_get_str(t.clone(), "description")
-                    let schema = match jget(t.clone(), "input_schema") {
+                    let desc = j_get_str(t, "description")
+                    let schema = match jget(t, "input_schema") {
                         .Some(v) => v,
                         .None => fail std.Malformed { at: 525u64 },
                     }
-                    if !j_is_object(schema.clone()) { fail std.Malformed { at: 526u64 } }
+                    if !j_is_object(schema) { fail std.Malformed { at: 526u64 } }
                     let fnv = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
                     fnv.push("name", a_json_str(name))
                     if desc.len() > 0u64 {
@@ -760,38 +760,38 @@ pub fn anthropic_to_openai(root: std.json.Value) -> std.json.Value fails { std.M
         }
     }
 
-    if jget(root.clone(), "max_tokens") is .Some(v) {
-        if !j_is_null(v.clone()) { rb.push("max_tokens", v) }
+    if jget(root, "max_tokens") is .Some(v) {
+        if !j_is_null(v) { rb.push("max_tokens", v) }
     }
-    if jget(root.clone(), "temperature") is .Some(v) {
-        if !j_is_null(v.clone()) { rb.push("temperature", v) }
+    if jget(root, "temperature") is .Some(v) {
+        if !j_is_null(v) { rb.push("temperature", v) }
     }
-    if jget(root.clone(), "top_p") is .Some(v) {
-        if !j_is_null(v.clone()) { rb.push("top_p", v) }
+    if jget(root, "top_p") is .Some(v) {
+        if !j_is_null(v) { rb.push("top_p", v) }
     }
-    if jget(root.clone(), "top_k") is .Some(v) {
-        if !j_is_null(v.clone()) { rb.push("top_k", v) }
+    if jget(root, "top_k") is .Some(v) {
+        if !j_is_null(v) { rb.push("top_k", v) }
     }
-    if jget(root.clone(), "stream") is .Some(v) {
-        if !j_is_null(v.clone()) { rb.push("stream", v) }
+    if jget(root, "stream") is .Some(v) {
+        if !j_is_null(v) { rb.push("stream", v) }
     }
-    if jget(root.clone(), "stop_sequences") is .Some(v) {
-        if !j_is_null(v.clone()) { rb.push("stop", v) }
+    if jget(root, "stop_sequences") is .Some(v) {
+        if !j_is_null(v) { rb.push("stop", v) }
     }
 
     // Anthropic only thinks when the request asks for it. Map the thinking
     // switch and output_config.effort to Qwen's template fields.
     let think = false
-    if jget(root.clone(), "thinking") is .Some(th) {
-        if j_is_object(th.clone()) {
+    if jget(root, "thinking") is .Some(th) {
+        if j_is_object(th) {
             let ty = j_get_str(th, "type")
             think = ty == "enabled"
         }
     }
     if think {
         let eff = "high"
-        if jget(root.clone(), "output_config") is .Some(oc) {
-            if j_is_object(oc.clone()) {
+        if jget(root, "output_config") is .Some(oc) {
+            if j_is_object(oc) {
                 let e = j_get_str(oc, "effort")
                 if e == "xhigh" || e == "high" || e == "low" || e == "max" {
                     eff = if e == "max" { "xhigh" } else { e }
@@ -1325,8 +1325,8 @@ priv fn g4_fmt_params(props_v: std.json.Value, req_v: std.json.Value, filter_key
                 o.push(key)
                 o.push(":{")
                 let add = false
-                match jget(value.clone(), "description") {
-                    .Some(dv) => if j_truthy(dv.clone()) {
+                match jget(value, "description") {
+                    .Some(dv) => if j_truthy(dv) {
                         o.push("description:<|\"|>")
                         o.push(j_to_str(dv))
                         o.push("<|\"|>")
@@ -1334,10 +1334,10 @@ priv fn g4_fmt_params(props_v: std.json.Value, req_v: std.json.Value, filter_key
                     },
                     .None => (),
                 }
-                let tyup = g4_type_repr(jget(value.clone(), "type") ?? std.json.Value.Null)
+                let tyup = g4_type_repr(jget(value, "type") ?? std.json.Value.Null)
                 if tyup == "STRING" {
-                    match jget(value.clone(), "enum") {
-                        .Some(ev) => if j_truthy(ev.clone()) {
+                    match jget(value, "enum") {
+                        .Some(ev) => if j_truthy(ev) {
                             if add { o.push(",") }
                             o.push("enum:")
                             o.push(g4_arg(ev, true))
@@ -1346,9 +1346,9 @@ priv fn g4_fmt_params(props_v: std.json.Value, req_v: std.json.Value, filter_key
                         .None => (),
                     }
                 } else if tyup == "ARRAY" {
-                    match jget(value.clone(), "items") {
+                    match jget(value, "items") {
                         .Some(iv) => {
-                            if j_is_object(iv.clone()) && j_truthy(iv.clone()) {
+                            if j_is_object(iv) && j_truthy(iv) {
                                 if add { o.push(",") }
                                 o.push("items:{")
                                 let ikeys = match iv.clone() {
@@ -1363,20 +1363,20 @@ priv fn g4_fmt_params(props_v: std.json.Value, req_v: std.json.Value, filter_key
                                 let in_n = std.buf.len(ikeys)
                                 let in_m = std.buf.len(ivals)
                                 let in_lim = if in_m < in_n { in_m } else { in_n }
-                                let req_items = jget(iv.clone(), "required") ?? std.json.Value.Null
+                                let req_items = jget(iv, "required") ?? std.json.Value.Null
                                 let ifirst = true
                                 let ik = 0u64
                                 while ik < in_lim {
                                     let iki = iord[ik]
                                     if iki < in_lim {
                                         let ivv = ivals[iki].clone()
-                                        if !j_is_null(ivv.clone()) {
+                                        if !j_is_null(ivv) {
                                             let ikey = ikeys[iki].clone()
                                             if !ifirst { o.push(",") }
                                             ifirst = false
                                             if ikey == "properties" {
                                                 o.push("properties:{")
-                                                if j_is_object(ivv.clone()) {
+                                                if j_is_object(ivv) {
                                                     o.push(g4_fmt_params(ivv, req_items, false)?)
                                                 }
                                                 o.push("}")
@@ -1420,7 +1420,7 @@ priv fn g4_fmt_params(props_v: std.json.Value, req_v: std.json.Value, filter_key
                         .None => (),
                     }
                 }
-                match jget(value.clone(), "nullable") {
+                match jget(value, "nullable") {
                     .Some(nv) => if j_truthy(nv) {
                         if add { o.push(",") }
                         o.push("nullable:true")
@@ -1429,29 +1429,29 @@ priv fn g4_fmt_params(props_v: std.json.Value, req_v: std.json.Value, filter_key
                     .None => (),
                 }
                 if tyup == "OBJECT" {
-                    let own_req = jget(value.clone(), "required") ?? std.json.Value.Null
-                    match jget(value.clone(), "properties") {
-                        .Some(pv) => if j_is_object(pv.clone()) {
+                    let own_req = jget(value, "required") ?? std.json.Value.Null
+                    match jget(value, "properties") {
+                        .Some(pv) => if j_is_object(pv) {
                             if add { o.push(",") }
                             o.push("properties:{")
-                            o.push(g4_fmt_params(pv, own_req.clone(), false)?)
+                            o.push(g4_fmt_params(pv, own_req, false)?)
                             o.push("}")
                             add = true
                         },
                         .None => {
-                            if j_is_object(value.clone()) {
+                            if j_is_object(value) {
                                 if add { o.push(",") }
                                 o.push("properties:{")
-                                o.push(g4_fmt_params(value.clone(), own_req.clone(), true)?)
+                                o.push(g4_fmt_params(value, own_req, true)?)
                                 o.push("}")
                                 add = true
                             }
                         },
                     }
-                    if j_truthy(own_req.clone()) {
+                    if j_truthy(own_req) {
                         if add { o.push(",") }
                         o.push("required:[")
-                        o.push(g4_required_list(own_req.clone()))
+                        o.push(g4_required_list(own_req))
                         o.push("]")
                         add = true
                     }
@@ -1468,29 +1468,29 @@ priv fn g4_fmt_params(props_v: std.json.Value, req_v: std.json.Value, filter_key
 }
 
 priv fn g4_fmt_decl(tool: std.json.Value) -> str fails { std.Malformed } {
-    let fnv = match jget(tool.clone(), "function") {
-        .Some(f) => if j_is_object(f.clone()) { f } else { tool.clone() },
+    let fnv = match jget(tool, "function") {
+        .Some(f) => if j_is_object(f) { f } else { tool.clone() },
         .None => tool.clone(),
     }
-    let name = j_get_str(fnv.clone(), "name")
-    let desc = j_get_str(fnv.clone(), "description")
+    let name = j_get_str(fnv, "name")
+    let desc = j_get_str(fnv, "description")
     let o = "declaration:"
     o.push(name)
     o.push("{description:<|\"|>")
     o.push(desc)
     o.push("<|\"|>")
-    let params = jget(fnv.clone(), "parameters") ?? std.json.Value.Null
-    if j_truthy(params.clone()) {
+    let params = jget(fnv, "parameters") ?? std.json.Value.Null
+    if j_truthy(params) {
         o.push(",parameters:{")
-        let props = jget(params.clone(), "properties") ?? std.json.Value.Null
-        if j_truthy(props.clone()) {
+        let props = jget(params, "properties") ?? std.json.Value.Null
+        if j_truthy(props) {
             o.push("properties:{")
-            let req = jget(params.clone(), "required") ?? std.json.Value.Null
+            let req = jget(params, "required") ?? std.json.Value.Null
             o.push(g4_fmt_params(props, req, false)?)
             o.push("},")
         }
-        let req = jget(params.clone(), "required") ?? std.json.Value.Null
-        if j_truthy(req.clone()) {
+        let req = jget(params, "required") ?? std.json.Value.Null
+        if j_truthy(req) {
             o.push("required:[")
             o.push(g4_required_list(req))
             o.push("],")
@@ -1502,10 +1502,10 @@ priv fn g4_fmt_decl(tool: std.json.Value) -> str fails { std.Malformed } {
             o.push("<|\"|>}")
         }
     }
-    if jhas(fnv.clone(), "response") {
+    if jhas(fnv, "response") {
         let rv = jget(fnv, "response") ?? std.json.Value.Null
         o.push(",response:{")
-        let rdesc = j_get_str(rv.clone(), "description")
+        let rdesc = j_get_str(rv, "description")
         if rdesc.len() > 0u64 {
             o.push("description:<|\"|>")
             o.push(rdesc)
@@ -1556,8 +1556,8 @@ pub fn g4_fmt_tool_call(call: std.json.Value) -> str {
     let args: Option<std.json.Value> = .None
     match jget(call, "function") {
         .Some(fv) => {
-            if j_is_object(fv.clone()) {
-                name = j_get_str(fv.clone(), "name")
+            if j_is_object(fv) {
+                name = j_get_str(fv, "name")
                 args = jget(fv, "arguments")
             }
         },
@@ -1630,9 +1630,9 @@ priv fn g4_call_name(m: std.json.Value, id: str) -> str {
             let i = 0u64
             while i < std.buf.len(items) {
                 let call = items[i].clone()
-                let cid = j_get_str(call.clone(), "id")
+                let cid = j_get_str(call, "id")
                 if cid == id {
-                    match jget(call.clone(), "function") {
+                    match jget(call, "function") {
                         .Some(f) => return j_get_str(f, "name"),
                         .None => (),
                     }
@@ -1705,35 +1705,35 @@ pub fn chat_gemma4_json(body: [u8]) -> str fails { std.Malformed } {
 /// message lists render a system turn; empty content arrays contribute no text.
 pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
     if !j_is_object(root) { fail std.Malformed { at: 450u64 } }
-    let _ = chat_validate_tool_choice(root.clone())?
-    let msgs = match jget(root.clone(), "messages") {
+    let _ = chat_validate_tool_choice(root)?
+    let msgs = match jget(root, "messages") {
         .Some(.List { items }) => items.clone(),
         .Some(_) => fail std.Malformed { at: 451u64 },
         .None => fail std.Malformed { at: 452u64 },
     }
     let n = std.buf.len(msgs)
-    let et = match jget(root.clone(), "enable_thinking") {
+    let et = match jget(root, "enable_thinking") {
         .Some(v) => match v {
             .Bool { value } => value,
             _ => false,
         },
         .None => false,
     }
-    let pt = match jget(root.clone(), "preserve_thinking") {
+    let pt = match jget(root, "preserve_thinking") {
         .Some(v) => match v {
             .Bool { value } => value,
             _ => false,
         },
         .None => false,
     }
-    let agp = match jget(root.clone(), "add_generation_prompt") {
+    let agp = match jget(root, "add_generation_prompt") {
         .Some(v) => j_truthy(v),
         .None => true,
     }
-    let has_tools = if chat_tool_choice_none(root.clone()) {
+    let has_tools = if chat_tool_choice_none(root) {
         false
     } else {
-        match jget(root.clone(), "tools") {
+        match jget(root, "tools") {
             .Some(v) => j_truthy(v),
             .None => false,
         }
@@ -1754,7 +1754,7 @@ pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
             start = 1u64
         }
         if has_tools {
-            match jget(root.clone(), "tools") {
+            match jget(root, "tools") {
                 .Some(.List { items }) => {
                     let ti = 0u64
                     while ti < std.buf.len(items) {
@@ -1781,7 +1781,7 @@ pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
     let i = start
     while i < n {
         let m = msgs[i].clone()
-        let role = j_role(m.clone())
+        let role = j_role(m)
         if role != "tool" {
             prev_type = ""
             let out_role = if role == "assistant" { "model" } else { role }
@@ -1792,8 +1792,8 @@ pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
                 o.push("\n")
             }
             // reasoning content (optional reasoning/reasoning_content string)
-            let th = gemma_str_field(m.clone(), "reasoning_content")
-            if th.len() == 0u64 { th = gemma_str_field(m.clone(), "reasoning") }
+            let th = gemma_str_field(m, "reasoning_content")
+            if th.len() == 0u64 { th = gemma_str_field(m, "reasoning") }
             let gate = i.to_i64() > last_user || (pt && true)
             if th.len() > 0u64 && gate {
                 o.push("<|channel>thought\n")
@@ -1801,8 +1801,8 @@ pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
                 o.push("\n<channel|>")
             }
             let has_tc = false
-            match jget(m.clone(), "tool_calls") {
-                .Some(tcv) => if j_truthy(tcv.clone()) {
+            match jget(m, "tool_calls") {
+                .Some(tcv) => if j_truthy(tcv) {
                     has_tc = true
                     match tcv {
                         .List { items } => {
@@ -1819,14 +1819,14 @@ pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
                 .None => (),
             }
             let tr_out = false
-            match jget(m.clone(), "tool_responses") {
-                .Some(trv) => if j_truthy(trv.clone()) {
+            match jget(m, "tool_responses") {
+                .Some(trv) => if j_truthy(trv) {
                     match trv {
                         .List { items } => {
                             let ci = 0u64
                             while ci < std.buf.len(items) {
                                 let item = items[ci].clone()
-                                let rname = gemma_str_field(item.clone(), "name")
+                                let rname = gemma_str_field(item, "name")
                                 let nm = if rname.len() == 0u64 { "unknown" } else { rname }
                                 let resp = jget(item, "response") ?? std.json.Value.Null
                                 o.push(g4_fmt_tool_response(nm, resp))
@@ -1845,16 +1845,16 @@ pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
                 let scanning = true
                 while k < n && scanning {
                     let follow = msgs[k].clone()
-                    if j_role(follow.clone()) != "tool" {
+                    if j_role(follow) != "tool" {
                         scanning = false
                     } else {
-                        let cid = gemma_str_field(follow.clone(), "tool_call_id")
+                        let cid = gemma_str_field(follow, "tool_call_id")
                         let tname = g4_call_name(m, cid)
                         if tname.len() == 0u64 {
-                            tname = gemma_str_field(follow.clone(), "name")
+                            tname = gemma_str_field(follow, "name")
                         }
                         if tname.len() == 0u64 { tname = "unknown" }
-                        match jget(follow.clone(), "content") {
+                        match jget(follow, "content") {
                             .Some(cv) => match cv.clone() {
                                 .Str { value } => {
                                     o.push(g4_fmt_tool_response(tname, .Str { value: value }))
@@ -1864,7 +1864,7 @@ pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
                                     let pi = 0u64
                                     while pi < std.buf.len(items) {
                                         let part = items[pi].clone()
-                                        if j_get_str(part.clone(), "type") == "text" {
+                                        if j_get_str(part, "type") == "text" {
                                             txt.push(j_text_default(jget(part, "text")))
                                         }
                                         pi += 1u64
@@ -1894,7 +1894,7 @@ pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
                     }
                 }
             }
-            let content = gemma_content(m.clone()).trim()
+            let content = gemma_content(m).trim()
             o.push(content)
             let has_content = content.trim().len() > 0u64
             // next non-tool role
