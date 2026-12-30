@@ -124,10 +124,28 @@ wrapper count keeps growing.
   and reloads the longest matching prefix after a restart; corrupt files fall
   back to normal prefill.
   Saves use temp-file rename, an FNV-1a payload checksum trailer, remove corrupt
-  snapshots on load failure, touch loaded snapshots, and prune oldest snapshots
-  above `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk saves).
-  Still open: full shared-prefix multi-agent branching at a shorter shared
-  system prefix (needs per-block prefix snapshots).
+  snapshots on load failure, touch loaded snapshots, remove stale `.tmp` files,
+  and prune oldest snapshots above `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0`
+  disables disk saves).
+  Shorter shared-prefix branching landed (2026-12-30): cache-enabled chat
+  requests capture the leading system-prompt boundary and the prefix through
+  the first user message (aligned down to four-token groups) into host memory,
+  and later prompts sharing either prefix copy its KV rows and host state and
+  prefill only their suffix. Verified live on a 1-slot Qwen4-35B-A3B server
+  without DFlash: a 465-token system+first-user request reported `cache_n=0`,
+  a second-user-turn extension reported `cache_n=460`, `prompt_n=14`, the exact
+  system+first-user prompt reported `cache_n=460`, `prompt_n=1`, and a
+  different first user sharing the 220-token system prefix reported
+  `cache_n=220`, `prompt_n=15`. Requests can also pass
+  `"cache_prefix_messages": N` to capture after another leading message
+  boundary (for example a shared multi-turn history); verified live on a
+  365-token four-message conversation with `N=3` (extension `cache_n=348`,
+  `prompt_n=26`). `"cache_prefix_tokens": N` captures a rendered-prompt prefix
+  at an explicit token boundary (rounded down to four tokens) for chat or
+  completion requests; each request captures one selected boundary, and
+  uncaptured boundaries still need a normal prefill. Verified live on a
+  246-token completion with a 243-token shared prefix (extension `cache_n=240`,
+  `prompt_n=6`).
 ### 13. macOS Metal engine follow-ups
 
 Open items from the Mac engine work; measurements and architecture are in

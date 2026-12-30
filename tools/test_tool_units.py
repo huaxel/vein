@@ -455,6 +455,17 @@ class SharedPrefixBenchTests(unittest.TestCase):
                  'usage': {'prompt_tokens': 622}}])
         with self.assertRaises(ValueError):
             shared_prefix_bench.check_reuse('bad', 0, [])
+        slots = [
+            {'id': 0, 'state': 'pinned', 'pinned': True, 'n_prompt_tokens': 100},
+            {'id': 1, 'state': 'pinned', 'pinned': True, 'n_prompt_tokens': 600},
+            {'id': 2, 'state': 'processing', 'pinned': False, 'n_prompt_tokens': 600},
+        ]
+        self.assertEqual(shared_prefix_bench.find_pinned_to_release(
+            slots, {0}, 600), 1)
+        self.assertEqual(shared_prefix_bench.find_pinned_to_release(
+            slots, {0, 1}, 600), None)
+        self.assertEqual(shared_prefix_bench.find_pinned_to_release(
+            slots, set(), 999), None)
 
 
 if __name__ == '__main__':

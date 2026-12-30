@@ -174,7 +174,7 @@ class ServerProtocolTest(unittest.TestCase):
         st, _, body = self.request('GET', '/props')
         self.assertEqual(st, 200)
         props = json.loads(body)
-        self.assertEqual(props['total_slots'], 8)
+        self.assertGreaterEqual(props['total_slots'], 1)
         self.assertEqual(props['model_path'], 'qwen4')
         self.assertIn('chat_template', props)
 
@@ -317,6 +317,12 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertIn('prompt must not be empty', json.loads(body)['error']['message'])
 
         st, _, body = self.post_json('/v1/chat/completions', {})
+        self.assertEqual(st, 400)
+        self.assertIn('invalid request', json.loads(body)['error']['message'])
+
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'user', 'content': 'Hi'}],
+            'tool_choice': 'bogus'})
         self.assertEqual(st, 400)
         self.assertIn('invalid request', json.loads(body)['error']['message'])
 
@@ -973,7 +979,11 @@ class ServerProtocolTest(unittest.TestCase):
                 conn.close()
         st, _, _ = self.request('HEAD', '/tokenize',
                                 headers={'Host': f'127.0.0.1:{self.port}'})
-        self.assertEqual(st, 404)
+        self.assertEqual(st, 405)
+        raw = self.raw_request(
+            b'HEAD /tokenize HTTP/1.1\r\nHost: ' + self.host_header() + b'\r\n\r\n')
+        self.assertTrue(raw.startswith(b'HTTP/1.1 405 Method Not Allowed'), raw[:80])
+        self.assertIn(b'Allow: POST, OPTIONS', raw)
         for path in ('/health', '/v1/models', '/props', '/slots', '/tokenize'):
             raw = self.raw_request(
                 b'OPTIONS ' + path.encode() + b' HTTP/1.1\r\nHost: ' +
@@ -1045,6 +1055,12 @@ class ServerProtocolTest(unittest.TestCase):
         warm = json.loads(body)
         prefix_n = warm['usage']['prompt_tokens']
         self.assertGreater(prefix_n, 100)
+        st, _, body = self.request('GET', '/slots', timeout=5)
+        self.assertEqual(st, 200)
+        pinned = [s for s in json.loads(body) if s.get('pinned')]
+        self.assertEqual(len(pinned), 1)
+        self.assertEqual(pinned[0]['state'], 'pinned')
+        self.assertEqual(pinned[0]['n_prompt_tokens'], prefix_n)
         # Pin requires a one-token warmup.
         st, _, body = self.post_json('/v1/completions', {
             'prompt': 'hello', 'max_tokens': 2, 'pin_prefix': True})
@@ -1154,6 +1170,172 @@ class ServerProtocolTest(unittest.TestCase):
         st, _, body = self.post_json('/v1/completions', {
             'prompt': 'Say hello', 'max_tokens': 2, 'temperature': 0})
         self.assertEqual(st, 200)
+
+    def test_shared_system_prefix_branch(self):
+        system = ('shared-system-' + str(time.time_ns()) + ' ' +
+                  'Keep answers short and factual. ' * 30)
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': 'Say one word.'}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        first = json.loads(body)
+        self.assertGreater(first['usage']['prompt_tokens'], 96)
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': 'Name a color.'}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        branch = json.loads(body)
+        self.assertGreater(branch['timings']['cache_n'], 0)
+        self.assertLess(branch['timings']['cache_n'],
+                        branch['usage']['prompt_tokens'])
+        self.assertEqual(branch['timings']['cache_n'],
+                         branch['usage']['prompt_tokens'] -
+                         branch['timings']['prompt_n'])
+        # The exact system-only prompt should use the captured boundary logits.
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system}],
+            'add_generation_prompt': False,
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        exact = json.loads(body)
+        self.assertLessEqual(exact['timings']['prompt_n'], 3)
+        self.assertEqual(exact['timings']['cache_n'],
+                         exact['usage']['prompt_tokens'] -
+                         exact['timings']['prompt_n'])
+        choice = exact['choices'][0]
+        self.assertIn(choice.get('finish_reason'), ('stop', 'length'))
+        self.assertIn('message', choice)
+
+    def test_shared_first_user_prefix_branch(self):
+        system = ('shared-user-system-' + str(time.time_ns()) + ' ' +
+                  'Keep answers short and factual. ' * 30)
+        shared_user = ('shared-first-user-' + str(time.time_ns()) + ' ' +
+                       'Read the following shared context carefully. ' * 30)
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': shared_user}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        first = json.loads(body)
+        self.assertGreater(first['usage']['prompt_tokens'], 200)
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': shared_user},
+                         {'role': 'user', 'content': 'Name a color.'}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        branch = json.loads(body)
+        self.assertGreater(branch['timings']['cache_n'], 100)
+        self.assertLess(branch['timings']['prompt_n'],
+                        branch['usage']['prompt_tokens'])
+        self.assertEqual(branch['timings']['cache_n'],
+                         branch['usage']['prompt_tokens'] -
+                         branch['timings']['prompt_n'])
+        # The exact system + first-user prefix should use captured logits.
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': shared_user}],
+            'add_generation_prompt': False,
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        exact = json.loads(body)
+        self.assertLessEqual(exact['timings']['prompt_n'], 3)
+        self.assertEqual(exact['timings']['cache_n'],
+                         exact['usage']['prompt_tokens'] -
+                         exact['timings']['prompt_n'])
+        # A different first user message still reuses the system snapshot.
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': 'Say one word.'}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        sysbranch = json.loads(body)
+        self.assertGreater(sysbranch['timings']['cache_n'], 100)
+        self.assertLess(sysbranch['timings']['prompt_n'],
+                        sysbranch['usage']['prompt_tokens'])
+        self.assertEqual(sysbranch['timings']['cache_n'],
+                         sysbranch['usage']['prompt_tokens'] -
+                         sysbranch['timings']['prompt_n'])
+
+    def test_cache_prefix_messages_boundary(self):
+        system = ('shared-msg-system-' + str(time.time_ns()) + ' ' +
+                  'Keep answers short and factual. ' * 20)
+        u1 = ('first-turn-' + str(time.time_ns()) + ' ' +
+              'Read the shared instructions carefully. ' * 25)
+        a1 = 'Acknowledged.'
+        u2 = 'Now name a color.'
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': u1},
+                         {'role': 'assistant', 'content': a1},
+                         {'role': 'user', 'content': u2}],
+            'cache_prefix_messages': 3,
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        first = json.loads(body)
+        self.assertGreater(first['usage']['prompt_tokens'], 200)
+        st, _, body = self.post_json('/v1/chat/completions', {
+            'messages': [{'role': 'system', 'content': system},
+                         {'role': 'user', 'content': u1},
+                         {'role': 'assistant', 'content': a1},
+                         {'role': 'user', 'content': u2},
+                         {'role': 'user', 'content': 'And a fruit.'}],
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        branch = json.loads(body)
+        self.assertGreater(branch['timings']['cache_n'], 100)
+        self.assertLess(branch['timings']['prompt_n'],
+                        branch['usage']['prompt_tokens'])
+        self.assertEqual(branch['timings']['cache_n'],
+                         branch['usage']['prompt_tokens'] -
+                         branch['timings']['prompt_n'])
+        for bad in ({'cache_prefix_messages': 0},
+                    {'cache_prefix_messages': 99},
+                    {'cache_prefix_messages': 1, 'cache_prompt': False}):
+            payload = {'messages': [{'role': 'user', 'content': 'Hi.'}],
+                       'max_tokens': 1}
+            payload.update(bad)
+            st, _, body = self.post_json('/v1/chat/completions', payload)
+            self.assertEqual(st, 400, (bad, body[:200]))
+
+    def test_cache_prefix_tokens_boundary(self):
+        shared = ('shared-token-prefix-' + str(time.time_ns()) + ' ' +
+                  'The quick brown fox jumps over the lazy dog.\n' * 20)
+        st, _, body = self.post_json('/tokenize', {'content': shared})
+        self.assertEqual(st, 200)
+        n = len(json.loads(body)['tokens'])
+        self.assertGreater(n, 100)
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': shared + 'Question one.',
+            'cache_prefix_tokens': n,
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        first = json.loads(body)
+        self.assertGreater(first['usage']['prompt_tokens'], n)
+        st, _, body = self.post_json('/v1/completions', {
+            'prompt': shared + 'Question two.',
+            'max_tokens': 1, 'temperature': 0})
+        self.assertEqual(st, 200, body[:200])
+        branch = json.loads(body)
+        self.assertGreater(branch['timings']['cache_n'], 100)
+        self.assertEqual(branch['timings']['cache_n'] % 4, 0)
+        self.assertLessEqual(branch['timings']['cache_n'], n)
+        self.assertLess(branch['timings']['prompt_n'],
+                        branch['usage']['prompt_tokens'])
+        self.assertEqual(branch['timings']['cache_n'],
+                         branch['usage']['prompt_tokens'] -
+                         branch['timings']['prompt_n'])
+        for bad in ({'cache_prefix_tokens': 0},
+                    {'cache_prefix_tokens': 999999},
+                    {'cache_prefix_tokens': n, 'cache_prompt': False},
+                    {'cache_prefix_tokens': n,
+                     'cache_prefix_messages': 1}):
+            payload = {'prompt': 'Hi.', 'max_tokens': 1}
+            payload.update(bad)
+            st, _, body = self.post_json('/v1/completions', payload)
+            self.assertEqual(st, 400, (bad, body[:200]))
 
     def test_aborted_nonstream_cleans_up(self):
         req = json.dumps({'prompt': 'Write a long paragraph.',

@@ -481,7 +481,8 @@ an explicit HIP stream with prefetch disabled during capture:
 - `GET /v1/models`
 - `GET /props` (llama.cpp-compatible Web UI props: context size, default
   sampling params, chat template, modalities, role/model)
-- `GET /slots` (empty list), `POST /tokenize` (`{"content":...,"add_special":true,"parse_special":true}`
+- `GET /slots` (active/queued slots and pinned-prefix slots; `[]` when idle),
+  `POST /tokenize` (`{"content":...,"add_special":true,"parse_special":true}`
   → `{"tokens":[...]}`; missing/non-string content and malformed JSON return 400)
 - static llama.cpp Web UI when `WEBUI_DIR` is passed (e.g. `gufo_host/webui`,
   a copied llama.cpp UI build, MIT): `/` serves its `index.html` and assets
@@ -490,8 +491,9 @@ an explicit HIP stream with prefetch disabled during capture:
 - `POST /v1/chat/completions` (alias `/chat/completions`; Qwen4 chat template rendered in Blood by
   `chat_template.blood`, then tokenized with `tokenizer.blood`; supports
   `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `tools`; with
-  `tools`, generated `<tool_call>` blocks become OpenAI `tool_calls` with
-  `finish_reason: "tool_calls"`, in JSON responses and as SSE deltas with
+  `tools` (`tool_choice: "none"` hides the tools; `auto`/`required` and named
+  function objects are accepted), generated `<tool_call>` blocks become OpenAI
+  `tool_calls` with `finish_reason: "tool_calls"`, in JSON responses and as SSE deltas with
   `stream: true`. Streaming tool requests stay real-time: reasoning/content
   deltas stream as produced while a `<tool_call>` marker is held back and
   parsed into a complete `tool_calls` delta at finish)
@@ -821,7 +823,8 @@ load the longest matching prefix instead of re-prefilling it. Saves write a
 `.tmp` file and rename it into place, then prune oldest `.bin` snapshots so the
 directory stays under `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk
 saves); successful loads touch the file so pruning keeps recently used
-snapshots. Each file ends with an FNV-1a checksum trailer; corrupt or mismatched
+snapshots, and stale `.tmp` files older than an hour are removed. Each file ends
+with an FNV-1a checksum trailer; corrupt or mismatched
 files are removed and the request falls back to normal prefill. Verified live on
 Qwen4-35B-A3B Q4_K_XL + DFlash2 (4-slot build): a 286-token pinned prompt wrote
 a 74.7 MB cache file, a fresh server loaded it for a 287-token extension
@@ -836,15 +839,40 @@ the pinned state and prefill only their suffix. For a chat system prompt, send
 a system-only warmup with `add_generation_prompt: false`; agent requests with
 the same system message and thinking settings then share it. Unpin with
 `POST /slots/unpin` (`{}` or `{"id": N}`). See `docs/server-api.md` for the
-ring-size and busy-slot limits. Branching at an arbitrary shorter prefix that
-was not pinned still needs per-block prefix snapshots.
+ring-size and busy-slot limits. Cache-enabled chat requests also capture two
+host-memory boundaries (aligned down to four tokens): the leading system
+prefix and the prefix through the first user message. Later requests with the
+same system prompt or the same first user turn reuse that prefix without an
+explicit pinned warmup; the suffix runs through prefill when long enough or the
+decode path when short. Verified live on a 1-slot Qwen4-35B-A3B server without
+DFlash: a 465-token system+first-user request reported `cache_n=0`,
+`prompt_n=465`; a request adding a second user turn reported `cache_n=460`,
+`prompt_n=14`; the exact system+first-user prompt with
+`add_generation_prompt: false` reported `cache_n=460`, `prompt_n=1`; and a
+different first user message sharing the system prompt reported `cache_n=220`,
+`prompt_n=15`. Set `"cache_prefix_messages": N` to capture a snapshot after
+another leading message boundary (for example a shared multi-turn history)
+instead of the automatic first-user boundary; `N` must be positive and no
+larger than the message count, and requires `cache_prompt`. Verified live on
+a 1-slot Qwen4-35B-A3B server: a 365-token four-message conversation with
+`cache_prefix_messages: 3` captured a boundary used by an extension request
+(`cache_n=348`, `prompt_n=26`); invalid values returned `400`. For prefixes that end inside a message or for
+completion prompts, `"cache_prefix_tokens": N` captures the rendered prompt
+prefix at token `N` (rounded down to four tokens, leaving at least one uncached
+token); `/tokenize` can count a completion prefix. It requires `cache_prompt`,
+cannot be combined with `cache_prefix_messages`, and invalid values return
+`400`. Each request captures one selected boundary. Verified live on a
+1-slot Qwen4-35B-A3B server: a 246-token completion with a 243-token shared
+prefix captured a boundary used by an extension (`cache_n=240`, `prompt_n=6`).
 
 Shared-prefix benchmark (2026-12-29): `tools/shared_prefix_bench.py` has a
 `cold` baseline mode using the same prompts with `cache_prompt: false` and no
 warmup, plus `seq` and `conc` modes that warm a pinned system prompt. It
 rejects a run unless `cold` requests report `cache_n=0` and
 `prompt_n == prompt_tokens`, and `seq`/`conc` requests report
-`cache_n == prefix_n` with a strictly smaller `prompt_n`. On Qwen4-35B-A3B
+`cache_n == prefix_n` with a strictly smaller `prompt_n`. Warm modes unpin the
+slot they created before exiting, so repeated benchmark runs leave the server
+clean. On Qwen4-35B-A3B
 Q4_K_XL + DFlash2 (Strix Halo gfx1151, 4-slot build, guard paused) with a
 583-token pinned prefix and three agents, `cold` evaluated 603-605 prompt
 tokens while `seq` and `conc` evaluated 20-22 suffix tokens with `cache_n=583`

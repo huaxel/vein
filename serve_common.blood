@@ -918,8 +918,7 @@ pub fn http_preflight_path(path: str) -> bool {
 }
 
 pub fn q_route_allow(path: str) -> str {
-    if path == "/health" || path == "/v1/models" || path == "/props" { return "GET, HEAD, OPTIONS" }
-    if path == "/slots" { return "GET, OPTIONS" }
+    if path == "/health" || path == "/v1/models" || path == "/props" || path == "/slots" { return "GET, HEAD, OPTIONS" }
     if path == "/tokenize" || path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
        path == "/v1/chat/completions" || path == "/chat/completions" ||
        path == "/v1/completions" || path == "/v1/completion" || path == "/completion" {
@@ -930,8 +929,7 @@ pub fn q_route_allow(path: str) -> str {
 
 pub fn q_route_method_allowed(path: str, method: str) -> bool {
     if method == "OPTIONS" { return http_preflight_path(path) }
-    if path == "/health" || path == "/v1/models" || path == "/props" { return method == "GET" || method == "HEAD" }
-    if path == "/slots" { return method == "GET" }
+    if path == "/health" || path == "/v1/models" || path == "/props" || path == "/slots" { return method == "GET" || method == "HEAD" }
     if path == "/tokenize" || path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
        path == "/v1/chat/completions" || path == "/chat/completions" ||
        path == "/v1/completions" || path == "/v1/completion" || path == "/completion" {
@@ -1460,7 +1458,7 @@ test "Mac route methods and Allow headers cover HEAD and 405" {
     assert q_route_allow("/health") == "GET, HEAD, OPTIONS"
     assert q_route_allow("/v1/models") == "GET, HEAD, OPTIONS"
     assert q_route_allow("/props") == "GET, HEAD, OPTIONS"
-    assert q_route_allow("/slots") == "GET, OPTIONS"
+    assert q_route_allow("/slots") == "GET, HEAD, OPTIONS"
     assert q_route_allow("/tokenize") == "POST, OPTIONS"
     assert q_route_allow("/v1/messages") == "POST, OPTIONS"
     assert q_route_allow("/v1/messages/count_tokens") == "POST, OPTIONS"
@@ -1471,7 +1469,7 @@ test "Mac route methods and Allow headers cover HEAD and 405" {
     assert q_route_allow("/unknown") == ""
     assert q_route_method_allowed("/health", "GET") && q_route_method_allowed("/health", "HEAD")
     assert q_route_method_allowed("/health", "POST") == false
-    assert q_route_method_allowed("/slots", "GET") && q_route_method_allowed("/slots", "HEAD") == false
+    assert q_route_method_allowed("/slots", "GET") && q_route_method_allowed("/slots", "HEAD")
     assert q_route_method_allowed("/tokenize", "POST") && q_route_method_allowed("/tokenize", "GET") == false
     assert q_route_method_allowed("/props", "OPTIONS") && q_route_method_allowed("/unknown", "OPTIONS") == false
     assert http_reason("200") == "OK"

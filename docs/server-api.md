@@ -19,7 +19,7 @@ Every server binds loopback only and enforces the policy in
 | `/health` | `GET`, `HEAD` → `{"status":"ok"}` | `GET`, `HEAD` | `GET`, `HEAD` |
 | `/v1/models` | `GET`, `HEAD` → OpenAI model list; includes `created`, `owned_by` | `GET`, `HEAD`; includes `created`, `owned_by` | `GET`, `HEAD`; includes `created`, `owned_by` |
 | `/props` | `GET`, `HEAD`; `total_slots: 8`, `n_ctx: 32768`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template | `GET`, `HEAD`; `total_slots: 1`, runtime `n_ctx`, chat template |
-| `/slots` | `GET`, `HEAD` → active slot objects (`[]` when idle) | `GET` → `[]` | `GET` → `[]` |
+| `/slots` | `GET`, `HEAD` → active/queued and pinned slot objects (`[]` when idle) | `GET` → `[]` | `GET` → `[]` |
 | `/slots/unpin` | `POST` `{}` or `{"id":N}` → `{"unpinned":N}`; clears pinned prefix slots | — | — |
 | `/tokenize` | `POST` `{"content":...,"add_special":true,"parse_special":true}` → `{"tokens":[...]}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` | `POST` `{"content":...,"add_special":true,"parse_special":true}` |
 | `/v1/completions` | `POST` raw `prompt`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE | `POST` alias for `/completion`, JSON or SSE |
@@ -40,12 +40,12 @@ Wrong methods on known routes return `405` with `Allow`; unknown paths return
 | Capability | Linux ROCm | macOS Qwen | macOS Gemma4 |
 |---|---|---|---|
 | Concurrent slots | up to 8, shared batched decode tick | 1 connection at a time | 1 connection at a time |
-| OpenAI chat tools (`tool_calls`) | JSON and real-time SSE | JSON and real-time SSE | JSON and real-time SSE |
+| OpenAI chat tools (`tool_calls`) | JSON and real-time SSE; `tool_choice: none` hides tools | JSON and real-time SSE; `tool_choice: none` hides tools | JSON and real-time SSE; `tool_choice: none` hides tools |
 | Anthropic tools (`tool_use`) | JSON and real-time SSE | JSON and real-time SSE | JSON and real-time SSE |
 | Anthropic thinking blocks | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` | `thinking` + `text` + `tool_use` |
 | Stop sequences | `stop` and `stop_sequences` | `stop` and `stop_sequences` | `stop` and `stop_sequences` |
-| Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt; `pin_prefix` warmup keeps a shared prefix slot; `cache_prompt: false` forces a cold request | per-request reset | per-request reset |
-| `HEAD` for health/models/props/slots | health/models/props/slots | health/models/props | health/models/props |
+| Prompt cache reuse | cross-request prefix reuse in GPU state; cross-slot donor reuse when a prompt extends another slot's cached prompt; host-memory snapshots of the leading system prefix and first user message let prompts branch from a shared system prompt or shared first user turn; `pin_prefix` warmup keeps a shared prefix slot; `cache_prompt: false` forces a cold request | per-request reset | per-request reset |
+| `HEAD` for health/models/props/slots | health/models/props/slots | health/models/props/slots | health/models/props/slots |
 | `Cache-Control: no-store` | JSON and SSE responses; static files remain `no-cache` | JSON and SSE responses | JSON and SSE responses |
 | `X-Request-Id` echo | JSON, SSE, preflight headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes | JSON and SSE headers; printable value up to 128 bytes |
 
@@ -74,9 +74,40 @@ Snapshots are stored under `<dir>/m<hash>`, keyed by model id, shard paths, and
 shard sizes, so a shared directory cannot load state for a different model. Saves
 rename a temporary file into place and prune oldest snapshots above
 `VEIN_PROMPT_CACHE_MAX_MB` (default 512; `0` disables disk saves); loaded
-snapshots are touched to keep recently used entries. A trailing
+snapshots are touched to keep recently used entries, and stale `.tmp` files
+older than an hour are removed. A trailing
 FNV-1a checksum is verified before a snapshot is loaded; invalid files are
 removed so they cannot shadow valid snapshots.
+
+### Shorter shared prefixes (Linux ROCm)
+
+For cache-enabled chat requests, the server also captures the recurrent state
+and logits at two leading message boundaries into host memory: the system
+prefix (reasoning-effort line, tools, and initial system/developer messages)
+and the prefix through the first user message. Each boundary is rounded down
+to a whole four-token group so sparse prefill passes stay valid. A later
+request that shares the system prefix or the first user message copies the
+prefix KV rows and host state, then prefills only its own suffix. Requests that
+extend a full cached prompt still prefer the longer full snapshot, and `pin_prefix`
+warmups can be branched from the same way.
+
+For a shared prefix that ends after another leading message (for example a
+multi-turn history), set `"cache_prefix_messages": N` on the request that
+should capture it. The server captures the snapshot after the first `N`
+rendered messages instead of the automatic first-user boundary; `N` must be a
+positive integer no larger than the message count, and `cache_prompt` must stay
+enabled. Invalid values return `400`. If the requested boundary is shorter than
+the automatic system boundary, it replaces the system snapshot for that
+request.
+
+For a prefix that ends inside a message or for completion requests, set
+`"cache_prefix_tokens": N` to the token count of the rendered prompt prefix
+(`/tokenize` can count a completion prompt). The boundary is rounded down to a
+four-token group and must leave at least one uncached prompt token. This option
+requires `cache_prompt` and cannot be combined with `cache_prefix_messages`;
+invalid values return `400`. Each request captures one selected boundary;
+multiple distinct boundaries need separate requests or slots. Prefixes that
+were never captured still need a normal prefill.
 
 ## Error shapes
 

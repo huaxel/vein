@@ -258,6 +258,42 @@ pub fn chat_qwen4(
     o
 }
 
+/// True when an OpenAI-style request disables tools with `tool_choice: "none"`.
+pub fn chat_tool_choice_none(root: std.json.Value) -> bool {
+    match jget(root, "tool_choice") {
+        .Some(v) => match v {
+            .Str { value } => value == "none",
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Validate OpenAI `tool_choice` strings and named-function objects.
+pub fn chat_validate_tool_choice(root: std.json.Value) -> bool fails { std.Malformed } {
+    match jget(root, "tool_choice") {
+        .Some(v) => match v {
+            .Null => true,
+            .Str { value } => {
+                if value == "none" || value == "auto" || value == "required" { true }
+                else { fail std.Malformed { at: 519u64 } }
+            },
+            _ => {
+                if !j_is_object(v.clone()) { fail std.Malformed { at: 519u64 } }
+                if j_get_str(v.clone(), "type") != "function" { fail std.Malformed { at: 519u64 } }
+                let fnv = match jget(v, "function") {
+                    .Some(f) => f,
+                    .None => fail std.Malformed { at: 519u64 },
+                }
+                if !j_is_object(fnv.clone()) { fail std.Malformed { at: 519u64 } }
+                if j_get_str(fnv, "name").len() == 0u64 { fail std.Malformed { at: 519u64 } }
+                true
+            },
+        },
+        .None => true,
+    }
+}
+
 /// Parse an OpenAI-style JSON request body (messages, tools, and the template's
 /// thinking options) and render it.
 pub fn chat_qwen4_json(body: [u8]) -> str fails { std.Malformed } {
@@ -285,9 +321,14 @@ pub fn chat_qwen4_request(root: std.json.Value) -> (str, bool) fails { std.Malfo
         .Some(v) => v,
         .None => fail std.Malformed { at: 408u64 },
     }
-    let tools = match jget(root, "tools") {
-        .Some(v) => v,
-        .None => std.json.Value.Null,
+    let _ = chat_validate_tool_choice(root.clone())?
+    let tools = if chat_tool_choice_none(root.clone()) {
+        std.json.Value.Null
+    } else {
+        match jget(root, "tools") {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
     }
     let kwargs = match jget(root, "chat_template_kwargs") {
         .Some(v) => if j_is_object(v) { v } else { std.json.Value.Null },
@@ -356,6 +397,98 @@ pub fn chat_qwen4_request(root: std.json.Value) -> (str, bool) fails { std.Malfo
     let prompt = chat_qwen4(messages, tools, opts)?
     let thinking_open = agp && prompt.ends_with("<think>")
     (prompt, thinking_open)
+}
+
+/// Render only the leading Qwen4 system block: reasoning-effort system line,
+/// tools, and any initial consecutive system messages, without a generation
+/// prompt. This is the stable prefix shared by requests with the same thinking
+/// settings, tools, and leading system messages.
+/// Render the leading system/developer messages (and, when `include_user` is
+/// true, the first user message) as a prefix of the full Qwen4 prompt.
+priv fn chat_qwen4_leading_prefix(root: std.json.Value, include_user: bool) -> str fails { std.Malformed } {
+    if !j_is_object(root) { fail std.Malformed { at: 407u64 } }
+    let messages = match jget(root, "messages") {
+        .Some(v) => v,
+        .None => fail std.Malformed { at: 408u64 },
+    }
+    let items = match messages {
+        .List { items } => items,
+        _ => fail std.Malformed { at: 403u64 },
+    }
+    let keep = std.buf.new<std.json.Value>()
+    let i = 0u64
+    let scanning = true
+    let got_user = false
+    while i < std.buf.len(items) && scanning {
+        let m = items[i].clone()
+        let role = j_role(m.clone())
+        if role == "system" || role == "developer" {
+            std.buf.push(mut keep, m)
+            i += 1u64
+        } else if include_user && !got_user && role == "user" {
+            std.buf.push(mut keep, m)
+            got_user = true
+            i += 1u64
+        } else {
+            scanning = false
+        }
+    }
+    let b = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    b.push("messages", .List { items: keep })
+    if jget(root.clone(), "tools") is .Some(v) { b.push("tools", v) }
+    if jget(root.clone(), "enable_thinking") is .Some(v) { b.push("enable_thinking", v) }
+    if jget(root.clone(), "reasoning_effort") is .Some(v) { b.push("reasoning_effort", v) }
+    if jget(root.clone(), "preserve_thinking") is .Some(v) { b.push("preserve_thinking", v) }
+    if jget(root.clone(), "chat_template_kwargs") is .Some(v) { b.push("chat_template_kwargs", v) }
+    if jget(root.clone(), "tool_choice") is .Some(v) { b.push("tool_choice", v) }
+    b.push("add_generation_prompt", .Bool { value: false })
+    let (prompt, _) = chat_qwen4_request((move b).finish())?
+    prompt
+}
+
+/// Render the first `nmsgs` messages with the template header and tools, and
+/// without the assistant generation prompt. This is an exact prefix of the
+/// full prompt for ordinary leading message histories.
+pub fn chat_qwen4_messages_prefix(root: std.json.Value, nmsgs: u64) -> str fails { std.Malformed } {
+    if !j_is_object(root) { fail std.Malformed { at: 407u64 } }
+    let messages = match jget(root, "messages") {
+        .Some(v) => v,
+        .None => fail std.Malformed { at: 408u64 },
+    }
+    let items = match messages {
+        .List { items } => items,
+        _ => fail std.Malformed { at: 403u64 },
+    }
+    let total = std.buf.len(items)
+    if nmsgs == 0u64 || nmsgs > total { fail std.Malformed { at: 409u64 } }
+    let keep = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    while i < nmsgs {
+        std.buf.push(mut keep, items[i].clone())
+        i += 1u64
+    }
+    let b = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    b.push("messages", .List { items: keep })
+    if jget(root.clone(), "tools") is .Some(v) { b.push("tools", v) }
+    if jget(root.clone(), "enable_thinking") is .Some(v) { b.push("enable_thinking", v) }
+    if jget(root.clone(), "reasoning_effort") is .Some(v) { b.push("reasoning_effort", v) }
+    if jget(root.clone(), "preserve_thinking") is .Some(v) { b.push("preserve_thinking", v) }
+    if jget(root.clone(), "chat_template_kwargs") is .Some(v) { b.push("chat_template_kwargs", v) }
+    if jget(root.clone(), "tool_choice") is .Some(v) { b.push("tool_choice", v) }
+    b.push("add_generation_prompt", .Bool { value: false })
+    let (prompt, _) = chat_qwen4_request((move b).finish())?
+    prompt
+}
+
+/// Render the leading template header, tools, and system/developer messages.
+pub fn chat_qwen4_system_prefix(root: std.json.Value) -> str fails { std.Malformed } {
+    chat_qwen4_leading_prefix(root, false)?
+}
+
+/// Render the leading template header, tools, system/developer messages, and
+/// the first user message.
+pub fn chat_qwen4_user_prefix(root: std.json.Value) -> str fails { std.Malformed } {
+    chat_qwen4_leading_prefix(root, true)?
 }
 
 /// Same as `chat_qwen4_json` on an already parsed request object: messages,
@@ -1584,6 +1717,7 @@ pub fn chat_gemma4_json(body: [u8]) -> str fails { std.Malformed } {
 /// message lists render a system turn; empty content arrays contribute no text.
 pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
     if !j_is_object(root) { fail std.Malformed { at: 450u64 } }
+    let _ = chat_validate_tool_choice(root.clone())?
     let msgs = match jget(root.clone(), "messages") {
         .Some(.List { items }) => items.clone(),
         .Some(_) => fail std.Malformed { at: 451u64 },
@@ -1608,9 +1742,13 @@ pub fn chat_gemma4_root(root: std.json.Value) -> str fails { std.Malformed } {
         .Some(v) => j_truthy(v),
         .None => true,
     }
-    let has_tools = match jget(root.clone(), "tools") {
-        .Some(v) => j_truthy(v),
-        .None => false,
+    let has_tools = if chat_tool_choice_none(root.clone()) {
+        false
+    } else {
+        match jget(root.clone(), "tools") {
+            .Some(v) => j_truthy(v),
+            .None => false,
+        }
     }
     let o = "<bos>"
     let start = 0u64

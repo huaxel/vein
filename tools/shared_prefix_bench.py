@@ -133,6 +133,31 @@ def request(port, method, path, obj=None, timeout=300.0):
         conn.close()
 
 
+def pinned_slot_ids(port, timeout=300.0):
+    slots = request(port, 'GET', '/slots', timeout=timeout)
+    return {s.get('id') for s in slots
+            if s.get('pinned') or s.get('state') == 'pinned'}
+
+
+def find_pinned_to_release(slots, before_ids, prefix_n):
+    for s in slots:
+        if s.get('id') in before_ids:
+            continue
+        if (s.get('pinned') or s.get('state') == 'pinned') and \
+                s.get('n_prompt_tokens') == prefix_n:
+            return s.get('id')
+    return None
+
+
+def release_pinned(port, before_ids, prefix_n, timeout=300.0):
+    if prefix_n <= 0:
+        return
+    slots = request(port, 'GET', '/slots', timeout=timeout)
+    slot_id = find_pinned_to_release(slots, before_ids, prefix_n)
+    if slot_id is not None:
+        request(port, 'POST', '/slots/unpin', {'id': slot_id}, timeout=timeout)
+
+
 def run(port, mode, agents, max_tokens, prefix_reps, temperature=0.0,
         timeout=300.0, marker=None):
     if agents <= 0:
@@ -141,9 +166,10 @@ def run(port, mode, agents, max_tokens, prefix_reps, temperature=0.0,
         raise ValueError(f'agents must be <= {len(TOPICS)}, got {agents}')
     marker = marker or ('shared-prefix-bench-' + str(time.time_ns()))
     system = make_system_prompt(marker, prefix_reps)
-    if mode == 'cold':
-        prefix_n = 0
-    else:
+    prefix_n = 0
+    before_ids = set()
+    if mode != 'cold':
+        before_ids = pinned_slot_ids(port, timeout)
         warm = request(port, 'POST', '/v1/chat/completions', {
             'messages': [{'role': 'system', 'content': system}],
             'add_generation_prompt': False,
@@ -168,21 +194,28 @@ def run(port, mode, agents, max_tokens, prefix_reps, temperature=0.0,
             'usage': body['usage'],
         }
 
-    # Compile/warm decode kernels before timing measured requests. In cold
-    # mode disable prompt-cache reads and writes so the measured prompts are
-    # identical to warm modes but must prefill in full.
-    use_cache = mode != 'cold'
-    ask('the warm-up path', use_cache)
-    topics = TOPICS[:agents]
-    t0 = time.perf_counter()
-    if mode == 'conc':
-        with ThreadPoolExecutor(max_workers=agents) as pool:
-            results = list(pool.map(lambda topic: ask(topic, use_cache), topics))
-    else:
-        results = [ask(topic, use_cache) for topic in topics]
-    wall_s = time.perf_counter() - t0
-    check_reuse(mode, prefix_n, results)
-    return summarize(mode, prefix_n, agents, max_tokens, wall_s, results)
+    try:
+        # Compile/warm decode kernels before timing measured requests. In cold
+        # mode disable prompt-cache reads and writes so the measured prompts are
+        # identical to warm modes but must prefill in full.
+        use_cache = mode != 'cold'
+        ask('the warm-up path', use_cache)
+        topics = TOPICS[:agents]
+        t0 = time.perf_counter()
+        if mode == 'conc':
+            with ThreadPoolExecutor(max_workers=agents) as pool:
+                results = list(pool.map(lambda topic: ask(topic, use_cache), topics))
+        else:
+            results = [ask(topic, use_cache) for topic in topics]
+        wall_s = time.perf_counter() - t0
+        check_reuse(mode, prefix_n, results)
+        return summarize(mode, prefix_n, agents, max_tokens, wall_s, results)
+    finally:
+        if mode != 'cold':
+            try:
+                release_pinned(port, before_ids, prefix_n, timeout)
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+                pass
 
 
 def main(argv=None):
