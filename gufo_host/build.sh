@@ -124,6 +124,10 @@ if [[ $rebuild -eq 1 || ! -f "$out/blood-host" || ! -f "$host_sig_file" || "$(ca
   (cd "$here/host" && LIBRARY_PATH="$out:$clr/lib" blood build --release -o "$out/blood-host")
   printf '%s\n' "$host_sig" > "$host_sig_file"
 fi
+if [[ "${VEIN_SKIP_PURE_KERNELS:-0}" != "1" ]]; then
+  "$root/blood_gpu/build_pure.sh" "$out/kernels" >/dev/null
+  echo "pure kernels -> $out/kernels"
+fi
 if [[ $rebuild -eq 0 && $control_rebuild -eq 0 && -f "$out/blood-host" ]]; then
   echo "incremental: all objects up to date"
 fi
