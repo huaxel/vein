@@ -538,12 +538,19 @@ pub fn gemma4_spec(
     let decode_ns: u64 = 0
     let decode_steps: u64 = 0
     let use_spec = true
+    let inj_pending = false
+    let inj_rows: u64 = 0
+    let inj_pos: u64 = 0
     let t0 = std.sys.Clock.now()
     while generated < n_gen && pos + 1u64 <= max_ctx {
         if use_spec && pos + n_block <= max_ctx {
-        // draft block
+        // draft block (with deferred injection of the previous verify batch)
         let td0 = std.sys.Clock.now()
         MetalSys.vm_cmd_begin(e.ctx.h)
+        if inj_pending {
+            d4_inject(mut d, feats_v, 0u64, inj_rows, inj_pos)?
+            inj_pending = false
+        }
         d4_draft(mut d, id_last, pos, n_block)?
         let _ = MetalSys.vm_cmd_commit(e.ctx.h)
         let rcd = MetalSys.vm_cmd_wait(e.ctx.h)
@@ -582,15 +589,11 @@ pub fn gemma4_spec(
                 break
             }
         }
-        // inject features of the verify batch into draft KV for the next round
-        let ti0 = std.sys.Clock.now()
-        MetalSys.vm_cmd_begin(e.ctx.h)
-        d4_inject(mut d, feats_v, 0u64, n_block, pos)?
-        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
-        let rci2 = MetalSys.vm_cmd_wait(e.ctx.h)
-        if rci2 != 0i32 { fail EngineFail { at: 50_106u64 } }
-        let ti1 = std.sys.Clock.now()
-        inject_ns += ti1 - ti0
+        // defer injection of accepted + bonus target features to the next
+        // draft command buffer (only acc+1 rows are actually needed)
+        inj_pending = true
+        inj_rows = acc + 1u64
+        inj_pos = pos
         // commit accepted drafts + bonus
         let ci: u64 = 0
         while ci < acc && generated < n_gen {
@@ -609,8 +612,9 @@ pub fn gemma4_spec(
         rounds += 1u64
         id_last = bonus
         pos += acc + 1u64
-        // fall back to plain decode if the draft is not paying for itself
-        if rounds >= 8u64 && total_accepted * 10u64 < rounds * 9u64 {
+        // fall back to plain decode once observed acceptance shows the draft
+        // is not paying for itself (verify+draft cost needs >1.5 accepts/round)
+        if (rounds >= 3u64 && total_accepted < rounds) || (rounds >= 4u64 && total_accepted * 2u64 < rounds * 3u64) {
             use_spec = false
         }
         } else {
@@ -774,9 +778,16 @@ pub fn gemma4_spec_run(
     let total_accepted = 0u64
     let use_spec = true
     let stop_hit = false
+    let inj_pending = false
+    let inj_rows: u64 = 0
+    let inj_pos: u64 = 0
     while generated < n_gen && pos + 1u64 <= max_ctx && !stop_hit {
         if use_spec && pos + n_block <= max_ctx {
             MetalSys.vm_cmd_begin(e.ctx.h)
+            if inj_pending {
+                d4_inject(mut d, feats_v, 0u64, inj_rows, inj_pos)?
+                inj_pending = false
+            }
             d4_draft(mut d, id_last, pos, n_block)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcd = MetalSys.vm_cmd_wait(e.ctx.h)
@@ -807,11 +818,9 @@ pub fn gemma4_spec_run(
                     break
                 }
             }
-            MetalSys.vm_cmd_begin(e.ctx.h)
-            d4_inject(mut d, feats_v, 0u64, n_block, pos)?
-            let _ = MetalSys.vm_cmd_commit(e.ctx.h)
-            let rci2 = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rci2 != 0i32 { fail EngineFail { at: 50_305u64 } }
+            inj_pending = true
+            inj_rows = acc + 1u64
+            inj_pos = pos
             let ci: u64 = 0
             while ci < acc && !stop_hit && generated < n_gen {
                 let tok = metal_read_u32(drafts_buf, ci * 4u64)
@@ -833,7 +842,7 @@ pub fn gemma4_spec_run(
             rounds += 1u64
             id_last = bonus
             pos += acc + 1u64
-            if rounds >= 8u64 && total_accepted * 10u64 < rounds * 9u64 {
+            if (rounds >= 3u64 && total_accepted < rounds) || (rounds >= 4u64 && total_accepted * 2u64 < rounds * 3u64) {
                 use_spec = false
             }
         } else {
@@ -854,10 +863,6 @@ pub fn gemma4_spec_run(
     }
     if stream {
         g4_stream_finish(fd, model, mut sink)?
-        metal_buf_free(feats_v)
-        metal_buf_free(logits_v)
-        metal_buf_free(argmax_v)
-        metal_buf_free(drafts_buf)
         return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" } }
     }
     let mut_bytes: Vec<u8> = Vec.new()
@@ -953,9 +958,16 @@ pub fn gemma4_spec_run_sampled(
     let total_accepted = 0u64
     let use_spec = true
     let stop_hit = false
+    let inj_pending = false
+    let inj_rows: u64 = 0
+    let inj_pos: u64 = 0
     while generated < n_gen && pos + 1u64 <= max_ctx && !stop_hit {
         if use_spec && pos + n_block <= max_ctx {
             MetalSys.vm_cmd_begin(e.ctx.h)
+            if inj_pending {
+                d4_inject(mut d, feats_v, 0u64, inj_rows, inj_pos)?
+                inj_pending = false
+            }
             d4_draft(mut d, id_last, pos, n_block)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcd = MetalSys.vm_cmd_wait(e.ctx.h)
@@ -1001,11 +1013,9 @@ pub fn gemma4_spec_run_sampled(
                 lbs.probs_raw_ws(mut mut_work, pptr, n_vocab, sp.temperature, sp.top_k, sp.top_p, sp.min_p, pcur)?
                 next_id = q_sample_dense(pcur, n_vocab, rng)
             }
-            MetalSys.vm_cmd_begin(e.ctx.h)
-            d4_inject(mut d, feats_v, 0u64, n_block, pos)?
-            let _ = MetalSys.vm_cmd_commit(e.ctx.h)
-            let rci2 = MetalSys.vm_cmd_wait(e.ctx.h)
-            if rci2 != 0i32 { fail EngineFail { at: 50_356u64 } }
+            inj_pending = true
+            inj_rows = acc + 1u64
+            inj_pos = pos
             let ci: u64 = 0u64
             while ci < acc && !stop_hit && generated < n_gen {
                 let tok = metal_read_u32(drafts_buf, ci * 4u64)
@@ -1026,7 +1036,7 @@ pub fn gemma4_spec_run_sampled(
             rounds += 1u64
             id_last = next_id
             pos += acc + 1u64
-            if rounds >= 8u64 && total_accepted * 10u64 < rounds * 9u64 {
+            if (rounds >= 3u64 && total_accepted < rounds) || (rounds >= 4u64 && total_accepted * 2u64 < rounds * 3u64) {
                 use_spec = false
             }
         } else {
@@ -1056,10 +1066,6 @@ pub fn gemma4_spec_run_sampled(
     }
     if stream {
         g4_stream_finish(fd, model, mut sink)?
-        metal_buf_free(feats_v)
-        metal_buf_free(logits_v)
-        metal_buf_free(argmax_v)
-        metal_buf_free(drafts_buf)
         return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: stats, finish: if stop_hit { "stop" } else { "length" } }
     }
     let mut_bytes: Vec<u8> = Vec.new()
