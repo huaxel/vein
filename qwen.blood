@@ -1731,16 +1731,17 @@ priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, wan
                 [0u64, 0u64], cfg.n_head_kv.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, akp[..])?
             // TensorOps attention starts K/V at 0, so only the first chunk can use it;
             // later chunks and cached-prefix suffixes need the base_pos-aware scalar path.
-            if base_pos == 0u64 && t >= 64u64 {
-                let npad = ((t.to_u32() + 31u32) / 32u32) * 32u32
+            // It also reads padded 32-row K tiles, so the padded length must fit max_ctx.
+            let npad = ((t + 31u64) / 32u64) * 32u64
+            if base_pos == 0u64 && t >= 64u64 && npad <= e.max_ctx {
                 q_to_half_off_b(mut e, e.pre_qout, 0u64, e.pre_attn_h, 0u64, t * qrows)?
-                let qkp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), npad])
+                let qkp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), npad.to_u32()])
                 q_dispatch(mut e, e.p_attn_qk_t, [e.pre_attn_h.h, e.kv_k[il].h, e.pre_attn_s.h], [0u64, 0u64, 0u64],
                     cfg.n_head.to_u32(), ((t + 31u64) / 32u64).to_u32(), ((t + 31u64) / 32u64).to_u32(), 128u32, 1u32, 1u32, qkp[..])?
-                let smp = q_params([t.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32())), npad, 0u32])
+                let smp = q_params([t.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32())), npad.to_u32(), 0u32])
                 q_dispatch(mut e, e.p_attn_sm, [e.pre_attn_s.h, e.pre_attn_p.h], [0u64, 0u64],
                     cfg.n_head.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, smp[..])?
-                let pvp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), npad])
+                let pvp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), npad.to_u32()])
                 q_dispatch(mut e, e.p_attn_pv, [e.pre_attn_p.h, e.kv_v[il].h, e.pre_attn_out.h, e.pre_attn_h.h], [0u64, 0u64, 0u64, 0u64],
                     cfg.n_head.to_u32(), ((t + 31u64) / 32u64).to_u32(), ((cfg.head_dim + 63u64) / 64u64).to_u32(), 128u32, 1u32, 1u32, pvp[..])?
                 let n4 = (t * qrows) / 4u64

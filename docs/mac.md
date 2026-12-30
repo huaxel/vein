@@ -347,8 +347,9 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
     `q_attn_softmax` causal row softmax, `q_attn_pv_tensor` 32x64 tiles,
     `q_attn_gate_half`) replaces the 4-query scalar kernel, cutting attention
     from about 15.6 to 6.6 ms per 512-token prefill. It is used only when
-    `base_pos == 0` and `t >= 64`; later prefill chunks and cached-prefix
-    suffixes keep the base-position-aware 4-query path. The TensorOps attention uses half precision for P, so N=512
+    `base_pos == 0`, `t >= 64`, and the 32-padded token count fits `max_ctx`;
+    later prefill chunks, cached-prefix suffixes, and unaligned short contexts
+    keep the base-position-aware 4-query path. The TensorOps attention uses half precision for P, so N=512
     top-1 is unchanged while top-10 order can differ slightly (maxdiff 0.38);
     N=32 logits stay bit-identical. 512-token prefill is estimated at
     ~502-504 ms (~1015-1020 t/s) from paired kernel deltas; a clean wall
