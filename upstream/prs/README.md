@@ -1,6 +1,6 @@
 # Proposed PR sequence and test plan
 
-Nothing here is opened upstream. PR 1–8 are implemented on the fork branch
+Nothing here is opened upstream. PR 1–9 are implemented on the fork branch
 `huaxel/blood:feat/cli-cpu-flag` (rebased onto upstream `origin/dev` `e5765061b` at `27cb69e22`);
 each PR should remain small, land in
 order, and keep host builds unchanged. Upstream does not accept outside PRs; use the fork
@@ -319,6 +319,23 @@ tip `27cb69e22`).
     - SPIR-V shared-memory runtime helpers for all three tiers (4/16/32 KiB) now use `i32`
       access chains on the `[N x i32]` Workgroup arrays with word bitcasts/combines for
       f32/u64/half/byte-offset helpers, keeping every emitted `OpAccessChain` valid.
+
+## PR 9 — AMDGCN/SPIR-V host image embedding (implemented locally; stacked on PR 8)
+
+- Files: `compiler/drive/build/gpu_embed.blood`, `compiler/drive/build/targets.blood`,
+  `compiler/drive/cli_parse.blood`, `compiler/emit/nvptx.blood`,
+  `compiler/drive/session/execute.blood`, docs.
+- Behavior: host builds with `--gpu-arch`/`BLOOD_GPU_ARCH` accept `gfx*` (AMDGCN HSACO) and
+  `spirv-vulkan` in addition to NVPTX `sm_*`. AMDGCN/SPIR-V kernel packages reachable from
+  the build entry are compiled by re-invoking the compiler and packed into the `BLDGPU01`
+  record; `std.gpu.embedded_images()`/`embedded_image(pkg, arch)` expose them. A package that
+  uses WMMA is omitted from the `spirv-vulkan` entry with a warning instead of failing the
+  whole multi-arch host build; direct SPIR-V builds still fail closed. Direct GPU builds also
+  accept a package name as the target.
+- Verification: `blood check compiler/`; `gpu-parse-arch` CLI test; helper test for the
+  SPIR-V WMMA skip; `skill_drift_tests` 22/22; synthetic workspace and a workspace with all
+  36 real vein kernel packages (36 `gfx1151` HSACO + 7 SPIR-V images, 29 WMMA skips, host
+  magic/count check `run rc=0`).
 
 ## Verification commands (vein side)
 
