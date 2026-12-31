@@ -21,6 +21,10 @@ check:
     bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh blood_gpu/toolchain.sh shaders/build.sh
     git diff --check
 
+# Paired ABBA A/B benchmark runner; pass tools/bench_ab.py arguments after `--`.
+bench-ab *args:
+    python3 tools/bench_ab.py {{args}}
+
 # GPU-free C++/HIP syntax check for standalone shims/kernels, plus the Gufo-
 # dependent host shims when a Gufo checkout is available.
 check-cpp:
