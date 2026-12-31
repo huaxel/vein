@@ -3249,6 +3249,683 @@ pub fn gemma4_generate_text_constrained(mut e: G4Engine, st: u64, text: str, n_g
 
 // ---- local OpenAI-compatible HTTP server -----------------------------------
 
+const G4_SERVE_SLOTS: u64 = 8u64
+const G4_SERVE_MAX_CONNS: u64 = 16u64
+const G4_SERVE_READ_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// One in-flight batched HTTP completion. Slots are indexed by sequence row
+/// in `g4_decode_batch`, so KV cache slot `si` always matches row `si`.
+struct G4BatchSlot {
+    active: bool,
+    raw: i32,
+    is_chat: bool,
+    stream: bool,
+    origin: str,
+    request_id: str,
+    n_prompt: u64,
+    n_gen: u64,
+    generated: u64,
+    next_pos: u64,
+    next_tok: u32,
+    stop_tok: bool,
+    sp: GenSample,
+    rng: u64,
+    stops: Vec<str>,
+    out_bytes: Vec<u8>,
+    sink: G4StreamSink,
+}
+
+struct G4Conn {
+    raw: i32,
+    rx: std.bytes.Bytes,
+    deadline: u64,
+}
+
+struct G4ReadyReq {
+    raw: i32,
+    req: HttpRequest,
+}
+
+enum G4ConnStep {
+    More,
+    Whole { req: HttpRequest },
+    Bad { at: u64 },
+    Closed,
+}
+
+priv fn g4_batch_slot_new() -> G4BatchSlot {
+    let empty: Vec<str> = Vec.new()
+    G4BatchSlot {
+        active: false, raw: -1i32, is_chat: false, stream: false,
+        origin: "", request_id: "", n_prompt: 0u64, n_gen: 0u64,
+        generated: 0u64, next_pos: 0u64, next_tok: 0u32, stop_tok: false,
+        sp: GenSample { temperature: 0.0f32, top_k: 40i32, top_p: 0.95f32, min_p: 0.0f32, seed: 0u32 },
+        rng: 0u64, stops: Vec.new(), out_bytes: Vec.new(),
+        sink: g4_stream_new(empty[..], g4_opts_chat()),
+    }
+}
+
+priv fn g4_active_count(slots: Vec<G4BatchSlot>) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if slots[i].active { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+priv fn g4_slot_release(mut slots: Vec<G4BatchSlot>, si: u64) needs { lbs.CAlloc } {
+    if slots[si].rng != 0u64 {
+        lbs.rng_free(slots[si].rng)
+        slots[si].rng = 0u64
+    }
+    slots[si].active = false
+    slots[si].raw = -1i32
+    slots[si].origin = ""
+    slots[si].request_id = ""
+    slots[si].stops.clear()
+    slots[si].out_bytes.clear()
+}
+
+priv fn g4_close_raw(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn g4_set_nonblocking_raw(raw: i32, on: bool) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let ok = try {
+        std.sys.Net.set_nonblocking(fd, on)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+priv fn g4_poll_dereg(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll } {
+    let _ = try {
+        std.sys.Poll.deregister(mut poller, raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn g4_poll_dereg_close(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.sys.Net } {
+    g4_poll_dereg(mut poller, raw)
+    g4_close_raw(raw)
+}
+
+/// Copy the shared prefill KV cache into batched-decode slot `slot` for the
+/// first `n` positions. `g4_prefill` writes the normal [kvh, max_ctx, hd]
+/// layout; `g4_decode_batch` uses [seq, kvh, max_ctx, hd].
+priv fn g4_batch_prefill_slot(mut e: G4Engine, ids: [u32], n: u64, slot: u64) needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
+    if n == 0u64 || n >= e.max_ctx { fail std.Malformed { at: 40_601u64 } }
+    if slot >= G4_SERVE_SLOTS { fail std.Malformed { at: 40_602u64 } }
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    g4_prefill(mut e, ids[..], n, 0u64, 0u64, "")?
+    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+    let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+    if rc != 0i32 { fail EngineFail { at: 40_603u64 } }
+    let maxc = e.max_ctx
+    let il: u64 = 0u64
+    while il < e.cfg.n_layer {
+        let L = e.layers[il]
+        let hd = L.head_dim
+        let head_bytes = maxc * hd * 2u64
+        let seq_bytes = L.n_head_kv * head_bytes
+        let dst_seq = slot * seq_bytes
+        let h: u64 = 0u64
+        while h < L.n_head_kv {
+            let src_off = h * head_bytes
+            let dst_off = dst_seq + h * head_bytes
+            let bytes = n * hd * 2u64
+            MetalSys.vm_copy_bytes(e.bkv_k[il].ptr + dst_off, e.kv_k[il].ptr + src_off, bytes)
+            MetalSys.vm_copy_bytes(e.bkv_v[il].ptr + dst_off, e.kv_v[il].ptr + src_off, bytes)
+            h += 1u64
+        }
+        il += 1u64
+    }
+}
+
+priv fn g4_conn_step(raw: i32, mut rx: std.bytes.Bytes) -> G4ConnStep needs { std.sys.Net } {
+    let scan0 = try {
+        q_http_scan(rx.view_of())?
+    } catch {
+        std.Malformed { at } => return G4ConnStep.Bad { at: at },
+    }
+    if scan0.complete {
+        let req = try {
+            http_parse_request(rx.view_of())?
+        } catch {
+            std.Malformed { at } => return G4ConnStep.Bad { at: at },
+        }
+        return G4ConnStep.Whole { req: req }
+    }
+    let fd = std.os.from_raw(raw)
+    let eof = false
+    let status = try {
+        let got = std.sys.Net.recv(fd, mut rx)?
+        if got == 0u64 { eof = true }
+        0i32
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .WouldBlock => 1i32,
+            .TimedOut => 1i32,
+            _ => 2i32,
+        },
+    }
+    let _ = std.os.into_raw(move fd)
+    if status == 1i32 { return G4ConnStep.More }
+    if status != 0i32 || eof { return G4ConnStep.Closed }
+    let scan1 = try {
+        q_http_scan(rx.view_of())?
+    } catch {
+        std.Malformed { at } => return G4ConnStep.Bad { at: at },
+    }
+    if scan1.complete {
+        let req = try {
+            http_parse_request(rx.view_of())?
+        } catch {
+            std.Malformed { at } => return G4ConnStep.Bad { at: at },
+        }
+        return G4ConnStep.Whole { req: req }
+    }
+    G4ConnStep.More
+}
+
+priv fn g4_accept_conns(listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<G4Conn>) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let accepting = true
+    while accepting {
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match next {
+            .None => { accepting = false },
+            .Some(client) => {
+                let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(client))
+                let _ = std.os.into_raw(move client)
+                if conns.len() >= G4_SERVE_MAX_CONNS {
+                    g4_close_raw(raw)
+                } else if !g4_set_nonblocking_raw(raw, true) {
+                    g4_close_raw(raw)
+                } else {
+                    let token = std.sys.Token { raw: raw.to_u64() + 2u64 }
+                    let registered = try {
+                        std.sys.Poll.register(mut poller, raw, token, std.sys.Interest.of(.Readable))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if registered {
+                        conns.push(G4Conn { raw: raw, rx: std.bytes.Bytes.new(), deadline: std.sys.Clock.now() + G4_SERVE_READ_TIMEOUT_NS })
+                    } else {
+                        g4_close_raw(raw)
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn g4_read_conns(mut poller: std.sys.Poller, mut conns: Vec<G4Conn>, mut ready: Vec<G4ReadyReq>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let take = conns.len()
+    let kept: Vec<G4Conn> = Vec.new()
+    let i: u64 = 0u64
+    while i < take {
+        let c = try {
+            conns.swap_remove(0u64)?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        let raw = c.raw
+        match g4_conn_step(raw, mut c.rx) {
+            .More => {
+                if std.sys.Clock.now() >= c.deadline {
+                    g4_poll_dereg_close(mut poller, raw)
+                } else {
+                    kept.push(c)
+                }
+            },
+            .Whole { req } => {
+                g4_poll_dereg(mut poller, raw)
+                let _ = g4_set_nonblocking_raw(raw, false)
+                ready.push(G4ReadyReq { raw: raw, req: req })
+            },
+            .Bad { at } => {
+                g4_poll_dereg(mut poller, raw)
+                let fd = std.os.from_raw(raw)
+                let _ = try {
+                    http_send_error(fd, "400", http_malformed_status_message(at), "")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                std.sys.Net.close_quiet(move fd)
+            },
+            .Closed => {
+                g4_poll_dereg_close(mut poller, raw)
+            },
+        }
+        i += 1u64
+    }
+    for c in move kept {
+        conns.push(c)
+    }
+}
+
+priv fn g4_finish_slot_fd(fd: std.os.Fd, mut slots: Vec<G4BatchSlot>, si: u64) needs { std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc } {
+    if !slots[si].active { return () }
+    if slots[si].stream {
+        let _ = try {
+            g4_stream_finish(fd, "gemma-4-26b-a4b", mut slots[si].sink)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else {
+        let text = std.text.from_utf8_lossy(slots[si].out_bytes[..])
+        let stops = slots[si].stops.clone()
+        let (trimmed, stop_seq) = q_apply_stops(text, stops[..])
+        let finish0 = if slots[si].stop_tok { "stop" } else { "length" }
+        let finish = if stop_seq.len() > 0u64 { "stop" } else { finish0 }
+        let prompt_n = slots[si].n_prompt
+        let gen_n = slots[si].generated
+        let resp = ""
+        if slots[si].is_chat {
+            resp.push("{\"id\":\"chatcmpl-vein-g4\",\"object\":\"chat.completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+            resp.push(vein.ledger.jstr(trimmed))
+            resp.push("},\"finish_reason\":"); resp.push(vein.ledger.jstr(finish)); resp.push("}],\"usage\":{\"prompt_tokens\":")
+        } else {
+            resp.push("{\"id\":\"cmpl-vein-g4\",\"object\":\"text_completion\",\"model\":\"gemma-4-26b-a4b\",\"choices\":[{\"index\":0,\"text\":")
+            resp.push(vein.ledger.jstr(trimmed))
+            resp.push(",\"finish_reason\":"); resp.push(vein.ledger.jstr(finish)); resp.push("}],\"usage\":{\"prompt_tokens\":")
+        }
+        resp.push_u64(prompt_n)
+        resp.push(",\"completion_tokens\":")
+        resp.push_u64(gen_n)
+        resp.push(",\"total_tokens\":")
+        resp.push_u64(prompt_n + gen_n)
+        resp.push("},\"timings\":{\"cache_n\":0,\"prompt_n\":")
+        resp.push_u64(prompt_n)
+        resp.push("}}")
+        let _ = try {
+            q_send_json_req(fd, "200", resp, slots[si].origin, slots[si].request_id, false)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    g4_slot_release(mut slots, si)
+}
+
+/// Admit one parsed chat/completion request into a free batch slot: tokenize,
+/// prefill its own KV cache, sample the first token, and either finish at once
+/// or leave it active for the batched decode loop.
+priv fn g4_batch_admit(
+    fd: std.os.Fd, is_chat: bool, stream: bool, text: str, add_special: bool,
+    n_gen: u64, sp: GenSample, stops: Vec<str>, mut hs: HttpState,
+    mut e: G4Engine, st: u64, mut slots: Vec<G4BatchSlot>, mut work: lbs.Work,
+    logits_all: MetalBuf, argmax_out: MetalBuf
+) -> bool needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let ids = lbt.tokenize_text(st, text[..], add_special, true)?
+    if ids.len() == 0u64 || ids.len() >= e.max_ctx {
+        fail std.Malformed { at: 40_604u64 }
+    }
+    let si = 0xFFFF_FFFFu64
+    let i: u64 = 0u64
+    while i < G4_SERVE_SLOTS {
+        if !slots[i].active && si == 0xFFFF_FFFFu64 {
+            si = i
+        }
+        i += 1u64
+    }
+    if si == 0xFFFF_FFFFu64 {
+        q_send_error_req(fd, "503", "server busy", hs.origin, hs.request_id)?
+        return false
+    }
+    g4_batch_prefill_slot(mut e, ids[..], ids.len(), si)?
+    let rng = if sp.temperature > 0.0f32 { lbs.rng_new(sp.seed)? } else { 0u64 }
+    let tok = if sp.temperature > 0.0f32 {
+        q_sample_next(mut work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
+    } else {
+        q_argmax_host(e.logits.ptr, e.cfg.n_vocab)
+    }
+    if stream {
+        sse_headers(fd, hs.origin, hs.request_id)?
+        hs.headers_sent = true
+        if is_chat { sse_role(fd, "gemma-4-26b-a4b")? }
+    }
+    let opts = if is_chat { g4_opts_chat() } else { g4_opts_completion() }
+    let sink = g4_stream_new(stops[..], opts)
+    sink.n_gen = n_gen
+    slots[si].active = true
+    slots[si].raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    slots[si].is_chat = is_chat
+    slots[si].stream = stream
+    slots[si].origin = hs.origin.clone()
+    slots[si].request_id = hs.request_id.clone()
+    slots[si].n_prompt = ids.len()
+    slots[si].n_gen = n_gen
+    slots[si].generated = 1u64
+    slots[si].next_pos = ids.len()
+    slots[si].next_tok = tok
+    slots[si].stop_tok = g4_stop_token(tok)
+    slots[si].sp = GenSample { temperature: sp.temperature, top_k: sp.top_k, top_p: sp.top_p, min_p: sp.min_p, seed: sp.seed }
+    slots[si].rng = rng
+    slots[si].stops = stops.clone()
+    slots[si].out_bytes.clear()
+    slots[si].sink = sink
+    if !slots[si].stop_tok {
+        if stream {
+            let emitted = try {
+                g4_stream_emit(st, tok, fd, "gemma-4-26b-a4b", mut slots[si].sink)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !emitted {
+                g4_slot_release(mut slots, si)
+                return false
+            }
+        } else {
+            lbt.token_piece(st, tok, mut slots[si].out_bytes, false)
+        }
+    }
+    let done = slots[si].stop_tok || slots[si].generated >= slots[si].n_gen ||
+        slots[si].next_pos >= e.max_ctx || (stream && slots[si].sink.stopped)
+    if done {
+        g4_finish_slot_fd(fd, mut slots, si)
+        return false
+    }
+    true
+}
+
+/// One batched decode step for all active slots, emitting one token per slot.
+priv fn g4_batch_step(
+    mut e: G4Engine, st: u64, mut slots: Vec<G4BatchSlot>, mut work: lbs.Work,
+    logits_all: MetalBuf, argmax_out: MetalBuf
+) -> () needs { MetalSys, std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let b = 0u64
+    let i: u64 = 0u64
+    while i < G4_SERVE_SLOTS {
+        if slots[i].active { b = i + 1u64 }
+        i += 1u64
+    }
+    if b == 0u64 { return () }
+    let tokens: Vec<u32> = Vec.with_capacity(b)
+    let positions: Vec<u64> = Vec.with_capacity(b)
+    i = 0u64
+    while i < b {
+        if slots[i].active {
+            tokens.push(slots[i].next_tok)
+            positions.push(slots[i].next_pos)
+        } else {
+            tokens.push(2u32)
+            positions.push(0u64)
+        }
+        i += 1u64
+    }
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    g4_decode_batch(mut e, tokens[..], positions[..], b, logits_all, argmax_out, true, true)?
+    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+    let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+    if rc != 0i32 { fail EngineFail { at: 40_605u64 } }
+    let vocab = e.cfg.n_vocab
+    i = 0u64
+    while i < b {
+        if slots[i].active {
+            let tok = if slots[i].sp.temperature > 0.0f32 {
+                q_sample_next(mut work, logits_all.ptr + (i * vocab * 4u64), vocab, slots[i].sp, slots[i].rng)?
+            } else {
+                metal_read_u32(argmax_out, i * 4u64)
+            }
+            slots[i].next_tok = tok
+            slots[i].generated += 1u64
+            slots[i].next_pos += 1u64
+            slots[i].stop_tok = g4_stop_token(tok)
+            let raw = slots[i].raw
+            let fd = std.os.from_raw(raw)
+            let alive = true
+            if !slots[i].stop_tok {
+                if slots[i].stream {
+                    let emitted = try {
+                        g4_stream_emit(st, tok, fd, "gemma-4-26b-a4b", mut slots[i].sink)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !emitted { alive = false }
+                } else {
+                    lbt.token_piece(st, tok, mut slots[i].out_bytes, false)
+                }
+            }
+            let _ = std.os.into_raw(move fd)
+            if !alive {
+                g4_close_raw(raw)
+                g4_slot_release(mut slots, i)
+            } else {
+                let done = slots[i].stop_tok || slots[i].generated >= slots[i].n_gen ||
+                    slots[i].next_pos >= e.max_ctx || (slots[i].stream && slots[i].sink.stopped)
+                if done {
+                    let fdf = std.os.from_raw(raw)
+                    g4_finish_slot_fd(fdf, mut slots, i)
+                    std.sys.Net.close_quiet(move fdf)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Static endpoints that can be served without touching the model batch while
+/// inference slots are busy. Returns false for inference/unknown routes.
+priv fn g4_serve_static_fd(
+    fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState, mut vcache: QVocabCsr
+) -> bool needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let m_str = req.method
+    let p_str = req.path
+    let origin = hs.origin.clone()
+    if (m_str == "GET" || m_str == "HEAD") && p_str == "/health" {
+        q_send_json_req(fd, "200", "{\"status\":\"ok\"}", origin, hs.request_id, m_str == "HEAD")?
+        return true
+    }
+    if (m_str == "GET" || m_str == "HEAD") && p_str == "/v1/models" {
+        q_send_json_req(fd, "200", q_models_body("gemma-4-26b-a4b", "vein"), origin, hs.request_id, m_str == "HEAD")?
+        return true
+    }
+    if (m_str == "GET" || m_str == "HEAD") && p_str == "/props" {
+        q_send_json_req(fd, "200", q_props("gemma-4-26b-a4b", chat_tmpl, G4_SERVE_SLOTS, e.max_ctx), origin, hs.request_id, m_str == "HEAD")?
+        return true
+    }
+    if (m_str == "GET" || m_str == "HEAD") && p_str == "/slots" {
+        q_send_json_req(fd, "200", "[]", origin, hs.request_id, m_str == "HEAD")?
+        return true
+    }
+    if m_str == "POST" && p_str == "/tokenize" {
+        let body = req.body[..]
+        let tq = q_parse_tokenize_body(body)?
+        let cb = std.bytes.of_str(tq.content)
+        let ids = lbt.tokenize_text(st, cb[..], tq.add_special, tq.parse_special)?
+        q_send_json_req(fd, "200", q_tokenize_body(ids[..]), origin, hs.request_id, false)?
+        return true
+    }
+    if m_str == "POST" && p_str == "/v1/messages/count_tokens" {
+        let body = req.body[..]
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_105u64 } }
+        let conv = vein.chat_template.anthropic_to_openai(root)?
+        let prompt = vein.chat_template.chat_gemma4_root(conv)?
+        let ids = lbt.tokenize_text(st, prompt[..], false, true)?
+        q_send_json_req(fd, "200", q_count_tokens_body(ids.len()), origin, hs.request_id, false)?
+        return true
+    }
+    false
+}
+
+priv fn g4_serve_ready_fd(
+    fd: std.os.Fd, req: HttpRequest, mut e: G4Engine, st: u64, chat_tmpl: str,
+    mut slots: Vec<G4BatchSlot>, mut work: lbs.Work, logits_all: MetalBuf, argmax_out: MetalBuf,
+    mut vcache: QVocabCsr, mut hs: HttpState
+) -> bool needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let allow = q_route_allow(req.path)
+    let ct_for_access = if req.method == "POST" && allow.len() > 0u64 && !q_route_method_allowed(req.path, req.method) {
+        "application/json"
+    } else {
+        req.content_type.clone()
+    }
+    if http_access_refusal(req.method, req.host, req.origin, ct_for_access) is .Some(refused) {
+        q_send_error_req(fd, refused.status, refused.message, "", hs.request_id)?
+        return false
+    }
+    if req.method == "OPTIONS" && http_preflight_path(req.path) {
+        q_send_preflight(fd, req.origin, req.acrh)?
+        return false
+    }
+    if allow.len() > 0u64 && !q_route_method_allowed(req.path, req.method) {
+        q_send_error_allow(fd, "405", "method not allowed", hs.origin, hs.request_id, allow)?
+        return false
+    }
+    let is_chat = req.path == "/v1/chat/completions" || req.path == "/chat/completions"
+    let is_cpl = req.path == "/completion" || req.path == "/v1/completion" || req.path == "/v1/completions"
+    let active = g4_active_count(slots)
+    if is_chat {
+        let body = req.body[..]
+        let text = vein.chat_template.chat_gemma4_json(body)?
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_102u64 } }
+        let n_gen = q_gen_limit(root)
+        let sp = q_gen_sample(root)
+        let stops = q_stops(root)
+        let con = q_constraint_init()
+        let (has_con, cerr) = g4_constraint_setup(st, root, mut vcache, mut con)
+        if cerr.len() > 0u64 { q_send_bad_request(fd, false, cerr, hs.origin, hs.request_id)?; return false }
+        if has_con {
+            if active == 0u64 {
+                g4_handle_request(fd, mut e, st, chat_tmpl, req, mut hs, mut vcache)?
+                return false
+            }
+            q_send_error_req(fd, "503", "server busy", hs.origin, hs.request_id)?
+            return false
+        }
+        let stream = q_json_bool(root, "stream")
+        return g4_batch_admit(fd, true, stream, text, false, n_gen, sp, stops, mut hs, mut e, st, mut slots, mut work, logits_all, argmax_out)?
+    }
+    if is_cpl {
+        let body = req.body[..]
+        let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 40_103u64 } }
+        let prompt = q_json_str(root, "prompt")
+        let n_gen = q_gen_limit(root)
+        let stops = q_stops(root)
+        let streaming = q_json_bool(root, "stream")
+        let sp = q_gen_sample(root)
+        let con = q_constraint_init()
+        let (has_con, cerr) = g4_constraint_setup(st, root, mut vcache, mut con)
+        if cerr.len() > 0u64 { q_send_bad_request(fd, false, cerr, hs.origin, hs.request_id)?; return false }
+        if has_con {
+            if active == 0u64 {
+                g4_handle_request(fd, mut e, st, chat_tmpl, req, mut hs, mut vcache)?
+                return false
+            }
+            q_send_error_req(fd, "503", "server busy", hs.origin, hs.request_id)?
+            return false
+        }
+        return g4_batch_admit(fd, false, streaming, prompt, true, n_gen, sp, stops, mut hs, mut e, st, mut slots, mut work, logits_all, argmax_out)?
+    }
+    if active == 0u64 {
+        g4_handle_request(fd, mut e, st, chat_tmpl, req, mut hs, mut vcache)?
+        return false
+    }
+    let is_anth = req.path == "/v1/messages"
+    let handled = g4_serve_static_fd(fd, mut e, st, chat_tmpl, req, mut hs, mut vcache)?
+    if !handled {
+        if is_anth {
+            q_send_error_req(fd, "503", "server busy", hs.origin, hs.request_id)?
+        } else {
+            q_send_error_req(fd, "404", "not found", hs.origin, hs.request_id)?
+        }
+    }
+    false
+}
+
+priv fn g4_serve_ready(
+    raw: i32, req: HttpRequest, mut e: G4Engine, st: u64, chat_tmpl: str,
+    mut slots: Vec<G4BatchSlot>, mut work: lbs.Work, logits_all: MetalBuf, argmax_out: MetalBuf,
+    mut vcache: QVocabCsr
+) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } {
+    let fd = std.os.from_raw(raw)
+    let hs = HttpState {
+        headers_sent: false,
+        origin: req.origin.clone(),
+        anthropic: req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens",
+        request_id: req.request_id.clone(),
+    }
+    let keep = try {
+        g4_serve_ready_fd(fd, req, mut e, st, chat_tmpl, mut slots, mut work, logits_all, argmax_out, mut vcache, mut hs)?
+    } catch {
+        std.Malformed { at } => {
+            let msg = http_malformed_status_message(at)
+            let _ = try {
+                if !hs.headers_sent {
+                    if hs.anthropic {
+                        q_send_json_req(fd, "400", vein.api_core.sr_anthropic_err_body(400u64, msg), hs.origin, hs.request_id, false)?
+                    } else {
+                        q_send_error_req(fd, "400", msg, hs.origin, hs.request_id)?
+                    }
+                } else {
+                    sse_error(fd, "generation failed")?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            false
+        },
+        lbt.OutOfMemory { .. } => {
+            let _ = try {
+                if !hs.headers_sent {
+                    http_send_error(fd, "500", "out of memory", "")?
+                } else {
+                    sse_error(fd, "out of memory")?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            false
+        },
+        EngineFail { at } => {
+            let msg = "gemma4 engine failed at "
+            msg.push_u64(at)
+            std.sys.Stdio.eprintln(msg)
+            let _ = try {
+                if !hs.headers_sent {
+                    http_send_error(fd, "500", "engine failed", "")?
+                } else {
+                    sse_error(fd, "engine failed")?
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            false
+        },
+        std.sys.IoError { .. } => false,
+    }
+    if keep {
+        let _ = std.os.into_raw(move fd)
+    } else {
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+// ---- local OpenAI-compatible HTTP server -----------------------------------
+
 pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, draft_path: str, dshader_path: str, n_draft: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
@@ -3293,20 +3970,80 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
     line.push("\n")
     std.sys.Stdio.eprintln(line)
     let vcache = q_vocab_csr_init()
-    let running = true
-    while running {
-        let fd = std.sys.Net.accept(listener)?
-        let ok = try {
-            g4_serve_conn(fd, mut e, st, chat_tmpl, mut vcache)?
+    let logits_all = metal_buf_new(e.ctx, G4_SERVE_SLOTS * e.cfg.n_vocab * 4u64)?
+    defer metal_buf_free(logits_all)
+    let argmax_out = metal_buf_new(e.ctx, G4_SERVE_SLOTS * 4u64)?
+    defer metal_buf_free(argmax_out)
+    g4_bkv_ensure(mut e, G4_SERVE_SLOTS)?
+    let slots: Vec<G4BatchSlot> = Vec.new()
+    let si: u64 = 0u64
+    while si < G4_SERVE_SLOTS {
+        slots.push(g4_batch_slot_new())
+        si += 1u64
+    }
+    let mut_work = lbs.work_new()
+    defer lbs.work_free(move mut_work)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer {
+        let _ = try {
+            std.sys.Poll.close(mut poller)?
             true
         } catch {
-            std.sys.IoError { .. } => true,
-            std.Malformed { .. } => true,
-            EngineFail { .. } => true,
-            lbt.OutOfMemory { .. } => true,
+            std.sys.IoError { .. } => false,
         }
-        let _ = ok
-        std.sys.Net.close_quiet(move fd)
+    }
+    let lraw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(listener))
+    std.sys.Poll.register(mut poller, lraw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let conns: Vec<G4Conn> = Vec.new()
+    let evs: Vec<std.sys.PollEvent> = Vec.new()
+    let running = true
+    while running {
+        let active = g4_active_count(slots)
+        let timeout: Option<u64> = if active > 0u64 { Option.Some(0u64) } else { Option.None }
+        let _ = std.sys.Poll.wait(mut poller, mut evs, timeout)?
+        g4_accept_conns(listener, mut poller, mut conns)
+        let ready: Vec<G4ReadyReq> = Vec.new()
+        g4_read_conns(mut poller, mut conns, mut ready)
+        while ready.len() > 0u64 {
+            let rr = try {
+                ready.swap_remove(0u64)?
+            } catch {
+                std.NotFound { .. } => break,
+            }
+            g4_serve_ready(rr.raw, rr.req, mut e, st, chat_tmpl, mut slots, mut mut_work, logits_all, argmax_out, mut vcache)
+        }
+        if g4_active_count(slots) > 0u64 {
+            let ok = try {
+                g4_batch_step(mut e, st, mut slots, mut mut_work, logits_all, argmax_out)?
+                true
+            } catch {
+                std.Malformed { .. } => false,
+                std.sys.IoError { .. } => false,
+                EngineFail { .. } => false,
+                lbt.OutOfMemory { .. } => false,
+            }
+            if !ok {
+                // Abort active streams on a batched engine failure instead of
+                // leaving their sockets open forever.
+                let ai: u64 = 0u64
+                while ai < G4_SERVE_SLOTS {
+                    if slots[ai].active {
+                        let raw = slots[ai].raw
+                        let afd = std.os.from_raw(raw)
+                        let _ = try {
+                            if slots[ai].stream { sse_error(afd, "engine failed")? } else { http_send_error(afd, "500", "engine failed", "")? }
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        std.sys.Net.close_quiet(move afd)
+                        g4_slot_release(mut slots, ai)
+                    }
+                    ai += 1u64
+                }
+            }
+        }
     }
     g4_free(mut e)
 }
