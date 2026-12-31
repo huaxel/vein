@@ -219,7 +219,6 @@ pub struct QEngine {
     pub p_mtp_concat_b: u64,
     pub p_mtp_concat_one: u64,
     pub p_copy: u64,
-    pub p_copy_half: u64,
     pub p_bf16: u64,
     pub p_combine_b: u64,
     pub p_finish_b: u64,
@@ -647,7 +646,6 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let p_mtp_concat_b = metal_pipe_new(ctx, lib, "q_mtp_concat_batch")?
     let p_mtp_concat_one = metal_pipe_new(ctx, lib, "q_mtp_concat_one")?
     let p_copy = metal_pipe_new(ctx, lib, "q_copy_f32")?
-    let p_copy_half = metal_pipe_new(ctx, lib, "q_copy_half")?
     let p_bf16 = metal_pipe_new(ctx, lib, "q_bf16_to_f32")?
     let p_combine_b = metal_pipe_new(ctx, lib, "q_moe_combine_batch")?
     let p_finish_b = metal_pipe_new(ctx, lib, "q_finish_ffn_batch")?
@@ -935,9 +933,9 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let verify_gstate_snap = metal_buf_new(ctx, gstate_snap_fl * 2u64)?
     let verify_gconv_snap = metal_buf_new(ctx, gconv_snap_fl * 4u64)?
     // Verify keeps each recurrent layer's GDN inputs in its own buffer (up to
-    // 8 verify rows) so an accepted window needs no state snapshot replay, and
-    // a rejected suffix can replay only the accepted prefix from the saved
-    // pre-verify state.
+    // 8 verify rows). Candidate GDN/conv state is written to the snap buffers
+    // and committed by buffer swap; a rejected suffix replays only the
+    // accepted prefix from the untouched pre-verify state into the candidate.
     let v_n_ssm = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
     let v_qk_dim = cfg.ssm_k_heads * cfg.ssm_state
     let verify_proj: Vec<MetalBuf> = Vec.new()
@@ -994,7 +992,7 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
         p_gather_x, p_gather_xf, p_combine_tokens, p_moe_t_iq3s, p_moe_t_iq4xs, p_moe_t_q6k,
         p_moe_t16_iq3s, p_moe_t16_iq4xs, p_moe_t16_q6k,
         p_moe_t8_iq3s, p_moe_t8_iq4xs, p_moe_t8_q6k,
-        p_q3k, p_q4k, p_mtp_concat_b, p_mtp_concat_one, p_copy, p_copy_half, p_bf16, p_combine_b, p_finish_b,
+        p_q3k, p_q4k, p_mtp_concat_b, p_mtp_concat_one, p_copy, p_bf16, p_combine_b, p_finish_b,
         p_attn_q_b, p_attn_k_b, p_attn_v_b, p_attn_b,
         p_attn_qk_t, p_attn_sm, p_attn_pv, p_attn_gate, p_attn_flash,
         pre_x, pre_xn, pre_xn_h, pre_proj, pre_z, pre_conv, pre_qn, pre_kn,
@@ -1214,7 +1212,6 @@ pub fn q_free(mut e: QEngine) needs { MetalSys } {
     metal_pipe_free(e.p_mtp_concat_b)
     metal_pipe_free(e.p_mtp_concat_one)
     metal_pipe_free(e.p_copy)
-    metal_pipe_free(e.p_copy_half)
     metal_pipe_free(e.p_bf16)
     metal_pipe_free(e.p_combine_b)
     metal_pipe_free(e.p_finish_b)
@@ -1757,7 +1754,7 @@ priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, wan
             let conv_tstride = cfg.n_layer * conv_lstride
             let cp = q_params([n_ssm.to_u32(), t.to_u32(), il.to_u32(), conv_tstride.to_u32(), conv_lstride.to_u32(), 0u32, 0u32, 0u32])
             q_dispatch(mut e, e.p_conv_b, [vproj.h, e.gconv.h, e.wbuf.h, e.pre_conv.h, e.verify_gconv_snap.h],
-                [0u64, L.gconv_off, L.conv_w, 0u64, 0u64], ((n_ssm + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cp[..])?
+                [0u64, L.gconv_off, L.conv_w, 0u64, L.gconv_off], ((n_ssm + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cp[..])?
             if dump { q_dump_active(mut e, "conv_output_silu-${il}", e.pre_conv, row * n_ssm * 4u64, n_ssm * 4u64)? }
             // alpha / beta f32 projections (batched)
             q_gemm_f32_b(mut e, L.walpha, e.pre_xn, e.pre_alpha, v_heads, n_embd, t)?
@@ -1786,7 +1783,7 @@ priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, wan
             let gdn_tstride = cfg.n_layer * gdn_lstride
             let gsp = q_params([v_heads.to_u32(), cfg.ssm_k_heads.to_u32(), cfg.ssm_state.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.ssm_state.to_f32())), t.to_u32(), qk_dim.to_u32(), n_ssm.to_u32(), cfg.ssm_inner.to_u32(), il.to_u32(), gdn_tstride.to_u32(), gdn_lstride.to_u32(), 0u32])
             q_dispatch(mut e, e.p_gdn_step_b, [vqn.h, vkn.h, e.pre_conv.h, vbeta.h, vgate.h, e.gstate.h, e.pre_core.h, e.verify_gstate_snap.h],
-                [0u64, 0u64, v_off, 0u64, 0u64, L.gstate_off, 0u64, 0u64], v_heads.to_u32(), 1u32, 1u32, 512u32, 1u32, 1u32, gsp[..])?
+                [0u64, 0u64, v_off, 0u64, 0u64, L.gstate_off, 0u64, L.gstate_off], v_heads.to_u32(), 1u32, 1u32, 512u32, 1u32, 1u32, gsp[..])?
             if dump {
                 q_dump_active(mut e, "core-${il}", e.pre_core, row * cfg.ssm_inner * 4u64, cfg.ssm_inner * 4u64)?
                 q_dump_active(mut e, "core_all-${il}", e.pre_core, 0u64, t * cfg.ssm_inner * 4u64)?
@@ -1942,6 +1939,14 @@ priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, wan
             let hp = q_params([cfg.n_vocab.to_u32(), n_embd.to_u32(), e.head_q8_rs.to_u32(), 0u32, 1u32, 0u32])
             q_dispatch(mut e, e.p_q8, [e.head_q8.h, e.pre_h_all.h, e.logits.h, e.dummy_ids.h], [0u64, last_off, 0u64, 0u64], ((cfg.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
         }
+    }
+    if !want_all {
+        let gs = e.gstate
+        e.gstate = e.verify_gstate_snap
+        e.verify_gstate_snap = gs
+        let gc = e.gconv
+        e.gconv = e.verify_gconv_snap
+        e.verify_gconv_snap = gc
     }
 }
 
@@ -2245,11 +2250,6 @@ pub fn q_verify_batch(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { M
         metal_write_u32(e.pre_ids, i * 4u64, ids[i])
         i += 1u64
     }
-    let cfg = e.cfg
-    let gfl = cfg.n_layer * cfg.ssm_v_heads * cfg.ssm_state * cfg.ssm_state
-    let cfl = cfg.n_layer * 3u64 * (cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner)
-    q_copy_half_off(mut e, e.gstate, 0u64, e.verify_gstate_snap, 0u64, gfl)?
-    q_copy_f32_off(mut e, e.gconv, 0u64, e.verify_gconv_snap, 0u64, cfl)?
     q_prefill_chunk(mut e, base_pos, 0u64, t, true)?
     let n = e.cfg.n_vocab
     let p = q_params([n.to_u32(), 256u32, 0u32, 0u32])
@@ -2261,14 +2261,22 @@ pub fn q_verify_batch(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { M
     }
 }
 
-/// Roll back to the state saved before verification and replay only the
-/// `n_keep` accepted tokens through conv/GDN from the saved per-layer inputs.
+/// Commit the fully accepted verification state by swapping the candidate
+/// GDN/conv state buffers with the live ones (no copy).
+pub fn q_verify_commit(mut e: QEngine) -> () needs { MetalSys, std.Unsafe } {
+    let gs = e.gstate
+    e.gstate = e.verify_gstate_snap
+    e.verify_gstate_snap = gs
+    let gc = e.gconv
+    e.gconv = e.verify_gconv_snap
+    e.verify_gconv_snap = gc
+}
+
+/// Roll back the rejected suffix by replaying only the `n_keep` accepted
+/// tokens from the untouched pre-verify state into the candidate state, then
+/// swap the buffers.
 pub fn q_verify_restore(mut e: QEngine, n_keep: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
     let cfg = e.cfg
-    let gfl = cfg.n_layer * cfg.ssm_v_heads * cfg.ssm_state * cfg.ssm_state
-    let cfl = cfg.n_layer * 3u64 * (cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner)
-    q_copy_half_off(mut e, e.verify_gstate_snap, 0u64, e.gstate, 0u64, gfl)?
-    q_copy_f32_off(mut e, e.verify_gconv_snap, 0u64, e.gconv, 0u64, cfl)?
     if n_keep == 0u64 { return () }
     let n_ssm = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
     let qk_dim = cfg.ssm_k_heads * cfg.ssm_state
@@ -2285,25 +2293,19 @@ pub fn q_verify_restore(mut e: QEngine, n_keep: u64) -> () needs { MetalSys, std
             let vgate = e.verify_gate[il]
             let cp = q_params([n_ssm.to_u32(), n_keep.to_u32(), il.to_u32(), 0u32, 0u32, 0u32, 0u32, 0u32])
             q_dispatch(mut e, e.p_conv_b, [vproj.h, e.gconv.h, e.wbuf.h, e.pre_conv.h, e.verify_gconv_snap.h],
-                [0u64, L.gconv_off, L.conv_w, 0u64, 0u64], ((n_ssm + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cp[..])?
+                [0u64, L.gconv_off, L.conv_w, 0u64, L.gconv_off], ((n_ssm + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cp[..])?
             let gsp = q_params([v_heads.to_u32(), cfg.ssm_k_heads.to_u32(), cfg.ssm_state.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.ssm_state.to_f32())), n_keep.to_u32(), qk_dim.to_u32(), n_ssm.to_u32(), cfg.ssm_inner.to_u32(), il.to_u32(), 0u32, 0u32, 0u32])
             q_dispatch(mut e, e.p_gdn_step_b, [vqn.h, vkn.h, e.pre_conv.h, vbeta.h, vgate.h, e.gstate.h, e.pre_core.h, e.verify_gstate_snap.h],
-                [0u64, 0u64, v_off, 0u64, 0u64, L.gstate_off, 0u64, 0u64], v_heads.to_u32(), 1u32, 1u32, 512u32, 1u32, 1u32, gsp[..])?
+                [0u64, 0u64, v_off, 0u64, 0u64, L.gstate_off, 0u64, L.gstate_off], v_heads.to_u32(), 1u32, 1u32, 512u32, 1u32, 1u32, gsp[..])?
         }
         il += 1u64
     }
-}
-
-priv fn q_copy_f32_off(mut e: QEngine, src: MetalBuf, src_off: u64, dst: MetalBuf, dst_off: u64, n: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
-    if n == 0u64 { return () }
-    let p = q_params([n.to_u32(), 0u32, 0u32, 0u32])
-    q_dispatch(mut e, e.p_copy, [src.h, dst.h], [src_off, dst_off], (((n + 3u64) / 4u64 + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
-}
-
-priv fn q_copy_half_off(mut e: QEngine, src: MetalBuf, src_off: u64, dst: MetalBuf, dst_off: u64, n: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
-    if n == 0u64 { return () }
-    let p = q_params([n.to_u32(), 0u32, 0u32, 0u32])
-    q_dispatch(mut e, e.p_copy_half, [src.h, dst.h], [src_off, dst_off], (((n + 7u64) / 8u64 + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+    let gs = e.gstate
+    e.gstate = e.verify_gstate_snap
+    e.verify_gstate_snap = gs
+    let gc = e.gconv
+    e.gconv = e.verify_gconv_snap
+    e.verify_gconv_snap = gc
 }
 
 priv fn q_pipe_name(e: QEngine, pipe: u64) -> str {
@@ -2378,7 +2380,6 @@ priv fn q_pipe_name(e: QEngine, pipe: u64) -> str {
     if pipe == e.p_mtp_concat_b { return "mtp_concat_b" }
     if pipe == e.p_mtp_concat_one { return "mtp_concat_one" }
     if pipe == e.p_copy { return "copy_f32" }
-    if pipe == e.p_copy_half { return "copy_half" }
     if pipe == e.p_bf16 { return "bf16_to_f32" }
     if pipe == e.p_combine_b { return "moe_combine_b" }
     if pipe == e.p_finish_b { return "finish_b" }
@@ -2764,7 +2765,7 @@ pub fn qwen_generate(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, 
             }
             let ft0 = std.sys.Clock.now()
             MetalSys.vm_cmd_begin(e.ctx.h)
-            if q < k + 1u64 { q_verify_restore(mut e, q)? }
+            if q < k + 1u64 { q_verify_restore(mut e, q)? } else { q_verify_commit(mut e) }
             q_mtp_kv_fill(mut e, accepted[..], base_pos)?
             q_sync(mut e)?
             st_fill_ns += std.sys.Clock.now() - ft0
@@ -3112,6 +3113,8 @@ pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos
             MetalSys.vm_cmd_begin(e.ctx.h)
             if q < k + 1u64 {
                 q_verify_restore(mut e, q)?
+            } else {
+                q_verify_commit(mut e)
             }
             q_mtp_kv_fill(mut e, accepted[..], base_pos)?
             q_sync(mut e)?
@@ -3551,6 +3554,8 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
                 MetalSys.vm_cmd_begin(e.ctx.h)
                 if q < k + 1u64 {
                     q_verify_restore(mut e, q)?
+                } else {
+                    q_verify_commit(mut e)
                 }
                 q_mtp_kv_fill(mut e, accepted[..], base_pos)?
                 q_sync(mut e)?
@@ -3643,7 +3648,7 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
                 ai += 1u64
             }
             MetalSys.vm_cmd_begin(e.ctx.h)
-            if q < k + 1u64 { q_verify_restore(mut e, q)? }
+            if q < k + 1u64 { q_verify_restore(mut e, q)? } else { q_verify_commit(mut e) }
             q_mtp_kv_fill(mut e, accepted[..], base_pos)?
             q_sync(mut e)?
             let oj: u64 = 0u64

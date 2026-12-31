@@ -1489,19 +1489,19 @@ struct QConvBatchParams {
 
 kernel void q_conv_silu_batch(
     device const float* proj [[buffer(0)]],
-    device float* state [[buffer(1)]],
+    device const float* state_in [[buffer(1)]],
     device const float* w [[buffer(2)]],
     device float* out [[buffer(3)]],
-    device float* snap [[buffer(4)]],
+    device float* state_out [[buffer(4)]],
     constant QConvBatchParams& p [[buffer(5)]],
     uint gid [[thread_position_in_grid]])
 {
     const uint c = gid;
     if (c >= p.n) return;
     const uint n = p.n;
-    float h0 = state[c];
-    float h1 = state[n + c];
-    float h2 = state[2u * n + c];
+    float h0 = state_in[c];
+    float h1 = state_in[n + c];
+    float h2 = state_in[2u * n + c];
     const device float* wc = w + (size_t)c * 4u;
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
     for (uint t = 0; t < p.T; ++t) {
@@ -1510,16 +1510,10 @@ kernel void q_conv_silu_batch(
         s = s / (1.0f + exp(-s));
         out[(size_t)t * n + c] = s;
         h0 = h1; h1 = h2; h2 = x;
-        if (p.snap_on != 0u && t + 1u < p.T) {
-            const size_t base = (size_t)t * p.snap_tstride + (size_t)p.snap_layer * p.snap_lstride;
-            snap[base + c] = h0;
-            snap[base + n + c] = h1;
-            snap[base + 2u * n + c] = h2;
-        }
     }
-    state[c] = h0;
-    state[n + c] = h1;
-    state[2u * n + c] = h2;
+    state_out[c] = h0;
+    state_out[n + c] = h1;
+    state_out[2u * n + c] = h2;
 }
 
 struct QL2BatchParams { uint n_heads; uint head_dim; float eps; uint T; uint qkv_stride; uint qk_dim; };
@@ -1610,9 +1604,9 @@ kernel void q_gdn_step_batch(
     device const float* v [[buffer(2)]],
     device const float* beta [[buffer(3)]],
     device const float* gate [[buffer(4)]],
-    device half* state [[buffer(5)]],
+    device const half* state_in [[buffer(5)]],
     device float* out [[buffer(6)]],
-    device half* snap [[buffer(7)]],
+    device half* state_out [[buffer(7)]],
     constant QGdnStepBatchParams& p [[buffer(8)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
@@ -1622,7 +1616,8 @@ kernel void q_gdn_step_batch(
     const uint g = tid & 3u;
     const uint lane = tid & 31u;
     const uint kh = h % p.n_k_heads;
-    device half* st = state + (size_t)h * 128u * 128u;
+    const device half* st = state_in + (size_t)h * 128u * 128u;
+    device half* sto = state_out + (size_t)h * 128u * 128u;
     float row[32];
     #pragma unroll
     for (uint k = 0; k < 32u; ++k) row[k] = float(st[(size_t)(g * 32u + k) * 128u + j]);
@@ -1654,15 +1649,9 @@ kernel void q_gdn_step_batch(
         osum += simd_shuffle_down(osum, 1u);
         osum += simd_shuffle_down(osum, 2u);
         if (g == 0u) out[(size_t)t * p.out_stride + (size_t)h * 128u + j] = osum * p.scale;
-        if (p.snap_on != 0u && t + 1u < p.T) {
-            const size_t base = (size_t)t * p.snap_tstride + (size_t)p.snap_layer * p.snap_lstride + (size_t)h * 128u * 128u;
-            #pragma unroll
-            for (uint k = 0; k < 32u; ++k)
-                snap[base + (size_t)(g * 32u + k) * 128u + j] = half(row[k]);
-        }
     }
     #pragma unroll
-    for (uint k = 0; k < 32u; ++k) st[(size_t)(g * 32u + k) * 128u + j] = half(row[k]);
+    for (uint k = 0; k < 32u; ++k) sto[(size_t)(g * 32u + k) * 128u + j] = half(row[k]);
 }
 
 struct QGdnNormBatchParams { uint n_heads; uint hd; float eps; uint T; uint write_f32; uint pad0; uint pad1; uint pad2; };
@@ -3629,21 +3618,6 @@ kernel void q_copy_f32(
     if (base + 3u < p.n) {
         const float4 v = ((const device float4*)src)[gid];
         ((device float4*)dst)[gid] = v;
-    } else if (base < p.n) {
-        for (uint j = 0; base + j < p.n; ++j) dst[base + j] = src[base + j];
-    }
-}
-
-kernel void q_copy_half(
-    device const half* src [[buffer(0)]],
-    device half* dst [[buffer(1)]],
-    constant QCopyParams& p [[buffer(2)]],
-    uint gid [[thread_position_in_grid]])
-{
-    const uint base = gid * 8u;
-    if (base + 7u < p.n) {
-        const uint4 v = ((const device uint4*)src)[gid];
-        ((device uint4*)dst)[gid] = v;
     } else if (base < p.n) {
         for (uint j = 0; base + j < p.n; ++j) dst[base + j] = src[base + j];
     }
