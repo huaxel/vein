@@ -131,8 +131,15 @@ for the same fp16 Q4_0 GEMM, 3x faster, and is what llama.cpp's
   layer per token instead of recomputing `pow`/`cos`/`sin` per head.
 - **Attention**: TensorOps 3-kernel attention (`attn_qk_tensor` 32x32 tiles,
   `attn_softmax` causal row softmax, `attn_pv_tensor` 32x64 tiles) with an
-  f16 KV cache (like llama.cpp). A query-tiled scalar fallback
-  (`attention_batch_tiled`, 16 query tokens per threadgroup) handles N > 1024.
+  f16 KV cache (like llama.cpp). Wider bit-exact QK tiles (`attn_qk_tensor64`
+  / `attn_qk_tensor128`) speed up the first chunk. For later chunks
+  (`base_pos > 0`, N > 1024) fused online-softmax kernels (`g4_attn_flash`
+  for hd=256, `g4_attn_flash512` for hd=512) run QK^T and PV on matmul2d with
+  in-threadgroup softmax and causal/sliding-window masks, replacing the
+  scalar-tiled fallback: at N=2048 attention is ~6x faster and the prefill
+  profile total drops 34%. The first chunk keeps the exact 3-kernel path
+  because half-P rounding flips Gemma-4 MoE routes. Logits are exact at
+  N=32..1024 and top-1 matches at N=2048.
 - **Dequant**: one thread per weight row loads each Q4_0 block once (16-bit
   loads, no duplicate pair of threads) and stages low/high nibbles with
   `half2` stores. Dense n64 and grouped MoE dequant use this layout; exact
@@ -314,7 +321,7 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   their half scales so decode loads `uint4` weight blocks contiguously. `VEIN_Q4` selects dense Q4 groups by bitmask (default 31 = all;
   `0` keeps dense Q8_0) and `VEIN_HEAD=q8` selects a Q8_0 head (default Q4_0
   head).
-- **Batched prefill** (chunks of 512 tokens; triggered by `qwen logits` and
+- **Batched prefill** (chunks of up to 2048 tokens, capped by `max_ctx`; triggered by `qwen logits` and
   `gen`, and `prefill-bench` / `prefill-profile`):
   - **Dense Q4 GEMM**: Metal 4 TensorOps tile 64 features x 128 tokens x K=32,
     dequantizing Q4_0 blocks into shared half with `uint4` loads and `half2`
