@@ -230,6 +230,230 @@ kernel void attention_decode(
     if (tid + 256u < hd) oh[tid + 256u] = acc1 * inv;
 }
 
+// ---- GQA-grouped decode attention ----------------------------------------
+// Process G query heads sharing one KV head in a single threadgroup. Each K/V
+// tile is loaded once and scored/accumulated for all G heads, cutting KV DRAM
+// traffic by G. Q is staged in threadgroup memory (broadcast on read); scores
+// stay in threadgroup memory. The 512-thread group accelerates K dot and PV,
+// while softmax reduction keeps the original 256-thread summation order so
+// TILE=1024 matches attention_decode bitwise.
+
+template <uint G, uint HD, uint TILE, uint NT>
+static void attn_decode_gqa_impl(
+    device const float* q,
+    device const half* kcache,
+    device const half* vcache,
+    device float* out,
+    constant AttnParams& p,
+    threadgroup float* scores,
+    threadgroup float* red,
+    threadgroup float* qs,
+    uint gx,
+    uint tid,
+    uint lane,
+    uint sg)
+{
+    const uint n_kv = p.n_kv;
+    const uint start = (p.window > 0u && n_kv > p.window) ? (n_kv - p.window) : 0u;
+    const uint count = n_kv - start;
+    const uint group = p.n_heads / p.n_kv_heads;
+    const uint sub_groups = group / G;
+    const uint kvh = gx / sub_groups;
+    const uint h0 = kvh * group + (gx - kvh * sub_groups) * G;
+    const device half* kh = kcache + (size_t)kvh * p.max_ctx * HD;
+    const device half* vh = vcache + (size_t)kvh * p.max_ctx * HD;
+    for (uint i = tid; i < G * HD; i += NT) {
+        const uint g = i / HD;
+        const uint d = i - g * HD;
+        qs[i] = q[(size_t)(h0 + g) * HD + d];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float acc0[G];
+    float acc1[G];
+    float m_run[G];
+    float l_run[G];
+    #pragma unroll
+    for (uint g = 0; g < G; ++g) {
+        acc0[g] = 0.0f;
+        acc1[g] = 0.0f;
+        m_run[g] = -INFINITY;
+        l_run[g] = 0.0f;
+    }
+    for (uint t0 = 0u; t0 < count; t0 += TILE) {
+        const uint tile_n = min(TILE, count - t0);
+        for (uint j = tid; j < tile_n; j += NT) {
+            const device half* kj = kh + (size_t)(start + t0 + j) * HD;
+            float dot[G];
+            #pragma unroll
+            for (uint g = 0; g < G; ++g) dot[g] = 0.0f;
+            if ((HD & 3u) == 0u) {
+                const uint hd4 = HD >> 2;
+                for (uint d4 = 0; d4 < hd4; ++d4) {
+                    const half4 kv = *(const device half4*)(kj + (d4 << 2));
+                    const float k0 = float(kv.x);
+                    const float k1 = float(kv.y);
+                    const float k2 = float(kv.z);
+                    const float k3 = float(kv.w);
+                    #pragma unroll
+                    for (uint g = 0; g < G; ++g) {
+                        const float4 qv = *(const threadgroup float4*)(qs + g * HD + (d4 << 2));
+                        dot[g] += qv.x * k0;
+                        dot[g] += qv.y * k1;
+                        dot[g] += qv.z * k2;
+                        dot[g] += qv.w * k3;
+                    }
+                }
+            } else {
+                for (uint d = 0; d < HD; ++d) {
+                    const float kv = float(kj[d]);
+                    #pragma unroll
+                    for (uint g = 0; g < G; ++g) dot[g] += qs[g * HD + d] * kv;
+                }
+            }
+            #pragma unroll
+            for (uint g = 0; g < G; ++g) scores[g * TILE + j] = dot[g] * p.scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Softmax reduction uses the first 256 threads with stride 256 so the
+        // per-head summation order matches attention_decode exactly.
+        const uint RNT = (NT > 256u) ? 256u : NT;
+        const uint RSG = RNT / 32u;
+        if (tid < RNT) {
+            #pragma unroll
+            for (uint g = 0; g < G; ++g) {
+                float mx = -INFINITY;
+                for (uint j = tid; j < tile_n; j += RNT) mx = max(mx, scores[g * TILE + j]);
+                mx = simd_max(mx);
+                if (lane == 0u) red[g * RSG + (tid >> 5)] = mx;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            #pragma unroll
+            for (uint g = 0; g < G; ++g) {
+                float v = (lane < RSG) ? red[g * RSG + lane] : -INFINITY;
+                v = simd_max(v);
+                if (lane == 0u) red[g * RSG] = v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float new_m[G];
+        #pragma unroll
+        for (uint g = 0; g < G; ++g) new_m[g] = max(m_run[g], red[g * RSG]);
+        if (tid < RNT) {
+            #pragma unroll
+            for (uint g = 0; g < G; ++g) {
+                float sum = 0.0f;
+                for (uint j = tid; j < tile_n; j += RNT) {
+                    const float e = exp(scores[g * TILE + j] - new_m[g]);
+                    scores[g * TILE + j] = e;
+                    sum += e;
+                }
+                sum = simd_sum(sum);
+                if (lane == 0u) red[g * RSG + (tid >> 5)] = sum;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            #pragma unroll
+            for (uint g = 0; g < G; ++g) {
+                float v = (lane < RSG) ? red[g * RSG + lane] : 0.0f;
+                v = simd_sum(v);
+                if (lane == 0u) red[g * RSG] = v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float a0[G];
+        float a1[G];
+        #pragma unroll
+        for (uint g = 0; g < G; ++g) {
+            const float rescale = exp(m_run[g] - new_m[g]);
+            l_run[g] = l_run[g] * rescale + red[g * RSG];
+            m_run[g] = new_m[g];
+            a0[g] = acc0[g] * rescale;
+            a1[g] = acc1[g] * rescale;
+        }
+        if (tid < HD) {
+            for (uint j = 0u; j + 4u <= tile_n; j += 4u) {
+                const uint base = start + t0 + j;
+                const float v0 = float(vh[(size_t)(base + 0u) * HD + tid]);
+                const float v1 = float(vh[(size_t)(base + 1u) * HD + tid]);
+                const float v2 = float(vh[(size_t)(base + 2u) * HD + tid]);
+                const float v3 = float(vh[(size_t)(base + 3u) * HD + tid]);
+                #pragma unroll
+                for (uint g = 0; g < G; ++g) {
+                    a0[g] += scores[g * TILE + j] * v0;
+                    a0[g] += scores[g * TILE + j + 1u] * v1;
+                    a0[g] += scores[g * TILE + j + 2u] * v2;
+                    a0[g] += scores[g * TILE + j + 3u] * v3;
+                }
+            }
+            for (uint j = (tile_n & ~3u); j < tile_n; ++j) {
+                const float v0 = float(vh[(size_t)(start + t0 + j) * HD + tid]);
+                #pragma unroll
+                for (uint g = 0; g < G; ++g) a0[g] += scores[g * TILE + j] * v0;
+            }
+        }
+        if (NT < HD && tid + NT < HD) {
+            const uint d1 = tid + NT;
+            for (uint j = 0u; j + 4u <= tile_n; j += 4u) {
+                const uint base = start + t0 + j;
+                const float v0 = float(vh[(size_t)(base + 0u) * HD + d1]);
+                const float v1 = float(vh[(size_t)(base + 1u) * HD + d1]);
+                const float v2 = float(vh[(size_t)(base + 2u) * HD + d1]);
+                const float v3 = float(vh[(size_t)(base + 3u) * HD + d1]);
+                #pragma unroll
+                for (uint g = 0; g < G; ++g) {
+                    a1[g] += scores[g * TILE + j] * v0;
+                    a1[g] += scores[g * TILE + j + 1u] * v1;
+                    a1[g] += scores[g * TILE + j + 2u] * v2;
+                    a1[g] += scores[g * TILE + j + 3u] * v3;
+                }
+            }
+            for (uint j = (tile_n & ~3u); j < tile_n; ++j) {
+                const float v0 = float(vh[(size_t)(start + t0 + j) * HD + d1]);
+                #pragma unroll
+                for (uint g = 0; g < G; ++g) a1[g] += scores[g * TILE + j] * v0;
+            }
+        }
+        #pragma unroll
+        for (uint g = 0; g < G; ++g) {
+            acc0[g] = a0[g];
+            acc1[g] = a1[g];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (uint g = 0; g < G; ++g) {
+        const float inv = 1.0f / l_run[g];
+        device float* oh = out + (size_t)(h0 + g) * HD;
+        if (tid < HD) oh[tid] = acc0[g] * inv;
+        if (NT < HD && tid + NT < HD) oh[tid + NT] = acc1[g] * inv;
+    }
+}
+
+#define G4_GQA_KERNEL(NAME, G, HD, TILE, NT) \
+kernel void NAME( \
+    device const float* q [[buffer(0)]], \
+    device const half* kcache [[buffer(1)]], \
+    device const half* vcache [[buffer(2)]], \
+    device float* out [[buffer(3)]], \
+    constant AttnParams& p [[buffer(4)]], \
+    uint gx [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]]) \
+{ \
+    threadgroup float scores[(G) * (TILE)]; \
+    threadgroup float red[(G) * 8u]; \
+    threadgroup float qs[(G) * (HD)]; \
+    attn_decode_gqa_impl<G, HD, TILE, NT>(q, kcache, vcache, out, p, scores, red, qs, gx, tid, lane, sg); \
+}
+
+G4_GQA_KERNEL(attention_decode_gqa2_256, 2u, 256u, 1024u, 512u)
+G4_GQA_KERNEL(attention_decode_gqa2_512, 2u, 512u, 1024u, 512u)
+
 // ---- GELU * up ------------------------------------------------------------
 
 // MoE gate_up layout: per slot, [n_ff gate | n_ff up].

@@ -113,6 +113,8 @@ pub struct G4Engine {
     // pipelines
     pub p_norm: u64,
     pub p_attn: u64,
+    pub p_attn_gqa2_256: u64,
+    pub p_attn_gqa2_512: u64,
     pub p_moe_gelu_mul: u64,
     pub p_gemv_q4: u64,
     pub p_gemv_q8: u64,
@@ -475,6 +477,8 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let lib = metal_lib_new(ctx, src)?
     let p_norm = metal_pipe_new(ctx, lib, "rms_norm")?
     let p_attn = metal_pipe_new(ctx, lib, "attention_decode")?
+    let p_attn_gqa2_256 = metal_pipe_new(ctx, lib, "attention_decode_gqa2_256")?
+    let p_attn_gqa2_512 = metal_pipe_new(ctx, lib, "attention_decode_gqa2_512")?
     let p_moe_gelu_mul = metal_pipe_new(ctx, lib, "moe_gelu_mul")?
     let p_gemv_q4 = metal_pipe_new(ctx, lib, "gemv_q4_0_f32x")?
     let p_gemv_q8 = metal_pipe_new(ctx, lib, "gemv_q8_0_f32x")?
@@ -636,7 +640,7 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let batch = gb_new(ctx, cfg)?
     let e = G4Engine {
         cfg, ctx, wbuf, mapped, lib, layers, tok_embd, tok_embd_row, head_q4, output_norm, rope_freqs, has_rope_freqs,
-        p_norm, p_attn, p_moe_gelu_mul,
+        p_norm, p_attn, p_attn_gqa2_256, p_attn_gqa2_512, p_moe_gelu_mul,
         p_gemv_q4, p_gemv_q8, p_moe_gu, p_moe_down, p_embed, p_qkv, p_gate_up, p_moe_gu_gelu, p_argmax_partial, p_argmax_final, p_router_select, p_norm_epi3, p_norm_epi2, p_norm_epi_moe, p_norm_epi_moe_fused_dec, p_qkv_post, p_router_gemv, p_gemm,
         p_embed_batch, p_qkv_post_batch, p_rope_table_batch, p_norm_epi3_batch, p_norm_epi2_batch,
         p_norm_epi_moe_batch, p_norm_epi_moe_fused, p_router_select_batch, p_moe_gelu_batch, p_gelu_batch,
@@ -873,7 +877,14 @@ pub fn g4_forward(mut e: G4Engine, token: u32, pos: u64) -> () needs { MetalSys,
             [0u64, 0u64, 0u64, L.q_norm, L.k_norm, e.rope_freqs, 0u64, 0u64], (n_head + 2u64 * n_kv).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, qpp[..])?
         // attention
         let ap = g4_params([n_head.to_u32(), n_kv.to_u32(), hd.to_u32(), (pos + 1u64).to_u32(), if L.is_swa { cfg.n_swa.to_u32() } else { 0u32 }, e.max_ctx.to_u32(), std.f32.to_bits(1.0f32), 0u32])
-        g4_dispatch(mut e, e.p_attn, [e.q.h, e.kv_k[il].h, e.kv_v[il].h, e.attn_out.h], [0u64, 0u64, 0u64, 0u64], n_head.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ap[..])?
+        let grp = n_head / n_kv
+        if hd == 256u64 && grp >= 2u64 && (grp % 2u64) == 0u64 {
+            g4_dispatch(mut e, e.p_attn_gqa2_256, [e.q.h, e.kv_k[il].h, e.kv_v[il].h, e.attn_out.h], [0u64, 0u64, 0u64, 0u64], (n_head / 2u64).to_u32(), 1u32, 1u32, 512u32, 1u32, 1u32, ap[..])?
+        } else if hd == 512u64 && grp >= 2u64 && (grp % 2u64) == 0u64 {
+            g4_dispatch(mut e, e.p_attn_gqa2_512, [e.q.h, e.kv_k[il].h, e.kv_v[il].h, e.attn_out.h], [0u64, 0u64, 0u64, 0u64], (n_head / 2u64).to_u32(), 1u32, 1u32, 512u32, 1u32, 1u32, ap[..])?
+        } else {
+            g4_dispatch(mut e, e.p_attn, [e.q.h, e.kv_k[il].h, e.kv_v[il].h, e.attn_out.h], [0u64, 0u64, 0u64, 0u64], n_head.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ap[..])?
+        }
         // output projection: attn_out -> xn
         g4_gemv_q4(mut e, L.wo, e.attn_out, 0u64, e.xn, 0u64, n_embd, q_dim)?
         // attn_post_norm + residual -> attn_out; then ffn_norm -> xn and pre_norm_2 -> xn2
@@ -928,6 +939,8 @@ pub fn g4_free(mut e: G4Engine) needs { MetalSys } {
     gb_free(e.batch)
     metal_pipe_free(e.p_norm)
     metal_pipe_free(e.p_attn)
+    metal_pipe_free(e.p_attn_gqa2_256)
+    metal_pipe_free(e.p_attn_gqa2_512)
     metal_pipe_free(e.p_moe_gelu_mul)
     metal_pipe_free(e.p_gemv_q4)
     metal_pipe_free(e.p_gemv_q8)
@@ -1234,6 +1247,8 @@ pub fn gemma4_bench(model_path: str, reps: u64, shader_path: str) -> str needs {
 priv fn g4_pipe_name(e: G4Engine, pipe: u64) -> str {
     if pipe == e.p_norm { return "rms_norm" }
     if pipe == e.p_attn { return "attention_decode" }
+    if pipe == e.p_attn_gqa2_256 { return "attention_decode_gqa2_256" }
+    if pipe == e.p_attn_gqa2_512 { return "attention_decode_gqa2_512" }
     if pipe == e.p_moe_gelu_mul { return "moe_gelu_mul" }
     if pipe == e.p_gemv_q4 { return "gemv_q4_0_f32x" }
     if pipe == e.p_gemv_q8 { return "gemv_q8_0_f32x" }
