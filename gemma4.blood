@@ -871,8 +871,8 @@ pub fn g4_forward(mut e: G4Engine, token: u32, pos: u64) -> () needs { MetalSys,
         // attn_post_norm + residual -> attn_out; then ffn_norm -> xn and pre_norm_2 -> xn2
         let inv_sqrt = 1.0f32 / std.f32.sqrt(n_embd.to_f32())
         let e3p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), std.f32.to_bits(inv_sqrt)])
-        g4_dispatch(mut e, e.p_norm_epi3, [e.xn.h, e.x.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.attn_out.h, e.xn.h, e.xn2.h],
-            [0u64, 0u64, L.attn_post_norm, L.ffn_norm, L.ffn_pre_norm_2, 0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 1024u32, 1u32, 1u32, e3p[..])?
+        g4_dispatch(mut e, e.p_norm_epi3, [e.xn.h, e.x.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.attn_out.h, e.xn.h, e.xn2.h, e.wbuf.h, e.router_tmp.h],
+            [0u64, 0u64, L.attn_post_norm, L.ffn_norm, L.ffn_pre_norm_2, 0u64, 0u64, 0u64, L.router_s, 0u64], 1u32, 1u32, 1u32, 1024u32, 1u32, 1u32, e3p[..])?
         // dense FFN: gate/up/gelu -> down -> post_norm_1
         let gup = g4_params([n_ff.to_u32(), n_embd.to_u32(), ((n_embd / 32u64) * 18u64).to_u32(), 0u32])
         let gu_gx = ((n_ff + 3u64) / 4u64).to_u32()
@@ -881,8 +881,8 @@ pub fn g4_forward(mut e: G4Engine, token: u32, pos: u64) -> () needs { MetalSys,
         // MoE: router(attn_out) -> gate_up(xn2) -> gelu_mul -> down
         let inv_sqrt = 1.0f32 / std.f32.sqrt(n_embd.to_f32())
         let rgp = g4_params([n_embd.to_u32(), cfg.n_expert.to_u32(), cfg.eps.to_bits(), inv_sqrt.to_bits()])
-        g4_dispatch(mut e, e.p_router_gemv, [e.attn_out.h, e.wbuf.h, e.router_w_h.h, e.router_logits.h],
-            [0u64, L.router_s, il * cfg.n_expert * n_embd * 2u64, 0u64], ((cfg.n_expert + 7u64) / 8u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rgp[..])?
+        g4_dispatch(mut e, e.p_router_gemv, [e.router_tmp.h, e.router_w_h.h, e.router_logits.h],
+            [0u64, il * cfg.n_expert * n_embd * 2u64, 0u64], ((cfg.n_expert + 7u64) / 8u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rgp[..])?
         let rsp = g4_params([cfg.n_expert.to_u32(), n_slots.to_u32(), 0u32, 0u32])
         g4_dispatch(mut e, e.p_router_select, [e.router_logits.h, e.router_ids.h, e.router_wts.h], [0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 128u32, 1u32, 1u32, rsp[..])?
         let gu_rs = (n_embd / 32u64) * 18u64
@@ -1543,8 +1543,8 @@ pub fn gemma4_bench_kernels(model_path: str, shader_path: str, reps: u64) -> str
     MetalSys.vm_cmd_begin(e.ctx.h)
     let r8: u64 = 0
     while r8 < reps {
-        g4_dispatch(mut e, e.p_norm_epi3, [e.xn.h, e.x.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.attn_out.h, e.xn.h, e.xn2.h],
-            [0u64, 0u64, L.attn_post_norm, L.ffn_norm, L.ffn_pre_norm_2, 0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 1024u32, 1u32, 1u32, e3p[..])?
+        g4_dispatch(mut e, e.p_norm_epi3, [e.xn.h, e.x.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.attn_out.h, e.xn.h, e.xn2.h, e.wbuf.h, e.router_tmp.h],
+            [0u64, 0u64, L.attn_post_norm, L.ffn_norm, L.ffn_pre_norm_2, 0u64, 0u64, 0u64, L.router_s, 0u64], 1u32, 1u32, 1u32, 1024u32, 1u32, 1u32, e3p[..])?
         r8 += 1u64
     }
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)

@@ -159,7 +159,7 @@ flock -x /tmp/vein-gpu.lock bash -c '
 | E09 | MTP/DFlash GDN state reuse | `qwen.blood` | S-M | MTP/DFlash | — | DONE kept (single pre-verify GDN/conv snapshot — 8× smaller snap buffers, zero snapshot writes during verify, replay accepted prefix only on rejection; exact parity vs `VEIN_MTP=0`) |
 | E10 | DFlash draft row skip outside attention window | `dflash.blood`, `shaders/mac/dflash.metal` | S-M | long-context spec | — | DONE no keep (no rows outside window; timing noisy) |
 | E11 | FP16 decode GEMVs for IQ4_XS / Q3_K-Q6_K | `shaders/mac/qwen.metal` | M | Qwen decode | quality gate | DONE no keep (reverted in wave 5 after paired bench + `tools/nll_gate.py` evaluation) |
-| E12 | Gemma decode bandwidth audit / remaining fusion | `gemma4.blood`, `shaders/mac/gemma4.metal` | M | Gemma decode | — |
+| E12 | Gemma decode bandwidth audit / remaining fusion | `gemma4.blood`, `shaders/mac/gemma4.metal` | M | Gemma decode | — | DONE kept (vectorized `attention_decode` K dot + 4-way unrolled V accumulation with exact accumulation order; fused router norm into `rms_norm_epilogue3` + lean `router_gemv`; logits maxdiff 0.0 at N=1/32/512, greedy/chat identical, 254/254 VM tests, `just check-metal`; kernel microbench `attention_decode` 0.0455→0.0226 ms, `router_gemv` 0.756→0.642 ms; wall noisy under host load ~1% clean median) |
 | E13 | Mac batched decode `B=2..8` + adaptive spec | `qwen.blood`, `gemma4.blood`, `dflash.blood`, shaders | XL | aggregate t/s | — |
 | E14 | ANE FFN offload for `B >= 4` | new Metal/CoreAI path | XL | batched decode | E13 |
 | E15 | Metal pipeline/compile disk cache | `mac/metal_ctx.m` | S | cold start | — | DONE no change (macOS Metal cache already warm ~10–20 ms) |
@@ -186,9 +186,14 @@ flock -x /tmp/vein-gpu.lock bash -c '
 | E36 | Two-pass exact W4A8 INT8 `matmul2d` prefill (arXiv:2611.00486) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | pp512 / long prompt | E25 | DONE NO-GO (standalone M5 Metal 4 prototype beat in-loop unpack ~1.5–2× but regressed vs vein's FP16 NAX Q4_0 due to unpack scratch + conversion pass) |
 | E37 | DFlash block-diffusion draft trees + pre-draft AMTP control (arXiv:2604.12989, 2610.28619) | `dflash.blood`, `qwen.blood`, `shaders/mac/dflash.metal` | M-L | DFlash / MTP chat | E27 | DONE no keep (wave 5 evaluation left clean tree; tree verify would require target-side tree attention mask in `gemma4.metal`) |
 | E38 | Compressed-domain Metal KV: FOSCAR affine folding + deferred FWHT/IsoQuant (arXiv:2611.09722, 2608.08081) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | M-L | long-context decode/memory | E28 | DONE NO-GO (standalone M5 prototype: FP16 KV already near M5 BW ~105 GB/s; per-query-head INT8/Q4 5–10% slower at T=512..16384 due to unpack ALU; FOSCAR ~1%; revisit only with GQA-amortized unpack) |
-| E39 | INT8 GDN recurrent state for multi-session memory (Hibana, arXiv:2611.10469) | `qwen.blood`, `shaders/mac/qwen.metal` | S-M | multi-session RAM | E31 |
+| E39 | INT8 GDN recurrent state for multi-session memory (Hibana, arXiv:2611.10469) | `qwen.blood`, `shaders/mac/qwen.metal` | S-M | multi-session RAM | E31 | DONE no keep (reverted: per-row INT8 halved cached GDN state 44.8→16.7 MiB but failed NLL gate `+0.074 ± 0.022`, top-1 75%; block-16/8/4 also failed NLL or top-1; greedy 16/16 identical but quality gate blocks) |
 | E40 | Weight-major MoE decode/verify kernel (MonoMoE, arXiv:2609.04244) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | small-batch verify / decode | E03 | DONE NO-GO (standalone M5 prototype, maxdiff `<2.4e-5` vs CPU f32: wins on collided routing 1.16× Gemma N=4 / 1.33× Qwen N=4 / 1.03–1.11× N=8,16, but neutral-to-slower on random sparse routing 0.95–0.98× Qwen / 0.97–1.05× Gemma; not promoted into production shaders) |
 | E41 | Shared-memory LUT GEMV for 2–3 bit Qwen experts (FluxBin/ELUTQ, arXiv:2608.15602) | `shaders/mac/qwen.metal`, `qwen.blood` | M | Qwen IQ3_S decode | E22 |
+| E42 | LastKV-Qwen4-Preview (`10L → 1L` shared donor KV + `sliding_1c` adapters) | `qwen.blood`, `shaders/mac/qwen.metal`, GGUF converter | L | 10× long-ctx KV / 32 GB Mac fit | E33 |
+| E43 | Online-softmax `matmul2d` FlashAttention prefill (BaseRT, arXiv:2607.19438) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | L | long-prompt pp / zero `S/P` scratch | E02 |
+| E44 | GQA-packed 2–3 bit SRFT+LUT KV decode (`inkling-1m-mlx`, arXiv:2611.29092) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | M-L | long-ctx decode (`T >= 32K`) | E38 |
+| E45 | CompactGDN factor-cached rollback + wide coding verify (TurboDecode, arXiv:2612.43779) | `qwen.blood`, `shaders/mac/qwen.metal` | M | Qwen MTP / wide edit verify | E09 |
+| E46 | Metal Paged Attention + cyclic-reuse MoE slab cache (`DeepInfer-Mac`, arXiv:2610.36564) | `qwen.blood`, `gemma4.blood`, `shaders/mac/*.metal` | L | multi-session KV / >RAM MoE | E16 |
 
 ---
 
@@ -783,6 +788,93 @@ for Qwen3.6's 3-bit (`IQ3_S`) routed expert decode GEMV.
 logits/greedy parity. **Kill:** Metal shared-memory bank conflicts or DRAM
 bandwidth ceiling make LUT lookup neutral/slower than direct register unpack.
 
+### E42 — LastKV-Qwen4-Preview (`10L → 1L` shared donor KV + `sliding_1c` adapters)
+
+**Source:** [Zefan-Cai/LastKV](https://github.com/Zefan-Cai/LastKV) and
+[`ZefanCai/LastKV-Qwen4-Preview`](https://huggingface.co/ZefanCai/LastKV-Qwen4-Preview)
+(Apache-2.0, 56.8B total BF16 / 113.6 GB safetensors + `lastkv_alphas.safetensors`,
+retrofitted from `Qwen/Qwen4-35B-A3B`).
+
+**Goal:** collapse Qwen4's 10 global QSA KV layers into 1 shared donor layer
+(`L27`) using `sliding_1c` (`1C` local own-KV ring per consumer layer + far
+donor KV, zero alpha blend) plus the checkpoint's Cross-Head Dual-Q and
+`DynQ`/`DynO` (rank 128) adapters. Cuts BF16 global KV from `20.0 → 2.0 KiB/tok`
+(-90%), making 256K–1M context and multi-session Qwen4 fit on 32 GB Macs once
+paired with E33 (disk-backed BF16 n-gram table) and quantized MoE weights.
+
+**Acceptance:** quantized `LastKV-Qwen4-Preview` runs on 32 GB Mac with exact
+logits parity against the HF/vLLM reference on short & long (`>2C`) prompts
+and ~10× global KV memory reduction. **Kill:** adapter projection overhead or
+`DONOR_AFTER_CONSUMER` (`L31/L35/L39`) complexity outweighs the KV savings on
+target single-stream/multi-session workloads.
+
+### E43 — Online-softmax `matmul2d` FlashAttention prefill (BaseRT, arXiv:2607.19438)
+
+**Source:** *BaseRT: Advancing Best-in-Class LLM Inference with Apple M5 Neural
+Accelerators* (arXiv:2607.19438; bindings/profiles cloned at
+`~/projects/oss-repos/baseRT`).
+
+**Goal:** replace our two-pass `QKᵀ → global S/P scratch → softmax → PV`
+TensorOps prefill attention with a single fused `matmul2d` FlashAttention
+kernel that keeps an exact online softmax (running row max + LSE) in registers
+between `QKᵀ` and `PV`. Eliminates the global `S/P` scratch buffer and removes
+E02's 4096-key TensorOps attention cap on Qwen3.6 and Gemma-4.
+
+**Acceptance:** attention prefill time drops and long-context (`N >= 1024`,
+`base_pos >= 4096`) stays on the TensorOps path with exact logits/greedy parity
+and lower peak scratch RAM. **Kill:** register pressure on M5 forces spills
+that make fused `matmul2d` slower than the split QK/softmax/PV path at `N=512`.
+
+### E44 — GQA-packed 2–3 bit SRFT+LUT KV decode (`inkling-1m-mlx`, arXiv:2611.29092)
+
+**Source:** *One Million Tokens in 20GB* (arXiv:2611.29092; MIT Metal kernel
+cloned at `~/projects/oss-repos/inkling-1m-mlx/src/kv_lm2_metal.py`).
+
+**Goal:** revisit E38's NO-GO finding (per-query-head INT8/Q4 KV unpack ALU
+hurt 5–10% on M5) using GQA-amortized unpack: pack all GQA query heads sharing
+one KV head into a single decode workgroup, use a 256-entry `half4` LUT +
+Block-8 lazy `exp2` rescaling with orthonormal SRFT rotation and 2–3 bit
+Lloyd-Max on the far prefix `[0, N-1024)`, while keeping the local window +
+sink in exact FP16/BF16 merged via online LSE.
+
+**Acceptance:** beats FP16 KV decode bandwidth/latency at `T >= 32K` on M5 with
+`tools/nll_gate.py` PASS (3-bit target ΔPPL ~0, 2-bit small/bounded) and ≥4×
+far-prefix KV memory reduction. **Kill:** GQA-packed LUT still loses to FP16
+decode below 32K or fails NLL gate on Qwen3.6/Gemma-4 RoPE keys.
+
+### E45 — CompactGDN factor-cached rollback + wide coding verify (TurboDecode, arXiv:2612.43779)
+
+**Source:** *TurboDecode: Ultra-Wide Speculative Decoding for Hybrid Recurrent
+Language Models* (arXiv:2612.43779, Dec 2026).
+
+**Goal:** build on E09 (single pre-verify GDN snapshot + accepted-prefix replay)
+by caching the $O(rd)$ post-projection update factors computed during forward
+verification so partial-rejection commit updates every matrix entry directly
+without replaying full GDN steps. Also evaluate pairing with prompt-lookup /
+n-gram drafting for wider coding-edit verification (`K = 8..32`) on Qwen3.6.
+
+**Acceptance:** verify commit/rollback overhead drops measurably on partial
+rejections, and wider coding-edit prompts show net wall speedup with exact
+greedy parity vs `VEIN_MTP=0`. **Kill:** at `K = 3..4` on M5, E09's accepted-prefix
+replay is already sub-millisecond so factor caching adds complexity without
+end-to-end gain.
+
+### E46 — Metal Paged Attention + cyclic-reuse MoE slab cache (`DeepInfer-Mac`, arXiv:2610.36564)
+
+**Source:** *DeepInfer-Mac: Running a 750B-Class MoE on a 24 GB Laptop*
+(arXiv:2610.36564v3, Dec 2026; cloned at `~/projects/oss-repos/DeepInfer-Mac`).
+
+**Goal:** adopt two Mac-specific memory/serving techniques: (1) **Metal Paged
+Attention** sharing immutable prompt KV pages in place across concurrent
+sessions (for E16 multi-session serving without contiguous KV duplication), and
+(2) **uncached Metal expert slabs with cyclic-reuse eviction** (evicting the
+expert whose next layer-cycle hit is furthest away instead of OS page-cache
+LRU) if we support >32 GB MoE checkpoints on 24–32 GB Macs.
+
+**Acceptance:** concurrent shared-prefix continuations avoid KV duplication /
+swap with exact parity, or >RAM MoE slab hit rate beats OS `mmap` page cache.
+**Kill:** page-table indirection regresses single-stream decode >1%.
+
 ---
 
 ## Reverted / do not repeat without new evidence
@@ -808,6 +900,12 @@ bandwidth ceiling make LUT lookup neutral/slower than direct register unpack.
   double-buffering (E23) also did not beat baseline in paired standalone and
   full Gemma profiles (reverted). Int8 prefill tiles (E25 / E36) remain untested
   and listed above.
+- Qwen INT8 GDN recurrent state (E39) failed the E31 NLL gate at per-row
+  (delta +0.074 ± 0.022, top-1 75%) and block-16/8/4 (NLL or top-1 failures)
+  despite 2.68× cached-state memory reduction and 16/16 greedy parity
+  (reverted).
+- Gemma decode MoE gate_up+gelu fusion (E12) microbenched slower than unfused
+  gate_up + gelu (0.207 vs 0.154 ms/dispatch), so left unfused.
 
 ## Launch template for a worktree session
 

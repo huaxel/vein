@@ -138,7 +138,19 @@ kernel void attention_decode(
         for (uint j = tid; j < tile_n; j += 256u) {
             const device half* kj = kh + (size_t)(start + t0 + j) * hd;
             float dot = 0.0f;
-            for (uint d = 0; d < hd; ++d) dot += qh[d] * float(kj[d]);
+            if ((hd & 3u) == 0u) {
+                const uint hd4 = hd >> 2;
+                for (uint d4 = 0; d4 < hd4; ++d4) {
+                    const float4 qv = *(const device float4*)(qh + (d4 << 2));
+                    const half4 kv = *(const device half4*)(kj + (d4 << 2));
+                    dot += qv.x * float(kv.x);
+                    dot += qv.y * float(kv.y);
+                    dot += qv.z * float(kv.z);
+                    dot += qv.w * float(kv.w);
+                }
+            } else {
+                for (uint d = 0; d < hd; ++d) dot += qh[d] * float(kj[d]);
+            }
             scores[j] = dot * p.scale;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -174,14 +186,38 @@ kernel void attention_decode(
         m_run = new_m;
         if (tid < hd) {
             float a = acc0 * rescale;
-            for (uint j = 0; j < tile_n; ++j) {
+            uint j = 0;
+            for (; j + 4u <= tile_n; j += 4u) {
+                const uint base = start + t0 + j;
+                const float v0 = float(vh[(size_t)(base + 0u) * hd + tid]);
+                const float v1 = float(vh[(size_t)(base + 1u) * hd + tid]);
+                const float v2 = float(vh[(size_t)(base + 2u) * hd + tid]);
+                const float v3 = float(vh[(size_t)(base + 3u) * hd + tid]);
+                a += scores[j] * v0;
+                a += scores[j + 1u] * v1;
+                a += scores[j + 2u] * v2;
+                a += scores[j + 3u] * v3;
+            }
+            for (; j < tile_n; ++j) {
                 a += scores[j] * float(vh[(size_t)(start + t0 + j) * hd + tid]);
             }
             acc0 = a;
         }
         if (tid + 256u < hd) {
             float a = acc1 * rescale;
-            for (uint j = 0; j < tile_n; ++j) {
+            uint j = 0;
+            for (; j + 4u <= tile_n; j += 4u) {
+                const uint base = start + t0 + j;
+                const float v0 = float(vh[(size_t)(base + 0u) * hd + tid + 256u]);
+                const float v1 = float(vh[(size_t)(base + 1u) * hd + tid + 256u]);
+                const float v2 = float(vh[(size_t)(base + 2u) * hd + tid + 256u]);
+                const float v3 = float(vh[(size_t)(base + 3u) * hd + tid + 256u]);
+                a += scores[j] * v0;
+                a += scores[j + 1u] * v1;
+                a += scores[j + 2u] * v2;
+                a += scores[j + 3u] * v3;
+            }
+            for (; j < tile_n; ++j) {
                 a += scores[j] * float(vh[(size_t)(start + t0 + j) * hd + tid + 256u]);
             }
             acc1 = a;
@@ -1007,7 +1043,9 @@ kernel void rms_norm_epilogue3(
     device float* y [[buffer(5)]],
     device float* y2 [[buffer(6)]],
     device float* y3 [[buffer(7)]],
-    constant NormEpi3Params& p [[buffer(8)]],
+    device const float* router_s [[buffer(8)]],
+    device float* router_x [[buffer(9)]],
+    constant NormEpi3Params& p [[buffer(10)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1019,6 +1057,7 @@ kernel void rms_norm_epilogue3(
     device float* yr = y + (size_t)tg * n;
     device float* y2r = y2 + (size_t)tg * n;
     device float* y3r = y3 + (size_t)tg * n;
+    device float* rxr = router_x + (size_t)tg * n;
     threadgroup float red[32];
     float ss = 0.0f;
     for (uint i = tid; i < n; i += 1024u) {
@@ -1056,13 +1095,34 @@ kernel void rms_norm_epilogue3(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv2 = rsqrt(red[0] / float(n) + p.eps);
+    // Router norm reduction matches the original 256-thread router_gemv
+    // order so routing stays bit-identical.
+    threadgroup float redR[8];
+    float ssR = 0.0f;
+    if (tid < 256u) {
+        for (uint i = tid; i < n; i += 256u) {
+            const float v = yr[i];
+            ssR += v * v;
+        }
+    }
+    ssR = simd_sum(ssR);
+    if (tid < 256u && lane == 0u) redR[sg] = ssR;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? redR[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0u) redR[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float invr = rsqrt(redR[0] / float(n) + p.eps) * as_type<float>(p.pad);
     k = 0u;
     for (uint i = tid; i < n; i += 1024u) {
-        float val = (k < 4u) ? yv[k] : yr[i];
+        const float raw = (k < 4u) ? yv[k] : yr[i];
         k += 1u;
-        val *= inv2;
+        const float val = raw * inv2;
         y2r[i] = val * w2[i];
         y3r[i] = val * w3[i];
+        rxr[i] = raw * invr * router_s[i];
     }
 }
 
@@ -1369,49 +1429,28 @@ struct RouterGemvParams {
 
 kernel void router_gemv(
     device const float* x [[buffer(0)]],
-    device const float* scale [[buffer(1)]],
-    device const half* W [[buffer(2)]],
-    device float* Y [[buffer(3)]],
-    constant RouterGemvParams& p [[buffer(4)]],
+    device const half* W [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant RouterGemvParams& p [[buffer(3)]],
     uint tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    // 8 simdgroups: compute the normalized/scaled activation once per
-    // threadgroup, then each simdgroup handles one expert row.
-    threadgroup float tmp[4096];
-    threadgroup float red[8];
+    // 8 simdgroups: each handles one expert row. The normalized/scaled
+    // activation is written by the preceding norm epilogue.
     const uint n = p.n_embd;
-    float ss = 0.0f;
-    for (uint i = tid; i < n; i += 256u) {
-        float v = x[i];
-        ss += v * v;
-    }
-    ss = simd_sum(ss);
-    if (lane == 0u) red[sg] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float v = (lane < 8u) ? red[lane] : 0.0f;
-        v = simd_sum(v);
-        if (lane == 0u) red[0] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = rsqrt(red[0] / float(n) + p.eps) * p.inv_sqrt;
-    for (uint i = tid; i < n; i += 256u) tmp[i] = x[i] * inv * scale[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = tg * 8u + sg;
     if (row >= p.n_expert) return;
     const device uint4* wr8 = (const device uint4*)(W + (size_t)row * n);
-    const threadgroup float4* tmp4 = (const threadgroup float4*)tmp;
+    const device float4* x4 = (const device float4*)x;
     const uint n8 = n >> 3;
     float4 acc = float4(0.0f);
     for (uint i = lane; i < n8; i += 32u) {
         const uint4 raw = wr8[i];
         const half4 a = as_type<half4>(raw.xy);
         const half4 b = as_type<half4>(raw.zw);
-        const float4 t0 = tmp4[2u * i];
-        const float4 t1 = tmp4[2u * i + 1u];
+        const float4 t0 = x4[2u * i];
+        const float4 t1 = x4[2u * i + 1u];
         acc.x += float(a.x) * t0.x + float(b.x) * t1.x;
         acc.y += float(a.y) * t0.y + float(b.y) * t1.y;
         acc.z += float(a.z) * t0.z + float(b.z) * t1.z;
