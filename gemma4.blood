@@ -1717,9 +1717,29 @@ pub fn gemma4_gemm_test(model_path: str, shader_path: str, n_tokens: u64, reps: 
     out
 }
 
+const G4_PREFILL_CHUNK: u64 = 1024u64
+
 /// Batched prefill: run `n_tokens` tokens starting at position `pos0` through
-/// the model in one command buffer; the last token's logits land in `e.logits`.
+/// the model in chunks of `G4_PREFILL_CHUNK`; the last token's logits land in
+/// `e.logits`.
 pub fn g4_prefill(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_layers: u64, dump_dir: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
+    if n_tokens <= G4_PREFILL_CHUNK || dump_dir.len() > 0u64 {
+        g4_prefill_chunk(mut e, tokens, n_tokens, pos0, max_layers, dump_dir)?
+        return ()
+    }
+    let off: u64 = 0
+    while off < n_tokens {
+        let left = n_tokens - off
+        let t = if left > G4_PREFILL_CHUNK { G4_PREFILL_CHUNK } else { left }
+        g4_prefill_chunk(mut e, tokens[off..], t, pos0 + off, max_layers, "")?
+        off += t
+    }
+}
+
+/// One prefill chunk: run `n_tokens` tokens starting at position `pos0`
+/// through the model in one command buffer; the last token's logits land in
+/// `e.logits`.
+priv fn g4_prefill_chunk(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, max_layers: u64, dump_dir: str) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     if pos0 + n_tokens > e.max_ctx { fail std.Malformed { at: 40_021u64 } }
     let cfg = e.cfg
     let N = n_tokens

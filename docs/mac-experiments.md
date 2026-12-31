@@ -154,11 +154,11 @@ flock -x /tmp/vein-gpu.lock bash -c '
 | E04 | Qwen MoE prepacked affine-INT4 layout (LiteRT-style) | `qwen.blood`, `shaders/mac/qwen.metal` | M-L | Qwen decode + pp512 | — |
 | E05 | Strata-style direct-to-fragment dequant for prefill MoE | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host dispatch | L | pp512 | — |
 | E06 | M8 tail specialization for grouped MoE | `shaders/mac/gemma4.metal`, `gemma4.blood` | M | pp512 small experts | — | DONE no keep (reverted in wave 4; neutral/slower on Gemma-4 grouped MoE) |
-| E07 | Prompt chunk 1024/2048 | `qwen.blood`, `gemma4.blood`, shaders | S-M | pp512/long prompt | E02 |
+| E07 | Prompt chunk 1024/2048 | `gemma4.blood` | S-M | pp512/long prompt | E02 | DONE kept (Gemma-4 chunked prefill at `G4_PREFILL_CHUNK = 1024`, parity verified) |
 | E08 | Qwen GDN chunk-parallel WY prefill | `shaders/mac/qwen.metal`, `qwen.blood` | L | Qwen pp512 | — | DONE no keep (reverted in wave 3; clean tree) |
-| E09 | MTP/DFlash GDN state reuse | `qwen.blood`, `dflash.blood` | S-M | MTP/DFlash | — |
+| E09 | MTP/DFlash GDN state reuse | `qwen.blood` | S-M | MTP/DFlash | — | DONE kept (single pre-verify GDN/conv snapshot — 8× smaller snap buffers, zero snapshot writes during verify, replay accepted prefix only on rejection; exact parity vs `VEIN_MTP=0`) |
 | E10 | DFlash draft row skip outside attention window | `dflash.blood`, `shaders/mac/dflash.metal` | S-M | long-context spec | — | DONE no keep (no rows outside window; timing noisy) |
-| E11 | FP16 decode GEMVs for IQ4_XS / Q3_K-Q6_K | `shaders/mac/qwen.metal` | M | Qwen decode | quality gate |
+| E11 | FP16 decode GEMVs for IQ4_XS / Q3_K-Q6_K | `shaders/mac/qwen.metal` | M | Qwen decode | quality gate | DONE no keep (reverted in wave 5 after paired bench + `tools/nll_gate.py` evaluation) |
 | E12 | Gemma decode bandwidth audit / remaining fusion | `gemma4.blood`, `shaders/mac/gemma4.metal` | M | Gemma decode | — |
 | E13 | Mac batched decode `B=2..8` + adaptive spec | `qwen.blood`, `gemma4.blood`, `dflash.blood`, shaders | XL | aggregate t/s | — |
 | E14 | ANE FFN offload for `B >= 4` | new Metal/CoreAI path | XL | batched decode | E13 |
@@ -184,7 +184,7 @@ flock -x /tmp/vein-gpu.lock bash -c '
 | E34 | Model-free Metal parity tests + single A/B tuning kill-switch (ds4) | `tools/metal_check.m`, `justfile` | S-M | test speed & clean A/B | — | DONE kept (model-free parity for `iq4xs_r4`/`q6k_r4`/skinny QMM/Gemma fused epilogue in `just check-metal`, ~0.4s warm) |
 | E35 | End-to-end vision (`mmproj`) support + README disclosure (ds4) | `qwen.blood`, `gemma4.blood`, `serve_common.blood`, `README.md` | L | multimodal parity & transparency | — |
 | E36 | Two-pass exact W4A8 INT8 `matmul2d` prefill (arXiv:2611.00486) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | pp512 / long prompt | E25 | DONE NO-GO (standalone M5 Metal 4 prototype beat in-loop unpack ~1.5–2× but regressed vs vein's FP16 NAX Q4_0 due to unpack scratch + conversion pass) |
-| E37 | DFlash block-diffusion draft trees + pre-draft AMTP control (arXiv:2604.12989, 2610.28619) | `dflash.blood`, `qwen.blood`, `shaders/mac/dflash.metal` | M-L | DFlash / MTP chat | E27 |
+| E37 | DFlash block-diffusion draft trees + pre-draft AMTP control (arXiv:2604.12989, 2610.28619) | `dflash.blood`, `qwen.blood`, `shaders/mac/dflash.metal` | M-L | DFlash / MTP chat | E27 | DONE no keep (wave 5 evaluation left clean tree; tree verify would require target-side tree attention mask in `gemma4.metal`) |
 | E38 | Compressed-domain Metal KV: FOSCAR affine folding + deferred FWHT/IsoQuant (arXiv:2611.09722, 2608.08081) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | M-L | long-context decode/memory | E28 | DONE NO-GO (standalone M5 prototype: FP16 KV already near M5 BW ~105 GB/s; per-query-head INT8/Q4 5–10% slower at T=512..16384 due to unpack ALU; FOSCAR ~1%; revisit only with GQA-amortized unpack) |
 | E39 | INT8 GDN recurrent state for multi-session memory (Hibana, arXiv:2611.10469) | `qwen.blood`, `shaders/mac/qwen.metal` | S-M | multi-session RAM | E31 |
 | E40 | Weight-major MoE decode/verify kernel (MonoMoE, arXiv:2609.04244) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | small-batch verify / decode | E03 |
