@@ -544,6 +544,52 @@ kernel void d4_head_q4(
     ct_c.store(tD);
 }
 
+// 8-token tile variant: halves TensorOps work when only 4..8 draft rows are
+// needed (e.g. n_draft=7). Same Q4 fragment decode; only the token tile differs.
+kernel void d4_head_q4_8(
+    device const uchar* W [[buffer(0)]],
+    device const half* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant D4HeadParams& p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint m0 = (tg.x * 4u + sg) * 16u;
+    if (m0 >= p.M) return;
+    const uint n_rem = min(8u, p.N);
+    const uint m_rem = min(16u, p.M - m0);
+    const uint nblocks = p.K >> 5u;
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        8, 16, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto rg = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto tA0 = metal::tensor((device half*)X, extents_t(32, 8), strides_t{1, (int)p.K});
+    using rgt_t = mpp::tensor_ops::__tensor_ops_detail::__remove_addrspace_t<decltype(rg)>;
+    auto ct_c = op.template get_destination_cooperative_tensor<
+        mpp::tensor_ops::__tensor_ops_detail::__remove_addrspace_t<decltype(tA0)>, rgt_t, float>();
+    for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+    const uint nbase = ((lane >> 1u) & 3u) | ((lane >> 4u) << 2u);
+    const uint ma = m0 + nbase;
+    const uint mb = ma + 8u;
+    const bool va = ma < p.M;
+    const bool vb = mb < p.M;
+    const device uchar* row0 = va ? W + (size_t)ma * p.row_stride : W;
+    const device uchar* row1 = vb ? W + (size_t)mb * p.row_stride : W;
+    const uint widx = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
+    for (uint b = 0; b < nblocks; ++b) {
+        d4_head_decode_frag16(row0, row1, va, vb, b, widx, rg);
+        auto tAv = metal::tensor((device half*)(X + b * 32u), extents_t(32, n_rem), strides_t{1, (int)p.K});
+        op.run(tAv, rg, ct_c);
+    }
+    device float* yp = Y + m0;
+    auto tD = metal::tensor(yp, extents_t(m_rem, n_rem), strides_t{1, (int)p.M});
+    ct_c.store(tD);
+}
+
 // ---- batched argmax over logits rows --------------------------------------
 
 struct D4ArgmaxParams {
@@ -564,16 +610,16 @@ kernel void d4_argmax_rows(
     const device float* s = logits + (size_t)row * p.n_vocab;
     float best = -INFINITY;
     uint bidx = 0u;
-    for (uint i = tid; i < p.n_vocab; i += 256u) {
+    for (uint i = tid; i < p.n_vocab; i += 1024u) {
         const float v = s[i];
         if (v > best) { best = v; bidx = i; }
     }
-    threadgroup float bval[256];
-    threadgroup uint bid[256];
+    threadgroup float bval[1024];
+    threadgroup uint bid[1024];
     bval[tid] = best;
     bid[tid] = bidx;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = 128u; stride > 0u; stride >>= 1) {
+    for (uint stride = 512u; stride > 0u; stride >>= 1) {
         if (tid < stride) {
             if (bval[tid + stride] > bval[tid]) {
                 bval[tid] = bval[tid + stride];
@@ -696,6 +742,10 @@ inline void d4_q4_batch_impl(
     }
 }
 
+kernel void d4_q4_batch3(device const uchar* W [[buffer(0)]], device const half* X [[buffer(1)]], device float* Y [[buffer(2)]], constant D4BatchParams& p [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tg.x * 4u + sg;
+    if (row < p.M) d4_q4_batch_impl<3>(W, X, Y, p, row, lane);
+}
 kernel void d4_q4_batch4(device const uchar* W [[buffer(0)]], device const half* X [[buffer(1)]], device float* Y [[buffer(2)]], constant D4BatchParams& p [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     const uint row = tg.x * 4u + sg;
     if (row < p.M) d4_q4_batch_impl<4>(W, X, Y, p, row, lane);

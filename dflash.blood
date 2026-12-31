@@ -61,10 +61,12 @@ pub struct D4Engine {
     pub p_attn: u64,
     pub p_inject: u64,
     pub p_head: u64,
+    pub p_head8: u64,
     pub p_argmax: u64,
     pub p_q8_b4: u64,
     pub p_q8_b8: u64,
     pub p_q8_b16: u64,
+    pub p_hq4_b3: u64,
     pub p_hq4_b4: u64,
     pub p_hq4_b8: u64,
     pub p_hq4_b16: u64,
@@ -225,10 +227,12 @@ pub fn d4_load(
     let p_attn = metal_pipe_new(ctx, lib, "d4_attn")?
     let p_inject = metal_pipe_new(ctx, lib, "d4_inject_post")?
     let p_head = metal_pipe_new(ctx, lib, "d4_head_q4")?
+    let p_head8 = metal_pipe_new(ctx, lib, "d4_head_q4_8")?
     let p_argmax = metal_pipe_new(ctx, lib, "d4_argmax_rows")?
     let p_q8_b4 = metal_pipe_new(ctx, lib, "d4_q8_batch4")?
     let p_q8_b8 = metal_pipe_new(ctx, lib, "d4_q8_batch8")?
     let p_q8_b16 = metal_pipe_new(ctx, lib, "d4_q8_batch16")?
+    let p_hq4_b3 = metal_pipe_new(ctx, lib, "d4_q4_batch3")?
     let p_hq4_b4 = metal_pipe_new(ctx, lib, "d4_q4_batch4")?
     let p_hq4_b8 = metal_pipe_new(ctx, lib, "d4_q4_batch8")?
     let p_hq4_b16 = metal_pipe_new(ctx, lib, "d4_q4_batch16")?
@@ -297,8 +301,8 @@ pub fn d4_load(
     D4Engine {
         cfg, ctx, wbuf, mapped, lib, layers, fc, enc_norm, out_norm,
         tgt_wbuf, tok_embd: tgt_tok_embd, tok_embd_row: tgt_tok_row, head_q4, n_vocab,
-        p_embed, p_gemm, p_add, p_silu, p_f2h, p_norm, p_qkv_post, p_attn, p_inject, p_head, p_argmax,
-        p_q8_b4, p_q8_b8, p_q8_b16, p_hq4_b4, p_hq4_b8, p_hq4_b16,
+        p_embed, p_gemm, p_add, p_silu, p_f2h, p_norm, p_qkv_post, p_attn, p_inject, p_head, p_head8, p_argmax,
+        p_q8_b4, p_q8_b8, p_q8_b16, p_hq4_b3, p_hq4_b4, p_hq4_b8, p_hq4_b16,
         kv_k, kv_v, h, res, norm_h, q, k, v, attn_h, ao, gate, up, act_h, ff, logits, argmax, tok_buf,
         inj_max, feats_h, fc_out, inj_g_h, ik, iv,
     }
@@ -315,10 +319,12 @@ pub fn d4_free(mut e: D4Engine) needs { MetalSys } {
     metal_pipe_free(e.p_attn)
     metal_pipe_free(e.p_inject)
     metal_pipe_free(e.p_head)
+    metal_pipe_free(e.p_head8)
     metal_pipe_free(e.p_argmax)
     metal_pipe_free(e.p_q8_b4)
     metal_pipe_free(e.p_q8_b8)
     metal_pipe_free(e.p_q8_b16)
+    metal_pipe_free(e.p_hq4_b3)
     metal_pipe_free(e.p_hq4_b4)
     metal_pipe_free(e.p_hq4_b8)
     metal_pipe_free(e.p_hq4_b16)
@@ -424,15 +430,21 @@ pub fn d4_draft(mut e: D4Engine, id_last: u32, pos0: u64, n_blk: u64) -> () need
         il += 1u64
     }
     d4_dispatch(e, e.p_norm, [e.h.h, e.wbuf.h, e.norm_h.h], [0u64, e.out_norm, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, npp[..])?
+    // Draft logits row 0 is never read: only tokens 1..N-1 are drafted.
+    let Nd = N - 1u64
+    let x_off = cfg.n_embd * 2u64
+    let y_off = e.n_vocab * 4u64
     let head_row = ((cfg.n_embd / 32u64) * 18u64).to_u32()
-    let hp = d4_params([e.n_vocab.to_u32(), N.to_u32(), cfg.n_embd.to_u32(), head_row])
-    if N <= 4u64 {
-        d4_dispatch(e, e.p_hq4_b4, [e.head_q4.h, e.norm_h.h, e.logits.h], [0u64, 0u64, 0u64], ((e.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+    let hp = d4_params([e.n_vocab.to_u32(), Nd.to_u32(), cfg.n_embd.to_u32(), head_row])
+    if Nd <= 3u64 {
+        d4_dispatch(e, e.p_hq4_b3, [e.head_q4.h, e.norm_h.h, e.logits.h], [0u64, x_off, y_off], ((e.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+    } else if Nd <= 8u64 {
+        d4_dispatch(e, e.p_head8, [e.head_q4.h, e.norm_h.h, e.logits.h], [0u64, x_off, y_off], ((e.n_vocab + 63u64) / 64u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
     } else {
-        d4_dispatch(e, e.p_head, [e.head_q4.h, e.norm_h.h, e.logits.h], [0u64, 0u64, 0u64], ((e.n_vocab + 63u64) / 64u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+        d4_dispatch(e, e.p_head, [e.head_q4.h, e.norm_h.h, e.logits.h], [0u64, x_off, y_off], ((e.n_vocab + 63u64) / 64u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
     }
     let amp = d4_params([e.n_vocab.to_u32(), 0u32, 0u32, 0u32])
-    d4_dispatch(e, e.p_argmax, [e.logits.h, e.argmax.h], [0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, amp[..])?
+    d4_dispatch(e, e.p_argmax, [e.logits.h, e.argmax.h], [y_off, 4u64], Nd.to_u32(), 1u32, 1u32, 1024u32, 1u32, 1u32, amp[..])?
 }
 
 priv fn d4_read_ids(path: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
