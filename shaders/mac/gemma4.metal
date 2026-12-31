@@ -3418,6 +3418,74 @@ kernel void attn_qk_tensor(
     ct_c.store(tD);
 }
 
+kernel void attn_qk_tensor128(
+    device const half* Q [[buffer(0)]],
+    device const half* K [[buffer(1)]],
+    device float* S [[buffer(2)]],
+    constant AttnQkParams& p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]])
+{
+    const uint h = tg.x;
+    const uint qt = tg.y;
+    const uint kt = tg.z;
+    const uint q0 = qt * 32u;
+    const uint k0 = kt * 128u;
+    if (k0 > q0 + 31u) return;
+    const uint group = p.n_head / p.n_kv;
+    const uint kvh = h / group;
+    const uint hd = p.hd;
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 128, static_cast<int>(metal::dynamic_extent), false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+    auto tQ = metal::tensor((device half*)(Q + (size_t)q0 * p.n_head * hd + (size_t)h * hd),
+        extents_t((int)hd, 32), strides_t{1, (int)(p.n_head * hd)});
+    auto tK = metal::tensor((device half*)(K + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd),
+        extents_t((int)hd, 128), strides_t{1, (int)hd});
+    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+    for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+    op.run(tQ, tK, ct_c);
+    device float* sp = S + (size_t)h * p.pad * p.pad + (size_t)q0 * p.pad + k0;
+    auto tD = metal::tensor(sp, extents_t(128, 32), strides_t{1, (int)p.pad});
+    ct_c.store(tD);
+}
+
+kernel void attn_qk_tensor64(
+    device const half* Q [[buffer(0)]],
+    device const half* K [[buffer(1)]],
+    device float* S [[buffer(2)]],
+    constant AttnQkParams& p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]])
+{
+    const uint h = tg.x;
+    const uint qt = tg.y;
+    const uint kt = tg.z;
+    const uint q0 = qt * 32u;
+    const uint k0 = kt * 64u;
+    if (k0 > q0 + 31u) return;
+    const uint group = p.n_head / p.n_kv;
+    const uint kvh = h / group;
+    const uint hd = p.hd;
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 64, static_cast<int>(metal::dynamic_extent), false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+    auto tQ = metal::tensor((device half*)(Q + (size_t)q0 * p.n_head * hd + (size_t)h * hd),
+        extents_t((int)hd, 32), strides_t{1, (int)(p.n_head * hd)});
+    auto tK = metal::tensor((device half*)(K + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd),
+        extents_t((int)hd, 64), strides_t{1, (int)hd});
+    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+    for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+    op.run(tQ, tK, ct_c);
+    device float* sp = S + (size_t)h * p.pad * p.pad + (size_t)q0 * p.pad + k0;
+    auto tD = metal::tensor(sp, extents_t(64, 32), strides_t{1, (int)p.pad});
+    ct_c.store(tD);
+}
+
 struct AttnSoftmaxParams {
     uint N;
     uint scale_bits;
@@ -3529,6 +3597,379 @@ kernel void attn_pv_tensor(
     device half* oph = Oh + (size_t)q0 * p.n_head * hd + (size_t)h * hd + d0;
     auto tDh = metal::tensor(oph, extents_t(64, 32), strides_t{1, (int)(p.n_head * hd)});
     ct_h.store(tDh);
+}
+
+
+// ---- Fused online-softmax FlashAttention (TensorOps matmul2d) -------------
+
+struct G4AttnFlashParams {
+    uint n_head;
+    uint n_kv;
+    uint hd;
+    uint N;
+    uint max_ctx;
+    uint base_pos;
+    uint scale_bits;
+    uint window;
+};
+
+// Fused causal + sliding-window prefill attention for head_dim 256: one
+// 128-thread threadgroup handles 32 queries of one head with in-threadgroup
+// online softmax over 64-key tiles and no global S/P scratch.
+kernel void g4_attn_flash(
+    device const half* Q [[buffer(0)]],
+    device const half* K [[buffer(1)]],
+    device const half* V [[buffer(2)]],
+    device half* Oh [[buffer(3)]],
+    constant G4AttnFlashParams& p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint h = tg.x;
+    const uint qt = tg.y;
+    const uint q0 = qt * 32u;
+    const uint hd = p.hd;
+    const uint group = p.n_head / p.n_kv;
+    const uint kvh = h / group;
+    const float scale = as_type<float>(p.scale_bits);
+    const uint last_key = p.base_pos + min(q0 + 31u, p.N - 1u);
+    const uint start_min = (p.window > 0u && p.base_pos + q0 + 1u > p.window)
+        ? (p.base_pos + q0 + 1u - p.window) : 0u;
+    const uint kstart = (start_min >> 6u) << 6u;
+
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+
+    constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
+        32, 64, static_cast<int>(metal::dynamic_extent), false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_qk, metal::execution_simdgroups<8>> op_qk;
+    auto tQ = metal::tensor((device half*)(Q + (size_t)q0 * p.n_head * hd + (size_t)h * hd),
+        extents_t((int)hd, 32), strides_t{1, (int)(p.n_head * hd)});
+
+    constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
+        32, 64, 64, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_pv, metal::execution_simdgroups<8>> op_pv;
+
+    threadgroup float S[32 * 64];
+    threadgroup half P[32 * 64];
+    threadgroup float tg_m[32];
+    threadgroup float tg_l[32];
+    threadgroup float tg_alpha[32];
+
+    auto tP = metal::tensor(P, extents_t(64, 32), strides_t{1, 64});
+    auto tVd = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd),
+        extents_t(64, 64), strides_t{1, (int)hd});
+    auto O0 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    auto O1 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    auto O2 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    auto O3 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    for (uint i = 0; i < O0.get_capacity(); ++i) {
+        O0[i] = 0.0f; O1[i] = 0.0f; O2[i] = 0.0f; O3[i] = 0.0f;
+    }
+    if (tid < 32u) {
+        tg_m[tid] = -INFINITY;
+        tg_l[tid] = 0.0f;
+        tg_alpha[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint row = tid >> 3u;
+    const uint sub = tid & 7u;
+    const uint kbase = sub * 8u;
+    const uint qpos = q0 + row;
+    const uint causal_end = p.base_pos + qpos;
+    const uint wstart = (p.window > 0u && causal_end + 1u > p.window)
+        ? (causal_end + 1u - p.window) : 0u;
+
+    for (uint k0 = kstart; k0 <= last_key; k0 += 64u) {
+        auto tK = metal::tensor((device half*)(K + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd),
+            extents_t((int)hd, 64), strides_t{1, (int)hd});
+        auto ct_s = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+        for (uint i = 0; i < ct_s.get_capacity(); ++i) ct_s[i] = 0.0f;
+        op_qk.run(tQ, tK, ct_s);
+        for (uint i = 0; i < ct_s.get_capacity(); ++i) {
+            if (ct_s.is_valid_element(i)) {
+                auto ix = ct_s.get_multidimensional_index(i);
+                S[ix[1] * 64u + ix[0]] = ct_s[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float sc[8];
+        float lmax = -INFINITY;
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            const uint kk = kbase + i;
+            const uint kglob = k0 + kk;
+            const bool valid = (qpos < p.N) && (kglob <= causal_end) && (kglob >= wstart);
+            const float v = valid ? (S[row * 64u + kk] * scale) : -INFINITY;
+            sc[i] = v;
+            lmax = max(lmax, v);
+        }
+        lmax = max(lmax, simd_shuffle_xor(lmax, 1));
+        lmax = max(lmax, simd_shuffle_xor(lmax, 2));
+        lmax = max(lmax, simd_shuffle_xor(lmax, 4));
+        const float m_old = tg_m[row];
+        float new_m = max(m_old, lmax);
+        float alpha = 1.0f;
+        if (lmax == -INFINITY) {
+            new_m = m_old;
+        } else if (m_old == -INFINITY) {
+            alpha = 0.0f;
+        } else {
+            alpha = exp(m_old - new_m);
+        }
+        float lsum = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            const uint kk = kbase + i;
+            float e = 0.0f;
+            if (sc[i] != -INFINITY) e = exp(sc[i] - new_m);
+            const half ph = half(e);
+            P[row * 64u + kk] = ph;
+            lsum += float(ph);
+        }
+        lsum += simd_shuffle_xor(lsum, 1);
+        lsum += simd_shuffle_xor(lsum, 2);
+        lsum += simd_shuffle_xor(lsum, 4);
+        if (sub == 0u) {
+            tg_m[row] = new_m;
+            tg_l[row] = tg_l[row] * alpha + lsum;
+            tg_alpha[row] = alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = 0; i < O0.get_capacity(); ++i) {
+            if (O0.is_valid_element(i)) {
+                auto ix = O0.get_multidimensional_index(i);
+                const float a = tg_alpha[ix[1]];
+                O0[i] *= a; O1[i] *= a; O2[i] *= a; O3[i] *= a;
+            }
+        }
+        const uint k_rem = min(64u, p.base_pos + p.N - k0);
+        auto tV0 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 0u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        auto tV1 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 64u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        auto tV2 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 128u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        auto tV3 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 192u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        op_pv.run(tP, tV0, O0);
+        op_pv.run(tP, tV1, O1);
+        op_pv.run(tP, tV2, O2);
+        op_pv.run(tP, tV3, O3);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #define G4_FLASH_STORE(O, DOFF) \
+        for (uint i = 0; i < (O).get_capacity(); ++i) { \
+            if ((O).is_valid_element(i)) { \
+                auto ix = (O).get_multidimensional_index(i); \
+                const uint r = ix[1]; \
+                const uint qp = q0 + r; \
+                if (qp < p.N) { \
+                    const size_t off = ((size_t)qp * p.n_head + h) * hd + (DOFF) + ix[0]; \
+                    Oh[off] = half((O)[i] / tg_l[r]); \
+                } \
+            } \
+        }
+    G4_FLASH_STORE(O0, 0u)
+    G4_FLASH_STORE(O1, 64u)
+    G4_FLASH_STORE(O2, 128u)
+    G4_FLASH_STORE(O3, 192u)
+    #undef G4_FLASH_STORE
+}
+
+// Fused causal prefill attention for head_dim 512 (Gemma-4 full-attention
+// layers): same online-softmax scheme with eight 64-column PV tiles.
+kernel void g4_attn_flash512(
+    device const half* Q [[buffer(0)]],
+    device const half* K [[buffer(1)]],
+    device const half* V [[buffer(2)]],
+    device half* Oh [[buffer(3)]],
+    constant G4AttnFlashParams& p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint h = tg.x;
+    const uint qt = tg.y;
+    const uint q0 = qt * 32u;
+    const uint hd = p.hd;
+    const uint group = p.n_head / p.n_kv;
+    const uint kvh = h / group;
+    const float scale = as_type<float>(p.scale_bits);
+    const uint last_key = p.base_pos + min(q0 + 31u, p.N - 1u);
+    const uint start_min = (p.window > 0u && p.base_pos + q0 + 1u > p.window)
+        ? (p.base_pos + q0 + 1u - p.window) : 0u;
+    const uint kstart = (start_min >> 6u) << 6u;
+
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+
+    constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
+        32, 64, static_cast<int>(metal::dynamic_extent), false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_qk, metal::execution_simdgroups<8>> op_qk;
+    auto tQ = metal::tensor((device half*)(Q + (size_t)q0 * p.n_head * hd + (size_t)h * hd),
+        extents_t((int)hd, 32), strides_t{1, (int)(p.n_head * hd)});
+
+    constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
+        32, 64, 64, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_pv, metal::execution_simdgroups<8>> op_pv;
+
+    threadgroup float S[32 * 64];
+    threadgroup half P[32 * 64];
+    threadgroup float tg_m[32];
+    threadgroup float tg_l[32];
+    threadgroup float tg_alpha[32];
+
+    auto tP = metal::tensor(P, extents_t(64, 32), strides_t{1, 64});
+    auto tVd = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd),
+        extents_t(64, 64), strides_t{1, (int)hd});
+    auto O0 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    auto O1 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    auto O2 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    auto O3 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    auto O4 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    auto O5 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    auto O6 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    auto O7 = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tVd), float>();
+    for (uint i = 0; i < O0.get_capacity(); ++i) {
+        O0[i] = 0.0f; O1[i] = 0.0f; O2[i] = 0.0f; O3[i] = 0.0f; O4[i] = 0.0f; O5[i] = 0.0f; O6[i] = 0.0f; O7[i] = 0.0f;
+    }
+    if (tid < 32u) {
+        tg_m[tid] = -INFINITY;
+        tg_l[tid] = 0.0f;
+        tg_alpha[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint row = tid >> 3u;
+    const uint sub = tid & 7u;
+    const uint kbase = sub * 8u;
+    const uint qpos = q0 + row;
+    const uint causal_end = p.base_pos + qpos;
+    const uint wstart = (p.window > 0u && causal_end + 1u > p.window)
+        ? (causal_end + 1u - p.window) : 0u;
+
+    for (uint k0 = kstart; k0 <= last_key; k0 += 64u) {
+        auto tK = metal::tensor((device half*)(K + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd),
+            extents_t((int)hd, 64), strides_t{1, (int)hd});
+        auto ct_s = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+        for (uint i = 0; i < ct_s.get_capacity(); ++i) ct_s[i] = 0.0f;
+        op_qk.run(tQ, tK, ct_s);
+        for (uint i = 0; i < ct_s.get_capacity(); ++i) {
+            if (ct_s.is_valid_element(i)) {
+                auto ix = ct_s.get_multidimensional_index(i);
+                S[ix[1] * 64u + ix[0]] = ct_s[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float sc[8];
+        float lmax = -INFINITY;
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            const uint kk = kbase + i;
+            const uint kglob = k0 + kk;
+            const bool valid = (qpos < p.N) && (kglob <= causal_end) && (kglob >= wstart);
+            const float v = valid ? (S[row * 64u + kk] * scale) : -INFINITY;
+            sc[i] = v;
+            lmax = max(lmax, v);
+        }
+        lmax = max(lmax, simd_shuffle_xor(lmax, 1));
+        lmax = max(lmax, simd_shuffle_xor(lmax, 2));
+        lmax = max(lmax, simd_shuffle_xor(lmax, 4));
+        const float m_old = tg_m[row];
+        float new_m = max(m_old, lmax);
+        float alpha = 1.0f;
+        if (lmax == -INFINITY) {
+            new_m = m_old;
+        } else if (m_old == -INFINITY) {
+            alpha = 0.0f;
+        } else {
+            alpha = exp(m_old - new_m);
+        }
+        float lsum = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            const uint kk = kbase + i;
+            float e = 0.0f;
+            if (sc[i] != -INFINITY) e = exp(sc[i] - new_m);
+            const half ph = half(e);
+            P[row * 64u + kk] = ph;
+            lsum += float(ph);
+        }
+        lsum += simd_shuffle_xor(lsum, 1);
+        lsum += simd_shuffle_xor(lsum, 2);
+        lsum += simd_shuffle_xor(lsum, 4);
+        if (sub == 0u) {
+            tg_m[row] = new_m;
+            tg_l[row] = tg_l[row] * alpha + lsum;
+            tg_alpha[row] = alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = 0; i < O0.get_capacity(); ++i) {
+            if (O0.is_valid_element(i)) {
+                auto ix = O0.get_multidimensional_index(i);
+                const float a = tg_alpha[ix[1]];
+                O0[i] *= a; O1[i] *= a; O2[i] *= a; O3[i] *= a; O4[i] *= a; O5[i] *= a; O6[i] *= a; O7[i] *= a;
+            }
+        }
+        const uint k_rem = min(64u, p.base_pos + p.N - k0);
+        auto tV0 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 0u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        auto tV1 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 64u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        auto tV2 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 128u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        auto tV3 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 192u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        auto tV4 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 256u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        auto tV5 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 320u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        auto tV6 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 384u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        auto tV7 = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + (size_t)k0 * hd + 448u),
+            extents_t(64, (int)k_rem), strides_t{1, (int)hd});
+        op_pv.run(tP, tV0, O0);
+        op_pv.run(tP, tV1, O1);
+        op_pv.run(tP, tV2, O2);
+        op_pv.run(tP, tV3, O3);
+        op_pv.run(tP, tV4, O4);
+        op_pv.run(tP, tV5, O5);
+        op_pv.run(tP, tV6, O6);
+        op_pv.run(tP, tV7, O7);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #define G4_FLASH_STORE(O, DOFF) \
+        for (uint i = 0; i < (O).get_capacity(); ++i) { \
+            if ((O).is_valid_element(i)) { \
+                auto ix = (O).get_multidimensional_index(i); \
+                const uint r = ix[1]; \
+                const uint qp = q0 + r; \
+                if (qp < p.N) { \
+                    const size_t off = ((size_t)qp * p.n_head + h) * hd + (DOFF) + ix[0]; \
+                    Oh[off] = half((O)[i] / tg_l[r]); \
+                } \
+            } \
+        }
+    G4_FLASH_STORE(O0, 0u)
+    G4_FLASH_STORE(O1, 64u)
+    G4_FLASH_STORE(O2, 128u)
+    G4_FLASH_STORE(O3, 192u)
+    G4_FLASH_STORE(O4, 256u)
+    G4_FLASH_STORE(O5, 320u)
+    G4_FLASH_STORE(O6, 384u)
+    G4_FLASH_STORE(O7, 448u)
+    #undef G4_FLASH_STORE
 }
 
 // ---- Q4_0 output head (converted from the Q8_0 tied embedding) ------------
