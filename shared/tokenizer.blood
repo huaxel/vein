@@ -621,6 +621,182 @@ priv fn emit(ws: u64, wl: u64, count: u64, prev_end: u64, end: u64) -> u64 needs
     }
 }
 
+// ---- pre-tokenization (inkling2 / GPT-4o regex) ----
+
+@inline
+priv fn is_upper_f(f: u32) -> bool { ((f & 0x0004u32) != 0u32 && (f & 0x0200u32) == 0u32) || (f & 0x0010u32) != 0u32 }
+
+@inline
+priv fn is_lower_f(f: u32) -> bool { ((f & 0x0004u32) != 0u32 && (f & 0x0400u32) == 0u32 && (f & 0x1000u32) == 0u32) || (f & 0x0010u32) != 0u32 }
+
+@inline
+priv fn is_punct_f(f: u32) -> bool { !is_space_f(f) && !is_letter_f(f) && !is_number_f(f) }
+
+@inline
+priv fn prefix_ok_f(cpt: u32, f: u32) -> bool { cpt != 0x0Du32 && cpt != 0x0Au32 && !is_letter_f(f) && !is_number_f(f) }
+
+/// Length in codepoints of `(?i:'s|'t|'re|'ve|'m|'ll|'d)` at `pos`, or 0.
+priv fn contraction_len(cpts: u64, n: u64, pos: u64) -> u64 needs { std.Unsafe } {
+    if pos >= n || cp_at(cpts, n, pos) != 0x27u32 || pos + 1u64 >= n { return 0u64 }
+    let n1 = fold_contraction(cp_at(cpts, n, pos + 1u64))
+    if n1 == 0x73u32 || n1 == 0x74u32 || n1 == 0x6Du32 || n1 == 0x64u32 { return 2u64 }
+    if pos + 2u64 < n {
+        let n2 = fold_contraction(cp_at(cpts, n, pos + 2u64))
+        if (n1 == 0x72u32 && n2 == 0x65u32) || (n1 == 0x76u32 && n2 == 0x65u32) || (n1 == 0x6Cu32 && n2 == 0x6Cu32) { return 3u64 }
+    }
+    0u64
+}
+
+/// `prefix? upper* lower+ contraction?` starting at `pos + prefix_len`; end or 0.
+priv fn gpt4o_word1(st: u64, cpts: u64, n: u64, pos: u64, prefix_len: u64) -> u64 needs { std.Unsafe } {
+    let start = pos + prefix_len
+    if start >= n { return 0u64 }
+    let mut_u = start
+    while mut_u < n && is_upper_f(fl_at(st, cpts, n, mut_u)) {
+        mut_u += 1u64
+    }
+    let qpos = 0xFFFFFFFFFFFFFFFFu64
+    if mut_u < n && is_lower_f(fl_at(st, cpts, n, mut_u)) {
+        qpos = mut_u
+    }
+    let q = mut_u
+    while q > start && qpos == 0xFFFFFFFFFFFFFFFFu64 {
+        let qi = q - 1u64
+        if is_lower_f(fl_at(st, cpts, n, qi)) {
+            qpos = qi
+        } else {
+            q -= 1u64
+        }
+    }
+    if qpos == 0xFFFFFFFFFFFFFFFFu64 { return 0u64 }
+    let e = qpos
+    while e < n && is_lower_f(fl_at(st, cpts, n, e)) {
+        e += 1u64
+    }
+    let cl = contraction_len(cpts, n, e)
+    if cl > 0u64 { e += cl }
+    e
+}
+
+/// `prefix? upper+ lower* contraction?` starting at `pos + prefix_len`; end or 0.
+priv fn gpt4o_word2(st: u64, cpts: u64, n: u64, pos: u64, prefix_len: u64) -> u64 needs { std.Unsafe } {
+    let start = pos + prefix_len
+    if start >= n || !is_upper_f(fl_at(st, cpts, n, start)) { return 0u64 }
+    let e0 = start
+    let e = e0
+    while e < n && is_upper_f(fl_at(st, cpts, n, e)) {
+        e += 1u64
+    }
+    while e < n && is_lower_f(fl_at(st, cpts, n, e)) {
+        e += 1u64
+    }
+    let cl = contraction_len(cpts, n, e)
+    if cl > 0u64 { e += cl }
+    e
+}
+
+/// inkling2/GPT-4o pre-tokenization: word boundaries as [start, len) in
+/// codepoints, written to wstart/wlen; returns the number of words.
+priv fn split_words_gpt4o(st: u64, n: u64) -> u64 needs { CAlloc, std.Unsafe } fails { std.Malformed, OutOfMemory } {
+    ensure(st, S_WSTART, S_WCAP, (n + 2) * 8)?
+    ensure(st, S_WLEN, S_WCAP2, (n + 2) * 8)?
+    let cpts = get_u64(st, S_CPTS)
+    let ws = get_u64(st, S_WSTART)
+    let wl = get_u64(st, S_WLEN)
+    let count: u64 = 0
+    let prev_end: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        let cpt = cp_at(cpts, n, pos)
+        let flags = fl_at(st, cpts, n, pos)
+        // <o200k words>(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+        let end: u64 = 0
+        if prefix_ok_f(cpt, flags) {
+            end = gpt4o_word1(st, cpts, n, pos, 1u64)
+            if end == 0u64 { end = gpt4o_word1(st, cpts, n, pos, 0u64) }
+            if end == 0u64 { end = gpt4o_word2(st, cpts, n, pos, 1u64) }
+            if end == 0u64 { end = gpt4o_word2(st, cpts, n, pos, 0u64) }
+        } else {
+            end = gpt4o_word1(st, cpts, n, pos, 0u64)
+            if end == 0u64 { end = gpt4o_word2(st, cpts, n, pos, 0u64) }
+        }
+        if end > 0u64 {
+            pos = end
+            count = emit(ws, wl, count, prev_end, pos)
+            prev_end = pos
+            continue
+        }
+        // \p{N}{1,3}
+        if is_number_f(flags) {
+            let k: u64 = 0
+            while k < 3u64 && is_number_f(fl_at(st, cpts, n, pos + k)) {
+                k += 1u64
+            }
+            pos += k
+            count = emit(ws, wl, count, prev_end, pos)
+            prev_end = pos
+            continue
+        }
+        // <space>?[^\s\p{L}\p{N}]+[\r\n/]*
+        let endp: u64 = 0
+        if cpt == 0x20u32 && pos + 1u64 < n && is_punct_f(fl_at(st, cpts, n, pos + 1u64)) {
+            endp = pos + 2u64
+        } else if is_punct_f(flags) {
+            endp = pos + 1u64
+        }
+        if endp > 0u64 {
+            let e = endp
+            while e < n && is_punct_f(fl_at(st, cpts, n, e)) {
+                e += 1u64
+            }
+            while e < n {
+                let c2 = cp_at(cpts, n, e)
+                if c2 == 0x0Du32 || c2 == 0x0Au32 || c2 == 0x2Fu32 {
+                    e += 1u64
+                } else {
+                    break
+                }
+            }
+            pos = e
+            count = emit(ws, wl, count, prev_end, pos)
+            prev_end = pos
+            continue
+        }
+        // \s*[\r\n]+ | \s+(?!\S) | \s+
+        let num_ws: u64 = 0
+        let last_rn: u64 = 0
+        while is_space_f(fl_at(st, cpts, n, pos + num_ws)) {
+            let c2 = cp_at(cpts, n, pos + num_ws)
+            if c2 == 0x0Du32 || c2 == 0x0Au32 {
+                last_rn = pos + num_ws + 1u64
+            }
+            num_ws += 1u64
+        }
+        if last_rn > 0u64 {
+            pos = last_rn
+            count = emit(ws, wl, count, prev_end, pos)
+            prev_end = pos
+            continue
+        }
+        if num_ws > 1u64 && cp_at(cpts, n, pos + num_ws) != 0xFFFFFFFFu32 {
+            pos = pos + num_ws - 1u64
+            count = emit(ws, wl, count, prev_end, pos)
+            prev_end = pos
+            continue
+        }
+        if num_ws > 0u64 {
+            pos = pos + num_ws
+            count = emit(ws, wl, count, prev_end, pos)
+            prev_end = pos
+            continue
+        }
+        pos += 1u64
+        count = emit(ws, wl, count, prev_end, pos)
+        prev_end = pos
+    }
+    count
+}
+
 // ---- byte encoding and BPE ----
 
 /// Byte-encode word `w` (cpts[start..start+len]) into wordbuf, as
@@ -1100,6 +1276,15 @@ pub fn set_gemma(st: u64) needs { std.Unsafe } {
     set_u64(st, S_MODE, 1u64)
 }
 
+priv fn st_inkling(st: u64) -> bool needs { std.Unsafe } { get_u64(st, S_MODE) == 2u64 }
+
+/// Select inkling2/GPT-4o byte-level BPE: the GPT-4o pre-tokenization regex
+/// (case-aware words, contractions, 1-3 digit numbers, punctuation with /,
+/// CRLF-aware whitespace) with GPT-2 byte encoding.
+pub fn set_inkling2(st: u64) needs { std.Unsafe } {
+    set_u64(st, S_MODE, 2u64)
+}
+
 priv fn gemma_tokenize(st: u64, text: u64, len: u64, out: u64, cap: u64) -> u64 needs { CAlloc, std.Unsafe } fails { std.Malformed, OutOfMemory } {
     let count: u64 = 0
     let pos: u64 = 0
@@ -1167,7 +1352,7 @@ priv fn tokenize_span(st: u64, text: u64, len: u64, out: u64, cap: u64) -> i64 n
                 return gcount.to_i64()
             }
             let n = decode_cpts(st, text, len)?
-            let nw = split_words(st, n)?
+            let nw = if st_inkling(st) { split_words_gpt4o(st, n)? } else { split_words(st, n)? }
             let ws = get_u64(st, S_WSTART)
             let wl = get_u64(st, S_WLEN)
             let count: u64 = 0
@@ -1408,6 +1593,30 @@ priv fn special_at(st: u64, tbuf: u64, pos: u64, len: u64) -> u32 needs { std.Un
     best
 }
 
+/// True when token `id` has exactly the bytes of `s`.
+priv fn tok_text_eq(st: u64, id: u32, s: str) -> bool needs { std.Unsafe } {
+    let off = u64_at(get_u64(st, S_TOK_OFF), id.to_u64())
+    let len = u32_at(get_u64(st, S_TOK_LEN), id.to_u64()).to_u64()
+    let sb = std.bytes.of_str(s)
+    if len != sb.len() { return false }
+    let kb = get_u64(st, S_KEYBUF)
+    let i: u64 = 0
+    while i < len {
+        if byte_at(kb, off + i) != sb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// llama.cpp marks `<|channel|>`, `<|message|>`, `<|start|>` and
+/// `<|constrain|>` as USER_DEFINED, so they are partitioned even when
+/// `parse_special` is false (the gpt-oss quick hack applies to any vocab that
+/// contains those token texts, including Muse Glimmer).
+priv fn always_special_id(st: u64, id: u32) -> bool needs { std.Unsafe } {
+    tok_text_eq(st, id, "<|start|>") || tok_text_eq(st, id, "<|message|>")
+        || tok_text_eq(st, id, "<|channel|>") || tok_text_eq(st, id, "<|constrain|>")
+}
+
 /// Raw-output tokenizer core: partitions special tokens when `parse_special`,
 /// tokenizes each fragment, prepends/appends BOS/EOS per `add_special`, and
 /// writes u32 ids to `out[0..cap]`. Returns the token count, or -(needed + 1)
@@ -1432,11 +1641,12 @@ priv fn tokenize_raw(st: u64, text: [u8], add_special: bool, parse_special: bool
         u64_at(spec_starts, 0u64), u64_at(spec_starts, 1u64),
         u64_at(spec_starts, 2u64), u64_at(spec_starts, 3u64)])
     let pos: u64 = 0
+    let scan_spec = parse_special || (st_inkling(st) && spec_n > 0u64)
     while pos < len {
-        if parse_special && spec_n > 0u64 {
+        if scan_spec && spec_n > 0u64 {
             if std.bytes.ByteSet.contains(spec_set, text[pos]) {
                 let sid = special_at(st, tbuf, pos, len)
-                if sid != 0xFFFF_FFFFu32 {
+                if sid != 0xFFFF_FFFFu32 && (parse_special || always_special_id(st, sid)) {
                     if mut_n < cap {
                         set_u32(out, mut_n, sid)
                     }
@@ -1449,13 +1659,14 @@ priv fn tokenize_raw(st: u64, text: [u8], add_special: bool, parse_special: bool
         }
         // Raw fragment up to the next special token (or the end).
         let q = pos + 1u64
-        if parse_special && spec_n > 0u64 {
+        if scan_spec && spec_n > 0u64 {
             let hit = false
             let scan = q
             while !hit {
                 match std.bytes.ByteSet.find_first(spec_set, text, scan) {
                     .Some(h) => {
-                        if special_at(st, tbuf, h, len) != 0xFFFF_FFFFu32 {
+                        let sid = special_at(st, tbuf, h, len)
+                        if sid != 0xFFFF_FFFFu32 && (parse_special || always_special_id(st, sid)) {
                             q = h
                             hit = true
                         } else {

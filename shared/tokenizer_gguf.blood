@@ -3,7 +3,8 @@
 namespace phase0
 
 /// Handle to the tokenizer built from `prefix`, or 0 when the file is not a
-/// supported `gpt2` vocab with `tokenizer.ggml.pre` = "qwen4" / "qwen35".
+/// supported `gpt2`/`gemma4` vocab with `tokenizer.ggml.pre` = "qwen4",
+/// "qwen35" or "inkling2" (Muse Glimmer).
 pub fn tokenizer_open(prefix: [u8]) -> u64 needs { std.Unsafe, lbt.CAlloc } fails { std.Malformed, lbt.OutOfMemory } {
     let v = match vein.bpe_gguf.parse_vocab(prefix)? {
         .Some(x) => x,
@@ -13,7 +14,11 @@ pub fn tokenizer_open(prefix: [u8]) -> u64 needs { std.Unsafe, lbt.CAlloc } fail
         v.tokens[..], v.merges[..], v.types[..],
         v.ignore_merges, v.byte_encode, v.bos, v.eos, v.add_bos, v.add_eos,
     )?
-    if v.is_gemma { lbt.set_gemma(st) }
+    if v.is_gemma {
+        lbt.set_gemma(st)
+    } else if v.is_inkling2 {
+        lbt.set_inkling2(st)
+    }
     st
 }
 
