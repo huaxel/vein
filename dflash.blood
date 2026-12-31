@@ -396,7 +396,6 @@ pub fn d4_draft(mut e: D4Engine, id_last: u32, pos0: u64, n_blk: u64) -> () need
     let rs_e = (cfg.n_embd / 32u64) * 34u64
     let rs_q = (q_dim / 32u64) * 34u64
     let rs_f = (cfg.n_ff / 32u64) * 34u64
-    let gy = ((N + 31u64) / 32u64).to_u32()
     let npp = d4_params([cfg.n_embd.to_u32(), cfg.eps.to_bits(), 0u32, 0u32])
     let eap = d4_params([(N * cfg.n_embd).to_u32(), 0u32, 0u32, 0u32])
     let fap = d4_params([(N * cfg.n_ff).to_u32(), 0u32, 0u32, 0u32])
@@ -427,11 +426,10 @@ pub fn d4_draft(mut e: D4Engine, id_last: u32, pos0: u64, n_blk: u64) -> () need
     d4_dispatch(e, e.p_norm, [e.h.h, e.wbuf.h, e.norm_h.h], [0u64, e.out_norm, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, npp[..])?
     let head_row = ((cfg.n_embd / 32u64) * 18u64).to_u32()
     let hp = d4_params([e.n_vocab.to_u32(), N.to_u32(), cfg.n_embd.to_u32(), head_row])
-    if N <= 16u64 {
-        let hpipe = if N <= 4u64 { e.p_hq4_b4 } else if N <= 8u64 { e.p_hq4_b8 } else { e.p_hq4_b16 }
-        d4_dispatch(e, hpipe, [e.head_q4.h, e.norm_h.h, e.logits.h], [0u64, 0u64, 0u64], ((e.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+    if N <= 4u64 {
+        d4_dispatch(e, e.p_hq4_b4, [e.head_q4.h, e.norm_h.h, e.logits.h], [0u64, 0u64, 0u64], ((e.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
     } else {
-        d4_dispatch(e, e.p_head, [e.head_q4.h, e.norm_h.h, e.logits.h], [0u64, 0u64, 0u64], ((e.n_vocab + 63u64) / 64u64).to_u32(), gy, 1u32, 128u32, 1u32, 1u32, hp[..])?
+        d4_dispatch(e, e.p_head, [e.head_q4.h, e.norm_h.h, e.logits.h], [0u64, 0u64, 0u64], ((e.n_vocab + 63u64) / 64u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
     }
     let amp = d4_params([e.n_vocab.to_u32(), 0u32, 0u32, 0u32])
     d4_dispatch(e, e.p_argmax, [e.logits.h, e.argmax.h], [0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, amp[..])?
