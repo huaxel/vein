@@ -664,6 +664,12 @@ state ~43 MB).
   Q4_0 vs llama.cpp 41.5 t/s in the same window (was 25 t/s before fusion).
   Per-kernel bandwidth: head 131 GB/s (DRAM), QKV 126, MoE gate_up 119,
   MoE down 110, O gemv 140, dense gate_up 141.
+- **Batched decode (E13)**: `gemma4_decode_batch` runs B=1..8 sequences with
+  per-sequence KV caches; batch Q4_0 dense GEMV and float-input grouped MoE
+  GEMV reuse each weight block across the batch, `attention_decode_seq` handles
+  per-sequence KV, and the head computes all rows. Same-token best case: B=1
+  50.4 t/s, B=2 66.5 (1.32x), B=4 73.8 (1.46x), B=8 74.1 (1.47x); logits
+  maxdiff 0.0 vs B=1 decode. Exported as `gemma4_batch_decode_bench` / `_check`.
 - **GQA decode attention (E64)**: `attention_decode_gqa2_256` /
   `attention_decode_gqa2_512` process two query heads sharing one KV head per
   threadgroup (512 threads), loading each K/V tile once and halving KV traffic
