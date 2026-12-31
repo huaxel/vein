@@ -407,7 +407,7 @@ pub fn q_attn_npad(t: u64) -> u64 {
 pub fn q_attn_tensorops_max_kpad() -> u64 { 4096u64 }
 
 /// Maximum number of tokens processed per batched prefill chunk.
-pub fn q_prefill_chunk_max() -> u64 { 1024u64 }
+pub fn q_prefill_chunk_max() -> u64 { 2048u64 }
 
 /// Whether the TensorOps prefill attention path can handle a `t`-token chunk
 /// starting at `base_pos` in a KV cache of `max_ctx`. The path attends keys
@@ -854,8 +854,9 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let gstate = metal_buf_new(ctx, cfg.n_layer * cfg.ssm_v_heads * cfg.ssm_state * cfg.ssm_state * 2u64)?
     let conv_channels_all = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
     let gconv = metal_buf_new(ctx, cfg.n_layer * (cfg.ssm_conv - 1u64) * conv_channels_all * 4u64)?
-    // prefill batch buffers (max q_prefill_chunk_max() tokens per chunk)
-    let tmax = q_prefill_chunk_max()
+    // prefill batch buffers (max q_prefill_chunk_max() tokens per chunk, but
+    // never more tokens than the context can hold)
+    let tmax = if max_ctx < q_prefill_chunk_max() { max_ctx } else { q_prefill_chunk_max() }
     let n_ssm = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
     let qk_dim = cfg.ssm_k_heads * cfg.ssm_state
     let v_heads = cfg.ssm_v_heads
