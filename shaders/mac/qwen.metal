@@ -485,35 +485,55 @@ kernel void q_gemv_q4(
 {
     const uint slot = tg.y;
     if (slot >= p.n_slots) return;
-    const uint row = tg.x * 4u + sg;
-    if (row >= p.M) return;
-    const uint e = ids[slot];
-    const uint nblocks = p.K >> 5;
-    const device uchar* wrow = W + (size_t)e * p.expert_bytes + (size_t)row * p.row_stride;
-    const device uint4* qsb = (const device uint4*)wrow;
-    const device half* sc = (const device half*)(wrow + (size_t)nblocks * 16u);
-    const device float* Xs = X + (size_t)slot * p.x_stride;
-    float acc = 0.0f;
+    const uint row0 = (tg.x * 4u + sg) * 4u;
+    if (row0 >= p.M) return;
+    const uint nblocks = p.K >> 5u;
+    const device uchar* wbase = W + (size_t)row0 * p.row_stride;
+    const device float* xs = X + (size_t)slot * p.x_stride;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint b = lane; b < nblocks; b += 32u) {
-        const uint4 q = qsb[b];
-        const device float* xb = Xs + ((size_t)b << 5);
-        const uint w[4] = {q.x, q.y, q.z, q.w};
-        float sum = 0.0f;
+        uint4 q4[4];
+        float sc[4];
         #pragma unroll
-        for (uint k = 0; k < 4u; ++k) {
-            const uint v = w[k];
-            const uint base = k * 4u;
-            #pragma unroll
-            for (uint j = 0; j < 8u; ++j) {
-                const uint nib = (v >> (j * 4u)) & 0xFu;
-                const uint xidx = base + (j >> 1) + ((j & 1u) ? 16u : 0u);
-                sum += (float(nib) - 8.0f) * xb[xidx];
+        for (uint r = 0; r < 4u; ++r) {
+            if (row0 + r < p.M) {
+                const device uchar* wrow = wbase + (size_t)r * p.row_stride;
+                q4[r] = *(const device uint4*)(wrow + (size_t)b * 16u);
+                sc[r] = float(*(const device half*)(wrow + (size_t)nblocks * 16u + (size_t)b * 2u));
+            } else {
+                q4[r] = uint4(0u, 0u, 0u, 0u);
+                sc[r] = 0.0f;
             }
         }
-        acc += sum * float(sc[b]);
+        const device float* xb = xs + ((size_t)b << 5);
+        float qdot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float xsum = 0.0f;
+        #pragma unroll
+        for (uint k = 0; k < 4u; ++k) {
+            const float4 xlo = *(const device float4*)(xb + k * 4u);
+            const float4 xhi = *(const device float4*)(xb + 16u + k * 4u);
+            const float x8[8] = {xlo.x, xhi.x, xlo.y, xhi.y, xlo.z, xhi.z, xlo.w, xhi.w};
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j) xsum += x8[j];
+            #pragma unroll
+            for (uint r = 0; r < 4u; ++r) {
+                const uint word = (k == 0u) ? q4[r].x : (k == 1u) ? q4[r].y : (k == 2u) ? q4[r].z : q4[r].w;
+                float qd = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < 8u; ++j) {
+                    const uint nib = (word >> (4u * j)) & 15u;
+                    qd += float(nib) * x8[j];
+                }
+                qdot[r] += qd;
+            }
+        }
+        for (uint r = 0; r < 4u; ++r) acc[r] += sc[r] * (qdot[r] - 8.0f * xsum);
     }
-    acc = simd_sum(acc);
-    if (lane == 0u) Y[(size_t)slot * p.M + row] = acc;
+    #pragma unroll
+    for (uint r = 0; r < 4u; ++r) {
+        const float v = simd_sum(acc[r]);
+        if (lane == 0u && row0 + r < p.M) Y[(size_t)slot * p.M + row0 + r] = v;
+    }
 }
 
 struct Q8Q4Params { uint nblocks; uint row_blocks; };
