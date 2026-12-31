@@ -97,8 +97,9 @@ kernels-verify:
 shaders:
     out=$(mktemp -d -t vein-shaders.XXXXXX) && trap 'rm -rf "$out"' EXIT && shaders/build.sh "$out" >/dev/null && for f in shaders/*.spv; do cmp -s "$f" "$out/${f##*/}" || { echo "shader out of sync: $f (rebuild with shaders/build.sh)" >&2; exit 1; }; done
 
-# macOS: compile every Metal shader and check the grouped MoE kernels against a
-# CPU Q4_0 reference on synthetic weights (no model file needed).
+# macOS: compile every Metal shader and run the model-free synthetic-tensor
+# parity suite (grouped MoE, softcap, long-context attention, Qwen IQ4_XS/Q6_K
+# GEMV, skinny verify QMM, Gemma-4 fused decode epilogue). No model file needed.
 check-metal:
 	@if [ "$(uname -s)" != "Darwin" ]; then echo "check-metal: macOS only, skipped"; exit 0; fi; \
 	out=$(mktemp -d -t vein-metal.XXXXXX) && trap 'rm -rf "$out"' EXIT && \

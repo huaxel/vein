@@ -155,7 +155,7 @@ flock -x /tmp/vein-gpu.lock bash -c '
 | E05 | Strata-style direct-to-fragment dequant for prefill MoE | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host dispatch | L | pp512 | — |
 | E06 | M8 tail specialization for grouped MoE | `shaders/mac/gemma4.metal`, `gemma4.blood` | M | pp512 small experts | — |
 | E07 | Prompt chunk 1024/2048 | `qwen.blood`, `gemma4.blood`, shaders | S-M | pp512/long prompt | E02 |
-| E08 | Qwen GDN chunk-parallel WY prefill | `shaders/mac/qwen.metal`, `qwen.blood` | L | Qwen pp512 | — |
+| E08 | Qwen GDN chunk-parallel WY prefill | `shaders/mac/qwen.metal`, `qwen.blood` | L | Qwen pp512 | — | DONE no keep (reverted in wave 3; clean tree) |
 | E09 | MTP/DFlash GDN state reuse | `qwen.blood`, `dflash.blood` | S-M | MTP/DFlash | — |
 | E10 | DFlash draft row skip outside attention window | `dflash.blood`, `shaders/mac/dflash.metal` | S-M | long-context spec | — | DONE no keep (no rows outside window; timing noisy) |
 | E11 | FP16 decode GEMVs for IQ4_XS / Q3_K-Q6_K | `shaders/mac/qwen.metal` | M | Qwen decode | quality gate |
@@ -171,17 +171,17 @@ flock -x /tmp/vein-gpu.lock bash -c '
 | E21 | LiteRT whole-graph prefill/decode signature audit | `qwen.blood`, `gemma4.blood`, `mac/metal_ctx.m` | S | startup / request overhead | — | DONE overhead sub-ms; no change |
 | E22 | inferrax-style 4-row/SIMD decode GEMV (`quant_simt_q512`) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal` | M | decode | — | DONE kept (`q_gemv_iq4xs_r4` + `q_gemv_q6k_r4`, ~3% paired decode gain; reverted `iq3s`/`q4`/`half` r4) |
 | E23 | inferrax double-buffered 128x64x32 NAX tile | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal` | M | pp512 | — | DONE no keep (reverted; double-buffered dense n64 did not beat baseline in paired standalone + full profiles) |
-| E24 | Fused SwiGLU/GELU epilogue in NAX gate_up | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host dispatch | M | pp512 | — |
+| E24 | Fused SwiGLU/GELU epilogue in NAX gate_up | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host dispatch | M | pp512 | — | DONE no keep (Gemma-4 NAX gate_up+GELU fusion reverted in wave 3; clean tree) |
 | E25 | Splash-style int8 prefill tiles on GGUF weights | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | pp512 | — |
 | E26 | Splash column GEMV with K-split (small-batch verify) | `shaders/mac/qwen.metal`, `qwen.blood` | M | MTP/DFlash verify | — |
 | E27 | Adaptive speculative depth (inferrax DFlash2 / Splash) | `dflash.blood`, `qwen.blood` | M | MTP/DFlash chat | — | DONE no keep (reverted; fixed-depth sweep + paired runs showed no adaptive win above noise on short prompts) |
 | E28 | INT8/Q4 KV cache with bf16 queries (Splash) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal` | M | long-context decode/prefill | quality gate |
 | E29 | Per-device kernel calibration/selection (Splash) | `gemma4.blood`, `qwen.blood`, `shaders/mac/*.metal` | M | all shapes | — |
 | E30 | On-load requantization + Hadamard rotation (inferrax/Splash) | `qwen.blood`, `shaders/mac/qwen.metal`, `gemma4.blood` | M-L | decode/quality | KLD gate |
-| E31 | Multi-position PPL/NLL gate + 32k/sampled coding-agent QA (ds4) | `tools/`, `phase0_tests.blood`, `docs/mac.md` | M | quality / honest eval | — |
+| E31 | Multi-position PPL/NLL gate + 32k/sampled coding-agent QA (ds4) | `tools/nll_gate.py`, `tools/test_nll_gate.py` | M | quality / honest eval | — | DONE kept (`tools/nll_gate.py` + 19 unit tests in `just check`) |
 | E32 | Sampled spec-decode benchmark, confidence pruning, auto-backoff (ds4) | `dflash.blood`, `qwen.blood`, `docs/mac.md` | M | MTP/DFlash quality & t/s | E27 |
 | E33 | Disk-backed Qwen4 BF16 n-gram table with page-cache row reads (ds4) | `qwen.blood`, GGUF loader | M | 32–64 GB Mac fit | — |
-| E34 | Model-free Metal parity tests + single A/B tuning kill-switch (ds4) | `mac/`, `phase0_tests.blood`, `qwen.blood`, `gemma4.blood` | S-M | test speed & clean A/B | — |
+| E34 | Model-free Metal parity tests + single A/B tuning kill-switch (ds4) | `tools/metal_check.m`, `justfile` | S-M | test speed & clean A/B | — | DONE kept (model-free parity for `iq4xs_r4`/`q6k_r4`/skinny QMM/Gemma fused epilogue in `just check-metal`, ~0.4s warm) |
 | E35 | End-to-end vision (`mmproj`) support + README disclosure (ds4) | `qwen.blood`, `gemma4.blood`, `serve_common.blood`, `README.md` | L | multimodal parity & transparency | — |
 | E36 | Two-pass exact W4A8 INT8 `matmul2d` prefill (arXiv:2611.00486) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | pp512 / long prompt | E25 |
 | E37 | DFlash block-diffusion draft trees + pre-draft AMTP control (arXiv:2604.12989, 2610.28619) | `dflash.blood`, `qwen.blood`, `shaders/mac/dflash.metal` | M-L | DFlash / MTP chat | E27 |
