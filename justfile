@@ -25,6 +25,22 @@ check:
 bench-ab *args:
     python3 tools/bench_ab.py {{args}}
 
+# List committed golden top-k logits snapshots (GPU-free).
+golden-list:
+    python3 tools/golden_logits.py list --dir tests/golden
+
+# Record a golden JSON from an existing raw f32 logits dump (GPU-free).
+# Example: just golden-record --engine gemma4 --model M.gguf --ids ids.u32 \
+#   --logits out.f32 --out tests/golden/name.json --top-k 50
+golden-record *args:
+    python3 tools/golden_logits.py record {{args}}
+
+# Check an existing raw f32 logits dump against a golden snapshot (GPU-free;
+# produce the dump separately with `vein gemma4 prefill` or `vein qwen logits`).
+# Example: just golden-check --golden tests/golden/name.json --logits out.f32
+golden-check *args:
+    python3 tools/golden_logits.py check {{args}}
+
 # GPU-free C++/HIP syntax check for standalone shims/kernels, plus the Gufo-
 # dependent host shims when a Gufo checkout is available.
 check-cpp:
