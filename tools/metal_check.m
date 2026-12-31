@@ -2,7 +2,9 @@
 // Gemma4 grouped-MoE kernels (moe_tiles + gate_up/down grouped) against a CPU
 // Q4_0 reference over synthetic weights and skewed expert counts. It also runs
 // fast synthetic-tensor parity checks for the Qwen IQ4_XS/Q6_K GEMVs, the Qwen
-// skinny verify QMM (N=1,4,8,16), and the Gemma-4 fused decode epilogue.
+// skinny verify QMM (N=1,4,8,16), the Gemma-4 fused decode epilogue, the
+// online-softmax FlashAttention kernels (q_attn_flash, g4_attn_flash,
+// g4_attn_flash512), and the TensorOps QK tile kernels.
 //
 // usage: metal-check [shader-dir]   (default: shaders/mac)
 #import <Foundation/Foundation.h>
@@ -53,16 +55,17 @@ static id<MTLBuffer> buf(size_t n) {
     return [g_dev newBufferWithLength:(n ? n : 16) options:MTLResourceStorageModeShared];
 }
 
-static void dispatch(id<MTLCommandQueue> q, id<MTLComputePipelineState> ps,
-                     NSArray<id<MTLBuffer>> *bufs, void *params, size_t params_len,
-                     uint32_t gx, uint32_t gy, uint32_t tx, char *err, size_t errlen) {
+static void dispatch3d(id<MTLCommandQueue> q, id<MTLComputePipelineState> ps,
+                       NSArray<id<MTLBuffer>> *bufs, void *params, size_t params_len,
+                       uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx,
+                       char *err, size_t errlen) {
     id<MTLCommandBuffer> cb = [q commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:ps];
     NSUInteger nbufs = bufs.count;
     for (NSUInteger i = 0; i < nbufs; ++i) [enc setBuffer:bufs[i] offset:0 atIndex:i];
     [enc setBytes:params length:params_len atIndex:nbufs];
-    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -70,6 +73,12 @@ static void dispatch(id<MTLCommandQueue> q, id<MTLComputePipelineState> ps,
         snprintf(err, errlen, "dispatch failed: %s",
                  cb.error ? cb.error.localizedDescription.UTF8String : "command buffer failed");
     }
+}
+
+static void dispatch(id<MTLCommandQueue> q, id<MTLComputePipelineState> ps,
+                     NSArray<id<MTLBuffer>> *bufs, void *params, size_t params_len,
+                     uint32_t gx, uint32_t gy, uint32_t tx, char *err, size_t errlen) {
+    dispatch3d(q, ps, bufs, params, params_len, gx, gy, 1u, tx, err, errlen);
 }
 
 struct TileParams { uint32_t n_expert, n_slots, n_assign, pad; };
@@ -609,6 +618,396 @@ static int check_gemma_fused_epilogue(id<MTLLibrary> lib, id<MTLCommandQueue> q,
     return 0;
 }
 
+
+// ---- Online-softmax attention and TensorOps QK parity checks --------------
+
+struct FlashAttnParamsC {
+    uint32_t n_head, n_kv, hd, N, max_ctx, base_pos, scale_bits, pad;
+};
+struct G4FlashAttnParamsC {
+    uint32_t n_head, n_kv, hd, N, max_ctx, base_pos, scale_bits, window;
+};
+struct QwenQkParamsC {
+    uint32_t n_head, n_kv, hd, N, max_ctx, base_pos;
+};
+struct G4QkParamsC {
+    uint32_t n_head, n_kv, hd, N, max_ctx, pad;
+};
+
+static uint32_t float_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+static uint32_t pad_up(uint32_t x, uint32_t a) {
+    return ((x + a - 1u) / a) * a;
+}
+
+static uint32_t next_u32(uint32_t *st) {
+    *st = *st * 1664525u + 1013904223u;
+    return *st;
+}
+
+static float rand_sym(uint32_t *st) {
+    const int v = (int)((next_u32(st) >> 8) & 0xFFFFu);
+    return ((float)v / 32768.0f - 1.0f) * 0.5f;
+}
+
+static double g_attn_maxerr;
+
+static int compare_attn_output(const char *label, const __fp16 *got, const double *ref,
+                               size_t count, double tol_abs, double tol_rel, int quiet,
+                               char *err, size_t errlen) {
+    int bad = 0;
+    double maxerr = 0.0;
+    for (size_t i = 0; i < count; ++i) {
+        const double g = (double)got[i];
+        const double r = ref[i];
+        const double e = fabs(g - r);
+        if (!(e <= maxerr)) maxerr = e;
+        const double tol = tol_abs + tol_rel * fabs(r);
+        if (!(e <= tol)) {
+            if (!quiet && bad < 5)
+                fprintf(stderr, "  wrong %s idx=%zu ref=%.6f got=%.6f err=%.6f tol=%.6f\n",
+                        label, i, r, g, e, tol);
+            bad++;
+        }
+    }
+    if (!quiet && maxerr > g_attn_maxerr) g_attn_maxerr = maxerr;
+    if (bad) {
+        snprintf(err, errlen, "%s: %d wrong outputs (maxerr=%.6f)", label, bad, maxerr);
+        return 1;
+    }
+    return 0;
+}
+
+// CPU reference for causal (+ optional sliding window) prefill attention with
+// GQA head mapping and an optional per-element gate (Qwen).
+static void ref_attention(const __fp16 *Q, const __fp16 *K, const __fp16 *V,
+                          uint32_t n_head, uint32_t n_kv, uint32_t hd,
+                          uint32_t N, uint32_t max_ctx, uint32_t base_pos,
+                          uint32_t window, float scale, const float *G,
+                          double *ref) {
+    const uint32_t group = n_head / n_kv;
+    double *w = (double *)malloc((size_t)max_ctx * sizeof(double));
+    for (uint32_t q = 0; q < N; ++q) {
+        for (uint32_t h = 0; h < n_head; ++h) {
+            const uint32_t kvh = h / group;
+            const uint32_t causal_end = base_pos + q;
+            const uint32_t wstart = (window > 0u && causal_end + 1u > window)
+                ? (causal_end + 1u - window) : 0u;
+            double mx = -1e300;
+            for (uint32_t k = wstart; k <= causal_end; ++k) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < hd; ++d) {
+                    const size_t qi = ((size_t)q * n_head + h) * hd + d;
+                    const size_t ki = ((size_t)kvh * max_ctx + k) * hd + d;
+                    dot += (double)Q[qi] * (double)K[ki];
+                }
+                const double s = dot * (double)scale;
+                w[k] = s;
+                if (s > mx) mx = s;
+            }
+            double sum = 0.0;
+            for (uint32_t k = wstart; k <= causal_end; ++k) {
+                w[k] = exp(w[k] - mx);
+                sum += w[k];
+            }
+            for (uint32_t d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (uint32_t k = wstart; k <= causal_end; ++k) {
+                    const size_t vi = ((size_t)kvh * max_ctx + k) * hd + d;
+                    acc += w[k] / sum * (double)V[vi];
+                }
+                const size_t oi = ((size_t)q * n_head + h) * hd + d;
+                if (G) acc *= (double)G[oi];
+                ref[oi] = acc;
+            }
+        }
+    }
+    free(w);
+}
+
+static int check_flash_attention(id<MTLLibrary> qwlib, id<MTLLibrary> g4lib,
+                                 id<MTLCommandQueue> q, char *err, size_t errlen,
+                                 int *negative_done, int gemma_only) {
+    id<MTLComputePipelineState> p_qwen = gemma_only ? nil : make_pipe(qwlib, @"q_attn_flash", err, errlen);
+    id<MTLComputePipelineState> p_g4 = gemma_only ? make_pipe(g4lib, @"g4_attn_flash", err, errlen) : nil;
+    id<MTLComputePipelineState> p_g4_512 = gemma_only ? make_pipe(g4lib, @"g4_attn_flash512", err, errlen) : nil;
+    if (gemma_only) {
+        if (!p_g4 || !p_g4_512) return 1;
+    } else {
+        if (!p_qwen) return 1;
+    }
+
+    struct Case {
+        int kind; // 0 qwen, 1 g4-256, 2 g4-512
+        uint32_t N, base_pos, window, n_head, n_kv;
+    };
+    const struct Case cases[] = {
+        { 0, 32, 0, 0, 4, 2 },
+        { 0, 64, 0, 0, 4, 2 },
+        { 0, 100, 0, 0, 4, 2 },
+        { 0, 64, 13, 0, 4, 2 },
+        { 1, 32, 0, 0, 4, 2 },
+        { 1, 64, 0, 16, 4, 2 },
+        { 1, 100, 0, 0, 4, 2 },
+        { 1, 64, 32, 0, 4, 2 },
+        { 1, 100, 45, 40, 4, 2 },
+        { 1, 64, 0, 128, 4, 2 },
+        { 2, 32, 0, 0, 4, 2 },
+        { 2, 64, 0, 20, 4, 2 },
+        { 2, 100, 20, 0, 4, 2 },
+        { 2, 64, 64, 32, 4, 2 },
+    };
+    const int n_cases = (int)(sizeof(cases) / sizeof(cases[0]));
+    for (int ci = 0; ci < n_cases; ++ci) {
+        const struct Case c = cases[ci];
+        const bool qwen = (c.kind == 0);
+        if (gemma_only && qwen) continue;
+        if (!gemma_only && !qwen) continue;
+        const uint32_t hd = (c.kind == 2) ? 512u : 256u;
+        const uint32_t N = c.N, base_pos = c.base_pos, window = c.window;
+        const uint32_t n_head = c.n_head, n_kv = c.n_kv;
+        const uint32_t max_ctx = pad_up(base_pos + N, 64u);
+        const uint32_t qpad = pad_up(N, 32u);
+        const bool has_gate = qwen;
+        const uint32_t tx = qwen ? 128u : 256u;
+        const float scale = qwen ? (1.0f / sqrtf((float)hd)) : 1.0f;
+        const char *kname = qwen ? "q_attn_flash" : (c.kind == 1 ? "g4_attn_flash" : "g4_attn_flash512");
+        id<MTLComputePipelineState> ps = qwen ? p_qwen : (c.kind == 1 ? p_g4 : p_g4_512);
+
+        const size_t q_elems = (size_t)qpad * n_head * hd;
+        const size_t kv_elems = (size_t)n_kv * max_ctx * hd;
+        const size_t o_elems = (size_t)N * n_head * hd;
+        id<MTLBuffer> Qb = buf(q_elems * 2), Kb = buf(kv_elems * 2), Vb = buf(kv_elems * 2);
+        id<MTLBuffer> Ob = buf(o_elems * 2), Gb = buf(has_gate ? o_elems * 4 : 16);
+        if (!Qb || !Kb || !Vb || !Ob || !Gb) { snprintf(err, errlen, "allocation failed"); return 1; }
+        __fp16 *Q = Qb.contents, *K = Kb.contents, *V = Vb.contents, *O = Ob.contents;
+        float *G = Gb.contents;
+        uint32_t st = 0xE62u + (uint32_t)ci * 977u;
+        memset(Q, 0, q_elems * 2);
+        for (size_t i = 0; i < (size_t)N * n_head * hd; ++i) Q[i] = (__fp16)rand_sym(&st);
+        for (size_t i = 0; i < kv_elems; ++i) {
+            K[i] = (__fp16)rand_sym(&st);
+            V[i] = (__fp16)rand_sym(&st);
+        }
+        for (size_t i = 0; i < o_elems; ++i) {
+            O[i] = (__fp16)NAN;
+            if (has_gate) G[i] = rand_sym(&st) * 2.0f;
+        }
+        const uint32_t sb = float_bits(scale);
+        if (qwen) {
+            struct FlashAttnParamsC p = { n_head, n_kv, hd, N, max_ctx, base_pos, sb, 0u };
+            dispatch(q, ps, @[Qb, Kb, Vb, Gb, Ob], &p, sizeof(p), n_head, (N + 31u) / 32u, tx, err, errlen);
+        } else {
+            struct G4FlashAttnParamsC p = { n_head, n_kv, hd, N, max_ctx, base_pos, sb, window };
+            dispatch(q, ps, @[Qb, Kb, Vb, Ob], &p, sizeof(p), n_head, (N + 31u) / 32u, tx, err, errlen);
+        }
+        if (err[0]) return 1;
+
+        double *ref = (double *)malloc(o_elems * sizeof(double));
+        if (!ref) { snprintf(err, errlen, "allocation failed"); return 1; }
+        ref_attention(Q, K, V, n_head, n_kv, hd, N, max_ctx, base_pos, window, scale,
+                      has_gate ? G : NULL, ref);
+        char label[128];
+        snprintf(label, sizeof(label), "%s N=%u base=%u win=%u hd=%u", kname, N, base_pos, window, hd);
+        const int rc = compare_attn_output(label, O, ref, o_elems, 4e-3, 4e-3, 0, err, errlen);
+        if (rc != 0) { free(ref); return 1; }
+
+        // Negative control: corrupt one output and verify the comparator rejects it.
+        if (negative_done && !*negative_done) {
+            const __fp16 saved = O[0];
+            O[0] = (__fp16)((double)saved + 0.25);
+            char nerr[256] = {0};
+            const int nrc = compare_attn_output("negative-control", O, ref, o_elems, 4e-3, 4e-3,
+                                                1, nerr, sizeof(nerr));
+            O[0] = saved;
+            if (nrc == 0) {
+                free(ref);
+                snprintf(err, errlen, "negative control failed to catch a 0.25 output corruption");
+                return 1;
+            }
+            *negative_done = 1;
+        }
+        free(ref);
+    }
+    return 0;
+}
+
+static int check_g4_qk_tensor(id<MTLLibrary> lib, id<MTLCommandQueue> q, char *err, size_t errlen) {
+    id<MTLComputePipelineState> p32 = make_pipe(lib, @"attn_qk_tensor", err, errlen);
+    id<MTLComputePipelineState> p64 = make_pipe(lib, @"attn_qk_tensor64", err, errlen);
+    id<MTLComputePipelineState> p128 = make_pipe(lib, @"attn_qk_tensor128", err, errlen);
+    if (!p32 || !p64 || !p128) return 1;
+
+    struct QkCase { uint32_t tile, N, pad, hd; };
+    const struct QkCase cases[] = {
+        { 32, 100, 128, 256 },
+        { 32, 64, 64, 512 },
+        { 64, 64, 64, 256 },
+        { 64, 100, 128, 256 },
+        { 64, 128, 128, 512 },
+        { 128, 100, 128, 256 },
+        { 128, 128, 128, 512 },
+    };
+    const int n_cases = (int)(sizeof(cases) / sizeof(cases[0]));
+    for (int ci = 0; ci < n_cases; ++ci) {
+        const struct QkCase c = cases[ci];
+        const uint32_t tile = c.tile, N = c.N, pad = c.pad, hd = c.hd;
+        const uint32_t n_head = 4, n_kv = 2, group = n_head / n_kv;
+        const uint32_t qpad = pad_up(N, 32u);
+        if (pad < qpad || (pad % tile) != 0u) { snprintf(err, errlen, "bad qk test pad"); return 1; }
+        id<MTLComputePipelineState> ps = tile == 32 ? p32 : (tile == 64 ? p64 : p128);
+        const size_t q_elems = (size_t)qpad * n_head * hd;
+        const size_t k_elems = (size_t)n_kv * pad * hd;
+        const size_t s_elems = (size_t)n_head * pad * pad;
+        id<MTLBuffer> Qb = buf(q_elems * 2), Kb = buf(k_elems * 2), Sb = buf(s_elems * 4);
+        if (!Qb || !Kb || !Sb) { snprintf(err, errlen, "allocation failed"); return 1; }
+        __fp16 *Q = Qb.contents, *K = Kb.contents;
+        float *S = Sb.contents;
+        uint32_t st = 0x9620u + (uint32_t)ci * 131u;
+        memset(Q, 0, q_elems * 2);
+        for (size_t i = 0; i < (size_t)N * n_head * hd; ++i) Q[i] = (__fp16)rand_sym(&st);
+        for (size_t i = 0; i < k_elems; ++i) K[i] = (__fp16)rand_sym(&st);
+        for (size_t i = 0; i < s_elems; ++i) S[i] = NAN;
+        struct G4QkParamsC p = { n_head, n_kv, hd, N, pad, pad };
+        dispatch3d(q, ps, @[Qb, Kb, Sb], &p, sizeof(p), n_head, qpad / 32u, pad / tile, 128u, err, errlen);
+        if (err[0]) return 1;
+
+        int bad = 0;
+        double maxerr = 0.0;
+        for (uint32_t h = 0; h < n_head; ++h) {
+            const uint32_t kvh = h / group;
+            for (uint32_t q0 = 0; q0 < qpad; q0 += 32u) {
+                for (uint32_t k0 = 0; k0 < pad; k0 += tile) {
+                    const bool skip = (k0 > q0 + 31u);
+                    for (uint32_t r = 0; r < 32u; ++r) {
+                        for (uint32_t cidx = 0; cidx < tile; ++cidx) {
+                            const uint32_t qq = q0 + r, kk = k0 + cidx;
+                            if (qq >= qpad || kk >= pad) continue;
+                            float got = S[((size_t)h * pad + qq) * pad + kk];
+                            if (skip) {
+                                if (!isnan(got)) {
+                                    if (bad < 5)
+                                        fprintf(stderr, "  %s wrote skipped tile h=%u q=%u k=%u\n",
+                                                tile == 32 ? "attn_qk_tensor" : (tile == 64 ? "attn_qk_tensor64" : "attn_qk_tensor128"),
+                                                h, qq, kk);
+                                    bad++;
+                                }
+                                continue;
+                            }
+                            double dot = 0.0;
+                            for (uint32_t d = 0; d < hd; ++d) {
+                                const size_t qi = ((size_t)qq * n_head + h) * hd + d;
+                                const size_t ki = ((size_t)kvh * pad + kk) * hd + d;
+                                dot += (double)Q[qi] * (double)K[ki];
+                            }
+                            const double e = fabs((double)got - dot);
+                            if (e > maxerr) maxerr = e;
+                            if (!(e <= 5e-3 + 5e-3 * fabs(dot))) {
+                                if (bad < 5)
+                                    fprintf(stderr, "  wrong qk tile=%u N=%u pad=%u hd=%u h=%u q=%u k=%u ref=%.6f got=%.6f\n",
+                                            tile, N, pad, hd, h, qq, kk, dot, (double)got);
+                                bad++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (maxerr > g_attn_maxerr) g_attn_maxerr = maxerr;
+        if (bad) {
+            snprintf(err, errlen, "Gemma attn_qk_tensor%u N=%u pad=%u hd=%u: %d wrong outputs",
+                     tile == 32 ? 0u : tile, N, pad, hd, bad);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int check_qwen_qk_tensor(id<MTLLibrary> lib, id<MTLCommandQueue> q, char *err, size_t errlen) {
+    id<MTLComputePipelineState> ps = make_pipe(lib, @"q_attn_qk_tensor", err, errlen);
+    if (!ps) return 1;
+    struct QCase { uint32_t N, base_pos, hd; };
+    const struct QCase cases[] = {
+        { 64, 0, 256 },
+        { 100, 17, 256 },
+        { 32, 33, 256 },
+    };
+    const int n_cases = (int)(sizeof(cases) / sizeof(cases[0]));
+    for (int ci = 0; ci < n_cases; ++ci) {
+        const struct QCase c = cases[ci];
+        const uint32_t N = c.N, base_pos = c.base_pos, hd = c.hd;
+        const uint32_t n_head = 4, n_kv = 2, group = n_head / n_kv;
+        const uint32_t qpad = pad_up(N, 32u);
+        const uint32_t kpad = pad_up(base_pos + N, 32u);
+        const size_t q_elems = (size_t)qpad * n_head * hd;
+        const size_t kv_elems = (size_t)n_kv * kpad * hd;
+        const size_t s_elems = (size_t)n_head * qpad * kpad;
+        id<MTLBuffer> Qb = buf(q_elems * 2), Kb = buf(kv_elems * 2), Sb = buf(s_elems * 4);
+        if (!Qb || !Kb || !Sb) { snprintf(err, errlen, "allocation failed"); return 1; }
+        __fp16 *Q = Qb.contents, *K = Kb.contents;
+        float *S = Sb.contents;
+        uint32_t st = 0x9260u + (uint32_t)ci * 173u;
+        memset(Q, 0, q_elems * 2);
+        for (size_t i = 0; i < (size_t)N * n_head * hd; ++i) Q[i] = (__fp16)rand_sym(&st);
+        for (size_t i = 0; i < kv_elems; ++i) K[i] = (__fp16)rand_sym(&st);
+        for (size_t i = 0; i < s_elems; ++i) S[i] = NAN;
+        struct QwenQkParamsC p = { n_head, n_kv, hd, N, kpad, base_pos };
+        dispatch3d(q, ps, @[Qb, Kb, Sb], &p, sizeof(p), n_head, qpad / 32u, kpad / 32u, 128u, err, errlen);
+        if (err[0]) return 1;
+
+        int bad = 0;
+        double maxerr = 0.0;
+        for (uint32_t h = 0; h < n_head; ++h) {
+            const uint32_t kvh = h / group;
+            for (uint32_t q0 = 0; q0 < qpad; q0 += 32u) {
+                for (uint32_t k0 = 0; k0 < kpad; k0 += 32u) {
+                    const bool skip = (k0 > base_pos + q0 + 31u);
+                    for (uint32_t r = 0; r < 32u; ++r) {
+                        for (uint32_t cc = 0; cc < 32u; ++cc) {
+                            const uint32_t qq = q0 + r, kk = k0 + cc;
+                            if (qq >= qpad || kk >= kpad) continue;
+                            float got = S[((size_t)h * qpad + qq) * kpad + kk];
+                            if (skip) {
+                                if (!isnan(got)) {
+                                    if (bad < 5)
+                                        fprintf(stderr, "  q_attn_qk_tensor wrote skipped tile h=%u q=%u k=%u\n",
+                                                h, qq, kk);
+                                    bad++;
+                                }
+                                continue;
+                            }
+                            double dot = 0.0;
+                            for (uint32_t d = 0; d < hd; ++d) {
+                                const size_t qi = ((size_t)qq * n_head + h) * hd + d;
+                                const size_t ki = ((size_t)kvh * kpad + kk) * hd + d;
+                                dot += (double)Q[qi] * (double)K[ki];
+                            }
+                            const double e = fabs((double)got - dot);
+                            if (e > maxerr) maxerr = e;
+                            if (!(e <= 5e-3 + 5e-3 * fabs(dot))) {
+                                if (bad < 5)
+                                    fprintf(stderr, "  wrong q_attn_qk N=%u base=%u h=%u q=%u k=%u ref=%.6f got=%.6f\n",
+                                            N, base_pos, h, qq, kk, dot, (double)got);
+                                bad++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (maxerr > g_attn_maxerr) g_attn_maxerr = maxerr;
+        if (bad) {
+            snprintf(err, errlen, "Qwen q_attn_qk_tensor N=%u base=%u: %d wrong outputs", N, base_pos, bad);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         g_dev = MTLCreateSystemDefaultDevice();
@@ -664,6 +1063,40 @@ int main(int argc, char **argv) {
             return 1;
         }
         printf("ok: Gemma-4 fused decode epilogue matches the CPU reference\n");
+        g_attn_maxerr = 0.0;
+        int negative_done = 0;
+        err[0] = 0;
+        if (check_flash_attention(qw, g4, q, err, sizeof(err), &negative_done, 0) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        printf("ok: Qwen q_attn_flash matches the CPU reference (max abs err %.2e)\n", g_attn_maxerr);
+        g_attn_maxerr = 0.0;
+        err[0] = 0;
+        if (check_flash_attention(qw, g4, q, err, sizeof(err), NULL, 1) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        printf("ok: Gemma-4 g4_attn_flash/g4_attn_flash512 match the CPU reference (max abs err %.2e)\n", g_attn_maxerr);
+        g_attn_maxerr = 0.0;
+        err[0] = 0;
+        if (check_g4_qk_tensor(g4, q, err, sizeof(err)) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        printf("ok: Gemma-4 attn_qk_tensor/64/128 match the CPU reference (max abs err %.2e)\n", g_attn_maxerr);
+        g_attn_maxerr = 0.0;
+        err[0] = 0;
+        if (check_qwen_qk_tensor(qw, q, err, sizeof(err)) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        printf("ok: Qwen q_attn_qk_tensor matches the CPU reference (max abs err %.2e)\n", g_attn_maxerr);
+        if (!negative_done) {
+            fprintf(stderr, "metal-check: negative control did not run\n");
+            return 1;
+        }
+        printf("ok: negative control catches a corrupted attention output\n");
         return 0;
     }
 }

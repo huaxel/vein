@@ -119,7 +119,9 @@ shaders:
 
 # macOS: compile every Metal shader and run the model-free synthetic-tensor
 # parity suite (grouped MoE, softcap, long-context attention, Qwen IQ4_XS/Q6_K
-# GEMV, skinny verify QMM, Gemma-4 fused decode epilogue). No model file needed.
+# GEMV, skinny verify QMM, Gemma-4 fused decode epilogue, online-softmax
+# FlashAttention q_attn_flash/g4_attn_flash/g4_attn_flash512, and QK tiles).
+# No model file needed.
 check-metal:
 	@if [ "$(uname -s)" != "Darwin" ]; then echo "check-metal: macOS only, skipped"; exit 0; fi; \
 	out=$(mktemp -d -t vein-metal.XXXXXX) && trap 'rm -rf "$out"' EXIT && \
