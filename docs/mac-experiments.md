@@ -165,7 +165,7 @@ flock -x /tmp/vein-gpu.lock bash -c '
 | E15 | Metal pipeline/compile disk cache | `mac/metal_ctx.m` | S | cold start | — | DONE no change (macOS Metal cache already warm ~10–20 ms) |
 | E16 | Concurrent requests in one Mac server | `qwen.blood`, `gemma4.blood`, `serve_common.blood` | L | aggregate serving | E13 |
 | E17 | Chunked/cached-prefix prefill regression tests | `phase0_tests.blood`, `qwen.blood` | S | correctness | — | DONE kept (2 pure host VM tests in `just test`, 253/253) |
-| E18 | NAX tile-variant sweep (oMLX variants 0-5) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal` | M | small-M/skinny prefill | E03 |
+| E18 | NAX tile-variant sweep (oMLX variants 0-5) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal` | M | small-M/skinny prefill | E03 | DONE kept (dense `gemm_tensor_q4_0_n64` 32-feature × 128-token tile, 2 simdgroups: dense kernel ~163.9→159.4 ms (-2.7%), logits maxdiff 0.0 at N=32/100/128/512; reverted 64/128-feature variants, BK=64, MoE 32-feature/8-simdgroup/2-simdgroup variants)
 | E19 | oMLX fused Gemma-4 MoE decode comparison | `gemma4.blood`, `shaders/mac/gemma4.metal` | M | Gemma decode | — | DONE kept fused decode epilogue (0.68→0.52 ms) |
 | E20 | Speculative draft chain command-buffer audit | `qwen.blood`, `dflash.blood` | S | MTP/DFlash latency | — | DONE already 1 CB/round |
 | E21 | LiteRT whole-graph prefill/decode signature audit | `qwen.blood`, `gemma4.blood`, `mac/metal_ctx.m` | S | startup / request overhead | — | DONE overhead sub-ms; no change |
@@ -191,9 +191,11 @@ flock -x /tmp/vein-gpu.lock bash -c '
 | E41 | Shared-memory LUT GEMV for 2–3 bit Qwen experts (FluxBin/ELUTQ, arXiv:2608.15602) | `shaders/mac/qwen.metal`, `qwen.blood` | M | Qwen IQ3_S decode | E22 |
 | E42 | LastKV-Qwen4-Preview (`10L → 1L` shared donor KV + `sliding_1c` adapters) | `qwen.blood`, `shaders/mac/qwen.metal`, GGUF converter | L | 10× long-ctx KV / 32 GB Mac fit | E33 |
 | E43 | Online-softmax `matmul2d` FlashAttention prefill (BaseRT, arXiv:2607.19438) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | L | long-prompt pp / zero `S/P` scratch | E02 |
-| E44 | GQA-packed 2–3 bit SRFT+LUT KV decode (`inkling-1m-mlx`, arXiv:2611.29092) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | M-L | long-ctx decode (`T >= 32K`) | E38 |
+| E44 | GQA-packed 2–3 bit SRFT+LUT KV decode (`inkling-1m-mlx`, arXiv:2611.29092) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | M-L | long-ctx decode (`T >= 32K`) | E38 | DONE prototype kept in `tools/kv_lut_bench.m` + `shaders/mac/kv_lut_proto.metal`: kernel parity max error 0.0007–0.0017; Gemma-4 hd=256 GQA 16/8 2-bit LUT 3.9–4.9× faster than FP16 at T=8K–16K (3-bit 3.4–3.9×); Qwen3.6 hd=128 GQA 16/2 0.87–0.99× at T>=8K (ALU-bound with R=8). Promote only for Gemma-4-style hd=256/R=2.
 | E45 | CompactGDN factor-cached rollback + wide coding verify (TurboDecode, arXiv:2612.43779) | `qwen.blood`, `shaders/mac/qwen.metal` | M | Qwen MTP / wide edit verify | E09 |
 | E46 | Metal Paged Attention + cyclic-reuse MoE slab cache (`DeepInfer-Mac`, arXiv:2610.36564) | `qwen.blood`, `gemma4.blood`, `shaders/mac/*.metal` | L | multi-session KV / >RAM MoE | E16 |
+| E47 | Qwen prefill chunk size 512 → 1024 | `qwen.blood`, `shaders/mac/qwen.metal` | S | long-prompt prefill | E02 | DONE kept (`q_prefill_chunk_max() = 1024`; N=1024 +8.2% median, N=1536 +8.6%; N=512 neutral; parity N=600/1024/1536 top-1 match/top-10 10/10; S/P scratch ~192→384 MiB at 4096-key cap) |
+| E48 | DFlash draft/verify overhead optimization | `dflash.blood`, `shaders/mac/dflash.metal` | M | DFlash chat | — | DONE kept (direct-fragment `d4_head_decode_frag16` for draft head `N > 4`; `n_draft=7` draft_ms −32.2% count / −27.7% fr, total spec −2.1%; `N <= 4` keeps batch4; greedy/spec-chat identical; 254/254 tests) |
 
 ---
 
@@ -906,6 +908,12 @@ swap with exact parity, or >RAM MoE slab hit rate beats OS `mmap` page cache.
   (reverted).
 - Gemma decode MoE gate_up+gelu fusion (E12) microbenched slower than unfused
   gate_up + gelu (0.207 vs 0.154 ms/dispatch), so left unfused.
+- Gemma dense/MoE tile sweep (E18): dense 64/128-feature tiles, BK=64 variants,
+  and MoE 32-feature/8-simdgroup/2-simdgroup variants regressed or were neutral;
+  only the 32-feature × 128-token 2-simdgroup dense tile was kept.
+- Qwen GQA 16/2 LUT KV decode (E44) was 0.87–0.99× FP16 at T>=8K (ALU-bound
+  with R=8); prototype stays in tools/kv_lut_bench.m for Gemma-4-style hd=256
+  R=2 promotion.
 
 ## Launch template for a worktree session
 
