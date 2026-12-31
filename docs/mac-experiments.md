@@ -144,6 +144,52 @@ flock -x /tmp/vein-gpu.lock bash -c '
 '
 ```
 
+## Paired A/B benchmark runner (`tools/bench_ab.py`)
+
+For noisy Mac hillclimb comparisons, run baseline and candidate binaries
+interleaved in ABBA order (`baseline, candidate, candidate, baseline`) per
+pair instead of comparing separate runs. The stdlib-only runner records wall
+time, `uptime` text, and load average before/after every run, parses the
+engine's `key=value` fields (`n_tokens`, `prefill_ms`, `tps`, `ms_per_token`,
+`gpu_ms_per_token`, `spec_ms`, `draft_ms`, ...), and reports per-pair and
+aggregate medians, spread, win counts, and paired deltas.
+
+Named workloads (`gemma4-prefill`, `gemma4-decode`, `qwen-prefill`,
+`qwen-decode`, `gemma4-spec`) build the standard measurement commands from
+`--baseline-bin`/`--candidate-bin`:
+
+```sh
+python3 tools/bench_ab.py --workload gemma4-prefill \
+  --baseline-bin /tmp/vein_base --candidate-bin /tmp/vein_cand \
+  --model "$G" --ids /tmp/g_ids512.u32 \
+  --shader shaders/mac/gemma4.metal --reps 3 --pairs 3 \
+  --lock /tmp/vein-gpu.lock
+
+python3 tools/bench_ab.py --workload gemma4-spec \
+  --baseline-bin /tmp/vein_base --candidate-bin /tmp/vein_cand \
+  --model "$G" --draft-model "$D" --ids /tmp/count_ids.u32 \
+  --n-gen 32 --n-draft 3 --reps 3 --pairs 3 --lock /tmp/vein-gpu.lock
+```
+
+`--reps` is the engine repetition count passed to preset commands (default
+3); `--pairs` is the number of ABBA pairs (default 3). `--metric` selects the
+primary parsed field (default `tps`; `*_ms` metrics automatically prefer lower
+values, override with `--lower-is-better`). `--lock` defaults to
+`/tmp/vein-gpu.lock` and wraps each command in `flock -x`; pass `--lock ''`
+to disable. `--json` emits the full per-run host/wall records plus summary;
+the text mode prints the same medians, spreads, wins, and paired deltas.
+
+Generic commands work too, with `{reps}` substituted from `--reps`:
+
+```sh
+python3 tools/bench_ab.py \
+  --baseline-cmd '/tmp/vein_base qwen bench "$Q" {reps} shaders/mac/qwen.metal' \
+  --candidate-cmd '/tmp/vein_cand qwen bench "$Q" {reps} shaders/mac/qwen.metal' \
+  --metric tps --pairs 3 --reps 32 --lock /tmp/vein-gpu.lock
+```
+
+The same runner is available as `just bench-ab <args>`.
+
 ## Experiment catalog
 
 | ID | Experiment | Files in scope | Effort | Impact | Depends on |
@@ -190,12 +236,14 @@ flock -x /tmp/vein-gpu.lock bash -c '
 | E40 | Weight-major MoE decode/verify kernel (MonoMoE, arXiv:2609.04244) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | small-batch verify / decode | E03 | DONE NO-GO (standalone M5 prototype, maxdiff `<2.4e-5` vs CPU f32: wins on collided routing 1.16× Gemma N=4 / 1.33× Qwen N=4 / 1.03–1.11× N=8,16, but neutral-to-slower on random sparse routing 0.95–0.98× Qwen / 0.97–1.05× Gemma; not promoted into production shaders) |
 | E41 | Shared-memory LUT GEMV for 2–3 bit Qwen experts (FluxBin/ELUTQ, arXiv:2608.15602) | `shaders/mac/qwen.metal`, `qwen.blood` | M | Qwen IQ3_S decode | E22 |
 | E42 | LastKV-Qwen4-Preview (`10L → 1L` shared donor KV + `sliding_1c` adapters) | `qwen.blood`, `shaders/mac/qwen.metal`, GGUF converter | L | 10× long-ctx KV / 32 GB Mac fit | E33 |
-| E43 | Online-softmax `matmul2d` FlashAttention prefill (BaseRT, arXiv:2607.19438) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | L | long-prompt pp / zero `S/P` scratch | E02 |
-| E44 | GQA-packed 2–3 bit SRFT+LUT KV decode (`inkling-1m-mlx`, arXiv:2611.29092) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | M-L | long-ctx decode (`T >= 32K`) | E38 | DONE prototype kept in `tools/kv_lut_bench.m` + `shaders/mac/kv_lut_proto.metal`: kernel parity max error 0.0007–0.0017; Gemma-4 hd=256 GQA 16/8 2-bit LUT 3.9–4.9× faster than FP16 at T=8K–16K (3-bit 3.4–3.9×); Qwen3.6 hd=128 GQA 16/2 0.87–0.99× at T>=8K (ALU-bound with R=8). Promote only for Gemma-4-style hd=256/R=2.
+| E43 | Online-softmax `matmul2d` FlashAttention prefill (BaseRT, arXiv:2607.19438) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | L | long-prompt pp / zero `S/P` scratch | E02 | DONE kept: `q_attn_flash` online-softmax matmul2d attention for hd=256 (32 queries/group, 32-key tiles, in-shared-memory online softmax, fused sigmoid gate). S/P scratch 384 MiB -> 96 KiB; N=5120 attention 1194 -> 601 ms (profile total -9.6%) and >4096 keys stay on the fused path. N=32 logits exact; greedy gen identical; layer-3 attn diff within baseline run-to-run noise. |
+| E44 | GQA-packed 2–3 bit SRFT+LUT KV decode (`inkling-1m-mlx`, arXiv:2611.29092) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | M-L | long-ctx decode (`T >= 32K`) | E38 | DONE prototype kept in `tools/kv_lut_bench.m` + `shaders/mac/kv_lut_proto.metal`: kernel parity max error 0.0007–0.0017; Gemma-4 hd=256 GQA 16/8 2-bit LUT 3.9–4.9× faster than FP16 at T=8K–16K (3-bit 3.4–3.9×); Qwen3.6 hd=128 GQA 16/2 0.87–0.99× at T>=8K (ALU-bound with R=8). Promote only for Gemma-4-style hd=256/R=2. Promotion NO-GO (wave 9): Gemma-4 long-context full-attention layers are hd=512 GQA 16/2 (R=8), where LUT is ~1.0-1.1x FP16 with poor 2/3-bit quality; the hd=256 R=2 layers are sliding-window capped at 1024. |
 | E45 | CompactGDN factor-cached rollback + wide coding verify (TurboDecode, arXiv:2612.43779) | `qwen.blood`, `shaders/mac/qwen.metal` | M | Qwen MTP / wide edit verify | E09 |
 | E46 | Metal Paged Attention + cyclic-reuse MoE slab cache (`DeepInfer-Mac`, arXiv:2610.36564) | `qwen.blood`, `gemma4.blood`, `shaders/mac/*.metal` | L | multi-session KV / >RAM MoE | E16 |
 | E47 | Qwen prefill chunk size 512 → 1024 | `qwen.blood`, `shaders/mac/qwen.metal` | S | long-prompt prefill | E02 | DONE kept (`q_prefill_chunk_max() = 1024`; N=1024 +8.2% median, N=1536 +8.6%; N=512 neutral; parity N=600/1024/1536 top-1 match/top-10 10/10; S/P scratch ~192→384 MiB at 4096-key cap) |
 | E48 | DFlash draft/verify overhead optimization | `dflash.blood`, `shaders/mac/dflash.metal` | M | DFlash chat | — | DONE kept (direct-fragment `d4_head_decode_frag16` for draft head `N > 4`; `n_draft=7` draft_ms −32.2% count / −27.7% fr, total spec −2.1%; `N <= 4` keeps batch4; greedy/spec-chat identical; 254/254 tests) |
+| E49 | DFlash draft head/argmax row-0 skip + 8-token head | `dflash.blood`, `shaders/mac/dflash.metal` | M | DFlash chat | E48 | DONE kept: skip unused draft logits row 0; `d4_q4_batch3` for `Nd<=3`; `d4_head_q4_8` TensorOps tile for `Nd<=8`; 1024-thread draft argmax. Paired ABBA `n=48`: `draft_ms` -7.4% (count nd=3), -8.5% (fr nd=3), -1.7/-2.1% at nd=7; total spec -1.17% count nd=3; greedy/spec-chat identical; 254/254 tests. Reverted: direct-fragment head N<=4, Q8 batch1..8 injection, uint4 Q8 activation loads. |
+| E50 | Reproducible paired A/B benchmark runner | `tools/bench_ab.py`, `tools/test_bench_ab.py`, `justfile`, `docs/mac-experiments.md` | S | noisy Mac A/B | E01 | DONE kept (stdlib-only ABBA runner with Gemma-4/Qwen prefill/decode and DFlash spec presets, uptime/load/wall recording, paired medians/spread/wins/deltas, `--json`; 18 unit tests in `just check`) |
 
 ---
 

@@ -253,6 +253,13 @@ decoding against the target engine:
   32-padded S/P layout (`N_pad`) and QK/PV strides, so prefill lengths that
   are not multiples of 32 are correct (previously N=20/31 produced NaNs).
 
+- **Draft head/argmax trim**: the draft head and argmax skip row 0 (never
+  consumed by the host), `d4_q4_batch3` handles `n_draft <= 3`, an 8-token
+  direct-fragment TensorOps head handles `n_draft=4..8`, and draft argmax
+  uses 1024 threads. Paired ABBA at `n=48` cut `draft_ms` by 7.4% (count
+  `n_draft=3`) and 8.5% (fr `n_draft=3`), ~2% at `n_draft=7`; total spec
+  -1.17% on count. Greedy/spec-chat output unchanged.
+
 Sampled DFlash on the 21-token chat prompt "Count from one to twenty in
 words." (temperature 0.8, seed 42, 41 generated tokens before stop, warmed
 resident server): 0.82 s vs 0.98-1.01 s plain sampled decode (~16-18%
@@ -369,6 +376,14 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
     sequential agrees on top-1 with 10/10 top-10 overlap and MAE 0.060;
     17/32/100-token chunks also agree on top-1 with 10/10 top-10 overlap;
     greedy and MTP chat output unchanged.
+  - **Online-softmax FlashAttention**: `q_attn_flash` replaces the 3-kernel
+    path for `head_dim == 256` (`t >= 64`, `ceil32(base_pos+t) <= max_ctx`):
+    one threadgroup per 32 queries runs `matmul2d` QK^T and PV with an
+    in-shared-memory online softmax and fused sigmoid gate, so no global S/P
+    scratch is materialized (384 MiB -> 96 KiB) and >4096-key chunks stay on
+    the fused path. At N=5120 attention drops 1194 -> 601 ms (profile total
+    -9.6%); N=32 logits are exact and layer-3 attention output matches the
+    baseline within run-to-run atomic-scatter noise.
   - **Small-batch skinny QMM**: for `t <= 16` (MTP verify), dense Q4 and
     router-half projections use `q_gemm_q4_skinny` / `q_gemm_half_skinny`
     (32 output columns per threadgroup, 4 simdgroups splitting K and reducing
