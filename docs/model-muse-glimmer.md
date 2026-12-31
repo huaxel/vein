@@ -249,3 +249,21 @@ model. Defer task 6 (vision) until text+spec is solid; 1M context needs
 4-bit global KV and should be separate. Do not download the 15.7 GB model
 until phase 1 is approved: 35 GiB free fits model+draft+mmproj (19.3 GB)
 but leaves little headroom.
+
+
+## Q4_K Metal prototype (E55)
+
+`shaders/mac/muse_q4k_proto.metal` + `tools/muse_q4k_bench.m` implement and
+benchmark the native Q4_K paths needed by Muse shapes:
+
+- Exact ggml `block_q4_K` layout (144 bytes / 256 elements) with
+  `get_scale_min_k4` 6-bit scale/min unpacking.
+- Decode GEMV (`gemv_q4k_f32x`, one simdgroup per row, 4 rows per
+  threadgroup): parity max abs err `6.7e-06` at M=6656, K=6656; reaches
+  64-71 GB/s on hidden (53-58% of the 121.6 GB/s DRAM roof), 38-49 GB/s on
+  FFN up/gate and down shapes.
+- Prefill TensorOps (`gemm_tensor_q4k`, 64M x 128N, BK=128): parity max abs
+  err `5.8e-06`; 4.3-5.4 TFLOPS at N=128/512.
+- Q4_K decode is ALU/load-issue bound from scale/min unpacking and activation
+  loads. Production integration should consider load-time repacking of
+  scale/min metadata and multi-row-per-simdgroup kernels.

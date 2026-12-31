@@ -410,7 +410,12 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   (one command buffer for all `k` draft tokens, Q4 head argmax writes the next
   draft id). Target verification runs a 4-token batch through the prefill
   path (smallest TensorOps dense tile + scalar decode MoE GEMVs for small
-  batches), snapshots GDN/conv state for prefix rollback, and syncs accepted
+  batches). GDN/conv state is double-buffered: verify writes candidate state to
+  the snap buffers, full acceptance swaps buffer handles with zero copy, and
+  partial rejection replays only the accepted prefix from the untouched
+  pre-verify state then swaps (no snapshot/restore copy). E45 paired MTP wall
+  time improved ~5.8% on qfuse_32 gen (64 tokens) and ~4.5% on chat, with
+  identical acceptance counts. It also syncs accepted
   prefix MTP KV entries. For `temperature > 0` the same MTP layer proposes
   sampled drafts: each draft logits row is turned into a normalized
   top-k/top-p/min-p/temperature distribution on the CPU (`lbs.probs_raw_ws`),
@@ -659,6 +664,11 @@ state ~43 MB).
   Q4_0 vs llama.cpp 41.5 t/s in the same window (was 25 t/s before fusion).
   Per-kernel bandwidth: head 131 GB/s (DRAM), QKV 126, MoE gate_up 119,
   MoE down 110, O gemv 140, dense gate_up 141.
+- **GQA decode attention (E64)**: `attention_decode_gqa2_256` /
+  `attention_decode_gqa2_512` process two query heads sharing one KV head per
+  threadgroup (512 threads), loading each K/V tile once and halving KV traffic
+  with bitwise parity. Paired ABBA at T≈4096: 26.06 -> 24.20 ms/token (-7.5%,
+  +8.1% tps); short context T<=512 -0.6% (no regression).
 - **M3 (done, 2026-12-28)**: batched prefill with Metal 4 TensorOps
   (`mpp::tensor_ops::matmul2d`, the M5 Neural Accelerator), grouped MoE with
   a tile prepass, query-tiled attention, and an f16 KV cache. See the prefill
