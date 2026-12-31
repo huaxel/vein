@@ -1940,7 +1940,7 @@ priv fn g4_prefill_chunk(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u6
         g4_dispatch(mut e, e.p_moe_down_grouped_tensor16, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
             [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
         g4_dispatch(mut e, e.p_moe_down_grouped_tensor, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
-            [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
+            [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 127u64) / 128u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
         // Fused: ffn = ffn + rms_norm(sum(partials)) * ffn_post_norm_2;
         // x = (rms_norm(ffn)*ffn_post_norm + attn_out)*layer_scale;
         // xn = rms_norm(x)*next_norm.
@@ -2206,7 +2206,7 @@ pub fn g4_batch(mut e: G4Engine, tokens: [u32], n_tokens: u64, pos0: u64, tap_la
             g4_dispatch(mut e, e.p_moe_down_grouped_tensor16, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
                 [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), cfg.n_expert.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
             g4_dispatch(mut e, e.p_moe_down_grouped_tensor, [e.wbuf.h, moe_act_h.h, moe_part.h, moe_tiles_buf.h, moe_num_tiles.h],
-                [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 63u64) / 64u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
+                [L.down_exps, 0u64, 0u64, 0u64, 0u64], ((n_embd + 127u64) / 128u64).to_u32(), tiles32_bound.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
         }
         let mnp = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), n_slots.to_u32()])
         g4_dispatch(mut e, e.p_norm_epi_moe_batch, [moe_part.h, ffn.h, e.wbuf.h, ffn.h, pos_of.h, moe_sorted_weights.h], [0u64, 0u64, L.ffn_post_norm_2, 0u64, 0u64, 0u64], N.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mnp[..])?

@@ -2841,6 +2841,91 @@ kernel void moe_tiles(
     num_tiles[1] = n32;
 }
 
+// Direct-to-fragment dequant: each simdgroup owns a 16-feature x 16-token
+// matmul2d tile and decodes its Q4_0 weight block straight into the right-input
+// cooperative tensor, skipping threadgroup staging and its barriers. The four
+// simdgroups in a threadgroup cover 64 features (same grid as before).
+template <typename Frag>
+inline void q4r_decode_frag16(
+    const device uchar* row0, const device uchar* row1, bool va, bool vb,
+    uint K, uint b, uint widx, thread Frag& rg)
+{
+    const uint nb = K >> 5u;
+    const uint g = b >> 3u;
+    const uint bin = b & 7u;
+    const uint ng = min(8u, nb - (g << 3u));
+    const uint goff = g * 144u;
+    uint w0 = 0u, w1 = 0u;
+    half d0 = half(0.0f), d1 = half(0.0f);
+    if (va) {
+        const device uchar* p = row0 + goff;
+        d0 = *((const device half*)(p + ng * 16u) + bin);
+        w0 = *(const device uint*)(p + bin * 16u + widx * 4u);
+    }
+    if (vb) {
+        const device uchar* p = row1 + goff;
+        d1 = *((const device half*)(p + ng * 16u) + bin);
+        w1 = *(const device uint*)(p + bin * 16u + widx * 4u);
+    }
+    const half2 sc0 = half2(d0, d0);
+    const half2 bv0 = half2(half(-8.0f) * d0, half(-8.0f) * d0);
+    const half2 q0 = sc0 * half2(half(w0 & 0x000Fu), half((w0 >> 8u) & 0x000Fu)) + bv0;
+    const half2 q1 = sc0 * half2(half((w0 >> 16u) & 0x000Fu), half((w0 >> 24u) & 0x000Fu)) + bv0;
+    const half2 q2 = sc0 * half2(half((w0 >> 4u) & 0x000Fu), half((w0 >> 12u) & 0x000Fu)) + bv0;
+    const half2 q3 = sc0 * half2(half((w0 >> 20u) & 0x000Fu), half((w0 >> 28u) & 0x000Fu)) + bv0;
+    const half2 sc1 = half2(d1, d1);
+    const half2 bv1 = half2(half(-8.0f) * d1, half(-8.0f) * d1);
+    const half2 r0 = sc1 * half2(half(w1 & 0x000Fu), half((w1 >> 8u) & 0x000Fu)) + bv1;
+    const half2 r1 = sc1 * half2(half((w1 >> 16u) & 0x000Fu), half((w1 >> 24u) & 0x000Fu)) + bv1;
+    const half2 r2 = sc1 * half2(half((w1 >> 4u) & 0x000Fu), half((w1 >> 12u) & 0x000Fu)) + bv1;
+    const half2 r3 = sc1 * half2(half((w1 >> 20u) & 0x000Fu), half((w1 >> 28u) & 0x000Fu)) + bv1;
+    rg[0] = q0.x; rg[1] = q0.y; rg[2] = q1.x; rg[3] = q1.y;
+    rg[4] = r0.x; rg[5] = r0.y; rg[6] = r1.x; rg[7] = r1.y;
+    rg[8] = q2.x; rg[9] = q2.y; rg[10] = q3.x; rg[11] = q3.y;
+    rg[12] = r2.x; rg[13] = r2.y; rg[14] = r3.x; rg[15] = r3.y;
+}
+
+template <typename Frag>
+inline void q4r_decode_frag32(
+    const device uchar* row0, const device uchar* row1,
+    const device uchar* row2, const device uchar* row3,
+    bool va, bool vb, bool vc, bool vd,
+    uint K, uint b, uint widx, thread Frag& rg)
+{
+    const uint nb = K >> 5u;
+    const uint g = b >> 3u;
+    const uint bin = b & 7u;
+    const uint ng = min(8u, nb - (g << 3u));
+    const uint goff = g * 144u;
+    uint w[4] = {0u, 0u, 0u, 0u};
+    half d[4] = {half(0.0f), half(0.0f), half(0.0f), half(0.0f)};
+    const device uchar* rp[4] = {row0, row1, row2, row3};
+    const bool vv[4] = {va, vb, vc, vd};
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+        if (vv[j]) {
+            const device uchar* p = rp[j] + goff;
+            d[j] = *((const device half*)(p + ng * 16u) + bin);
+            w[j] = *(const device uint*)(p + bin * 16u + widx * 4u);
+        }
+    }
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+        const half dj = d[j];
+        const uint wj = w[j];
+        const half2 sc = half2(dj, dj);
+        const half2 bv = half2(half(-8.0f) * dj, half(-8.0f) * dj);
+        const half2 p0 = sc * half2(half(wj & 0x000Fu), half((wj >> 8u) & 0x000Fu)) + bv;
+        const half2 p1 = sc * half2(half((wj >> 16u) & 0x000Fu), half((wj >> 24u) & 0x000Fu)) + bv;
+        const half2 p2 = sc * half2(half((wj >> 4u) & 0x000Fu), half((wj >> 12u) & 0x000Fu)) + bv;
+        const half2 p3 = sc * half2(half((wj >> 20u) & 0x000Fu), half((wj >> 28u) & 0x000Fu)) + bv;
+        const uint i = j * 4u;
+        rg[i + 0u] = p0.x; rg[i + 1u] = p0.y; rg[i + 2u] = p1.x; rg[i + 3u] = p1.y;
+        const uint k = i + 16u;
+        rg[k + 0u] = p2.x; rg[k + 1u] = p2.y; rg[k + 2u] = p3.x; rg[k + 3u] = p3.y;
+    }
+}
+
 kernel void moe_gu_grouped_tensor16(
     device const uchar* W [[buffer(0)]],
     device const half* X [[buffer(1)]],
@@ -2849,54 +2934,48 @@ kernel void moe_gu_grouped_tensor16(
     device const uint* num_tiles [[buffer(4)]],
     constant MoeGroupGemmParams& p [[buffer(5)]],
     uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
 {
     const uint tile = tg.y;
     if (tile >= num_tiles[0]) return;
+    const uint m0 = (tg.x * 4u + sg) * 16u;
+    if (m0 >= p.M) return;
     const uint e = tiles[tile * 3u + 0u];
     const uint start = tiles[tile * 3u + 1u];
     const uint n_tok = tiles[tile * 3u + 2u];
-    const uint m0 = tg.x * 64u;
-    threadgroup half sa[64 * 64];
+    const uint n_rem = min(16u, n_tok);
+    const uint m_rem = min(16u, p.M - m0);
     const uint nblocks = p.K >> 5;
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 64, 32, false, true, true,
+        16, 16, 32, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto rg = op.template get_right_input_cooperative_tensor<half, half, float>();
     auto tA0 = metal::tensor((device half*)X, extents_t(32, 16), strides_t{1, (int)p.K});
-    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
-    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
+    using rgt_t = mpp::tensor_ops::__tensor_ops_detail::__remove_addrspace_t<decltype(rg)>;
+    auto ct_c = op.template get_destination_cooperative_tensor<
+        mpp::tensor_ops::__tensor_ops_detail::__remove_addrspace_t<decltype(tA0)>, rgt_t, float>();
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
-    for (uint b = 0; b < nblocks; b += 2u) {
-        const uint row = tid >> 1u;
-        const uint bk = tid & 1u;
-        const uint m = m0 + row;
-        const uint blk_idx = b + bk;
-        threadgroup half* srow = sa + row * 64u + bk * 32u;
-        if (blk_idx < nblocks) {
-            if (m < p.M) {
-                q4r_dequant_shared(We, p.M, p.K, m, blk_idx, srow);
-            } else {
-                q4r_zero_shared(srow);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tAv0 = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-        auto tBv0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
-        op.run(tAv0, tBv0, ct_c);
-        if (b + 1u < nblocks) {
-            auto tAv1 = metal::tensor((device half*)(X + (size_t)start * p.K + (b + 1u) * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-            auto tBv1 = metal::tensor(sa + 32u, extents_t(32, 64), strides_t{1, 64});
-            op.run(tAv1, tBv1, ct_c);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint rs = nblocks * 18u;
+    const uint nbase = ((lane >> 1u) & 3u) | ((lane >> 4u) << 2u);
+    const uint ma = m0 + nbase;
+    const uint mb = ma + 8u;
+    const bool va = ma < p.M;
+    const bool vb = mb < p.M;
+    const device uchar* row0 = va ? We + (size_t)ma * rs : We;
+    const device uchar* row1 = vb ? We + (size_t)mb * rs : We;
+    const uint widx = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
+    for (uint b = 0; b < nblocks; ++b) {
+        q4r_decode_frag16(row0, row1, va, vb, p.K, b, widx, rg);
+        auto tAv = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_rem), strides_t{1, (int)p.K});
+        op.run(tAv, rg, ct_c);
     }
-    const uint m_rem = min(64u, p.M - m0);
     device float* yp = Y + (size_t)start * p.M + m0;
-    auto tD = metal::tensor(yp, extents_t(m_rem, n_tok), strides_t{1, (int)p.M});
+    auto tD = metal::tensor(yp, extents_t(m_rem, n_rem), strides_t{1, (int)p.M});
     ct_c.store(tD);
 }
 
@@ -2908,58 +2987,50 @@ kernel void moe_down_grouped_tensor16(
     device const uint* num_tiles [[buffer(4)]],
     constant MoeGroupGemmParams& p [[buffer(5)]],
     uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
 {
     const uint tile = tg.y;
     if (tile >= num_tiles[0]) return;
+    const uint m0 = (tg.x * 4u + sg) * 16u;
+    if (m0 >= p.M) return;
     const uint e = tiles[tile * 3u + 0u];
     const uint start = tiles[tile * 3u + 1u];
     const uint n_tok = tiles[tile * 3u + 2u];
-    const uint m0 = tg.x * 64u;
-    threadgroup half sa[64 * 64];
+    const uint n_rem = min(16u, n_tok);
+    const uint m_rem = min(16u, p.M - m0);
     const uint nblocks = p.K >> 5;
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 64, 32, false, true, true,
+        16, 16, 32, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto rg = op.template get_right_input_cooperative_tensor<half, half, half>();
     auto tA0 = metal::tensor((device half*)X, extents_t(32, 16), strides_t{1, (int)p.K});
-    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
-    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), half>();
+    using rgt_t = mpp::tensor_ops::__tensor_ops_detail::__remove_addrspace_t<decltype(rg)>;
+    auto ct_c = op.template get_destination_cooperative_tensor<
+        mpp::tensor_ops::__tensor_ops_detail::__remove_addrspace_t<decltype(tA0)>, rgt_t, half>();
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
-    for (uint b = 0; b < nblocks; b += 2u) {
-        const uint row = tid >> 1u;
-        const uint bk = tid & 1u;
-        const uint m = m0 + row;
-        const uint blk_idx = b + bk;
-        threadgroup half* srow = sa + row * 64u + bk * 32u;
-        if (blk_idx < nblocks) {
-            if (m < p.M) {
-                q4r_dequant_shared(We, p.M, p.K, m, blk_idx, srow);
-            } else {
-                q4r_zero_shared(srow);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tAv0 = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-        auto tBv0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
-        op.run(tAv0, tBv0, ct_c);
-        if (b + 1u < nblocks) {
-            auto tAv1 = metal::tensor((device half*)(X + (size_t)start * p.K + (b + 1u) * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-            auto tBv1 = metal::tensor(sa + 32u, extents_t(32, 64), strides_t{1, 64});
-            op.run(tAv1, tBv1, ct_c);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint rs = nblocks * 18u;
+    const uint nbase = ((lane >> 1u) & 3u) | ((lane >> 4u) << 2u);
+    const uint ma = m0 + nbase;
+    const uint mb = ma + 8u;
+    const bool va = ma < p.M;
+    const bool vb = mb < p.M;
+    const device uchar* row0 = va ? We + (size_t)ma * rs : We;
+    const device uchar* row1 = vb ? We + (size_t)mb * rs : We;
+    const uint widx = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
+    for (uint b = 0; b < nblocks; ++b) {
+        q4r_decode_frag16(row0, row1, va, vb, p.K, b, widx, rg);
+        auto tAv = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_rem), strides_t{1, (int)p.K});
+        op.run(tAv, rg, ct_c);
     }
-    const uint m_rem = min(64u, p.M - m0);
     device half* yp = Y + (size_t)start * p.M + m0;
-    auto tD = metal::tensor(yp, extents_t(m_rem, n_tok), strides_t{1, (int)p.M});
+    auto tD = metal::tensor(yp, extents_t(m_rem, n_rem), strides_t{1, (int)p.M});
     ct_c.store(tD);
 }
-
-
 
 kernel void moe_gu_grouped_tensor(
     device const uchar* W [[buffer(0)]],
@@ -2969,55 +3040,49 @@ kernel void moe_gu_grouped_tensor(
     device const uint* num_tiles [[buffer(4)]],
     constant MoeGroupGemmParams& p [[buffer(5)]],
     uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
 {
     const uint tile = tg.y;
     if (tile >= num_tiles[1]) return;
+    const uint m0 = (tg.x * 4u + sg) * 16u;
+    if (m0 >= p.M) return;
     const uint idx = num_tiles[0] + tile;
     const uint e = tiles[idx * 3u + 0u];
     const uint start = tiles[idx * 3u + 1u];
     const uint n_tok = tiles[idx * 3u + 2u];
-    const uint m0 = tg.x * 64u;
-    threadgroup half sa[64 * 64];
+    const uint n_rem = min(32u, n_tok);
+    const uint m_rem = min(16u, p.M - m0);
     const uint nblocks = p.K >> 5;
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        32, 64, 32, false, true, true,
+        32, 16, 32, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto rg = op.template get_right_input_cooperative_tensor<half, half, float>();
     auto tA0 = metal::tensor((device half*)X, extents_t(32, 32), strides_t{1, (int)p.K});
-    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
-    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
+    using rgt_t = mpp::tensor_ops::__tensor_ops_detail::__remove_addrspace_t<decltype(rg)>;
+    auto ct_c = op.template get_destination_cooperative_tensor<
+        mpp::tensor_ops::__tensor_ops_detail::__remove_addrspace_t<decltype(tA0)>, rgt_t, float>();
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
-    for (uint b = 0; b < nblocks; b += 2u) {
-        const uint row = tid >> 1u;
-        const uint bk = tid & 1u;
-        const uint m = m0 + row;
-        const uint blk_idx = b + bk;
-        threadgroup half* srow = sa + row * 64u + bk * 32u;
-        if (blk_idx < nblocks) {
-            if (m < p.M) {
-                q4r_dequant_shared(We, p.M, p.K, m, blk_idx, srow);
-            } else {
-                q4r_zero_shared(srow);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tAv0 = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-        auto tBv0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
-        op.run(tAv0, tBv0, ct_c);
-        if (b + 1u < nblocks) {
-            auto tAv1 = metal::tensor((device half*)(X + (size_t)start * p.K + (b + 1u) * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-            auto tBv1 = metal::tensor(sa + 32u, extents_t(32, 64), strides_t{1, 64});
-            op.run(tAv1, tBv1, ct_c);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint rs = nblocks * 18u;
+    const uint nbase = ((lane >> 1u) & 3u) | ((lane >> 4u) << 2u);
+    const uint ma = m0 + nbase;
+    const uint mb = ma + 8u;
+    const bool va = ma < p.M;
+    const bool vb = mb < p.M;
+    const device uchar* row0 = va ? We + (size_t)ma * rs : We;
+    const device uchar* row1 = vb ? We + (size_t)mb * rs : We;
+    const uint widx = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
+    for (uint b = 0; b < nblocks; ++b) {
+        q4r_decode_frag16(row0, row1, va, vb, p.K, b, widx, rg);
+        auto tAv = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_rem), strides_t{1, (int)p.K});
+        op.run(tAv, rg, ct_c);
     }
-    const uint m_rem = min(64u, p.M - m0);
     device float* yp = Y + (size_t)start * p.M + m0;
-    auto tD = metal::tensor(yp, extents_t(m_rem, n_tok), strides_t{1, (int)p.M});
+    auto tD = metal::tensor(yp, extents_t(m_rem, n_rem), strides_t{1, (int)p.M});
     ct_c.store(tD);
 }
 
@@ -3029,55 +3094,49 @@ kernel void moe_down_grouped_tensor(
     device const uint* num_tiles [[buffer(4)]],
     constant MoeGroupGemmParams& p [[buffer(5)]],
     uint3 tg [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
 {
     const uint tile = tg.y;
     if (tile >= num_tiles[1]) return;
+    const uint m0 = (tg.x * 4u + sg) * 32u;
+    if (m0 >= p.M) return;
     const uint idx = num_tiles[0] + tile;
     const uint e = tiles[idx * 3u + 0u];
     const uint start = tiles[idx * 3u + 1u];
     const uint n_tok = tiles[idx * 3u + 2u];
-    const uint m0 = tg.x * 64u;
-    threadgroup half sa[64 * 64];
+    const uint n_rem = min(32u, n_tok);
+    const uint m_rem = min(32u, p.M - m0);
     const uint nblocks = p.K >> 5;
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        32, 64, 32, false, true, true,
+        32, 32, 32, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto rg = op.template get_right_input_cooperative_tensor<half, half, half>();
     auto tA0 = metal::tensor((device half*)X, extents_t(32, 32), strides_t{1, (int)p.K});
-    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
-    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), half>();
+    using rgt_t = mpp::tensor_ops::__tensor_ops_detail::__remove_addrspace_t<decltype(rg)>;
+    auto ct_c = op.template get_destination_cooperative_tensor<
+        mpp::tensor_ops::__tensor_ops_detail::__remove_addrspace_t<decltype(tA0)>, rgt_t, half>();
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const device uchar* We = W + (size_t)e * p.expert_bytes;
-    for (uint b = 0; b < nblocks; b += 2u) {
-        const uint row = tid >> 1u;
-        const uint bk = tid & 1u;
-        const uint m = m0 + row;
-        const uint blk_idx = b + bk;
-        threadgroup half* srow = sa + row * 64u + bk * 32u;
-        if (blk_idx < nblocks) {
-            if (m < p.M) {
-                q4r_dequant_shared(We, p.M, p.K, m, blk_idx, srow);
-            } else {
-                q4r_zero_shared(srow);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tAv0 = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-        auto tBv0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 64});
-        op.run(tAv0, tBv0, ct_c);
-        if (b + 1u < nblocks) {
-            auto tAv1 = metal::tensor((device half*)(X + (size_t)start * p.K + (b + 1u) * 32u), extents_t(32, n_tok), strides_t{1, (int)p.K});
-            auto tBv1 = metal::tensor(sa + 32u, extents_t(32, 64), strides_t{1, 64});
-            op.run(tAv1, tBv1, ct_c);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint rs = nblocks * 18u;
+    const uint nbase = ((lane >> 1u) & 3u) | ((lane >> 4u) << 2u);
+    const uint m0r = m0 + nbase;
+    const bool v0 = m0r < p.M, v1 = m0r + 8u < p.M, v2 = m0r + 16u < p.M, v3 = m0r + 24u < p.M;
+    const device uchar* row0 = v0 ? We + (size_t)(m0r) * rs : We;
+    const device uchar* row1 = v1 ? We + (size_t)(m0r + 8u) * rs : We;
+    const device uchar* row2 = v2 ? We + (size_t)(m0r + 16u) * rs : We;
+    const device uchar* row3 = v3 ? We + (size_t)(m0r + 24u) * rs : We;
+    const uint widx = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
+    for (uint b = 0; b < nblocks; ++b) {
+        q4r_decode_frag32(row0, row1, row2, row3, v0, v1, v2, v3, p.K, b, widx, rg);
+        auto tAv = metal::tensor((device half*)(X + (size_t)start * p.K + b * 32u), extents_t(32, n_rem), strides_t{1, (int)p.K});
+        op.run(tAv, rg, ct_c);
     }
-    const uint m_rem = min(64u, p.M - m0);
     device half* yp = Y + (size_t)start * p.M + m0;
-    auto tD = metal::tensor(yp, extents_t(m_rem, n_tok), strides_t{1, (int)p.M});
+    auto tD = metal::tensor(yp, extents_t(m_rem, n_rem), strides_t{1, (int)p.M});
     ct_c.store(tD);
 }
 

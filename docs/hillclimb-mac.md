@@ -169,3 +169,99 @@ Guardrails: combined build ok, `just check` passed, VM tests 251/251,
 logits maxdiff 0.0 at N=32/512, greedy chat `The capital of France is
 **Paris**.`, Qwen greedy MTP vs plain token-identical, `git diff --check`
 clean.
+
+
+## Climb 5: E01 clean paired ABBA baseline (2026-12-31)
+
+- **Worktree:** `/Users/juanbenjumea/worktrees/vein/exp-e01-clean-baseline-ab`
+  (branch `exp/e01-clean-baseline-ab`).
+- **Comparison:** current `main@60ed4eb` (includes E03, E19, E17, E22, E31,
+  E34, E02, E07, E09 kept wins) vs pre-climb baseline `6640487`.
+- **Builds (both succeeded with Blood 0.0.28, no workspace trimming needed):**
+  - new: `blood build phase0.main -o /tmp/vein_e01_new` from `60ed4eb`
+  - old: `git archive 6640487 | tar -x -C /tmp/vein_e01_old_src` then
+    `blood build phase0.main -o /tmp/vein_e01_old` in that export, using
+    `/tmp/vein_e01_old_src/shaders/mac/*.metal`.
+- **Host/power:** MacBook Air M5, 32 GB, macOS 27.3; `pmset -g batt` showed
+  `AC Power`, `100%; charged` for every run. Host was **not quiet**: `uptime`
+  load average ranged ~3.3-14.9 across the runs due to concurrent `tinyperf`,
+  clang/rustc, and other vein experiment workers (E05/E32/etc.) holding CPU,
+  memory bandwidth, and sometimes the GPU lock. Absolute numbers are therefore
+  well below the quiet-host baselines (e.g. Gemma decode ~27-30 t/s vs ~49 t/s,
+  Qwen decode ~30-37 t/s vs ~57 t/s, Qwen pp512 ~483-676 t/s vs ~1000 t/s).
+- **Protocol:** one `flock -x /tmp/vein-gpu.lock -c '...'` session ran each
+  workload as paired **ABBA** (`old, new, new, old`), recording `uptime` and
+  battery before every invocation. GPU/process load is included in each
+  process; `prefill-bench` warms in-process (4 reps) and reports 3 timed reps;
+  decode benches use `reps=16` (Qwen) / `reps=32` (Gemma).
+- **Commands (paths abbreviated: `$Q`, `$G`, `$D` are the resolved GGUF blob
+  paths; `$SH` is the old or new `shaders/mac` directory):**
+
+```sh
+Q=/Users/juanbenjumea/ai-models/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/blobs/df27a780435b7b45c2597536112ea3cb091f8544c3d0c3318d9f4258b31f7adf
+G=/Users/juanbenjumea/ai-models/models--ggml-org--gemma-4-26B-A4B-it-GGUF/blobs/d208665ab1cd3a69f7a9a4bc59430e8448c8093d9b06334f566ac59d6d504a03
+D=/Users/juanbenjumea/ai-models/models--ggml-org--gemma-4-26B-A4B-it-GGUF/blobs/b353b64a95f4a498ce036969df21a15191cc85800722a3e1f62f6110b91f01b2
+
+# Qwen
+vein qwen prefill-bench "$Q" /tmp/qfuse_512.u32 3 "$SH/qwen.metal" 512
+vein qwen prefill-bench "$Q" /tmp/qids600.u32 3 "$SH/qwen.metal" 1024
+vein qwen prefill-bench "$Q" /tmp/qids1024.u32 3 "$SH/qwen.metal" 2048
+vein qwen bench "$Q" 16 "$SH/qwen.metal" 512
+VEIN_MTP_STATS=1 vein qwen gen "$Q" /tmp/qfuse_32.u32 64 "$SH/qwen.metal" 1024
+VEIN_MTP_STATS=1 vein qwen chat "$Q" /tmp/e03_qwen_chat.json 64 "$SH/qwen.metal" 1024
+
+# Gemma-4
+vein gemma4 prefill-bench "$G" /tmp/g_ids512.u32 "$SH/gemma4.metal" 0 3
+vein gemma4 prefill-bench "$G" /tmp/e07_g_ids1024.u32 "$SH/gemma4.metal" 0 3
+vein gemma4 bench "$G" 32 "$SH/gemma4.metal"
+VEIN_SPEC_PROF=1 vein gemma4 spec "$G" "$D" /tmp/count_ids.u32 32 3 "$SH/gemma4.metal" "$SH/dflash.metal"
+vein gemma4 spec-chat "$G" "$D" /tmp/hc2_chat.json 32 3 "$SH/gemma4.metal" "$SH/dflash.metal"
+vein gemma4 spec "$G" "$D" /tmp/hc2_ids.u32 32 3 "$SH/gemma4.metal" "$SH/dflash.metal"
+```
+
+### Paired ABBA results (old=`6640487`, new=`60ed4eb`; order old, new, new, old)
+
+| Workload | old 1 | new 1 | new 2 | old 2 | old mean | new mean | paired delta |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen pp512 t/s | 525.8 | 675.5 | 482.6 | 497.9 | 511.9 | 579.1 | **+13.1%** (noisy: new spread 40%) |
+| Qwen pp600 (N=600) t/s | 424.8 | 405.4 | 413.3 | 404.1 | 414.5 | 409.4 | **-1.2%** |
+| Qwen pp1024 t/s | 471.0 | 487.2 | 487.0 | 594.3 | 532.7 | 487.1 | **-8.6%** (old2 outlier) |
+| Qwen decode t/s | 35.97 | 36.64 | 35.73 | 29.87 | 32.92 | 36.19 | **+9.9%** (ms/tok 30.64 -> 27.64, -9.8%) |
+| Qwen MTP gen total ms | 1568.8 | 1734.5 | 1641.7 | 1740.4 | 1654.6 | 1688.1 | **+2.0% time** (slightly slower; tokens identical, 46 accepted) |
+| Qwen MTP chat total ms | 1994.6 | 1783.8 | 1818.4 | 1807.8 | 1901.2 | 1801.1 | **-5.3% time** (faster; 43/44 accepted) |
+| Gemma-4 pp512 t/s | 485.4 | 502.0 | 495.1 | 499.7 | 492.6 | 498.6 | **+1.2%** |
+| Gemma-4 pp1024 t/s | 532.7 | 522.7 | 516.1 | 531.2 | 532.0 | 519.4 | **-2.4%** |
+| Gemma-4 decode t/s | 26.82 | 30.09 | 27.29 | 29.81 | 28.32 | 28.69 | **+1.4%** (ms/tok 35.42 -> 34.94, -1.4%) |
+| Gemma-4 DFlash `spec` count t/s | 14.68 | 13.37 | 14.37 | 13.86 | 14.27 | 13.87 | **-2.8%** (11 rounds, 23/33 accepted, tokens identical) |
+| Gemma-4 DFlash `spec` hc2 t/s | 33.17 | 32.28 | 33.12 | 31.90 | 32.54 | 32.70 | **+0.5%** (5 rounds, 6/15 accepted, tokens identical) |
+| Gemma-4 `spec-chat` | identical text | identical | identical | identical | — | — | text `The capital of France is **Paris**.`; CLI prints no `spec_ms` |
+
+MTP timings are `fill_ns + draft_ns + verify_ns` from `VEIN_MTP_STATS=1`
+(Qwen gen: old 1568.75/1740.44 ms, new 1734.48/1641.70 ms; chat: old
+1994.58/1807.77 ms, new 1783.82/1818.37 ms). Qwen MTP gen tokens were
+identical across all four runs; Gemma `spec` count and hc2 token lists and
+`spec-chat` text were identical across all four runs. Qwen chat output was not
+separately diffed (the later parity run timed out waiting on the shared GPU
+lock while another worker held it).
+
+### Parity gate
+
+`tools/nll_gate.py` on `/tmp/qfuse_512.u32` at positions `32,128,255,511`
+(vocab 248320), old binary+shaders vs new binary+shaders:
+
+- **NLL gate: PASS**
+- NLL delta (new - old): **-0.048258 +/- 0.032352** (paired SE)
+- top-1 agreement **100% (4/4)**; top-10 overlap **95%** (exact 3/4)
+- max KL(old||new) **0.003943**, mean KL **0.002562**
+
+### Verdict / noise notes
+
+- Host load was high and variable throughout (load average 3.3-14.9, with
+  `tinyperf`/clang/other experiment workers at ~100% CPU), so **no wall delta
+  is above noise**; the +/-10-40% within-workload spreads exceed every paired
+  delta except the noisy Qwen pp512/decode swings. All absolute numbers are
+  degraded relative to the quiet-host baselines and are **not** used to update
+  the `docs/mac.md` summary table.
+- Correctness/parity checks passed (NLL gate PASS; token/text parity on MTP
+  gen, DFlash count/hc2 and `spec-chat`). A clean quiet-host rerun of these
+  same ABBA commands is still needed for publishable wall deltas.

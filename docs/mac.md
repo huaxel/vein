@@ -162,6 +162,12 @@ ranging 975-1068 tps. Details and reverted trials are in
 remaining Mac experiments is in
 [`docs/mac-experiments.md`](mac-experiments.md).
 
+A later paired ABBA run (E01, 2026-12-31) compared `60ed4eb` against
+`6640487` for Qwen and Gemma-4, but the host was contended (load average
+3.3-14.9) so absolute numbers were degraded and deltas were within noise; the
+summary table above is unchanged. Details, commands, and the NLL parity gate
+(PASS) are in [`docs/hillclimb-mac.md`](hillclimb-mac.md) Climb 5.
+
 Decode with the Q4_0 head (fanless M5 clock varies with heat; run in a cool
 window): **20.5 ms/token (48.7 t/s, GPU 19.7 ms / 50.7 t/s)** vs llama.cpp
 24.1 ms/token (41.5 t/s), ~1.17x faster. The decode epilogue fuses dense

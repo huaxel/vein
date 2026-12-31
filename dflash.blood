@@ -458,6 +458,19 @@ priv fn d4_read_mask_id(model_path: str) -> u32 needs { std.sys.Fs } fails { std
     4u32
 }
 
+/// Break-even backoff rule based only on completed rounds. Deliberately
+/// ignores the current round's draft tokens so sampled speculative decoding
+/// keeps the exact target distribution (AMTP/arXiv:2610.28619).
+pub fn d4_should_backoff(rounds: u64, accepted: u64) -> bool {
+    if rounds >= 3u64 && accepted < rounds {
+        return true
+    }
+    if rounds >= 4u64 && accepted * 2u64 < rounds * 3u64 {
+        return true
+    }
+    false
+}
+
 /// Greedy speculative decoding with the DFlash draft model.
 pub fn gemma4_spec(
     model_path: str,
@@ -614,7 +627,7 @@ pub fn gemma4_spec(
         pos += acc + 1u64
         // fall back to plain decode once observed acceptance shows the draft
         // is not paying for itself (verify+draft cost needs >1.5 accepts/round)
-        if (rounds >= 3u64 && total_accepted < rounds) || (rounds >= 4u64 && total_accepted * 2u64 < rounds * 3u64) {
+        if d4_should_backoff(rounds, total_accepted) {
             use_spec = false
         }
         } else {
@@ -842,7 +855,7 @@ pub fn gemma4_spec_run(
             rounds += 1u64
             id_last = bonus
             pos += acc + 1u64
-            if (rounds >= 3u64 && total_accepted < rounds) || (rounds >= 4u64 && total_accepted * 2u64 < rounds * 3u64) {
+            if d4_should_backoff(rounds, total_accepted) {
                 use_spec = false
             }
         } else {
@@ -999,7 +1012,7 @@ pub fn gemma4_spec_run_sampled(
                 let pd = std.ffi.Ptr<f32>.from_raw(pcur).read_at(dr.to_u64())
                 let qptr = qall + j * n_vocab * 4u64
                 let qd = std.ffi.Ptr<f32>.from_raw(qptr).read_at(dr.to_u64())
-                let ok = pd >= qd || (lbs.rng_uniform(rng) * qd.to_f64() < pd.to_f64())
+                let ok = if qd <= 0.0f32 { false } else if pd >= qd { true } else { lbs.rng_uniform(rng) * qd.to_f64() < pd.to_f64() }
                 if ok {
                     acc += 1u64
                 } else {
@@ -1036,7 +1049,7 @@ pub fn gemma4_spec_run_sampled(
             rounds += 1u64
             id_last = next_id
             pos += acc + 1u64
-            if (rounds >= 3u64 && total_accepted < rounds) || (rounds >= 4u64 && total_accepted * 2u64 < rounds * 3u64) {
+            if d4_should_backoff(rounds, total_accepted) {
                 use_spec = false
             }
         } else {
@@ -1099,4 +1112,15 @@ pub fn gemma4_spec_chat(model_path: str, draft_path: str, request_path: str, n_g
     let body = std.sys.Fs.read(request_path)?
     let text = vein.chat_template.chat_gemma4_json(body[..])?
     gemma4_spec_text(model_path, draft_path, text, n_gen, n_draft, false, max_ctx, shader_path, dshader_path)?
+}
+
+test "dflash backoff uses completed-round acceptance and allows early recovery" {
+    assert !d4_should_backoff(0u64, 0u64)
+    assert !d4_should_backoff(2u64, 0u64)
+    assert d4_should_backoff(3u64, 0u64)
+    assert d4_should_backoff(3u64, 2u64)
+    assert !d4_should_backoff(3u64, 3u64)
+    assert d4_should_backoff(4u64, 5u64)
+    assert !d4_should_backoff(4u64, 6u64)
+    assert !d4_should_backoff(4u64, 8u64)
 }
