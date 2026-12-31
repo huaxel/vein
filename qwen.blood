@@ -231,6 +231,7 @@ pub struct QEngine {
     pub p_attn_sm: u64,
     pub p_attn_pv: u64,
     pub p_attn_gate: u64,
+    pub p_attn_flash: u64,
     // prefill buffers
     pub pre_x: MetalBuf,
     pub pre_xn: MetalBuf,
@@ -416,6 +417,15 @@ pub fn q_prefill_chunk_max() -> u64 { 1024u64 }
 pub fn q_attn_tensorops_ok(base_pos: u64, t: u64, max_ctx: u64) -> bool {
     let kpad = q_attn_npad(base_pos + t)
     t >= 64u64 && kpad <= max_ctx && kpad <= q_attn_tensorops_max_kpad()
+}
+
+/// Whether the fused online-softmax FlashAttention prefill path can handle a
+/// `t`-token chunk starting at `base_pos` in a KV cache of `max_ctx`. It has
+/// no global S/P scratch cap, so long contexts stay on the fused path
+/// whenever ceil32(base_pos+t) fits the KV cache and head_dim is 256.
+pub fn q_attn_flash_ok(base_pos: u64, t: u64, max_ctx: u64, head_dim: u64) -> bool {
+    let kpad = q_attn_npad(base_pos + t)
+    head_dim == 256u64 && t >= 64u64 && kpad <= max_ctx
 }
 
 priv fn q_dispatch(
@@ -649,6 +659,7 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let p_attn_sm = metal_pipe_new(ctx, lib, "q_attn_softmax")?
     let p_attn_pv = metal_pipe_new(ctx, lib, "q_attn_pv_tensor")?
     let p_attn_gate = metal_pipe_new(ctx, lib, "q_attn_gate_half")?
+    let p_attn_flash = metal_pipe_new(ctx, lib, "q_attn_flash")?
 
     let tok_embd = q_tensor(tensors, "token_embd.weight")?
     let out_w = q_tensor(tensors, "output.weight")?
@@ -876,7 +887,9 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let pre_gate_out = metal_buf_new(ctx, tmax * qrows * 4u64)?
     let pre_attn_out = metal_buf_new(ctx, tmax * qrows * 4u64)?
     let pre_attn_h = metal_buf_new(ctx, tmax * qrows * 2u64)?
-    let sp_ctx = if max_ctx < q_attn_tensorops_max_kpad() { max_ctx } else { q_attn_tensorops_max_kpad() }
+    // The fused flash path needs no S/P scratch; keep the 3-kernel fallback
+    // buffers only for non-256 head_dim configs.
+    let sp_ctx = if cfg.head_dim == 256u64 { 1u64 } else if max_ctx < q_attn_tensorops_max_kpad() { max_ctx } else { q_attn_tensorops_max_kpad() }
     let pre_attn_s = metal_buf_new(ctx, cfg.n_head * tmax * sp_ctx * 4u64)?
     let pre_attn_p = metal_buf_new(ctx, cfg.n_head * tmax * sp_ctx * 2u64)?
     let pre_router_logits = metal_buf_new(ctx, tmax * cfg.n_expert * 4u64)?
@@ -982,7 +995,7 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
         p_moe_t8_iq3s, p_moe_t8_iq4xs, p_moe_t8_q6k,
         p_q3k, p_q4k, p_mtp_concat_b, p_mtp_concat_one, p_copy, p_copy_half, p_bf16, p_combine_b, p_finish_b,
         p_attn_q_b, p_attn_k_b, p_attn_v_b, p_attn_b,
-        p_attn_qk_t, p_attn_sm, p_attn_pv, p_attn_gate,
+        p_attn_qk_t, p_attn_sm, p_attn_pv, p_attn_gate, p_attn_flash,
         pre_x, pre_xn, pre_xn_h, pre_proj, pre_z, pre_conv, pre_qn, pre_kn,
         pre_alpha, pre_beta, pre_beta_sig, pre_gate, pre_core, pre_gdn_out, pre_gdn_h,
         pre_out_proj, pre_post_norm, pre_pn_h, pre_kin, pre_vin, pre_qout, pre_gate_out,
@@ -1212,6 +1225,7 @@ pub fn q_free(mut e: QEngine) needs { MetalSys } {
     metal_pipe_free(e.p_attn_sm)
     metal_pipe_free(e.p_attn_pv)
     metal_pipe_free(e.p_attn_gate)
+    metal_pipe_free(e.p_attn_flash)
     metal_buf_free(e.pre_x)
     metal_buf_free(e.pre_xn)
     metal_buf_free(e.pre_xn_h)
@@ -1799,7 +1813,12 @@ priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, wan
             // ceil32(base_pos+t) fits max_ctx; padded K/V tails are masked to zero.
             let npad = q_attn_npad(t)
             let kpad = q_attn_npad(base_pos + t)
-            if q_attn_tensorops_ok(base_pos, t, e.max_ctx) {
+            if q_attn_flash_ok(base_pos, t, e.max_ctx, cfg.head_dim) {
+                q_to_half_off_b(mut e, e.pre_qout, 0u64, e.pre_attn_h, 0u64, t * qrows)?
+                let flp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), base_pos.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32())), 0u32])
+                q_dispatch(mut e, e.p_attn_flash, [e.pre_attn_h.h, e.kv_k[il].h, e.kv_v[il].h, e.pre_gate_out.h, e.pre_attn_h.h],
+                    [0u64, 0u64, 0u64, 0u64, 0u64], cfg.n_head.to_u32(), (npad / 32u64).to_u32(), 1u32, 128u32, 1u32, 1u32, flp[..])?
+            } else if q_attn_tensorops_ok(base_pos, t, e.max_ctx) {
                 q_to_half_off_b(mut e, e.pre_qout, 0u64, e.pre_attn_h, 0u64, t * qrows)?
                 let qkp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), base_pos.to_u32()])
                 q_dispatch(mut e, e.p_attn_qk_t, [e.pre_attn_h.h, e.kv_k[il].h, e.pre_attn_s.h], [0u64, 0u64, 0u64],
@@ -2370,6 +2389,7 @@ priv fn q_pipe_name(e: QEngine, pipe: u64) -> str {
     if pipe == e.p_attn_sm { return "attn_sm" }
     if pipe == e.p_attn_pv { return "attn_pv" }
     if pipe == e.p_attn_gate { return "attn_gate" }
+    if pipe == e.p_attn_flash { return "attn_flash" }
     "unknown"
 }
 
