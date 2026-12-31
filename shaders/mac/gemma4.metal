@@ -2585,23 +2585,23 @@ kernel void gemm_tensor_q4_0_n64(
     uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    const uint m0 = tg.x * 64u;
+    const uint m0 = tg.x * 32u;
     const uint n0 = tg.y * 128u;
-    threadgroup half sa[64 * 72];
+    threadgroup half sa[32 * 72];
     const uint nblocks = p.K >> 5;
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        128, 64, 32, false, true, true,
+        128, 32, 32, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<2>> op;
     auto tA0 = metal::tensor((device half*)X, extents_t(32, 64), strides_t{1, (int)p.K});
-    auto tB0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 72});
+    auto tB0 = metal::tensor(sa, extents_t(32, 32), strides_t{1, 72});
     auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     const uint n_rem = min(128u, p.N - n0);
     for (uint b = 0; b < nblocks; b += 2u) {
-        {
+        if (tid < 64u) {
             const uint row = tid / 2u;
             const uint bk = tid & 1u;
             const uint m = m0 + row;
@@ -2633,16 +2633,16 @@ kernel void gemm_tensor_q4_0_n64(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto tAv0 = metal::tensor((device half*)(X + (size_t)n0 * p.K + b * 32u), extents_t(32, n_rem), strides_t{1, (int)p.K});
-        auto tBv0 = metal::tensor(sa, extents_t(32, 64), strides_t{1, 72});
+        auto tBv0 = metal::tensor(sa, extents_t(32, 32), strides_t{1, 72});
         op.run(tAv0, tBv0, ct_c);
         if (b + 1u < nblocks) {
             auto tAv1 = metal::tensor((device half*)(X + (size_t)n0 * p.K + (b + 1u) * 32u), extents_t(32, n_rem), strides_t{1, (int)p.K});
-            auto tBv1 = metal::tensor(sa + 32u, extents_t(32, 64), strides_t{1, 72});
+            auto tBv1 = metal::tensor(sa + 32u, extents_t(32, 32), strides_t{1, 72});
             op.run(tAv1, tBv1, ct_c);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    const uint m_rem = min(64u, p.M - m0);
+    const uint m_rem = min(32u, p.M - m0);
     device float* yp = Y + (size_t)n0 * p.M + m0;
     auto tD = metal::tensor(yp, extents_t(m_rem, n_rem), strides_t{1, (int)p.M});
     ct_c.store(tD);
