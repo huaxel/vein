@@ -400,10 +400,13 @@ pub fn q_attn_npad(t: u64) -> u64 {
 }
 
 /// Maximum padded key length for the TensorOps prefill S/P scratch buffers.
-/// Keeps S (f32) + P (f16) bounded at <= 201 MiB for 16 heads × 512 queries
+/// Keeps S (f32) + P (f16) bounded at <= 384 MiB for 16 heads × 1024 queries
 /// even when max_ctx is 32k–131k on a 32 GB Mac; chunks past this fall back
 /// to the scalar attention path.
 pub fn q_attn_tensorops_max_kpad() -> u64 { 4096u64 }
+
+/// Maximum number of tokens processed per batched prefill chunk.
+pub fn q_prefill_chunk_max() -> u64 { 1024u64 }
 
 /// Whether the TensorOps prefill attention path can handle a `t`-token chunk
 /// starting at `base_pos` in a KV cache of `max_ctx`. The path attends keys
@@ -840,8 +843,8 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let gstate = metal_buf_new(ctx, cfg.n_layer * cfg.ssm_v_heads * cfg.ssm_state * cfg.ssm_state * 2u64)?
     let conv_channels_all = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
     let gconv = metal_buf_new(ctx, cfg.n_layer * (cfg.ssm_conv - 1u64) * conv_channels_all * 4u64)?
-    // prefill batch buffers (max 512 tokens per chunk)
-    let tmax = 512u64
+    // prefill batch buffers (max q_prefill_chunk_max() tokens per chunk)
+    let tmax = q_prefill_chunk_max()
     let n_ssm = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
     let qk_dim = cfg.ssm_k_heads * cfg.ssm_state
     let v_heads = cfg.ssm_v_heads
@@ -1659,8 +1662,8 @@ priv fn q_moe_t_split_b(
 }
 
 /// Batched prefill for `ids` starting at `base_pos`. Runs all tokens through
-/// the chunked batched path (512-token chunks) and leaves the last token's
-/// logits in e.logits. Requires an active command buffer.
+/// the chunked batched path (q_prefill_chunk_max()-token chunks) and leaves the
+/// last token's logits in e.logits. Requires an active command buffer.
 pub fn q_prefill(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let n = ids.len()
     if base_pos + n > e.max_ctx { fail std.Malformed { at: 52_460u64 } }
@@ -1683,13 +1686,14 @@ pub fn q_prefill(mut e: QEngine, ids: [u32], base_pos: u64) -> () needs { MetalS
     let done: u64 = 0
     while done < n {
         let left = n - done
-        let chunk = if left < 512u64 { left } else { 512u64 }
+        let chunk = if left < q_prefill_chunk_max() { left } else { q_prefill_chunk_max() }
         q_prefill_chunk(mut e, base_pos + done, done, chunk, false)?
         done += chunk
     }
 }
 
 priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, want_all: bool) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
+    if t > q_prefill_chunk_max() { fail std.Malformed { at: 52_461u64 } }
     if base_pos + t > e.max_ctx { fail std.Malformed { at: 52_461u64 } }
     let cfg = e.cfg
     let n_embd = cfg.n_embd
