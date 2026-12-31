@@ -664,6 +664,13 @@ state ~43 MB).
   Q4_0 vs llama.cpp 41.5 t/s in the same window (was 25 t/s before fusion).
   Per-kernel bandwidth: head 131 GB/s (DRAM), QKV 126, MoE gate_up 119,
   MoE down 110, O gemv 140, dense gate_up 141.
+- **Batched server (E16)**: `gemma4 serve` accepts up to 8 concurrent chat or
+  completion requests through one poll loop and advances all active sequences
+  with `g4_decode_batch` (per-sequence KV slots, prefill then copy into slot,
+  one token per slot per tick). Non-streaming and SSE, greedy and sampled are
+  supported; static endpoints still respond while requests are active. With
+  identical 64-token chat prompts, aggregate throughput is 38.8 t/s at B=1,
+  63.0 t/s at B=2, and 67.8 t/s at B=4 (including HTTP and prefill overhead).
 - **Batched decode (E13)**: `gemma4_decode_batch` runs B=1..8 sequences with
   per-sequence KV caches; batch Q4_0 dense GEMV and float-input grouped MoE
   GEMV reuse each weight block across the batch, `attention_decode_seq` handles

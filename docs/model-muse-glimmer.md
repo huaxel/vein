@@ -267,3 +267,20 @@ benchmark the native Q4_K paths needed by Muse shapes:
 - Q4_K decode is ALU/load-issue bound from scale/min unpacking and activation
   loads. Production integration should consider load-time repacking of
   scale/min metadata and multi-row-per-simdgroup kernels.
+
+
+## Tokenizer and chat template (E53b)
+
+- `tokenizer.ggml.pre = "inkling2"` is handled as GPT-2 BPE with
+  `ignore_merges=true` and `byte_encode=true`. The tokenizer uses the official
+  GPT-4o/`inkling2` pre-tokenizer regex (contractions, `\p{N}{1,3}` groups,
+  CRLF-aware whitespace) and matches the real Muse tokenizer over ~150
+  Unicode/ASCII/control/special cases and `llama-tokenize` for the
+  `parse_special=false` special-token quirk.
+- `chat_muse_atem_root` / `chat_muse_atem_json` in
+  `libs/chat_template/chat_template.blood` implement the official Atem template
+  (system prompt, reasoning effort, tools/namespaces, `to=self`/commentary,
+  `<|eom|>`/`<|eot|>`, content parts, `response_format`). Outputs match Jinja2
+  rendering of the official template byte-for-byte.
+- Remaining before a Muse engine: dense transformer + Q4_K Metal kernels
+  (E55 prototype) and DFlash2 draft support.
