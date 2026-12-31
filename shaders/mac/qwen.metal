@@ -2317,6 +2317,10 @@ kernel void q_attn_v_store_batch(
 }
 
 // ---- TensorOps prefill attention (QK -> softmax -> PV + gate) -------------
+//
+// Chunk of N query tokens starting at base_pos attends keys 0..base_pos+N-1
+// with causal mask k <= base_pos + q. S/P are stored per head as
+// ceil32(N) x ceil32(base_pos+N) tiles; padded key tails are masked to zero.
 
 struct QAttnQkParams {
     uint n_head;
@@ -2324,7 +2328,7 @@ struct QAttnQkParams {
     uint hd;
     uint N;
     uint max_ctx;
-    uint pad;
+    uint base_pos;
 };
 
 kernel void q_attn_qk_tensor(
@@ -2339,7 +2343,9 @@ kernel void q_attn_qk_tensor(
     const uint kt = tg.z;
     const uint q0 = qt * 32u;
     const uint k0 = kt * 32u;
-    if (k0 > q0 + 31u) return;
+    if (k0 > p.base_pos + q0 + 31u) return;
+    const uint qpad = (p.N + 31u) & ~31u;
+    const uint kpad = (p.base_pos + p.N + 31u) & ~31u;
     const uint group = p.n_head / p.n_kv;
     const uint kvh = h / group;
     const uint hd = p.hd;
@@ -2356,20 +2362,20 @@ kernel void q_attn_qk_tensor(
     auto ct_c = op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
     for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
     op.run(tQ, tK, ct_c);
-    device float* sp = S + (size_t)h * p.pad * p.pad + (size_t)q0 * p.pad + k0;
-    auto tD = metal::tensor(sp, extents_t(32, 32), strides_t{1, (int)p.pad});
+    device float* sp = S + (size_t)h * qpad * kpad + (size_t)q0 * kpad + k0;
+    auto tD = metal::tensor(sp, extents_t(32, 32), strides_t{1, (int)kpad});
     ct_c.store(tD);
 }
 
 struct QAttnSoftmaxParams {
     uint N;
     uint scale_bits;
-    uint pad;
+    uint base_pos;
     uint pad1;
 };
 
 kernel void q_attn_softmax(
-    device const float* S [[buffer(0)]],
+    device float* S [[buffer(0)]],
     device half* P [[buffer(1)]],
     constant QAttnSoftmaxParams& p [[buffer(2)]],
     uint3 tg [[threadgroup_position_in_grid]],
@@ -2380,48 +2386,88 @@ kernel void q_attn_softmax(
     const uint h = tg.x;
     const uint q = tg.y;
     const uint N = p.N;
-    const uint pad = p.pad;
-    const uint kend = min(((q >> 5u) + 1u) << 5u, N);
+    const uint qpad = (N + 31u) & ~31u;
+    const uint kpad = (p.base_pos + N + 31u) & ~31u;
+    const uint kend = p.base_pos + min(((q >> 5u) + 1u) << 5u, N);
+    const uint last = p.base_pos + q;
     const float scale = as_type<float>(p.scale_bits);
-    const device float* srow = S + ((size_t)h * pad + q) * pad;
-    device half* prow = P + ((size_t)h * pad + q) * pad;
-    threadgroup float scores[1024];
+    device float* srow = S + ((size_t)h * qpad + q) * kpad;
+    device half* prow = P + ((size_t)h * qpad + q) * kpad;
     threadgroup float red[8];
-    float mx = -INFINITY;
-    for (uint k = tid; k < kend; k += 256u) {
-        const float v = (k <= q) ? (srow[k] * scale) : -INFINITY;
-        scores[k] = v;
-        mx = max(mx, v);
-    }
-    mx = simd_max(mx);
-    if (lane == 0u) red[sg] = mx;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float v = (lane < 8u) ? red[lane] : -INFINITY;
-        v = simd_max(v);
-        if (lane == 0u) red[0] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    mx = red[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float sum = 0.0f;
-    for (uint k = tid; k < kend; k += 256u) {
-        const float e = (k <= q) ? exp(scores[k] - mx) : 0.0f;
-        scores[k] = e;
-        sum += e;
-    }
-    sum = simd_sum(sum);
-    if (lane == 0u) red[sg] = sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float v = (lane < 8u) ? red[lane] : 0.0f;
-        v = simd_sum(v);
-        if (lane == 0u) red[0] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = 1.0f / red[0];
-    for (uint k = tid; k < kend; k += 256u) {
-        prow[k] = half(scores[k] * inv);
+    if (kend <= 1024u) {
+        threadgroup float scores[1024];
+        float mx = -INFINITY;
+        for (uint k = tid; k < kend; k += 256u) {
+            const float v = (k <= last) ? (srow[k] * scale) : -INFINITY;
+            scores[k] = v;
+            mx = max(mx, v);
+        }
+        mx = simd_max(mx);
+        if (lane == 0u) red[sg] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 8u) ? red[lane] : -INFINITY;
+            v = simd_max(v);
+            if (lane == 0u) red[0] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mx = red[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sum = 0.0f;
+        for (uint k = tid; k < kend; k += 256u) {
+            const float e = (k <= last) ? exp(scores[k] - mx) : 0.0f;
+            scores[k] = e;
+            sum += e;
+        }
+        sum = simd_sum(sum);
+        if (lane == 0u) red[sg] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 8u) ? red[lane] : 0.0f;
+            v = simd_sum(v);
+            if (lane == 0u) red[0] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = 1.0f / red[0];
+        for (uint k = tid; k < kend; k += 256u) {
+            prow[k] = half(scores[k] * inv);
+        }
+    } else {
+        float mx = -INFINITY;
+        for (uint k = tid; k < kend; k += 256u) {
+            const float v = (k <= last) ? (srow[k] * scale) : -INFINITY;
+            mx = max(mx, v);
+        }
+        mx = simd_max(mx);
+        if (lane == 0u) red[sg] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 8u) ? red[lane] : -INFINITY;
+            v = simd_max(v);
+            if (lane == 0u) red[0] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mx = red[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sum = 0.0f;
+        for (uint k = tid; k < kend; k += 256u) {
+            const float e = (k <= last) ? exp(srow[k] * scale - mx) : 0.0f;
+            srow[k] = e;
+            sum += e;
+        }
+        sum = simd_sum(sum);
+        if (lane == 0u) red[sg] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 8u) ? red[lane] : 0.0f;
+            v = simd_sum(v);
+            if (lane == 0u) red[0] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = 1.0f / red[0];
+        for (uint k = tid; k < kend; k += 256u) {
+            prow[k] = half(srow[k] * inv);
+        }
     }
 }
 
@@ -2431,7 +2477,7 @@ struct QAttnPvParams {
     uint hd;
     uint N;
     uint max_ctx;
-    uint pad;
+    uint base_pos;
 };
 
 kernel void q_attn_pv_tensor(
@@ -2447,18 +2493,20 @@ kernel void q_attn_pv_tensor(
     const uint dt = tg.z;
     const uint q0 = qt * 32u;
     const uint d0 = dt * 64u;
+    const uint qpad = (p.N + 31u) & ~31u;
+    const uint kpad = (p.base_pos + p.N + 31u) & ~31u;
     const uint group = p.n_head / p.n_kv;
     const uint kvh = h / group;
     const uint hd = p.hd;
-    const uint K = min(q0 + 32u, p.N);
+    const uint K = p.base_pos + min(q0 + 32u, p.N);
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         32, 64, static_cast<int>(metal::dynamic_extent), false, false, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
-    auto tP = metal::tensor((device half*)(P + (size_t)h * p.pad * p.pad + (size_t)q0 * p.pad),
-        extents_t((int)K, 32), strides_t{1, (int)p.pad});
+    auto tP = metal::tensor((device half*)(P + (size_t)h * qpad * kpad + (size_t)q0 * kpad),
+        extents_t((int)K, 32), strides_t{1, (int)kpad});
     auto tV = metal::tensor((device half*)(V + (size_t)kvh * p.max_ctx * hd + d0),
         extents_t(64, (int)K), strides_t{1, (int)hd});
     auto ct_c = op.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();

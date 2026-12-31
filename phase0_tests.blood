@@ -357,22 +357,21 @@ test "prefill_passes cover the prompt in wide passes and a last one of 1024" {
     assert prefill_passes(12288).len() == 3
 }
 
-test "qwen TensorOps prefill attention only runs on the first chunk" {
-    // base_pos == 0 with a large enough aligned first chunk uses TensorOps.
+test "qwen TensorOps prefill attention handles base_pos offsets" {
+    // First chunk and later chunks/cached-prefix suffixes use TensorOps when padded.
     assert q_attn_tensorops_ok(0, 64, 64)
     assert q_attn_tensorops_ok(0, 512, 1024)
     assert q_attn_tensorops_ok(0, 100, 1024)
-    // Later chunks and cached-prefix suffixes must use the base_pos-aware scalar path.
-    assert !q_attn_tensorops_ok(1, 64, 1024)
-    assert !q_attn_tensorops_ok(100, 64, 1024)
-    assert !q_attn_tensorops_ok(512, 512, 1024)
-    assert !q_attn_tensorops_ok(512, 88, 1024)
+    assert q_attn_tensorops_ok(1, 64, 1024)
+    assert q_attn_tensorops_ok(100, 64, 1024)
+    assert q_attn_tensorops_ok(512, 512, 1024)
+    assert q_attn_tensorops_ok(512, 88, 1024)
     // Chunks under 64 tokens use the scalar path even at base_pos 0.
     assert !q_attn_tensorops_ok(0, 63, 1024)
     assert !q_attn_tensorops_ok(0, 0, 1024)
 }
 
-test "qwen TensorOps prefill attention requires ceil32(t) <= max_ctx" {
+test "qwen TensorOps prefill attention requires ceil32(base_pos+t) <= max_ctx" {
     assert q_attn_npad(0) == 0
     assert q_attn_npad(1) == 32
     assert q_attn_npad(32) == 32
@@ -391,10 +390,18 @@ test "qwen TensorOps prefill attention requires ceil32(t) <= max_ctx" {
     assert q_attn_tensorops_ok(0, 64, 64)
     assert !q_attn_tensorops_ok(0, 512, 511)
     assert q_attn_tensorops_ok(0, 512, 512)
-    // N=600 in max_ctx=1024: first 512-token chunk uses TensorOps, the 88-token
-    // tail chunk at base_pos=512 uses scalar.
+    // N=600 in max_ctx=1024: both chunks fit padded total length 512 and 608.
     assert q_attn_tensorops_ok(0, 512, 1024)
-    assert !q_attn_tensorops_ok(512, 88, 1024)
+    assert q_attn_tensorops_ok(512, 88, 1024)
+    assert !q_attn_tensorops_ok(512, 88, 607)
+    assert q_attn_tensorops_ok(512, 88, 608)
+    // N=1024 in max_ctx=1024: second 512-token chunk fits exactly.
+    assert q_attn_tensorops_ok(512, 512, 1024)
+    assert !q_attn_tensorops_ok(512, 512, 1023)
+    // Large max_ctx (e.g. 32k): TensorOps stays active up to the 4096-key S/P cap
+    // and falls back to scalar beyond it so S/P scratch stays bounded.
+    assert q_attn_tensorops_ok(3584, 512, 32768)
+    assert !q_attn_tensorops_ok(4096, 512, 32768)
 }
 
 priv fn gguf_push_u32(mut b: Vec<u8>, v: u32) {

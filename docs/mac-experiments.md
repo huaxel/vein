@@ -149,11 +149,11 @@ flock -x /tmp/vein-gpu.lock bash -c '
 | ID | Experiment | Files in scope | Effort | Impact | Depends on |
 |---|---|---|---:|---|---|
 | E01 | Clean paired baseline and post-fix benchmark | none (measure only) | S | validation | quiet host |
-| E02 | Qwen TensorOps attention with `base_pos > 0` | `qwen.blood`, `shaders/mac/qwen.metal` | M | long prompt / cached prefix | — |
+| E02 | Qwen TensorOps attention with `base_pos > 0` | `qwen.blood`, `shaders/mac/qwen.metal`, `phase0_tests.blood` | M | long prompt / cached prefix | — | DONE kept (`base_pos > 0` TensorOps attention up to 4096-key S/P scratch cap; exact parity vs sequential/baseline) |
 | E03 | NAX skinny QMM for verify batches (`N <= 16`) | `qwen.blood`, `shaders/mac/qwen.metal` or new `shaders/mac/verify.metal` | M | MTP/DFlash chat | — | DONE kept (dense Q4 + router-half skinny; verify 71.5→55.9 ms at N=4) |
 | E04 | Qwen MoE prepacked affine-INT4 layout (LiteRT-style) | `qwen.blood`, `shaders/mac/qwen.metal` | M-L | Qwen decode + pp512 | — |
 | E05 | Strata-style direct-to-fragment dequant for prefill MoE | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host dispatch | L | pp512 | — |
-| E06 | M8 tail specialization for grouped MoE | `shaders/mac/gemma4.metal`, `gemma4.blood` | M | pp512 small experts | — |
+| E06 | M8 tail specialization for grouped MoE | `shaders/mac/gemma4.metal`, `gemma4.blood` | M | pp512 small experts | — | DONE no keep (reverted in wave 4; neutral/slower on Gemma-4 grouped MoE) |
 | E07 | Prompt chunk 1024/2048 | `qwen.blood`, `gemma4.blood`, shaders | S-M | pp512/long prompt | E02 |
 | E08 | Qwen GDN chunk-parallel WY prefill | `shaders/mac/qwen.metal`, `qwen.blood` | L | Qwen pp512 | — | DONE no keep (reverted in wave 3; clean tree) |
 | E09 | MTP/DFlash GDN state reuse | `qwen.blood`, `dflash.blood` | S-M | MTP/DFlash | — |
@@ -183,9 +183,9 @@ flock -x /tmp/vein-gpu.lock bash -c '
 | E33 | Disk-backed Qwen4 BF16 n-gram table with page-cache row reads (ds4) | `qwen.blood`, GGUF loader | M | 32–64 GB Mac fit | — |
 | E34 | Model-free Metal parity tests + single A/B tuning kill-switch (ds4) | `tools/metal_check.m`, `justfile` | S-M | test speed & clean A/B | — | DONE kept (model-free parity for `iq4xs_r4`/`q6k_r4`/skinny QMM/Gemma fused epilogue in `just check-metal`, ~0.4s warm) |
 | E35 | End-to-end vision (`mmproj`) support + README disclosure (ds4) | `qwen.blood`, `gemma4.blood`, `serve_common.blood`, `README.md` | L | multimodal parity & transparency | — |
-| E36 | Two-pass exact W4A8 INT8 `matmul2d` prefill (arXiv:2611.00486) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | pp512 / long prompt | E25 |
+| E36 | Two-pass exact W4A8 INT8 `matmul2d` prefill (arXiv:2611.00486) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | pp512 / long prompt | E25 | DONE NO-GO (standalone M5 Metal 4 prototype beat in-loop unpack ~1.5–2× but regressed vs vein's FP16 NAX Q4_0 due to unpack scratch + conversion pass) |
 | E37 | DFlash block-diffusion draft trees + pre-draft AMTP control (arXiv:2604.12989, 2610.28619) | `dflash.blood`, `qwen.blood`, `shaders/mac/dflash.metal` | M-L | DFlash / MTP chat | E27 |
-| E38 | Compressed-domain Metal KV: FOSCAR affine folding + deferred FWHT/IsoQuant (arXiv:2611.09722, 2608.08081) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | M-L | long-context decode/memory | E28 |
+| E38 | Compressed-domain Metal KV: FOSCAR affine folding + deferred FWHT/IsoQuant (arXiv:2611.09722, 2608.08081) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | M-L | long-context decode/memory | E28 | DONE NO-GO (standalone M5 prototype: FP16 KV already near M5 BW ~105 GB/s; per-query-head INT8/Q4 5–10% slower at T=512..16384 due to unpack ALU; FOSCAR ~1%; revisit only with GQA-amortized unpack) |
 | E39 | INT8 GDN recurrent state for multi-session memory (Hibana, arXiv:2611.10469) | `qwen.blood`, `shaders/mac/qwen.metal` | S-M | multi-session RAM | E31 |
 | E40 | Weight-major MoE decode/verify kernel (MonoMoE, arXiv:2609.04244) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | small-batch verify / decode | E03 |
 | E41 | Shared-memory LUT GEMV for 2–3 bit Qwen experts (FluxBin/ELUTQ, arXiv:2608.15602) | `shaders/mac/qwen.metal`, `qwen.blood` | M | Qwen IQ3_S decode | E22 |

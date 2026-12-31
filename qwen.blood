@@ -394,12 +394,20 @@ pub fn q_attn_npad(t: u64) -> u64 {
     ((t + 31u64) / 32u64) * 32u64
 }
 
+/// Maximum padded key length for the TensorOps prefill S/P scratch buffers.
+/// Keeps S (f32) + P (f16) bounded at <= 201 MiB for 16 heads × 512 queries
+/// even when max_ctx is 32k–131k on a 32 GB Mac; chunks past this fall back
+/// to the scalar attention path.
+pub fn q_attn_tensorops_max_kpad() -> u64 { 4096u64 }
+
 /// Whether the TensorOps prefill attention path can handle a `t`-token chunk
-/// starting at `base_pos` in a KV cache of `max_ctx`. TensorOps attention
-/// reads K/V from position 0, so only the first chunk (base_pos == 0) is valid;
-/// it also reads 32-row padded K tiles, so the padded length must fit max_ctx.
+/// starting at `base_pos` in a KV cache of `max_ctx`. The path attends keys
+/// `0..base_pos+t-1` with causal mask `k <= base_pos+q`; it reads 32-row padded
+/// K/V tiles through the padded total length, so ceil32(base_pos+t) must fit
+/// both `max_ctx` and the bounded S/P scratch cap.
 pub fn q_attn_tensorops_ok(base_pos: u64, t: u64, max_ctx: u64) -> bool {
-    base_pos == 0u64 && t >= 64u64 && q_attn_npad(t) <= max_ctx
+    let kpad = q_attn_npad(base_pos + t)
+    t >= 64u64 && kpad <= max_ctx && kpad <= q_attn_tensorops_max_kpad()
 }
 
 priv fn q_dispatch(
@@ -860,8 +868,9 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let pre_gate_out = metal_buf_new(ctx, tmax * qrows * 4u64)?
     let pre_attn_out = metal_buf_new(ctx, tmax * qrows * 4u64)?
     let pre_attn_h = metal_buf_new(ctx, tmax * qrows * 2u64)?
-    let pre_attn_s = metal_buf_new(ctx, cfg.n_head * tmax * tmax * 4u64)?
-    let pre_attn_p = metal_buf_new(ctx, cfg.n_head * tmax * tmax * 2u64)?
+    let sp_ctx = if max_ctx < q_attn_tensorops_max_kpad() { max_ctx } else { q_attn_tensorops_max_kpad() }
+    let pre_attn_s = metal_buf_new(ctx, cfg.n_head * tmax * sp_ctx * 4u64)?
+    let pre_attn_p = metal_buf_new(ctx, cfg.n_head * tmax * sp_ctx * 2u64)?
     let pre_router_logits = metal_buf_new(ctx, tmax * cfg.n_expert * 4u64)?
     let pre_router_ids = metal_buf_new(ctx, total_slots_max * 4u64)?
     let pre_router_wts = metal_buf_new(ctx, total_slots_max * 4u64)?
@@ -1748,21 +1757,21 @@ priv fn q_prefill_chunk(mut e: QEngine, base_pos: u64, ids_off: u64, t: u64, wan
                 [0u64, L.k_norm, 0u64], cfg.n_head_kv.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, akp[..])?
             q_dispatch(mut e, e.p_attn_v_b, [e.pre_vin.h, e.kv_v[il].h],
                 [0u64, 0u64], cfg.n_head_kv.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, akp[..])?
-            // TensorOps attention starts K/V at 0, so only the first chunk can use it;
-            // later chunks and cached-prefix suffixes need the base_pos-aware scalar path.
-            // It also reads padded 32-row K tiles, so the padded length must fit max_ctx.
+            // TensorOps attention handles any chunk whose padded total key length
+            // ceil32(base_pos+t) fits max_ctx; padded K/V tails are masked to zero.
             let npad = q_attn_npad(t)
+            let kpad = q_attn_npad(base_pos + t)
             if q_attn_tensorops_ok(base_pos, t, e.max_ctx) {
                 q_to_half_off_b(mut e, e.pre_qout, 0u64, e.pre_attn_h, 0u64, t * qrows)?
-                let qkp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), npad.to_u32()])
+                let qkp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), base_pos.to_u32()])
                 q_dispatch(mut e, e.p_attn_qk_t, [e.pre_attn_h.h, e.kv_k[il].h, e.pre_attn_s.h], [0u64, 0u64, 0u64],
-                    cfg.n_head.to_u32(), ((t + 31u64) / 32u64).to_u32(), ((t + 31u64) / 32u64).to_u32(), 128u32, 1u32, 1u32, qkp[..])?
-                let smp = q_params([t.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32())), npad.to_u32(), 0u32])
+                    cfg.n_head.to_u32(), (npad / 32u64).to_u32(), (kpad / 32u64).to_u32(), 128u32, 1u32, 1u32, qkp[..])?
+                let smp = q_params([t.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32())), base_pos.to_u32(), 0u32])
                 q_dispatch(mut e, e.p_attn_sm, [e.pre_attn_s.h, e.pre_attn_p.h], [0u64, 0u64],
                     cfg.n_head.to_u32(), t.to_u32(), 1u32, 256u32, 1u32, 1u32, smp[..])?
-                let pvp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), npad.to_u32()])
+                let pvp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), t.to_u32(), e.max_ctx.to_u32(), base_pos.to_u32()])
                 q_dispatch(mut e, e.p_attn_pv, [e.pre_attn_p.h, e.kv_v[il].h, e.pre_attn_out.h, e.pre_attn_h.h], [0u64, 0u64, 0u64, 0u64],
-                    cfg.n_head.to_u32(), ((t + 31u64) / 32u64).to_u32(), ((cfg.head_dim + 63u64) / 64u64).to_u32(), 128u32, 1u32, 1u32, pvp[..])?
+                    cfg.n_head.to_u32(), (npad / 32u64).to_u32(), ((cfg.head_dim + 63u64) / 64u64).to_u32(), 128u32, 1u32, 1u32, pvp[..])?
                 let n4 = (t * qrows) / 4u64
                 let gtp = q_params([n4.to_u32(), 0u32])
                 q_dispatch(mut e, e.p_attn_gate, [e.pre_attn_out.h, e.pre_gate_out.h, e.pre_attn_h.h], [0u64, 0u64, 0u64],
