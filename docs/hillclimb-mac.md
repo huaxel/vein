@@ -145,3 +145,27 @@ output token-identical and N=32 logits exact; DFlash greedy/sampled/streaming
 parity preserved; build ok, `blood lint` 0 findings on changed files,
 `just check-metal` passes, VM tests 251/251. Clean wall numbers remain
 pending a quiet host window.
+
+
+## Climb 4: parallel Mac experiment batch (2026-12-30 late)
+
+Four workers ran in isolated worktrees (`exp/e03-qwen-verify`,
+`exp/e19-gemma4-decode`, `exp/e10-dflash-skip`, `exp/e15-metal-cache`) with the
+shared `/tmp/vein-gpu.lock`. Host load ranged ~7-115 from unrelated jobs, so
+verdicts use paired kernel profiles and exact parity rather than noisy wall
+times.
+
+| Experiment | Result | Kept / reverted |
+|---|---|---|
+| E03 Qwen skinny QMM (`N<=16`) | N=4 verify profile median 71.5 -> 55.9 ms (`gemm_q4_16` 26.6 -> 17.4 ms, `gemm_half_16` 1.7 -> 1.0 ms); MTP verify min 691 -> 640 ms (~7.5% faster) | **Kept**: dense Q4 skinny (`q_gemm_q4_skinny`) and router-half skinny (`q_gemm_half_skinny`) for `t<=16`. Reverted: MoE skinny t16 (IQ4XS regressed), MoE t8 skinny (slower than scalar grouped GEMV), head Q4 skinny (occupancy/reduction regression). |
+| E19 Gemma fused decode epilogue | Paired epilogue block median 0.68 -> 0.52 ms (3 kernels -> 1, 60 fewer dispatches/token); logits maxdiff 0.0 at N=32/512 | **Kept**: `rms_norm_epilogue_moe_fused` combines dense `post_norm_1` + MoE combine + `post_norm_2` + `epilogue2` in one kernel. Reverted: fused router GEMV+select via atomic counter (relaxed atomics only; cross-threadgroup visibility unsafe; logits diverged) and an array-indexed register variant that miscompiled. |
+| E20 DFlash draft-chain audit | Already one command buffer per draft round (all 5 layers, head, argmax, deferred injection). Streaming parity verified. | No code change. |
+| E10 DFlash draft row skip | Draft SWA=2048 but layer 4 is full attention; CLI `spec` hardcodes max_ctx=2048 so tested prompts had zero skippable rows. SWA-only skip on a 3002-token server prompt was output-identical but timing was load-dominated and injection is a small fraction of prefill. | **Reverted**. |
+| E15 / E21 Metal compile cache and setup audit | macOS persistent per-user Metal cache already gives warm second-process compilation (~10-20 ms); a disk archive added ~180 ms first-run serialize for ~1.4 ms warm savings. Per-token non-GPU overhead measured ~0.38 ms (1 token) / ~0.73 ms/token (16 tokens), no ~0.48 s per-request cost. | **No change**. |
+
+Guardrails: combined build ok, `just check` passed, VM tests 251/251,
+`just check-metal` passed, Qwen logits top-1/top-10 parity on `qfuse_32`
+(maxdiff 0) and `qfuse_5` (maxdiff 0.003, top-1/top-10 identical), Gemma
+logits maxdiff 0.0 at N=32/512, greedy chat `The capital of France is
+**Paris**.`, Qwen greedy MTP vs plain token-identical, `git diff --check`
+clean.

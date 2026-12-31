@@ -2961,6 +2961,119 @@ kernel void q_gemm_q4_tensor16(
 }
 
 
+// NAX-style skinny QMM: a threadgroup owns 32 output columns and all token rows
+// (N <= 16); four simdgroups split K and reduce partial tiles in threadgroup memory.
+kernel void q_gemm_q4_skinny(
+    device const uchar* W [[buffer(0)]],
+    device const half* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant QGemmTensorParams& p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint m0 = tg.x * 32u;
+    const uint nblocks = p.K >> 5;
+    const uint n_rem = min(16u, p.N);
+    const uint m_rem = min(32u, p.M - m0);
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    threadgroup half sa[4 * 32 * 40];
+    threadgroup float red[4 * 16 * 32];
+    threadgroup half* sa_sg = sa + (size_t)sg * (32u * 40u);
+    auto tA0 = metal::tensor((device half*)X, extents_t(32, 16), strides_t{1, (int)p.K});
+    auto tB0 = metal::tensor(sa_sg, extents_t(32, 32), strides_t{1, 40});
+    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
+    for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+    for (uint b = sg; b < nblocks; b += 4u) {
+        const uint m = m0 + lane;
+        threadgroup half* srow = sa_sg + (size_t)lane * 40u;
+        if (m < p.M) {
+            const device uchar* wrow = W + (size_t)m * p.row_stride;
+            const half d = *(const device half*)(wrow + (size_t)nblocks * 16u + (size_t)b * 2u);
+            const uint4 q4 = *(const device uint4*)(wrow + (size_t)b * 16u);
+            q4t_dequant_shared(q4, d, srow);
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < 32u; ++j) srow[j] = half(0.0f);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto tAv = metal::tensor((device half*)(X + (size_t)b * 32u), extents_t(32, n_rem), strides_t{1, (int)p.K});
+        auto tBv = metal::tensor(sa_sg, extents_t(32, 32), strides_t{1, 40});
+        op.run(tAv, tBv, ct_c);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* red_sg = red + (size_t)sg * (16u * 32u);
+    for (uint i = 0; i < ct_c.get_capacity(); ++i) {
+        if (ct_c.is_valid_element(i)) {
+            auto idx = ct_c.get_multidimensional_index(i);
+            red_sg[idx[1] * 32u + idx[0]] = ct_c[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n_rem * 32u; i += 128u) {
+        const uint m = i & 31u;
+        const uint n = i >> 5u;
+        if (m < m_rem) {
+            float sum = red[i] + red[512u + i] + red[1024u + i] + red[1536u + i];
+            Y[(size_t)n * p.M + m0 + m] = sum;
+        }
+    }
+}
+
+kernel void q_gemm_half_skinny(
+    device const half* W [[buffer(0)]],
+    device const half* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant QGemmTensorParams& p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint m0 = tg.x * 32u;
+    const uint nblocks = p.K >> 5;
+    const uint n_rem = min(16u, p.N);
+    const uint m_rem = min(32u, p.M - m0);
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    threadgroup float red[4 * 16 * 32];
+    auto tA0 = metal::tensor((device half*)X, extents_t(32, 16), strides_t{1, (int)p.K});
+    auto tB0 = metal::tensor((device half*)(W + (size_t)m0 * p.K), extents_t(32, 32), strides_t{1, (int)p.K});
+    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
+    for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+    for (uint b = sg; b < nblocks; b += 4u) {
+        auto tAv = metal::tensor((device half*)(X + (size_t)b * 32u), extents_t(32, n_rem), strides_t{1, (int)p.K});
+        auto tBv = metal::tensor((device half*)(W + (size_t)m0 * p.K + (size_t)b * 32u), extents_t(32, m_rem), strides_t{1, (int)p.K});
+        op.run(tAv, tBv, ct_c);
+    }
+    threadgroup float* red_sg = red + (size_t)sg * (16u * 32u);
+    for (uint i = 0; i < ct_c.get_capacity(); ++i) {
+        if (ct_c.is_valid_element(i)) {
+            auto idx = ct_c.get_multidimensional_index(i);
+            red_sg[idx[1] * 32u + idx[0]] = ct_c[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n_rem * 32u; i += 128u) {
+        const uint m = i & 31u;
+        const uint n = i >> 5u;
+        if (m < m_rem) {
+            float sum = red[i] + red[512u + i] + red[1024u + i] + red[1536u + i];
+            Y[(size_t)n * p.M + m0 + m] = sum;
+        }
+    }
+}
+
+
 kernel void q_gemm_half_tensor16(
     device const half* W [[buffer(0)]],
     device const half* X [[buffer(1)]],
@@ -3488,4 +3601,166 @@ kernel void q_swiglu_h(
     if (gid >= p.n) return;
     const float x = g[gid];
     out[gid] = half((x / (1.0f + exp(-x))) * u[gid]);
+}
+
+// E22: inferrax-style 4-row/SIMD decode GEMV variants.
+// Each simdgroup produces 4 output rows, reusing activation loads across rows.
+
+kernel void q_gemv_iq4xs_r4(
+    device const uchar* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    device const uint* ids [[buffer(3)]],
+    constant QGemvParams& p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint slot = tg.y;
+    if (slot >= p.n_slots) return;
+    const uint row0 = (tg.x * 4u + sg) * 4u;
+    if (row0 >= p.M) return;
+    const uint e = ids[slot];
+    const uint nb = p.K >> 8u;
+    const device float* xs = X + (size_t)slot * p.x_stride;
+    const device uchar* wbase = W + (size_t)e * p.expert_bytes + (size_t)row0 * p.row_stride;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (nb == 2u) {
+        const uint b = lane >> 4u;
+        const uint sub = lane & 15u;
+        const uint ib = sub >> 1u;
+        const uint jj = (sub & 1u) * 8u;
+        const device float* xb = xs + (size_t)b * 256u;
+        const device float4* xa = (const device float4*)(xb + ib * 32u + jj);
+        const device float4* xc = (const device float4*)(xb + ib * 32u + 16u + jj);
+        const float4 a0 = xa[0], a1 = xa[1], c0 = xc[0], c1 = xc[1];
+        #pragma unroll
+        for (uint r = 0; r < 4u; ++r) {
+            if (row0 + r < p.M) {
+                const device uchar* wrow = wbase + (size_t)r * p.row_stride;
+                const device uchar* hdr = wrow + nb * 128u + b * 8u;
+                const device uchar* qs = wrow + b * 128u;
+                const float d = float(*(const device half*)hdr);
+                const uint sh = uint(*(const device ushort*)(hdr + 2u));
+                const uint2 q8 = *(const device uint2*)(qs + sub * 8u);
+                const uint scbyte = uint(hdr[4u + (ib >> 1u)]);
+                const uint ls = ((scbyte >> (4u * (ib & 1u))) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+                const float dl = d * (float(ls) - 32.0f);
+                float dot = 0.0f;
+                #pragma unroll
+                for (uint j = 0; j < 8u; ++j) {
+                    const uint word = (j < 4u) ? q8.x : q8.y;
+                    const uint qb = (word >> ((j & 3u) * 8u)) & 0xFFu;
+                    const float xlo = (j == 0u) ? a0.x : (j == 1u) ? a0.y : (j == 2u) ? a0.z : (j == 3u) ? a0.w : (j == 4u) ? a1.x : (j == 5u) ? a1.y : (j == 6u) ? a1.z : a1.w;
+                    const float xhi = (j == 0u) ? c0.x : (j == 1u) ? c0.y : (j == 2u) ? c0.z : (j == 3u) ? c0.w : (j == 4u) ? c1.x : (j == 5u) ? c1.y : (j == 6u) ? c1.z : c1.w;
+                    dot += kvalues_iq4nl[qb & 0xFu] * xlo + kvalues_iq4nl[qb >> 4] * xhi;
+                }
+                acc[r] += dl * dot;
+            }
+        }
+    } else {
+        const uint b = lane >> 2u;
+        const uint sub = lane & 3u;
+        if (b < nb) {
+            const device float* xb = xs + (size_t)b * 256u;
+            #pragma unroll
+            for (uint r = 0; r < 4u; ++r) {
+                if (row0 + r < p.M) {
+                    const device uchar* wrow = wbase + (size_t)r * p.row_stride;
+                    const device uchar* hdr = wrow + nb * 128u + b * 8u;
+                    const device uchar* qs = wrow + b * 128u;
+                    const float d = float(*(const device half*)hdr);
+                    const uint sh = uint(*(const device ushort*)(hdr + 2u));
+                    for (uint k = 0; k < 32u; ++k) {
+                        const uint idx = sub + k * 4u;
+                        const uint ib = idx >> 4;
+                        const uint jj = idx & 15u;
+                        const uchar qb = qs[idx];
+                        const uint scbyte = uint(hdr[4u + (ib >> 1u)]);
+                        const uint ls = ((scbyte >> (4u * (ib & 1u))) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+                        const float dl = d * (float(ls) - 32.0f);
+                        const device float* xp = xb + ib * 32u + jj;
+                        acc[r] += dl * (kvalues_iq4nl[qb & 0xFu] * xp[0] + kvalues_iq4nl[qb >> 4] * xp[16]);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < 4u; ++r) {
+        const float v = simd_sum(acc[r]);
+        if (lane == 0u && row0 + r < p.M) Y[(size_t)slot * p.M + row0 + r] = v;
+    }
+}
+
+kernel void q_gemv_q6k_r4(
+    device const uchar* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    device const uint* ids [[buffer(3)]],
+    constant QGemvParams& p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint slot = tg.y;
+    if (slot >= p.n_slots) return;
+    const uint row0 = (tg.x * 4u + sg) * 4u;
+    if (row0 >= p.M) return;
+    const uint e = ids[slot];
+    const uint nb = p.K >> 8u;
+    const uint lpb = 32u / nb;
+    const uint b = lane / lpb;
+    const uint sub = lane - b * lpb;
+    const device float* xs = X + (size_t)slot * p.x_stride;
+    const device uchar* wbase = W + (size_t)e * p.expert_bytes + (size_t)row0 * p.row_stride;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (b < nb) {
+        const uint q = sub & 3u;
+        const uint g = sub >> 2u;
+        const uint ng = lpb >> 2u;
+        const uint lpc = 32u / ng;
+        const uint lstart = g * lpc;
+        const uint nibble = q >> 1u;
+        const uint qlo = q & 1u;
+        const device float* xb = xs + (size_t)b * 256u;
+        float dr[4];
+        #pragma unroll
+        for (uint r = 0; r < 4u; ++r) {
+            if (row0 + r < p.M) {
+                const device uchar* block = wbase + (size_t)r * p.row_stride + (size_t)b * 210u;
+                dr[r] = float(*(const device half*)(block + 208u));
+            } else {
+                dr[r] = 0.0f;
+            }
+        }
+        #pragma unroll
+        for (uint hp = 0; hp < 2u; ++hp) {
+            const uint qlbase = hp * 64u;
+            const uint qhbase = 128u + hp * 32u;
+            const uint scbase = 192u + hp * 8u;
+            for (uint li = 0; li < lpc; ++li) {
+                const uint l = lstart + li;
+                const float xv = xb[hp * 128u + q * 32u + l];
+                #pragma unroll
+                for (uint r = 0; r < 4u; ++r) {
+                    if (row0 + r < p.M) {
+                        const device uchar* block = wbase + (size_t)r * p.row_stride + (size_t)b * 210u;
+                        const uint qlb = block[qlbase + l + qlo * 32u];
+                        const uint low = nibble ? (qlb >> 4) : (qlb & 0xFu);
+                        const uint qhb = block[qhbase + l];
+                        const uint high = (qhb >> (2u * q)) & 3u;
+                        const int qv = int(low | (high << 4)) - 32;
+                        const int8_t sc = (int8_t)block[scbase + (l >> 4) + 2u * q];
+                        acc[r] += dr[r] * float(sc) * float(qv) * xv;
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < 4u; ++r) {
+        const float v = simd_sum(acc[r]);
+        if (lane == 0u && row0 + r < p.M) Y[(size_t)slot * p.M + row0 + r] = v;
+    }
 }

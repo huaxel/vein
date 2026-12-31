@@ -357,6 +357,46 @@ test "prefill_passes cover the prompt in wide passes and a last one of 1024" {
     assert prefill_passes(12288).len() == 3
 }
 
+test "qwen TensorOps prefill attention only runs on the first chunk" {
+    // base_pos == 0 with a large enough aligned first chunk uses TensorOps.
+    assert q_attn_tensorops_ok(0, 64, 64)
+    assert q_attn_tensorops_ok(0, 512, 1024)
+    assert q_attn_tensorops_ok(0, 100, 1024)
+    // Later chunks and cached-prefix suffixes must use the base_pos-aware scalar path.
+    assert !q_attn_tensorops_ok(1, 64, 1024)
+    assert !q_attn_tensorops_ok(100, 64, 1024)
+    assert !q_attn_tensorops_ok(512, 512, 1024)
+    assert !q_attn_tensorops_ok(512, 88, 1024)
+    // Chunks under 64 tokens use the scalar path even at base_pos 0.
+    assert !q_attn_tensorops_ok(0, 63, 1024)
+    assert !q_attn_tensorops_ok(0, 0, 1024)
+}
+
+test "qwen TensorOps prefill attention requires ceil32(t) <= max_ctx" {
+    assert q_attn_npad(0) == 0
+    assert q_attn_npad(1) == 32
+    assert q_attn_npad(32) == 32
+    assert q_attn_npad(33) == 64
+    assert q_attn_npad(64) == 64
+    assert q_attn_npad(65) == 96
+    assert q_attn_npad(100) == 128
+    assert q_attn_npad(512) == 512
+    // N=100 with max_ctx=101 pads to 128 > 101, so it must fall back to scalar.
+    assert !q_attn_tensorops_ok(0, 100, 101)
+    assert !q_attn_tensorops_ok(0, 100, 127)
+    assert q_attn_tensorops_ok(0, 100, 128)
+    assert !q_attn_tensorops_ok(0, 65, 95)
+    assert q_attn_tensorops_ok(0, 65, 96)
+    assert !q_attn_tensorops_ok(0, 64, 63)
+    assert q_attn_tensorops_ok(0, 64, 64)
+    assert !q_attn_tensorops_ok(0, 512, 511)
+    assert q_attn_tensorops_ok(0, 512, 512)
+    // N=600 in max_ctx=1024: first 512-token chunk uses TensorOps, the 88-token
+    // tail chunk at base_pos=512 uses scalar.
+    assert q_attn_tensorops_ok(0, 512, 1024)
+    assert !q_attn_tensorops_ok(512, 88, 1024)
+}
+
 priv fn gguf_push_u32(mut b: Vec<u8>, v: u32) {
     b.push((v & 255u32).to_u8())
     b.push(((v >> 8) & 255u32).to_u8())

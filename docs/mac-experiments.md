@@ -1,0 +1,824 @@
+# Mac Metal experiment queue
+
+Launch-ready inventory of experiments for the Apple Silicon Metal engine.
+Each item is scoped so it can run in its own worktree and Rex/Pi session, then
+be measured and merged (or reverted) independently.
+
+Host: MacBook Air M5 (Mac17,3), 10-core GPU, 32 GB unified memory, macOS 27.3,
+Metal 4. Models:
+
+- Gemma-4-26B-A4B Q4_0:
+  `~/ai-models/models--ggml-org--gemma-4-26B-A4B-it-GGUF/snapshots/*/gemma-4-26B-A4B-it-Q4_0.gguf`
+- Gemma-4 DFlash draft Q8_0:
+  `.../dflash-gemma-4-26B-A4B-it-Q8_0.gguf`
+- Qwen3.6-35B-A3B UD-IQ4_XS:
+  `~/ai-models/models--unsloth--Qwen3.6-35B-A3B-MTP-GGUF/snapshots/*/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`
+
+Fixed prompts in `/tmp` (recreate if missing with a fixed seed):
+
+- `/tmp/g_ids512.u32` (Gemma 512), `/tmp/g_ids32_now.u32` (Gemma 32),
+  `/tmp/hc2_ids100.u32` (Gemma 100)
+- `/tmp/qfuse_512.u32` (Qwen 512), `/tmp/qfuse_32.u32` (Qwen 32),
+  `/tmp/qfuse_5.u32` (Qwen 5), `/tmp/qids600.u32` (Qwen 600, two chunks)
+- `/tmp/count_ids.u32`, `/tmp/fr_ids.u32`, `/tmp/hc2_ids.u32` (DFlash spec),
+  `/tmp/hc2_chat.json` (chat request)
+
+## Shared rules for every experiment
+
+- **GPU lock:** every command that loads a model or benchmarks must run under
+  `flock -x /tmp/vein-gpu.lock -c '...'`. Only one model may be resident at a
+  time (32 GB RAM).
+- **Quiet host only:** check `uptime` and `ps -Ao pcpu,comm -r | head`.
+  Loaded hosts have produced 3-5x slowdowns. Kernel profiles and paired A/B
+  within one lock session are more reliable than absolute wall numbers.
+- **Build:** `export PATH="$HOME/.blood/bin:$PATH"; blood build phase0.main -o /tmp/vein_<name>`.
+  If `blood` fails only on `blood_gpu/pure/*` `@kernel/@device` attrs under
+  Blood 0.0.28, build in a temp copy with `workspace.blood` members trimmed to
+  `[".", "libs/*", "shared"]`.
+- **Guardrails:** greedy output token-identical on fixed prompts, logits
+  top-1/top-10 parity where applicable, `just check-metal`, `blood lint` on
+  changed files, `just test`, `git diff --check`.
+- **No commit/push** from a worker unless explicitly authorized; leave the
+  verified diff uncommitted in its worktree and report numbers, noise, kept
+  and reverted attempts.
+- **Do not repeat reverted attempts** listed at the bottom.
+
+## Reference engines and what to mine
+
+- **llama.cpp** (`~/projects/inferrax/llama.cpp`): correctness reference,
+  GGUF dequant/layout baseline, DFlash implementation.
+- **MLX / oMLX** (`~/projects/oss-repos/mlx`, `~/projects/oss-repos/omlx`):
+  Metal 4 NAX `matmul2d` tiles (`steel/gemm/nax.h`), skinny QMM
+  (`nax_skinny_qmm.py`), fused Gemma-4 MoE decode patch, chunk-parallel GDN,
+  ANE FFN offload.
+- **Strata** (`~/projects/oss-repos/Strata`): direct-to-fragment dequant
+  (`q4m_mm.metal`), M8 tail/indirect grids, speculative MTP skip/reuse/chain
+  flags, 2048-token prompt chunks, F16 decode GEMVs, concurrent serving.
+- **LiteRT-LM** (`~/projects/ai-inference-bench/experiments/20261219-litert-apple-coreai-vs-llamacpp`):
+  prepacked GPU INT4 layout, whole-graph prefill/decode signatures, compile
+  cache, ANE/Core AI backend.
+- **inferrax** (`~/projects/inferrax/repo`, MIT, Rust + Metal 4.1):
+  `native/quant.metal` `quant_nax_hybrid_128x64` (double-buffered 128x64x32
+  NAX tile, 4 simdgroups, K-split), `quant_simt_q512` (4 rows/SIMD, 16
+  elems/lane decode GEMV), fused NAX SwiGLU epilogue; `native/qwen35.metal`
+  GDN/Hadamard/SwiGLU kernels; `src/dflash2.rs` Dinkelbach adaptive draft
+  depth; `src/quant.rs` on-load MXFP4/NVFP4/int4-row requantization with KLD
+  gate (`examples/quant_kld.rs`); `native/resident_moe.metal` bounded SLRU
+  expert cache for >RAM models.
+- **Splash** (`~/projects/oss-repos/splash`, Apache-2.0):
+  `runtime/metal/kernels/prefill/gdn_blocks.metal` (NAX block GDN prefill),
+  `prefill/gguf_prefill_int8.metal` + `shared/moe_int8.metal` + `decode/
+  linear_gguf_matrix_int8.metal` (int8 prefill tiles on GGUF weights),
+  `decode/linear_gguf_column.metal` (column GEMV with K-splits and fused
+  gate_up), `shared/gguf_repack.metal` (bit-packed GGUF repack), `decode/
+  lane_attention.metal` + `runtime/ops/KvSlotFormat.hpp` (INT8/Q4 KV cache),
+  `runtime/ops/KernelCalibration.*` (per-device kernel selection rules),
+  `prefill/draft_context.metal`, `shared/logit_finish.metal`,
+  `shared/gguf_rotation.metal` (Walsh-Hadamard input rotation before quant),
+  continuous batching / lanes / paged KV / prefix+SSD cache, ANE FFN.
+  Reference code only; write our own Metal kernels and keep notices if adapting.
+- **DwarfStar (`antirez/ds4`)**: `docs/QWEN4_AGENT_QA.md` (1,024-position
+  fixed-text Q4 vs BF16 perplexity + same-top-token % gate and 32k–100k
+  multi-turn coding-agent QA), `EVAL_DATA.md` (curated deterministic eval
+  smoke/hard suites), `docs/SPECULATIVE_DECODING.md` (exact vs opportunistic
+  speculation, `temp > 0` coding benchmarks, confidence pruning, automatic
+  backoff), `docs/QWEN4_35B.md` (disk-backed on-demand BF16 n-gram rows with
+  `--ngrams-in-ram` opt-in, end-to-end BF16 vision encoder), `docs/TESTING.md`
+  and `docs/METAL.md` (model-free GPU kernel/state parity tests and single A/B
+  tuning kill-switch), `README.md` (upfront AI disclosure and `llama.cpp`/GGML
+  attribution).
+
+## Current baseline (committed `main` at `6640487`)
+
+Last known quiet-host numbers (re-measure when host is quiet):
+
+| Workload | vein | Best competitor |
+|---|---:|---:|
+| Gemma-4 decode (Q4 head) | ~19.4 ms/tok (51.6 t/s) | oMLX 48.4, mlx-lm 47.1, llama.cpp 41.6 |
+| Gemma-4 pp512 | ~456 ms (~1122 t/s) | oMLX 1167 warmed, mlx-lm 1040, llama.cpp 961 |
+| Qwen3.6 decode (Q4 dense/head) | ~17.5 ms/tok (57.2 t/s) | oMLX 56.9, mlx-lm 54.1, llama.cpp 42 |
+| Qwen3.6 pp512 | ~512-516 ms (~993-1000 t/s) | mlx-lm 1001, oMLX server ~686 |
+| DFlash spec `fr` / `hc2` | ~46.2 t/s | llama.cpp DFlash ~50 on chat prompt |
+| Qwen MTP chat | ~61 t/s | llama.cpp MTP ~62 |
+
+Landed Mac commits (base for new work):
+
+- `908815e` Gemma MoE repack + prefill kernel tuning
+- `2e5a4cf` Qwen dense/head repack, decode/prefill kernels
+- `774df0c` Qwen IQ4_XS repack + TensorOps prefill attention
+- `ed0ba2c` Gemma fused prefill epilogue, half `xn2` gather, vectorized GELU
+- `a2d08b5` DFlash earlier fallback + deferred injection + streaming fix
+- `145fa7b` Qwen TensorOps attention limited to first chunk
+- `6640487` Qwen TensorOps attention guarded by padded length vs `max_ctx`
+
+## Measurement commands
+
+Qwen (`prefill-bench` arg order is `MODEL IDS [reps] [shader] [max_ctx]`):
+
+```sh
+flock -x /tmp/vein-gpu.lock bash -c '
+  vein qwen prefill-bench "$Q" /tmp/qfuse_512.u32 3 shaders/mac/qwen.metal
+  vein qwen prefill-profile "$Q" /tmp/qfuse_512.u32 shaders/mac/qwen.metal
+  vein qwen bench "$Q" 16 shaders/mac/qwen.metal
+  vein qwen logits "$Q" /tmp/qfuse_32.u32 /tmp/out.f32 shaders/mac/qwen.metal 512
+'
+```
+
+Gemma-4 (`prefill-bench` arg order is `MODEL IDS [shader] [max_layers] [reps]`):
+
+```sh
+flock -x /tmp/vein-gpu.lock bash -c '
+  vein gemma4 prefill-bench "$G" /tmp/g_ids512.u32 shaders/mac/gemma4.metal 0 3
+  vein gemma4 prefill-profile "$G" /tmp/g_ids512.u32 shaders/mac/gemma4.metal 512
+  vein gemma4 bench "$G" 32 shaders/mac/gemma4.metal
+  vein gemma4 prefill "$G" /tmp/g_ids32_now.u32 /tmp/out.f32 shaders/mac/gemma4.metal 512 0
+'
+```
+
+DFlash:
+
+```sh
+flock -x /tmp/vein-gpu.lock bash -c '
+  VEIN_SPEC_PROF=1 vein gemma4 spec "$G" "$D" /tmp/count_ids.u32 32 3 shaders/mac/gemma4.metal shaders/mac/dflash.metal
+  vein gemma4 spec-chat "$G" "$D" /tmp/hc2_chat.json 32 3 shaders/mac/gemma4.metal shaders/mac/dflash.metal
+'
+```
+
+## Experiment catalog
+
+| ID | Experiment | Files in scope | Effort | Impact | Depends on |
+|---|---|---|---:|---|---|
+| E01 | Clean paired baseline and post-fix benchmark | none (measure only) | S | validation | quiet host |
+| E02 | Qwen TensorOps attention with `base_pos > 0` | `qwen.blood`, `shaders/mac/qwen.metal` | M | long prompt / cached prefix | — |
+| E03 | NAX skinny QMM for verify batches (`N <= 16`) | `qwen.blood`, `shaders/mac/qwen.metal` or new `shaders/mac/verify.metal` | M | MTP/DFlash chat | — | DONE kept (dense Q4 + router-half skinny; verify 71.5→55.9 ms at N=4) |
+| E04 | Qwen MoE prepacked affine-INT4 layout (LiteRT-style) | `qwen.blood`, `shaders/mac/qwen.metal` | M-L | Qwen decode + pp512 | — |
+| E05 | Strata-style direct-to-fragment dequant for prefill MoE | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host dispatch | L | pp512 | — |
+| E06 | M8 tail specialization for grouped MoE | `shaders/mac/gemma4.metal`, `gemma4.blood` | M | pp512 small experts | — |
+| E07 | Prompt chunk 1024/2048 | `qwen.blood`, `gemma4.blood`, shaders | S-M | pp512/long prompt | E02 |
+| E08 | Qwen GDN chunk-parallel WY prefill | `shaders/mac/qwen.metal`, `qwen.blood` | L | Qwen pp512 | — |
+| E09 | MTP/DFlash GDN state reuse | `qwen.blood`, `dflash.blood` | S-M | MTP/DFlash | — |
+| E10 | DFlash draft row skip outside attention window | `dflash.blood`, `shaders/mac/dflash.metal` | S-M | long-context spec | — | DONE no keep (no rows outside window; timing noisy) |
+| E11 | FP16 decode GEMVs for IQ4_XS / Q3_K-Q6_K | `shaders/mac/qwen.metal` | M | Qwen decode | quality gate |
+| E12 | Gemma decode bandwidth audit / remaining fusion | `gemma4.blood`, `shaders/mac/gemma4.metal` | M | Gemma decode | — |
+| E13 | Mac batched decode `B=2..8` + adaptive spec | `qwen.blood`, `gemma4.blood`, `dflash.blood`, shaders | XL | aggregate t/s | — |
+| E14 | ANE FFN offload for `B >= 4` | new Metal/CoreAI path | XL | batched decode | E13 |
+| E15 | Metal pipeline/compile disk cache | `mac/metal_ctx.m` | S | cold start | — | DONE no change (macOS Metal cache already warm ~10–20 ms) |
+| E16 | Concurrent requests in one Mac server | `qwen.blood`, `gemma4.blood`, `serve_common.blood` | L | aggregate serving | E13 |
+| E17 | Chunked/cached-prefix prefill regression tests | `phase0_tests.blood`, `qwen.blood` | S | correctness | — | DONE kept (2 pure host VM tests in `just test`, 253/253) |
+| E18 | NAX tile-variant sweep (oMLX variants 0-5) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal` | M | small-M/skinny prefill | E03 |
+| E19 | oMLX fused Gemma-4 MoE decode comparison | `gemma4.blood`, `shaders/mac/gemma4.metal` | M | Gemma decode | — | DONE kept fused decode epilogue (0.68→0.52 ms) |
+| E20 | Speculative draft chain command-buffer audit | `qwen.blood`, `dflash.blood` | S | MTP/DFlash latency | — | DONE already 1 CB/round |
+| E21 | LiteRT whole-graph prefill/decode signature audit | `qwen.blood`, `gemma4.blood`, `mac/metal_ctx.m` | S | startup / request overhead | — | DONE overhead sub-ms; no change |
+| E22 | inferrax-style 4-row/SIMD decode GEMV (`quant_simt_q512`) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal` | M | decode | — | DONE kept (`q_gemv_iq4xs_r4` + `q_gemv_q6k_r4`, ~3% paired decode gain; reverted `iq3s`/`q4`/`half` r4) |
+| E23 | inferrax double-buffered 128x64x32 NAX tile | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal` | M | pp512 | — | DONE no keep (reverted; double-buffered dense n64 did not beat baseline in paired standalone + full profiles) |
+| E24 | Fused SwiGLU/GELU epilogue in NAX gate_up | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host dispatch | M | pp512 | — |
+| E25 | Splash-style int8 prefill tiles on GGUF weights | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | pp512 | — |
+| E26 | Splash column GEMV with K-split (small-batch verify) | `shaders/mac/qwen.metal`, `qwen.blood` | M | MTP/DFlash verify | — |
+| E27 | Adaptive speculative depth (inferrax DFlash2 / Splash) | `dflash.blood`, `qwen.blood` | M | MTP/DFlash chat | — | DONE no keep (reverted; fixed-depth sweep + paired runs showed no adaptive win above noise on short prompts) |
+| E28 | INT8/Q4 KV cache with bf16 queries (Splash) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal` | M | long-context decode/prefill | quality gate |
+| E29 | Per-device kernel calibration/selection (Splash) | `gemma4.blood`, `qwen.blood`, `shaders/mac/*.metal` | M | all shapes | — |
+| E30 | On-load requantization + Hadamard rotation (inferrax/Splash) | `qwen.blood`, `shaders/mac/qwen.metal`, `gemma4.blood` | M-L | decode/quality | KLD gate |
+| E31 | Multi-position PPL/NLL gate + 32k/sampled coding-agent QA (ds4) | `tools/`, `phase0_tests.blood`, `docs/mac.md` | M | quality / honest eval | — |
+| E32 | Sampled spec-decode benchmark, confidence pruning, auto-backoff (ds4) | `dflash.blood`, `qwen.blood`, `docs/mac.md` | M | MTP/DFlash quality & t/s | E27 |
+| E33 | Disk-backed Qwen4 BF16 n-gram table with page-cache row reads (ds4) | `qwen.blood`, GGUF loader | M | 32–64 GB Mac fit | — |
+| E34 | Model-free Metal parity tests + single A/B tuning kill-switch (ds4) | `mac/`, `phase0_tests.blood`, `qwen.blood`, `gemma4.blood` | S-M | test speed & clean A/B | — |
+| E35 | End-to-end vision (`mmproj`) support + README disclosure (ds4) | `qwen.blood`, `gemma4.blood`, `serve_common.blood`, `README.md` | L | multimodal parity & transparency | — |
+| E36 | Two-pass exact W4A8 INT8 `matmul2d` prefill (arXiv:2611.00486) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | pp512 / long prompt | E25 |
+| E37 | DFlash block-diffusion draft trees + pre-draft AMTP control (arXiv:2604.12989, 2610.28619) | `dflash.blood`, `qwen.blood`, `shaders/mac/dflash.metal` | M-L | DFlash / MTP chat | E27 |
+| E38 | Compressed-domain Metal KV: FOSCAR affine folding + deferred FWHT/IsoQuant (arXiv:2611.09722, 2608.08081) | `shaders/mac/qwen.metal`, `shaders/mac/gemma4.metal`, host | M-L | long-context decode/memory | E28 |
+| E39 | INT8 GDN recurrent state for multi-session memory (Hibana, arXiv:2611.10469) | `qwen.blood`, `shaders/mac/qwen.metal` | S-M | multi-session RAM | E31 |
+| E40 | Weight-major MoE decode/verify kernel (MonoMoE, arXiv:2609.04244) | `shaders/mac/gemma4.metal`, `shaders/mac/qwen.metal`, host | L | small-batch verify / decode | E03 |
+| E41 | Shared-memory LUT GEMV for 2–3 bit Qwen experts (FluxBin/ELUTQ, arXiv:2608.15602) | `shaders/mac/qwen.metal`, `qwen.blood` | M | Qwen IQ3_S decode | E22 |
+
+---
+
+## Detailed briefs
+
+### E01 — Clean paired baseline (measurement only)
+
+**Goal:** re-measure the committed tree on a quiet host, including the two
+Qwen attention fixes. Also record long-prompt and cached-prefix suffix checks.
+
+**Do:** run paired ABBA against pre-landing binaries (or commit parents) for
+Qwen pp512/decode/MTP chat, Gemma pp512/decode/DFlash, plus `N=600` prefill vs
+sequential and a qwen `serve` cached-prefix suffix request. Record load average,
+`vm_stat`, and battery/power state.
+
+**Acceptance:** numbers within expected range and no regressions; update
+`docs/mac.md` and `docs/hillclimb-mac.md`.
+
+### E02 — Qwen TensorOps attention for `base_pos > 0`
+
+**Goal:** long prompts (>512 tokens) and cached-prefix suffix prefill currently
+use the scalar 4-query attention after the first chunk. Extend the TensorOps
+QK/softmax/PV path to attend keys `0..base_pos+t-1` with causal mask
+`k <= base_pos + q`.
+
+**Sketch:** pass `base_pos` into QK/softmax/PV; size S/P for `t × (base_pos+t)`
+or tile over the prefix; keep 32-row padding and `max_ctx` guards. Verify
+`N=600`, `N=1024`, and a server cached-prefix suffix with `base_pos >= 64`.
+
+**Acceptance:** attention kernel time and pp512/pp1024 improve; top-1 matches
+sequential, top-10 parity, greedy output unchanged. **Kill:** no measurable
+long-prompt gain or register/buffer pressure regression.
+
+### E03 — NAX skinny QMM for verify batches (`N <= 16`)
+
+**Source:** oMLX `custom_kernels/nax_skinny_qmm.py`.
+
+**Goal:** Qwen MTP verify (`N=4`) and Gemma DFlash verify (`N=4..16`) use
+scalar/grouped GEMVs today. Implement a small-M tensor-unit matmul where a
+threadgroup owns 32 output columns and all rows, reads/dequantizes each weight
+once, splits K across simdgroups, and reduces in threadgroup memory.
+
+**Acceptance:** verify-round time drops, accepted-token throughput improves;
+greedy/spec outputs unchanged. **Kill:** no gain over grouped GEMV or register
+spill.
+
+### E04 — Qwen MoE prepacked affine-INT4 layout (LiteRT-style)
+
+**Source:** LiteRT GPU INT4 (local benchmark: 1.47x llama.cpp Q4_0 decode at
+matched weight size on Gemma-4-E2B, quality 50/96 vs 46/96) and existing Qwen
+IQ4_XS repack.
+
+**Goal:** Qwen routed experts are IQ3_S (gate/up), IQ4_XS/Q6_K (down). Test a
+prepacked affine-INT4 (or Q4_0/Q4_1) conversion for IQ3_S gate/up at load,
+with per-group scales and vectorized `uint4`/`int4` unpack-dot kernels for
+decode and TensorOps tiles for prefill. IQ4_XS repack is already in.
+
+**Acceptance:** Qwen decode > 57.2 t/s and/or pp512 improves; top-1/top-10 and
+greedy parity pass; quality check on a fixed prompt set. **Kill:** IQ3_S layout
+loses block locality or quality degrades beyond gate (past IQ3_S SoA repack
+regressed decode 3.05→3.18 ms and prefill 93→105 ms).
+
+### E05 — Direct-to-fragment dequant for prefill MoE
+
+**Source:** Strata `q4m_mm.metal` / `q4m_moe.metal`; MLX `nax.h` fragments.
+
+**Goal:** bypass threadgroup staging and barriers by decoding Q4_0/IQ blocks
+straight into `matmul2d` right-input cooperative tensor fragments.
+
+**Sketch:** start with Gemma dense or MoE 32-token kernel; decode weights into
+`get_right_input_cooperative_tensor()` and run `op.run`. Keep 64-feature ×
+128-token dense tile as reference; test smaller MoE tile.
+
+**Acceptance:** pp512 kernel profile improves >2%; logits maxdiff 0 at N=32/512;
+no register spill cliff. **Kill:** slower than current 16/32 grouped MoE or
+dense n64.
+
+### E06 — M8 tail specialization for grouped MoE
+
+**Source:** Strata `moe_mm.metal` (`MM_M8_TAIL`, bit-31 tail row) and
+`mm_scan` indirect grids (grid dimensions written on GPU per layer).
+
+**Goal:** experts with 1–8 tokens use an 8-row tail inside the existing grouped
+kernel (no separate bucket dispatch), avoiding 16-row padding waste. Earlier
+separate 8-token bucket regressed; test in-kernel tail flag.
+
+**Acceptance:** pp512/MoE profile improves; logits maxdiff 0 at N=32/100/512.
+**Kill:** no gain or extra dispatch/kernel cost.
+
+### E07 — Prompt chunk 1024/2048
+
+**Source:** Strata prompt chunk default 2048 (4096 gained 2–4% resident M5 Max).
+
+**Goal:** raise prefill chunk size from 512 to 1024/2048; scale `pre_attn_s/p`
+buffers and check chunk-boundary/attention guards. Combine with E02 so long
+chunks keep TensorOps attention.
+
+**Acceptance:** pp512/pp2048 improves, N=600/1024 parity passes, memory within
+budget. **Kill:** buffer memory too large or no gain.
+
+### E08 — Qwen GDN chunk-parallel WY prefill
+
+**Source:** oMLX `custom_kernels/attention/gated_delta.py`, Splash
+`runtime/metal/kernels/prefill/gdn_blocks.metal` (NAX block GDN prefill with
+prepare/scan passes), inferrax `native/qwen35.metal`, plus *cuDNN Linear
+Attention* (arXiv:2611.36424, Nov 2026) and *FlyWheel* (arXiv:2611.01426,
+Nov 2026).
+
+**Goal:** replace the per-head sequential chunk recurrence (~46 ms/512 tokens)
+with chunk-parallel intra-chunk WY (`A`, `X=(I+A)^-1`, `Qeff`, `U0`) plus
+state-recurrent pass independent along `Dv`. Apply the batch-1 kernel
+optimizations from `2611.36424` / `2611.01426`: split along `d_v` (`split-d_v`)
+so low `B×H` still saturates all 10 GPU cores, fuse Q/K L2-norm and
+gate/write-strength transforms into the chunk kernel, load `K^T` once to build
+both `A_kk` and `A_qk`, and reuse `V_new` for state update + intra-chunk output.
+
+**Acceptance:** GDN profile drops; Qwen prefill vs sequential top-1/top-10 and
+greedy parity pass. **Kill:** accuracy drift or slower than current GDN.
+
+### E09 — MTP/DFlash GDN state reuse
+
+**Source:** Strata `STRATA_METAL_GDN_REUSE`.
+
+**Goal:** retain final GDN/conv state from verification so a fully accepted
+speculative window needs no recurrence replay; only roll back when drafts are
+rejected.
+
+**Acceptance:** MTP/DFlash rounds get faster; outputs token-identical. **Kill:**
+no measurable gain or state corruption.
+
+### E10 — DFlash draft row skip outside attention window
+
+**Source:** Strata `STRATA_METAL_MTP_SKIP`, Splash
+`runtime/metal/kernels/prefill/draft_context.metal` (draft context KV prep).
+
+**Goal:** for long contexts, skip draft prompt rows outside the draft attention
+window while preserving mid-prompt checkpoints.
+
+**Acceptance:** long-context `spec-text`/`spec-chat` faster; output unchanged.
+**Kill:** no gain on the tested context lengths.
+
+### E11 — FP16 decode GEMVs for IQ4_XS / Q3_K-Q6_K
+
+**Source:** Strata `STRATA_METAL_F16` (+9–15% decode on M5 Max, top-1 96–97%,
+KL 0.009–0.016, quality suite pass).
+
+**Goal:** inspect exactly which cast to fp16 (activations vs weights) and apply
+to Qwen IQ3_S/IQ4_XS/Q6_K decode if quality gate holds.
+
+**Acceptance:** decode speedup, KL/quality and greedy parity; opt-in if quality
+tradeoff is measurable. **Kill:** quality degradation beyond gate.
+
+### E12 — Gemma decode bandwidth audit / remaining fusion
+
+**Goal:** Gemma decode is near the 121.6 GB/s DRAM ceiling (~113 GB/s
+effective); verify whether fusing `moe_gelu_mul` into gate_up/down or other
+small dispatch/norm work still pays. Profile first; avoid duplicating reverted
+MoE tile attempts.
+
+**Acceptance:** >1% decode gain; logits parity. **Kill:** neutral or any
+routing/rounding drift.
+
+### E13 — Mac batched decode `B = 2..8` + adaptive DFlash/MTP (`RF-16`)
+
+**Goal:** amortize dense and collided MoE weights across users; implement
+`W*(B)` policy (`K=8` at `B=1`, `K=4` at `B=2`, `K<=2`/AR at `B=8`). Compare
+aggregate t/s vs solo and Splash on the same M5. Splash's lane/paged-KV/
+`CommandGraph` design is the closest reference; inferrax's bounded SLRU
+expert cache is the reference for models larger than RAM.
+
+**Acceptance:** aggregate t/s scales; solo `B=1` fast path regression-free;
+output parity. **Kill:** no scaling or memory blowup on 32 GB.
+
+### E14 — ANE FFN offload for `B >= 4` (`RF-17`)
+
+**Source:** Splash experiments (+13–22% at `B=8`); LiteRT Core AI path (ANE
+decode 2.2x slower at `B=1`, long compile).
+
+**Goal:** prototype only after E13; paired warm-clock `B=8` A/B with exact
+output parity. **Kill:** no gain or excessive compile/init cost.
+
+### E15 — Metal pipeline/compile disk cache
+
+**Source:** LiteRT on-disk compile cache (warm init 1.3 s vs 13 s cold).
+
+**Goal:** cache compiled MSL libraries/pipelines keyed by shader hash + device,
+avoid recompiling every process start.
+
+**Acceptance:** second process load faster; no stale-cache correctness risk.
+**Kill:** complexity outweighs startup gain.
+
+### E16 — Concurrent requests in one Mac server
+
+**Source:** Strata `--parallel N` (M5 Max aggregate 85→95–102→115→119–125 t/s
+for 1–4 requests).
+
+**Goal:** multiple slots sharing one engine and scheduler; start after E13 if
+batched decode exists.
+
+**Acceptance:** concurrent requests aggregate throughput; correctness and
+memory within budget.
+
+### E17 — Chunked/cached-prefix prefill regression tests
+
+**Goal:** add automated checks for the two fixed Qwen attention constraints:
+`base_pos > 0` (N=600/1024) and unaligned `max_ctx` (N=100/max_ctx=101). If GPU
+tests are not available in `just test`, add a native/metal-check reference or a
+documented smoke script.
+
+### E18 — NAX tile-variant sweep (oMLX variants 0-5)
+
+**Source:** oMLX `affine_qmm_nax` variant table: 0 = 64x64x64 wm2 wn2, 1 = bm32,
+2 = bm128, 3 = bn128, 4 = bk32, 5 = wm4 wn1.
+
+**Goal:** sweep the small-M/skinny tile shapes for dense and MoE TensorOps
+kernels (especially verify-width `N<=16` and 16-token MoE). Current engine uses
+64x128x32 dense and 16/32-token grouped MoE.
+
+**Acceptance:** one variant beats current kernel times in paired profile runs
+without register spill; logits parity. **Kill:** all variants neutral/slower
+(record the sweep so it is not repeated).
+
+### E19 — oMLX fused Gemma-4 MoE decode comparison
+
+**Source:** oMLX `omlx/patches/gemma4_moe_decode.py`.
+
+**Goal:** compare oMLX's fused Gemma-4 router/gather/combine decode path with
+vein's current Gemma decode kernels. Profile both, identify any fusion or
+layout difference, and test the promising one in `gemma4.blood` /
+`shaders/mac/gemma4.metal`.
+
+**Acceptance:** Gemma decode improves (>1%); logits/top-1 parity. **Kill:** no
+difference or regression.
+
+### E20 — Speculative draft chain command-buffer audit
+
+**Source:** Strata `STRATA_METAL_MTP_CHAIN` (one GPU submission per draft step
+vs one per round) and vein's existing Qwen MTP chain.
+
+**Goal:** verify whether Gemma DFlash and Qwen MTP draft chains encode all
+draft steps in one command buffer, and whether any remaining per-step commit
+or wait can be removed. Check `dflash.blood` `d4_draft` chain and Qwen MTP
+draft chain.
+
+**Acceptance:** draft_ms drops, output identical. **Kill:** already batched or
+no measurable wait overhead.
+
+### E21 — LiteRT whole-graph prefill/decode signature audit
+
+**Source:** LiteRT-LM `.litertlm` signatures (separate compiled prefill and
+decode graphs with an on-disk compile cache) and local M5 measurements
+(GPU INT4 1.47x llama.cpp Q4_0 decode at matched weight size on Gemma-4-E2B;
+~0.48 s per-request fixed cost and ~2 s cold start).
+
+**Goal:** audit whether vein can benefit from separating prefill/decode
+pipeline state or caching compiled graph metadata beyond the E15 Metal compile
+cache. Vein already encodes one command buffer per token and has prompt-prefix
+caching, so the main question is whether per-request setup/encoding overhead
+is measurable at all.
+
+**Acceptance:** measurable reduction in request latency or startup; no
+regression in memory or code complexity. **Kill:** overhead below noise (vein
+already ~0.03 s request setup vs LiteRT ~0.48 s).
+
+### E22 — inferrax-style 4-row/SIMD decode GEMV (`quant_simt_q512`)
+
+**Source:** inferrax `native/quant.metal` `quant_simt_q512` (4 output rows per
+SIMDgroup, 16 elements per lane, 512-element K step, `uint4` weight loads and
+shared activation loads; supports affine/mxfp/nvfp/int4-row formats).
+
+**Goal:** test whether 4 rows per simdgroup (reusing activation loads across
+rows) beats vein's current Qwen IQ3_S/IQ4_XS/Q4 and Gemma Q4_0 decode GEMVs.
+Qwen decode is ~57 t/s (~17.5 ms/token) and Gemma ~51.6 t/s; bandwidth is the
+main limit, but row-per-lane layouts may reduce instruction and activation
+traffic. Start with the biggest Qwen kernels (`gemv_q4`, `gemv_iq3s`,
+`gemv_iq4xs`) and Gemma `gemv_q4_0_moe_f32x`.
+
+**Acceptance:** decode ms/token drops >1% in paired runs, logits/greedy parity.
+**Kill:** neutral or register pressure reduces occupancy.
+
+### E23 — inferrax double-buffered 128x64x32 NAX tile
+
+**Source:** inferrax `native/quant.metal` `quant_nax_hybrid_128x64_impl`
+(BM=128 tokens, BN=64 features, BK=32, 4 simdgroups, `W_tg[2][64*32]`
+double-buffered weight staging, optional K-split `p.splits`).
+
+**Goal:** vein's dense n64 uses one shared tile with a barrier each K step;
+test double-buffered staging on the dense 128x64 tile (overlap next dequant
+with current `op.run`). Earlier MoE double-buffering hurt N=512 occupancy, so
+test dense first and report register/occupancy effect. Also evaluate K-split
+for skinny N and verify/shape variants.
+
+**Acceptance:** dense profile improves >2%, logits maxdiff 0. **Kill:** no
+gain or occupancy regression.
+
+### E24 — Fused SwiGLU/GELU epilogue in NAX gate_up
+
+**Source:** inferrax `native/quant.metal` fused NAX SwiGLU kernels
+(`silu(A @ Wg^T) * (A @ Wu^T)` in-kernel, zero intermediate scratch); Splash
+`shared/moe_gguf.metal`/`moe_int8.metal` with `softcapped_swiglu`.
+
+**Goal:** fuse the gate/up GELU/SwiGLU multiply into the grouped/dense gate_up
+TensorOps output store instead of writing gate/up scratch and running
+`moe_gelu_mul_batch` / `gelu_mul_batch` (Qwen ~6-9 ms, Gemma ~2-7 ms at
+pp512). Verify whether a fused epilogue can read both gate and up results in
+the same threadgroup (or tile pair) without extra scratch.
+
+**Acceptance:** prefill profile drops and logits maxdiff 0 / routing stable.
+**Kill:** no measurable scratch/traffic win or rounding changes routing.
+
+### E25 — Splash-style int8 prefill tiles on GGUF weights
+
+**Source:** Splash `prefill/gguf_prefill_int8.metal`,
+`shared/moe_int8.metal`, `decode/linear_gguf_matrix_int8.metal` (int8
+activations with GGUF weights, rows quantized once per chunk, int8 down pass,
+softcapped SwiGLU).
+
+**Goal:** int8 `matmul2d` runs at higher throughput than fp16 on Metal 4.
+Test an int8 prefill tile for GGUF Q4_0 (Gemma) and IQ3_S/IQ4_XS/Q6_K (Qwen):
+quantize activation rows per chunk, dequant weights into int8 fragments, run
+int8 TensorOps, apply scales per group. Earlier naive i8i8 standalone test
+gave 5.46 TFLOPS; verify hardware int8 tile rates and scaling rules before
+committing to the full path.
+
+**Acceptance:** pp512 improves >3% with quality/top-1 parity. **Kill:** int8
+tile throughput does not beat fp16 on this M5 or quality degrades.
+
+### E26 — Splash column GEMV with K-split (small-batch verify)
+
+**Source:** Splash `decode/linear_gguf_column.metal` (one lane per output
+column, K split across simdgroups, split-reduce in simdgroup order, fused
+gate_up epilogue).
+
+**Goal:** alternative to E03 NAX skinny QMM for verify/small-batch shapes:
+test a column GEMV with K-splits for Qwen dense/router/head and grouped MoE at
+`N=4..16`; compare against grouped GEMV and TensorOps small tile.
+
+**Acceptance:** verify-round time drops, MTP/DFlash throughput improves,
+outputs identical. **Kill:** slower than existing grouped GEMV.
+
+### E27 — Adaptive speculative depth (inferrax DFlash2 / Splash)
+
+**Source:** inferrax `src/dflash2.rs` `DepthModel` + `choose_optimal_depth`
+(renewal-reward estimator over draft confidence and empirical per-depth
+latency; Dinkelbach ratio maximization; `observe_verify` updates); Splash
+DFlash2 adaptive depth.
+
+**Goal:** vein uses fixed draft depth (default 3) plus fallback thresholds.
+Add an online depth selector that estimates acceptance probability per depth
+from draft confidence and measures per-depth verify latency, choosing the
+depth maximizing expected tokens per unit time. Apply to Gemma DFlash and
+Qwen MTP; keep a safe min/max and fall back when uncertain.
+
+**Acceptance:** chat throughput improves on both high- and low-acceptance
+prompts, greedy output token-identical. **Kill:** no gain or instability.
+
+### E28 — INT8/Q4 KV cache with bf16 queries (Splash)
+
+**Source:** Splash `decode/lane_attention.metal` (`attention_q8_lanes`,
+`attention_q4_lanes_kv2_g16_d128`), `--kv-format` docs (99.2% top-1 vs 99.45%
+bf16 on M5 Pro).
+
+**Goal:** vein uses f16 KV for Qwen/Gemma. Test int8 KV with bf16/f16 queries
+in decode and prefill attention: halves KV traffic/memory for long contexts.
+Quality gate: top-1/top-10 and greedy parity on long prompts, and a KL/quality
+check on a fixed prompt set.
+
+**Acceptance:** long-context decode/prefill faster with acceptable quality;
+opt-in flag if quality tradeoff is measurable. **Kill:** quality beyond gate or
+no speed gain.
+
+### E29 — Per-device kernel calibration/selection (Splash)
+
+**Source:** Splash `runtime/ops/KernelCalibration.hpp` / `KernelSelection.*`
+(measured rules for K-splits, tile choice, int8 vs bf16, shared-stage
+threshold, prefill-from-threadgroups; device class table).
+
+**Goal:** vein hardcodes grids/tiles/splits per model. Add a small calibration
+step (cached per device) that measures candidate variants for representative
+shapes (dense, grouped MoE, head, attention) and selects the fastest safe
+variant at load/start. Start with K-split count and tile selection; keep
+defaults when calibration is skipped.
+
+**Acceptance:** selects best variant on this M5 and does not regress quiet
+baseline; calibration time bounded. **Kill:** complexity outweighs gains.
+
+### E30 — On-load requantization + Hadamard rotation (inferrax/Splash)
+
+**Source:** inferrax `src/quant.rs` + `examples/quant_kld.rs` (MXFP4/NVFP4/
+int4-row/int8-row on-load quant with KLD/top-k gate); Splash
+`shared/gguf_rotation.metal` (Walsh-Hadamard input rotation before quant).
+
+**Goal:** vein converts Qwen dense/head to Q4_0 and Gemma head to Q4_0. Test
+int4-row affine quant for Qwen dense/head and optionally IQ3_S routed experts,
+plus Walsh-Hadamard rotation of activations/weights before quantization to
+recover accuracy at 4-bit. Measure KLD/top-1/greedy on a fixed prompt set.
+
+**Acceptance:** decode/prefill improves and quality gate passes (documented
+KLD/top-1); keep opt-in if tradeoff. **Kill:** quality loss beyond gate or no
+speed gain.
+
+### E31 — Multi-position PPL/NLL gate + 32k/sampled coding-agent QA (ds4)
+
+**Source:** DwarfStar `docs/QWEN4_AGENT_QA.md` (1,024 fixed-text predictions
+across 128/512/768/4,096-token C/Python/README prefixes reporting perplexity
+and same-top-token %), `EVAL_DATA.md` (curated deterministic smoke/hard eval
+sets), and `QA_BEFORE_RELEASES.md`.
+
+**Goal:** close our short-prompt/greedy blind spot and operationalize the
+multi-position NLL + standard-error gate from `docs/roofline.md` (replacing
+single-position `KL <= 0.01`, which sits at Qwen4's ~0.009 noise floor). Add a
+reproducible fixed-text NLL/PPL + same-top-1 harness (enabling re-tests like
+`RF-09`) plus a small deterministic eval and a multi-turn 32k `temp > 0`
+coding-agent QA run with an independent grader.
+
+**Acceptance:** harness runs reproducibly against a reference baseline with
+NLL ± SE and top-1 agreement reported; `docs/mac.md` includes long-context and
+`temp > 0` numbers alongside `pp512`/`tg64`. **Kill:** N/A (evaluation
+infrastructure; keep scope small and fast enough to run before releases).
+
+### E32 — Sampled spec-decode benchmark, confidence pruning, and auto-backoff (ds4)
+
+**Source:** DwarfStar `docs/SPECULATIVE_DECODING.md` (explicit exact vs
+opportunistic speculative sampling, `temp=1.0, top_p=0.95` high-reasoning
+coding benchmarks, `--dspark-confidence` pruning threshold, automatic backoff
+when drafting stops paying off).
+
+**Goal:** complement E27 (adaptive depth) by benchmarking DFlash and Qwen MTP
+under realistic sampled reasoning/coding workloads (`temp > 0`), separating
+exact vs opportunistic verification clearly in reports, adding draft-confidence
+pruning, and automatically backing off to plain decode when acceptance drops
+below break-even.
+
+**Acceptance:** sampled (`temp > 0`) coding/reasoning throughput improves on
+high-acceptance prompts and stays within noise of plain decode on
+low-acceptance prompts; exact mode preserves target distribution. **Kill:**
+confidence pruning or backoff adds overhead without protecting low-acceptance
+prompts.
+
+### E33 — Disk-backed Qwen4 BF16 n-gram table with page-cache row reads (ds4)
+
+**Source:** DwarfStar `docs/QWEN4_35B.md` (reads only requested rows of the
+38.15 GiB BF16 n-gram table directly from GGUF via the OS page cache by
+default, with `--ngrams-in-ram` as opt-in and one shared BF16 row decoder).
+
+**Goal:** allow full Qwen4-35B-A3B (with its 38.15 GiB n-gram table) to run on
+32–64 GB Macs without pinning the table in unified memory. Stream requested
+rows from the GGUF file on demand, keep an opt-in resident mode for larger-RAM
+hosts, and share one BF16 row decoder across paths.
+
+**Acceptance:** full Qwen4-35B-A3B runs within 32 GB RAM with logits/greedy
+parity against resident n-gram lookup and documented decode overhead. **Kill:**
+disk/page-cache latency makes decode unusable even on warm working sets.
+
+### E34 — Model-free Metal parity tests + single A/B tuning kill-switch (ds4)
+
+**Source:** DwarfStar `docs/TESTING.md` (`test_session_state_gpu`,
+`test_mxfp4_metal`, `test_mmq_parity.cu` verifying kernels/state without
+loading a 15–60 GB GGUF) and `docs/METAL.md` (`DS4_METAL_DISABLE_MISTRAL5_TUNING=1`
+single kill-switch for clean same-prompt A/B comparisons).
+
+**Goal:** add fast standalone Metal parity tests for our quantized GEMV/NAX,
+GDN, attention, and session-state kernels using synthetic tensors (no multi-GB
+GGUF download/load), and expose a single env var (e.g.
+`VEIN_METAL_DISABLE_TUNING=1`) to toggle tuned device-specific paths on/off
+for paired A/B checks on the same prompt and chunk size.
+
+**Acceptance:** standalone Metal parity suite runs in seconds under
+`just check-metal` (or a dedicated GPU smoke target) and catches known-bad
+kernel/state regressions; single kill-switch produces clean A/B comparisons.
+**Kill:** maintenance cost of synthetic fixtures exceeds value (keep focused on
+high-churn kernels and state layouts).
+
+### E35 — End-to-end vision (`mmproj`) support + README disclosure (ds4)
+
+**Source:** DwarfStar `docs/QWEN4_35B.md` (end-to-end BF16 vision encoder
+instead of stripping vision) and `README.md` (upfront AI full disclosure and
+`llama.cpp`/GGML attribution).
+
+**Goal:** wire multimodal image input (`mmproj` / vision encoder + OpenAI and
+Anthropic image content blocks in `serve`) for Gemma-4 and Qwen4 so `vein` is
+not text-only, and add an explicit AI-assistance disclosure and
+`llama.cpp`/GGML credit in `README.md`.
+
+**Acceptance:** image prompts produce verified outputs matching reference
+engines on both CLI and HTTP server; `README.md` clearly documents AI usage
+and upstream credits. **Kill:** defer vision kernel optimization if memory
+budget on 32 GB Air is tight, but keep correctness path functional.
+
+### E36 — Two-pass exact W4A8 INT8 `matmul2d` prefill (arXiv:2611.00486)
+
+**Source:** *Integer-Exact Microscaling* (arXiv:2611.00486, Oct 2026) and
+*BaseRT on Apple M5 Neural Accelerators* (arXiv:2607.19438, Jul 2026, benchmark
+reference for Gemma-4-26B-A4B and Qwen3.6-35B-A3B).
+
+**Goal:** refine E25/E24 with the M5-specific finding from `2611.00486`:
+unpacking 4-bit weights *inside* the GEMM K-loop ran `0.39–0.48×` FP16 on M5,
+whereas unpacking once per layer into a recycled `N×K` INT8 scratch buffer +
+plain INT8 `matmul2d` (fused RMSNorm→per-token INT8 activation quant,
+interleaved gate/up pairs with in-register SwiGLU/GELU) beat MLX MXFP4 by
+`1.43–1.72×` on dense prefill and `1.14–1.36×` on 35B-A3B MoE prefill
+(switching to two-pass when average rows per expert ≥ 256). Test first on
+dense prefill projections with an integer-multiplier / shift-scaled 4-bit
+on-load layout (reusing E30's KLD/NLL gate) and compare against fp16 NAX.
+
+**Acceptance:** dense/MoE pp512 improves >5% over current NAX fp16 with
+E31 NLL/top-1 gate passing. **Kill:** scratch bandwidth or GGUF-to-int8
+conversion erases INT8 `matmul2d` win on 32 GB M5 Air.
+
+### E37 — DFlash block-diffusion draft trees + pre-draft AMTP control (arXiv:2604.12989, 2610.28619)
+
+**Source:** *Accelerating Speculative Decoding with Block Diffusion Draft
+Trees* (arXiv:2604.12989, Apr 2026) and *Adaptive Multi-Token Prediction
+(AMTP)* (arXiv:2610.28619, Oct 2026).
+
+**Goal:** extend E27/E32 on two drop-in axes (no draft retraining):
+1. Build a small draft tree from DFlash's single-pass block logits and verify
+   with a tree attention mask to raise acceptance length `τ` without extra
+   draft forward passes.
+2. For sampled exact verification (`temp > 0`), ensure adaptive horizon
+   selection (`k_t`) is decided *before* drafting (AMTP OGD on per-position
+   rejection hazards + ε-exploration) rather than post-draft pruning, which
+   `2610.28619` shows breaks target-distribution exactness under sampling.
+
+**Acceptance:** higher accepted tokens/round and net tok/s on both greedy and
+sampled (`temp > 0`) chat prompts; exact mode provably preserves target law.
+**Kill:** tree verify overhead on M5 Air outweighs acceptance gain.
+
+### E38 — Compressed-domain Metal KV: FOSCAR affine folding + deferred FWHT/IsoQuant (arXiv:2611.09722, 2608.08081)
+
+**Source:** *FOSCAR* (arXiv:2611.09722, Nov 2026), *RotaryQuant / IsoQuant*
+(arXiv:2608.08081, Aug 2026, Metal 3-bit KV on Gemma-4-26B-A4B &
+Qwen3.6-35B-A3B), *JustFit* (arXiv:2609.17475, Metal Q4 TurboQuant), and
+*Double KV Cache Optimization / Metal PolarQuant* (arXiv:2610.33076, M5 Max).
+
+**Goal:** extend E28 so low-bit KV (4-bit / 3-bit) is compute-efficient in
+Metal decode attention rather than ALU-bound on per-element dequant:
+1. Apply FOSCAR affine folding — fold KV scale/offset into the query/output
+   operands in exact arithmetic instead of per-element `val * scale + offset`.
+2. Keep prefill KV in FP16 and bulk-compress at the prefill→decode boundary
+   (deferred prefill), optionally adding multiplier-free FWHT rotation
+   (Fast-TurboQuant, arXiv:2606.21448) with a single inverse rotation on the
+   aggregated attention output.
+
+**Acceptance:** long-context (4k–32k) decode attention faster and lower memory
+than FP16 KV while passing E31 NLL/retrieval quality gate. **Kill:** ALU or
+rotation overhead cancels bandwidth savings at typical contexts on M5 Air.
+
+### E39 — INT8 GDN recurrent state for multi-session memory (Hibana, arXiv:2611.10469)
+
+**Source:** *Hibana: Fast Agentic Inference on Unified-Memory Devices*
+(arXiv:2611.10469, Nov 2026).
+
+**Goal:** test storing inactive/cached Qwen3.6 GDN recurrent state in INT8
+(instead of FP32/FP16) for cached prefix / multi-session serving on 32 GB
+unified memory, measuring quality drift under E31's multi-position NLL gate.
+
+**Acceptance:** ≥2× session-state memory reduction with negligible NLL/greedy
+drift on cached-prefix continuation. **Kill:** GDN state sensitivity causes
+visible quality degradation even at INT8.
+
+### E40 — Weight-major MoE decode/verify kernel (MonoMoE, arXiv:2609.04244)
+
+**Source:** *MonoMoE: An Efficient Fused Mega-kernel for Quantized MoE
+Decoding* (arXiv:2609.04244, Aug 2026) and *Ada-MK* (arXiv:2605.11581, static
+schedule hoisting).
+
+**Goal:** for small-batch MoE verify (`N = 4..16` in DFlash/MTP) and batched
+decode (E13), flip from token-major grouped GEMM (which sorts/gathers tokens
+into padded expert buckets) to a **weight-major** layout: partition
+threadgroups over expert weight tiles, keep the small token batch in registers
+/ shared memory, and fuse gate/up + activation + down (or at least skip
+expert-local token materialization and padding). Test on Gemma-4 / Qwen3.6
+verify shapes first.
+
+**Acceptance:** MoE verify profile drops >5% vs grouped GEMV/TensorOps at
+`N = 4..16`, logits/greedy parity exact. **Kill:** sparse expert-hit rate on
+256-expert Qwen3.6 causes wasted weight-tile scans or occupancy drops vs
+existing token-major dispatch.
+
+### E41 — Shared-memory LUT GEMV for 2–3 bit Qwen experts (FluxBin/ELUTQ, arXiv:2608.15602)
+
+**Source:** *FluxBin* (arXiv:2608.15602, Aug 2026), *QTEA* (arXiv:2609.00224,
+Sep 2026), and *ELUTQ* (arXiv:2510.19482, Feb 2026).
+
+**Goal:** evaluate whether precomputing small activation dot-product LUTs in
+Metal threadgroup memory (respecting the 32 KB tg_mem cap, e.g. `μ = 4` → 16
+entries per group with scales fused in) beats direct nibble/codebook unpack
+for Qwen3.6's 3-bit (`IQ3_S`) routed expert decode GEMV.
+
+**Acceptance:** `gemv_iq3s` decode time drops >2% in paired runs with
+logits/greedy parity. **Kill:** Metal shared-memory bank conflicts or DRAM
+bandwidth ceiling make LUT lookup neutral/slower than direct register unpack.
+
+---
+
+## Reverted / do not repeat without new evidence
+
+- Gemma 48/64-token MoE buckets; 128-feature/256-token TG tiles; 16/32/48/64
+  buckets; paired 32-token sub-tiles; stride-72 padding; 64-token MoE descriptor.
+- Gemma dense n64 dequant variants (half2 stores, one-block-per-thread, BK=128);
+  fused gate_up+gelu; paired epilogue loads (routing drift); clamped hardware
+  tanh (logits drift); MoE epilogue vectorization that changed reduction order.
+- Qwen IQ3_S SoA repack (decode 3.05→3.18 ms, prefill 93→105 ms); two-K-block
+  MoE barriers (neutral); explicit float4 dense Q4 decode rewrite (neutral);
+  Qwen GDN shared-memory broadcast / float4 loads (neutral or accuracy drift);
+  8-query/6-query attention tiles (register spill).
+- DFlash fused draft kernels, pair-loaded Q4 head, hoisted float2 nibble
+  conversion, half2 Q4 head, 8-simdgroup head, prompt-injection chunking
+  (neutral/slower).
+- Qwen MTP draft depth 2/5 slower than 3/4 on tested prompts; 4/8-token
+  TensorOps tile neutral.
+- DFlash adaptive speculative depth (E27) showed no win above noise over fixed
+  depth in paired runs + fixed-depth sweep on short prompts (reverted; revisit
+  only under longer / sampled `temp > 0` workloads in E32/E37).
+- MoE weight double-buffering hurt N=512 occupancy earlier; dense n64
+  double-buffering (E23) also did not beat baseline in paired standalone and
+  full Gemma profiles (reverted). Int8 prefill tiles (E25 / E36) remain untested
+  and listed above.
+
+## Launch template for a worktree session
+
+```text
+Worktree: ~/worktrees/vein/<branch> (branch <branch>, base main@<sha>)
+Scope files: <files>
+Goal: <experiment>
+Measurement: <frozen command and paired A/B protocol>
+Guardrails: <parity checks, just check-metal, lint, just test, diff check>
+GPU safety: flock -x /tmp/vein-gpu.lock around every model/benchmark command;
+one model resident.
+Deliverable: kept/reverted summary, numbers + noise, guardrails, diff left
+uncommitted (no commit/push).
+```

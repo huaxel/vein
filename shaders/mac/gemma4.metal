@@ -1968,6 +1968,117 @@ kernel void rms_norm_epilogue_moe_batch(
     }
 }
 
+// Fused decode epilogue: dense post_norm_1 + moe combine + post_norm_2 -> ffn,
+// then rms_norm(ffn)*ffn_post_norm + attn_out -> x, rms_norm(x)*next_norm -> xn.
+struct NormMoeFusedDecodeParams {
+    uint n;
+    float eps;
+    float scale;
+    uint n_slots;
+};
+
+kernel void rms_norm_epilogue_moe_fused(
+    device const float* partials [[buffer(0)]],
+    device float* dense [[buffer(1)]],
+    device const float* res_attn [[buffer(2)]],
+    device const float* w_post1 [[buffer(3)]],
+    device const float* w_post2 [[buffer(4)]],
+    device const float* w_post [[buffer(5)]],
+    device const float* w_next [[buffer(6)]],
+    device float* out_x [[buffer(7)]],
+    device float* out_xn [[buffer(8)]],
+    constant NormMoeFusedDecodeParams& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint n = p.n;
+    threadgroup float red[32];
+    // dense post_norm_1 in place (matches rms_norm)
+    float ss0 = 0.0f;
+    for (uint i = tid; i < n; i += 1024u) {
+        const float v = dense[i];
+        ss0 += v * v;
+    }
+    ss0 = simd_sum(ss0);
+    if (lane == 0u) red[sg] = ss0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = red[lane];
+        v = simd_sum(v);
+        if (lane == 0u) red[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv0 = rsqrt(red[0] / float(n) + p.eps);
+    for (uint i = tid; i < n; i += 1024u) {
+        float v = dense[i] * inv0;
+        v *= w_post1[i];
+        dense[i] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // moe combine + post_norm_2 -> ffn (in dense buffer); out_x holds the
+    // combined partial sum until epilogue2 overwrites it with x.
+    float ss = 0.0f;
+    for (uint i = tid; i < n; i += 1024u) {
+        float val = 0.0f;
+        for (uint s = 0; s < p.n_slots; ++s) val += partials[(size_t)s * n + i];
+        out_x[i] = val;
+        ss += val * val;
+    }
+    ss = simd_sum(ss);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = red[lane];
+        v = simd_sum(v);
+        if (lane == 0u) red[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = rsqrt(red[0] / float(n) + p.eps);
+    for (uint i = tid; i < n; i += 1024u) {
+        dense[i] = (out_x[i] * inv * w_post2[i] + dense[i]) * 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // epilogue2: x, xn
+    float ss2 = 0.0f;
+    for (uint i = tid; i < n; i += 1024u) {
+        const float val = dense[i];
+        ss2 += val * val;
+    }
+    ss2 = simd_sum(ss2);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) red[sg] = ss2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = red[lane];
+        v = simd_sum(v);
+        if (lane == 0u) red[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv2 = rsqrt(red[0] / float(n) + p.eps);
+    float ss3 = 0.0f;
+    for (uint i = tid; i < n; i += 1024u) {
+        const float val = (dense[i] * inv2 * w_post[i] + res_attn[i]) * p.scale;
+        out_x[i] = val;
+        ss3 += val * val;
+    }
+    ss3 = simd_sum(ss3);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) red[sg] = ss3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = red[lane];
+        v = simd_sum(v);
+        if (lane == 0u) red[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv3 = rsqrt(red[0] / float(n) + p.eps);
+    for (uint i = tid; i < n; i += 1024u) {
+        out_xn[i] = out_x[i] * inv3 * w_next[i];
+    }
+}
+
 // Fused prefill epilogue: moe combine + post_norm_2 -> ffn, then
 // rms_norm(ffn)*ffn_post_norm + attn_out -> x, rms_norm(x)*next_norm -> xn.
 struct NormMoeFusedParams {

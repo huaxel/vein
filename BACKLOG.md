@@ -152,7 +152,10 @@ wrapper count keeps growing.
 ### 13. macOS Metal engine follow-ups
 
 Open items from the Mac engine work; measurements and architecture are in
-[`docs/mac.md`](docs/mac.md). Keep the GPU-free `just ci` gate green.
+[`docs/mac.md`](docs/mac.md), and the launch-ready experiment queue (sources,
+scope, measurement, guardrails) is in
+[`docs/mac-experiments.md`](docs/mac-experiments.md). Keep the GPU-free
+`just ci` gate green.
 
 - **Gemma-4 pp512 gap vs oMLX:** vein paired profile improved from 478.1 to
   460.9 ms (~3.7% tps, ~1105-1110 t/s in quiet windows) vs oMLX 1051 avg

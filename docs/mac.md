@@ -158,11 +158,17 @@ Follow-up prefill climb: paired profile total 478.1 -> 460.9 ms (about
 +3.7% kernel-sum tps) with logits bit-identical at N=32/100/128/512; quiet
 wall ABBA median 1098.2 -> 1117.8 tps (+1.78%), with host-contended runs
 ranging 975-1068 tps. Details and reverted trials are in
-[`docs/hillclimb-mac.md`](hillclimb-mac.md).
+[`docs/hillclimb-mac.md`](hillclimb-mac.md). The launch-ready backlog of
+remaining Mac experiments is in
+[`docs/mac-experiments.md`](mac-experiments.md).
 
 Decode with the Q4_0 head (fanless M5 clock varies with heat; run in a cool
 window): **20.5 ms/token (48.7 t/s, GPU 19.7 ms / 50.7 t/s)** vs llama.cpp
-24.1 ms/token (41.5 t/s), ~1.17x faster.
+24.1 ms/token (41.5 t/s), ~1.17x faster. The decode epilogue fuses dense
+`ffn_post_norm_1`, MoE combine + `ffn_post_norm_2`, and `rms_norm_epilogue2`
+into one kernel (`rms_norm_epilogue_moe_fused`), removing 60 dispatches per
+token with bit-identical logits at N=32/512; paired epilogue profile time
+dropped from ~0.68 to ~0.52 ms.
 
 **MLX / oMLX comparison (Gemma-4-26B-A4B, 4-bit)** — same M5 window:
 
@@ -357,6 +363,13 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
     sequential agrees on top-1 with 10/10 top-10 overlap and MAE 0.060;
     17/32/100-token chunks also agree on top-1 with 10/10 top-10 overlap;
     greedy and MTP chat output unchanged.
+  - **Small-batch skinny QMM**: for `t <= 16` (MTP verify), dense Q4 and
+    router-half projections use `q_gemm_q4_skinny` / `q_gemm_half_skinny`
+    (32 output columns per threadgroup, 4 simdgroups splitting K and reducing
+    partial tiles in threadgroup memory). N=4 verify profile median dropped
+    from 71.5 to 55.9 ms (`gemm_q4_16` 26.6 -> 17.4 ms); MTP verify minimum
+    691 -> 640 ms. MoE skinny tiles, a t8 task path, and a skinny head were
+    tried and reverted (slower or occupancy regression).
   - **Fallback**: `VEIN_Q4 != 31` (or `VEIN_PREFILL=0`) takes the sequential
     decode loop for prefill, useful for debugging and exact dense-Q8 runs.
 - **MTP speculative decode (greedy)**: the local GGUF's `blk.40` nextn block

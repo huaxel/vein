@@ -128,6 +128,7 @@ pub struct G4Engine {
     pub p_norm_epi3: u64,
     pub p_norm_epi2: u64,
     pub p_norm_epi_moe: u64,
+    pub p_norm_epi_moe_fused_dec: u64,
     pub p_qkv_post: u64,
     pub p_router_gemv: u64,
     pub p_gemm: u64,
@@ -485,6 +486,7 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let p_norm_epi3 = metal_pipe_new(ctx, lib, "rms_norm_epilogue3")?
     let p_norm_epi2 = metal_pipe_new(ctx, lib, "rms_norm_epilogue2")?
     let p_norm_epi_moe = metal_pipe_new(ctx, lib, "rms_norm_epilogue_moe")?
+    let p_norm_epi_moe_fused_dec = metal_pipe_new(ctx, lib, "rms_norm_epilogue_moe_fused")?
     let p_qkv_post = metal_pipe_new(ctx, lib, "qkv_post")?
     let p_router_gemv = metal_pipe_new(ctx, lib, "router_gemv")?
     let p_gemm = metal_pipe_new(ctx, lib, "gemm_q4_0_f32x")?
@@ -627,7 +629,7 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
     let e = G4Engine {
         cfg, ctx, wbuf, mapped, lib, layers, tok_embd, tok_embd_row, head_q4, output_norm, rope_freqs, has_rope_freqs,
         p_norm, p_attn, p_moe_gelu_mul,
-        p_gemv_q4, p_gemv_q8, p_moe_gu, p_moe_down, p_embed, p_qkv, p_gate_up, p_moe_gu_gelu, p_argmax_partial, p_argmax_final, p_router_select, p_norm_epi3, p_norm_epi2, p_norm_epi_moe, p_qkv_post, p_router_gemv, p_gemm,
+        p_gemv_q4, p_gemv_q8, p_moe_gu, p_moe_down, p_embed, p_qkv, p_gate_up, p_moe_gu_gelu, p_argmax_partial, p_argmax_final, p_router_select, p_norm_epi3, p_norm_epi2, p_norm_epi_moe, p_norm_epi_moe_fused_dec, p_qkv_post, p_router_gemv, p_gemm,
         p_embed_batch, p_qkv_post_batch, p_rope_table_batch, p_norm_epi3_batch, p_norm_epi2_batch,
         p_norm_epi_moe_batch, p_norm_epi_moe_fused, p_router_select_batch, p_moe_gelu_batch, p_gelu_batch,
         p_moe_group, p_f32_to_half, p_gemm_tensor, p_gemm_tensor_n64,
@@ -876,7 +878,6 @@ pub fn g4_forward(mut e: G4Engine, token: u32, pos: u64) -> () needs { MetalSys,
         let gu_gx = ((n_ff + 3u64) / 4u64).to_u32()
         g4_dispatch(mut e, e.p_gate_up, [e.wbuf.h, e.wbuf.h, e.xn.h, e.act.h], [L.ffn_gate, L.ffn_up, 0u64, 0u64], gu_gx, 1u32, 1u32, 128u32, 1u32, 1u32, gup[..])?
         g4_gemv_q4(mut e, L.ffn_down, e.act, 0u64, e.ffn, 0u64, n_embd, n_ff)?
-        g4_norm(mut e, e.ffn, 0u64, L.ffn_post_norm_1, e.ffn, 0u64, 1u64, n_embd, 1u32)?
         // MoE: router(attn_out) -> gate_up(xn2) -> gelu_mul -> down
         let inv_sqrt = 1.0f32 / std.f32.sqrt(n_embd.to_f32())
         let rgp = g4_params([n_embd.to_u32(), cfg.n_expert.to_u32(), cfg.eps.to_bits(), inv_sqrt.to_bits()])
@@ -897,15 +898,14 @@ pub fn g4_forward(mut e: G4Engine, token: u32, pos: u64) -> () needs { MetalSys,
         let mdp = g4_params([n_embd.to_u32(), n_ff_exp.to_u32(), dn_rs.to_u32(), dn_eb.to_u32(), n_slots.to_u32(), 0u32])
         let dn_gx = ((n_embd + 3u64) / 4u64).to_u32()
         g4_dispatch(mut e, e.p_moe_down, [e.wbuf.h, e.moe_act.h, e.moe_part.h, e.router_ids.h, e.router_wts.h], [L.down_exps, 0u64, 0u64, 0u64, 0u64], dn_gx, n_slots.to_u32(), 1u32, 128u32, 1u32, 1u32, mdp[..])?
-        // ffn = ffn + rms_norm(sum(partials)) * ffn_post_norm_2
-        let mnp = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(1.0f32), n_slots.to_u32()])
-        g4_dispatch(mut e, e.p_norm_epi_moe, [e.moe_part.h, e.ffn.h, e.wbuf.h, e.ffn.h],
-            [0u64, 0u64, L.ffn_post_norm_2, 0u64], 1u32, 1u32, 1u32, 1024u32, 1u32, 1u32, mnp[..])?
+        // dense post_norm_1 + moe combine + post_norm_2 -> ffn; then
         // x = (rms_norm(ffn)*ffn_post_norm + attn_out)*layer_scale; xn = rms_norm(x)*next_norm
         let next_w = if il + 1u64 < cfg.n_layer { e.layers[il + 1u64].attn_norm } else { e.output_norm }
-        let e2p = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), 0u32])
-        g4_dispatch(mut e, e.p_norm_epi2, [e.ffn.h, e.attn_out.h, e.wbuf.h, e.wbuf.h, e.x.h, e.xn.h],
-            [0u64, 0u64, L.ffn_post_norm, next_w, 0u64, 0u64], 1u32, 1u32, 1u32, 1024u32, 1u32, 1u32, e2p[..])?
+        let mnp = g4_params([n_embd.to_u32(), cfg.eps.to_bits(), std.f32.to_bits(L.layer_scale), n_slots.to_u32()])
+        g4_dispatch(mut e, e.p_norm_epi_moe_fused_dec,
+            [e.moe_part.h, e.ffn.h, e.attn_out.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.wbuf.h, e.x.h, e.xn.h],
+            [0u64, 0u64, 0u64, L.ffn_post_norm_1, L.ffn_post_norm_2, L.ffn_post_norm, next_w, 0u64, 0u64],
+            1u32, 1u32, 1u32, 1024u32, 1u32, 1u32, mnp[..])?
         il += 1u64
     }
 
@@ -935,6 +935,7 @@ pub fn g4_free(mut e: G4Engine) needs { MetalSys } {
     metal_pipe_free(e.p_norm_epi3)
     metal_pipe_free(e.p_norm_epi2)
     metal_pipe_free(e.p_norm_epi_moe)
+    metal_pipe_free(e.p_norm_epi_moe_fused_dec)
     metal_pipe_free(e.p_qkv_post)
     metal_pipe_free(e.p_router_gemv)
     metal_pipe_free(e.p_gemm)
@@ -1236,6 +1237,7 @@ priv fn g4_pipe_name(e: G4Engine, pipe: u64) -> str {
     if pipe == e.p_norm_epi3 { return "rms_norm_epilogue3" }
     if pipe == e.p_norm_epi2 { return "rms_norm_epilogue2" }
     if pipe == e.p_norm_epi_moe { return "rms_norm_epilogue_moe" }
+    if pipe == e.p_norm_epi_moe_fused_dec { return "rms_norm_epilogue_moe_fused" }
     if pipe == e.p_qkv_post { return "qkv_post" }
     if pipe == e.p_router_gemv { return "router_gemv" }
     if pipe == e.p_gemm { return "gemm_q4_0_f32x" }
