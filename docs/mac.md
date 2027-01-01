@@ -671,6 +671,14 @@ state ~43 MB).
   supported; static endpoints still respond while requests are active. With
   identical 64-token chat prompts, aggregate throughput is 38.8 t/s at B=1,
   63.0 t/s at B=2, and 67.8 t/s at B=4 (including HTTP and prefill overhead).
+- **Qwen batched decode (E13b)**: `q_decode_batch` runs B=2..8 sequences with
+  separate GDN, conv and KV state. It is not wired to the server yet. With the
+  same token in every row, which is the best case for expert sharing, one noisy
+  run gave 43.4 t/s at B=1, 49.2 at B=2, 78.0 at B=4 and 73.4 at B=8. Other
+  runs put B=4 at 68.6 and B=8 between 75.1 and 107.8. Greedy tokens match
+  plain decode. Logits differ by up to 0.006 on one test stream and 1.3 on
+  another. The second stream drifts as much when every row is identical, so
+  the drift does not come from mixing sequences.
 - **Batched decode (E13)**: `gemma4_decode_batch` runs B=1..8 sequences with
   per-sequence KV caches; batch Q4_0 dense GEMV and float-input grouped MoE
   GEMV reuse each weight block across the batch, `attention_decode_seq` handles
