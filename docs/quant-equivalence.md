@@ -321,8 +321,12 @@ gfx1151 against a synthetic expert tensor written by
 | boundary quant bytes, f16-safe scales | 512/512 pass | 4.60e-5 | 1.95e-3 |
 | boundary corpus, `d` = largest finite f16 | 54/512 | — | — |
 
-At K=2048 the kernel spends 2.2% of the budget the derivation allows. That is
-the first hardware measurement of that constant.
+Every shipped variant was checked, not just the one the sweep uses: v1 BM=64 at
+4.25e-5, v2 BM=64 at 3.31e-5, v2 BM=128 at 4.04e-5 and v2 BM=256 at 3.64e-5, all
+512/512. At K=2048 the kernel spends 2.2% to 2.9% of the budget the derivation
+allows. That is the first hardware measurement of that constant. The f16-range
+boundary below belongs to the staging rather than to a variant: the same corpus
+fails v1 with 458 non-finite samples and v2 with 473.
 
 The single width above is not the claim, so the same probe was run at every
 width vein actually uses. The derived bound is worst case (first-order, every

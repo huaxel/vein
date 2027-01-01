@@ -282,7 +282,9 @@ reporting bug, now fixed: NaN never exceeds a running maximum, so the failing ru
 printed a reassuring 7.55e-5 beside FAIL. `routed_probe.blood` now counts
 non-finite sampled outputs. The sweep was then run at every width vein uses
 (`just routed-widths-remote`): K = 256, 512, 1024, 2048, 4096, 5632, 8192 all
-pass, at 9.52e-5 down to 1.76e-5 of `mag`, i.e. 20x to 111x inside the gate. The
+pass (and all four shipped variants — v1 BM=64, v2 BM=64/128/256 — pass at
+3.31e-5 to 4.25e-5, while the boundary corpus fails both versions, so the f16
+limit is the staging rather than a variant), at 9.52e-5 down to 1.76e-5 of `mag`, i.e. 20x to 111x inside the gate. The
 measured error falls as 1/sqrt(K) (5.4x over the range against 5.66x predicted)
 while the derived bound rises, so the worst-case margin (3.88x down to 2.00x) and
 the real margin (20x up to 111x) move in opposite directions.

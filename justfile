@@ -159,26 +159,33 @@ kernels-verify-remote host="fram":
     rsync -a --exclude=.git ./ "{{host}}:vein/"
     ssh "{{host}}" 'cd vein && export PATH="$HOME/.blood/bin:$PATH" && blood_gpu/build_pure.sh "$HOME/vein-kernels" >/dev/null && blood_gpu/verify_pure.sh "$HOME/vein-kernels"'
 
-# Run shaders/routed_q4k.comp on a remote GPU against synthetic expert tensors:
-# realistic weights (must pass) and the boundary corpus whose scales overflow
-# the kernel's f16 staging (must report non-finite outputs).
+# Run every shipped variant of shaders/routed_q4k.comp on a remote GPU against
+# synthetic expert tensors: realistic weights (all must pass) and the boundary
+# corpus whose scales overflow the kernel's f16 staging (must report non-finite).
 routed-probe-remote host="fram":
     out=$(mktemp -d -t vein-routed.XXXXXX) \
     && trap 'rm -rf "$out"' EXIT \
-    && python3 tools/synth_routed_gguf.py --out "$out/real.gguf" --corpus realistic >/dev/null \
-    && python3 tools/synth_routed_gguf.py --out "$out/fuzz.gguf" --corpus fuzz >/dev/null \
+    && python3 tools/synth_routed_gguf.py --out "$out/m64.gguf" --m 64 --corpus realistic >/dev/null \
+    && python3 tools/synth_routed_gguf.py --out "$out/m128.gguf" --m 128 --corpus realistic >/dev/null \
+    && python3 tools/synth_routed_gguf.py --out "$out/m256.gguf" --m 256 --corpus realistic >/dev/null \
+    && python3 tools/synth_routed_gguf.py --out "$out/fuzz.gguf" --m 64 --corpus fuzz >/dev/null \
     && rsync -a --exclude=.git ./ "{{host}}:vein/" \
-    && scp -q "$out/real.gguf" "{{host}}:/tmp/vein-real.gguf" \
+    && scp -q "$out/m64.gguf" "{{host}}:/tmp/vein-m64.gguf" \
+    && scp -q "$out/m128.gguf" "{{host}}:/tmp/vein-m128.gguf" \
+    && scp -q "$out/m256.gguf" "{{host}}:/tmp/vein-m256.gguf" \
     && scp -q "$out/fuzz.gguf" "{{host}}:/tmp/vein-fuzz.gguf" \
     && ssh "{{host}}" 'cd vein && export PATH=$HOME/.blood/bin:$PATH; \
       cc=$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang; \
       lib=$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib; \
       icd=$(nix build --no-link --print-out-paths "nixpkgs#mesa^out")/share/vulkan/icd.d/radeon_icd.x86_64.json; \
       BLOOD_CC=$cc LIBRARY_PATH=$lib blood build --release -o $HOME/vein-radv/vein >/dev/null; \
-      echo "== realistic (f16-safe scales)"; \
-      VK_ICD_FILENAMES=$icd $HOME/vein-radv/vein routed-probe /tmp/vein-real.gguf blk.0.ffn_gate_exps.weight 64 2 2 1 64 | grep check:; \
-      echo "== boundary corpus (scales 1008x f16 max)"; \
-      VK_ICD_FILENAMES=$icd $HOME/vein-radv/vein routed-probe /tmp/vein-fuzz.gguf blk.0.ffn_gate_exps.weight 64 2 2 1 64 2>/dev/null | grep check: || true'
+      probe() { VK_ICD_FILENAMES=$icd $HOME/vein-radv/vein routed-probe "$@" 2>/dev/null | grep check:; }; \
+      echo "== v1 BM=64 realistic"; probe /tmp/vein-m64.gguf blk.0.ffn_gate_exps.weight 64 2 2 1 64; \
+      echo "== v2 BM=64 realistic";  probe /tmp/vein-m64.gguf blk.0.ffn_gate_exps.weight 64 2 2 2 64; \
+      echo "== v2 BM=128 realistic"; probe /tmp/vein-m128.gguf blk.0.ffn_gate_exps.weight 64 2 2 2 128; \
+      echo "== v2 BM=256 realistic"; probe /tmp/vein-m256.gguf blk.0.ffn_gate_exps.weight 64 2 2 2 256; \
+      echo "== v1 BM=64 boundary corpus (scales 1008x f16 max, expected to fail)"; \
+      probe /tmp/vein-fuzz.gguf blk.0.ffn_gate_exps.weight 64 2 2 1 64 || true'
 
 # Sweep the routed kernel across the widths vein runs (K = 256..8192) and
 # require every one to pass the derived gate: the hardware version of the
