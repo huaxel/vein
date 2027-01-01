@@ -180,6 +180,23 @@ routed-probe-remote host="fram":
       echo "== boundary corpus (scales 1008x f16 max)"; \
       VK_ICD_FILENAMES=$icd $HOME/vein-radv/vein routed-probe /tmp/vein-fuzz.gguf blk.0.ffn_gate_exps.weight 64 2 2 1 64 2>/dev/null | grep check: || true'
 
+# Sweep the routed kernel across the widths vein runs (K = 256..8192) and
+# require every one to pass the derived gate: the hardware version of the
+# link-5 headroom claim.
+routed-widths-remote host="fram":
+    rsync -a --exclude=.git ./ "{{host}}:vein/"
+    ssh "{{host}}" 'cd vein && export PATH=$HOME/.blood/bin:$PATH; \
+      icd=$(nix build --no-link --print-out-paths "nixpkgs#mesa^out")/share/vulkan/icd.d/radeon_icd.x86_64.json; \
+      test -x $HOME/vein-radv/vein || { echo "no runner: run just routed-probe-remote first" >&2; exit 2; }; \
+      fail=0; \
+      for k in 256 512 1024 2048 4096 5632 8192; do \
+        python3 tools/synth_routed_gguf.py --out /tmp/vein-w$k.gguf --k $k --corpus realistic >/dev/null; \
+        line=$(VK_ICD_FILENAMES=$icd $HOME/vein-radv/vein routed-probe /tmp/vein-w$k.gguf blk.0.ffn_gate_exps.weight 64 2 2 1 64 2>/dev/null | grep "check:"); \
+        echo "k=$k $line"; \
+        case "$line" in *PASS*) ;; *) fail=1;; esac; \
+      done; \
+      test $fail -eq 0 && echo "all widths pass the derived gate"'
+
 # Run the cooperative (Vulkan SPIR-V) kernels on a remote GPU through RADV,
 # i.e. the Vulkan lowering on hardware rather than on lavapipe.
 kernels-verify-vulkan-remote host="fram":

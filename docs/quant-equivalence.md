@@ -324,6 +324,27 @@ gfx1151 against a synthetic expert tensor written by
 At K=2048 the kernel spends 2.2% of the budget the derivation allows. That is
 the first hardware measurement of that constant.
 
+The single width above is not the claim, so the same probe was run at every
+width vein actually uses. The derived bound is worst case (first-order, every
+term adversarial) and grows with the term count, while the measured error falls
+because it is normalised by Σ|w·x|, which grows faster than the rounding does:
+
+| K | derived worst case | measured | measured / gate |
+|---:|---:|---:|---:|
+| 256 | 5.04e-4 (3.88x headroom) | 9.52e-5 | 20x |
+| 512 | 5.19e-4 (3.76x) | 8.02e-5 | 24x |
+| 1,024 | 5.49e-4 (3.56x) | 5.57e-5 | 35x |
+| 2,048 | 6.10e-4 (3.20x) | 4.25e-5 | 46x |
+| 4,096 | 7.32e-4 (2.67x) | 2.69e-5 | 73x |
+| 5,632 | 8.24e-4 (2.37x) | 2.23e-5 | 88x |
+| 8,192 | 9.77e-4 (2.00x) | 1.76e-5 | 111x |
+
+The two trends point opposite ways, which is the useful part: the derivation has
+the *least* margin exactly where the kernel has the *most*. Across 256 to 8,192
+terms the measured error falls by 5.4x, close to the 1/sqrt(K) a random-walk
+error model predicts (5.66x), so the gate is not being approached from either
+side. `just routed-widths-remote` re-runs this sweep.
+
 **Where the gate stops.** The third row is the domain edge. Link 5's derivation
 covers f16 *rounding* of the staged weights, not f16 *range*. The boundary corpus
 puts the largest finite binary16 in the scale field, so dequantised weights reach
@@ -357,6 +378,7 @@ just quant-equiv      # 69/69 lemmas, 7/7 proof controls
 just kernels-verify-remote   # gfx1151: 74 checks PASS, 0 FAIL
 just kernels-verify-vulkan-remote  # gfx1151 RADV: 12 checks PASS, 0 FAIL
 just routed-probe-remote     # routed kernel: 512/512 pass at 4.25e-5 of mag
+just routed-widths-remote    # K=256..8192: every width passes, 20x to 111x under the gate
 ```
 
 ### Evidence from the cross-check
@@ -412,8 +434,8 @@ than trusted on its own.
   matched to the model before `routed_ok` is used on it.
 - The derivation is worst-case and per-element; it says the gate cannot be
   exceeded by rounding alone, not that a given kernel's observed error is that
-  large (in practice it is far smaller, and the probe reports the worst case it
-  saw).
+  large. Link 6 measures it: 20x to 111x below the gate across K = 256..8192,
+  with the observed error falling as 1/sqrt(K) while the bound rises.
 - Quant **encoders** are not covered (dequant and the dot are the parity paths).
 
 ## Run
@@ -431,6 +453,7 @@ python3 tools/quant_fuzz.py --z3 "$Z3_BIN" --blocks 32 --epochs 3 \
   --seed 0xbeef --self-test   # 76,800 values on a second seed, controls still caught
 python3 tools/quant_gpu_ref.py --z3 "$Z3_BIN" --self-test --fingerprint  # whole shapes
 just routed-probe-remote          # the routed shader on gfx1151, both corpora
+just routed-widths-remote         # the same at K = 256..8192, every width must pass
 
 # plumbing-only unit tests; the solver/oracle comparisons need Z3_BIN set
 Z3_BIN="$Z3_BIN" python3 -m unittest discover -s tools -p 'test_quant*.py'

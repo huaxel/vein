@@ -280,7 +280,12 @@ outside the derivation's premise (f16 rounding, not f16 range) and real scales
 sit near 1e-3, so it is a boundary rather than a regression. It also exposed a
 reporting bug, now fixed: NaN never exceeds a running maximum, so the failing run
 printed a reassuring 7.55e-5 beside FAIL. `routed_probe.blood` now counts
-non-finite sampled outputs.
+non-finite sampled outputs. The sweep was then run at every width vein uses
+(`just routed-widths-remote`): K = 256, 512, 1024, 2048, 4096, 5632, 8192 all
+pass, at 9.52e-5 down to 1.76e-5 of `mag`, i.e. 20x to 111x inside the gate. The
+measured error falls as 1/sqrt(K) (5.4x over the range against 5.66x predicted)
+while the derived bound rises, so the worst-case margin (3.88x down to 2.00x) and
+the real margin (20x up to 111x) move in opposite directions.
 
 **Kill (if revisited):** a format whose scale/accumulation path cannot be
 expressed exactly in the scaled integer domain (e.g. row-dot accumulation,
