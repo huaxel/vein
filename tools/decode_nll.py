@@ -5,7 +5,9 @@
 teacher-forces K known tokens through the single-row decode path and writes
 
   PREFIX.nll.txt         `pos nll target top1` for every position (K lines)
-  PREFIX.p<pos>.f32      the full-vocabulary row, every `stride`th position
+  PREFIX.p<pos>.f32      one row, every `stride`th position: `vocab` float32
+                         values, then the 8-byte FNV-1a checksum that
+                         `gk_write_device_segments` appends (verified here)
   PREFIX.manifest.json   n, k, stride, vocab, positions, targets, dumps, env
 
 Paired NLL over many decode positions is the measurement that can settle a

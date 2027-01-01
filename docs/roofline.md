@@ -482,7 +482,8 @@ the baseline top-1 at all 126 and 190 scored positions; 2-bit lost 11 and 16.
   re-test: prefill `N`, teacher-force `K` known tokens one at a time through
   the decode path, and write per-position NLL and top-1 for every position plus
   a full-logits row every `STRIDE` (a row is ~1 MB, so only the KL positions
-  are dumped). Two runs pair offline with `tools/decode_nll.py pair`, which
+  are dumped, each ending in the 8-byte FNV-1a checksum the dump writer
+  appends). Two runs pair offline with `tools/decode_nll.py pair`, which
   reports the paired NLL change with a block-based standard error, a one-sided
   upper bound against a **required** `--max-nll-delta`, and KL/top-1
   agreement. That ceiling is a chosen tolerance, not a measured floor: the rows

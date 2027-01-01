@@ -10,8 +10,11 @@
 #
 # Order, and why:
 #   1. Speed A/B, interleaved off/on/on/off, for dflash-gen and decode-gen.
-#      RF-09 exists for decode speed; if neither shows a gain the run stops here
-#      (exit 3) and the quality arms are never paid for.
+#      A gain counts only when every switch-on run is faster than every
+#      switch-off run: repeats of one configuration differ by several percent on
+#      this host, so an overlapping shift is reported as "no gain resolved".
+#      RF-09 exists for decode speed; if neither A/B resolves a gain the run
+#      stops here (exit 3) and the quality arms are never paid for.
 #   2. Quality arms, written to OUT_DIR/<name> by "blood-host decode-nll":
 #        base      no switches
 #        base2     no switches, run again            (identical-run control)
@@ -122,31 +125,41 @@ speed_ms() { # speed_ms FILE SED-EXPR
   sed -nE "$2" "$1" | tail -1
 }
 
-avg() { awk '{ s += $1; n += 1 } END { if (n > 0) printf "%.4f", s / n }'; }
-
 measured=0
 gained=0
 
 speed_ab() { # speed_ab NAME OFF1 ON1 ON2 OFF2 EXPR
+  # Two runs per side. A gain is resolved only when every switch-on run is
+  # faster than every switch-off run: repeats of one configuration differ by
+  # several percent on this host, so a mean shift inside that spread is not
+  # evidence. The real DFlash A/B (92.6 / 84.5 / 92.3 / 87.1 tokens/s) is the
+  # case this rule exists for: overlapping runs, no gain resolved.
   local name=$1 off1=$2 on1=$3 on2=$4 off2=$5 expr=$6
-  local off on verdict rc
-  off=$( { speed_ms "$OUT/speed-$off1.log" "$expr"; \
-            speed_ms "$OUT/speed-$off2.log" "$expr"; } | avg )
-  on=$( { speed_ms "$OUT/speed-$on1.log" "$expr"; \
-           speed_ms "$OUT/speed-$on2.log" "$expr"; } | avg )
-  if [ -z "$off" ] || [ -z "$on" ]; then
-    say "speed $name: could not read ms from the logs; see $OUT/speed-$name-*.log"
+  local o1 o2 n1 n2 verdict rc
+  o1=$(speed_ms "$OUT/speed-$off1.log" "$expr")
+  o2=$(speed_ms "$OUT/speed-$off2.log" "$expr")
+  n1=$(speed_ms "$OUT/speed-$on1.log" "$expr")
+  n2=$(speed_ms "$OUT/speed-$on2.log" "$expr")
+  if [ -z "$o1" ] || [ -z "$o2" ] || [ -z "$n1" ] || [ -z "$n2" ]; then
+    say "speed $name: could not read ms from all four runs; see $OUT/speed-$name-*.log"
     return 2
   fi
-  verdict=$(awk -v o="$off" -v n="$on" -v k="$name" 'BEGIN {
-    printf "%s: off %s ms, on %s ms (%+.1f%%)", k, o, n, (n / o - 1) * 100 }')
-  if awk -v o="$off" -v n="$on" 'BEGIN { exit !(n < o) }'; then
-    say "speed $verdict: switch is faster"
+  verdict=$(awk -v a="$o1" -v b="$o2" -v c="$n1" -v d="$n2" -v k="$name" 'BEGIN {
+    o1 = (a < b) ? a : b; o2 = (a < b) ? b : a
+    n1 = (c < d) ? c : d; n2 = (c < d) ? d : c
+    om = (o1 + o2) / 2; nm = (n1 + n2) / 2
+    state = (n2 < o1) ? "gain resolved" : "NO gain resolved (runs overlap)"
+    printf "%s: off %.2f ms [%.2f-%.2f], on %.2f ms [%.2f-%.2f], mean %+.1f%%: %s",
+           k, om, o1, o2, nm, n1, n2, (nm / om - 1) * 100, state }')
+  if awk -v a="$n1" -v b="$n2" -v c="$o1" -v d="$o2" 'BEGIN {
+      n1 = (a < b) ? a : b; n2 = (a < b) ? b : a
+      o1 = (c < d) ? c : d
+      exit !(n2 < o1) }'; then
     rc=0
   else
-    say "speed $verdict: NO gain"
     rc=1
   fi
+  say "speed $verdict"
   measured=$((measured + 1))
   if [ "$rc" -eq 0 ]; then gained=$((gained + 1)); fi
   return "$rc"
@@ -195,7 +208,7 @@ speed_ab decode-gen decode-gen-off-1 decode-gen-on-1 decode-gen-on-2 decode-gen-
   '/^decode step /s/^[^;]*median ([0-9]+(\.[0-9]+)?) ms = .*/\1/p'
 
 if [ "$measured" -gt 0 ] && [ "$gained" -eq 0 ]; then
-  say "STOP: no speed gain with the switch on in $measured A/B comparison(s)."
+  say "STOP: no gain resolved with the switch on in $measured A/B comparison(s)."
   say "      RF-09 exists for decode speed; with none, the quality arms are moot."
   if [ "$SPEED_ABORT" = "1" ]; then
     exit 3
