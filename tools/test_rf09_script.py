@@ -83,7 +83,11 @@ dumps = []
 for pos in positions[::stride]:
     name = prefix + '.p%d.f32' % pos
     with open(name, 'wb') as f:
-        f.write(struct.pack('<4f', 0.0, 0.0, 0.0, 0.0))
+        data = struct.pack('<4f', 0.0, 0.0, 0.0, 0.0)
+        h = 0xcbf29ce484222325
+        for byte in data:
+            h = ((h ^ byte) * 0x100000001b3) & (2 ** 64 - 1)
+        f.write(data + h.to_bytes(8, 'little'))
     dumps.append(name)
 manifest = {
     'command': 'decode-nll',
@@ -314,10 +318,14 @@ class SensitivityTests(unittest.TestCase):
     def test_insensitive_gate_is_reported(self):
         """A known-bad arm that passes must be called out, not trusted."""
         run = ScriptRun({'FAKE_NO_BAD': '1'})
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.returncode, 5, run.stdout + run.stderr)
         log = run.read('out/run.log')
         self.assertIn('PASSED the gate', log)
         self.assertIn('before trusting rf09-q4mask3', log)
+
+    def test_failed_candidate_is_visible_in_the_exit_status(self):
+        run = ScriptRun({'FAKE_SHIFT_ARM': 'q4mask3'})
+        self.assertEqual(run.returncode, 4, run.stdout + run.stderr)
 
 
 if __name__ == '__main__':

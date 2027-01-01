@@ -26,7 +26,8 @@ VOCAB = 4
 def write_f32(path, rows):
     flat = [x for row in rows for x in row]
     with open(path, 'wb') as f:
-        f.write(struct.pack(f'<{len(flat)}f', *flat))
+        data = struct.pack(f'<{len(flat)}f', *flat)
+        f.write(data + decode_nll.fnv1a64(data).to_bytes(8, 'little'))
 
 
 def write_run(directory, prefix, nlls, top1s, rows=None, targets=None,
@@ -227,6 +228,23 @@ class KlTests(unittest.TestCase):
             self.assertEqual(result['kl_positions'], len(range(0, K, STRIDE)))
             # the reference row's argmax is a tie at id 0; the candidate's is 0
             self.assertEqual(result['kl_top1_agreement'], 1.0)
+
+    def test_damaged_dumps_are_invalid_input_not_a_gate_failure(self):
+        for damage in (lambda d: d[:-8], lambda d: bytes([d[0] ^ 1]) + d[1:]):
+            with tempfile.TemporaryDirectory() as tmp:
+                ref = uniform_run(tmp, 'ref')
+                cand = uniform_run(tmp, 'cand')
+                with open(cand + '.manifest.json') as f:
+                    path = json.load(f)['kl_dumps'][0]
+                path = decode_nll._sibling(cand, path)
+                with open(path, 'rb') as f:
+                    data = f.read()
+                with open(path, 'wb') as f:
+                    f.write(damage(data))
+                self.assertEqual(run_cli(pair_args(ref, cand))[0], 2)
+
+    def test_checksum_matches_the_fnv1a_reference_vector(self):
+        self.assertEqual(decode_nll.fnv1a64(b'a'), 0xaf63dc4c8601ec8c)
 
     def test_missing_dump_is_an_error(self):
         with tempfile.TemporaryDirectory() as d:

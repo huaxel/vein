@@ -36,6 +36,7 @@ import argparse
 import json
 import math
 import os
+import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -131,16 +132,37 @@ def load_positions(prefix, manifest):
     return rows
 
 
+def fnv1a64(data):
+    """FNV-1a 64, the checksum gk_write_device_segments appends to a dump."""
+    h = 0xcbf29ce484222325
+    for byte in data:
+        h = ((h ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    return h
+
+
+def read_dump(path, vocab):
+    """One logits row: `vocab` float32 values, then their 8-byte checksum."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    if len(data) != vocab * 4 + 8:
+        raise RunError(f'{path}: {len(data)} bytes, want {vocab * 4 + 8} '
+                       f'({vocab} float32 values and an 8-byte checksum)')
+    if fnv1a64(data[:-8]) != int.from_bytes(data[-8:], 'little'):
+        raise RunError(f'{path}: checksum mismatch')
+    row = struct.unpack(f'<{vocab}f', data[:-8])
+    if not all(map(math.isfinite, row)):
+        raise RunError(f'{path}: non-finite logit')
+    return list(row)
+
+
 def load_kl_rows(prefix, manifest):
-    """Reference rows for the stride positions, read with nll_gate's reader."""
+    """Full-vocabulary rows for the stride positions."""
     rows = []
     for name in manifest['kl_dumps']:
         path = _sibling(prefix, name)
         if not os.path.isfile(path):
             raise RunError(f'{path}: missing logits dump')
-        file_rows, vocab = nll_gate.read_logits_file(
-            path, vocab=manifest['vocab'], expected_rows=1)
-        rows.append(file_rows[0])
+        rows.append(read_dump(path, manifest['vocab']))
     return rows, manifest['vocab']
 
 
@@ -385,8 +407,8 @@ def main(argv=None):
             args.ref, args.cand, args.max_nll_delta, block=args.block,
             confidence=args.confidence,
             min_top1=args.min_top1, max_kl=args.max_kl)
-    except (OSError, RunError) as exc:
-        print(f'decode_nll: {exc}', file=sys.stderr)
+    except Exception as exc:  # exit 1 means "gate failed", so never crash with it
+        print(f'decode_nll: {type(exc).__name__}: {exc}', file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))

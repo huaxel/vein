@@ -42,8 +42,9 @@
 # Output: OUT_DIR/run.log (everything), OUT_DIR/pairs.txt (the verdicts),
 # OUT_DIR/speed-<label>.log (one per speed run).
 #
-# Exit: 0 all controls held and every gate passed, 1 an arm/speed run/control
-# failed, 2 usage, 3 no speed gain (experiment ended early).
+# Exit: 0 controls held and q4mask3 passed, 1 an arm, speed run or control failed,
+# 2 usage, 3 no speed gain (ended early), 4 q4mask3 failed the gate, 5 the
+# known-bad arm passed it, so the verdict is not trustworthy.
 set -uo pipefail
 
 GPU_TIMEOUT=${GPU_TIMEOUT:-1800}
@@ -54,7 +55,7 @@ MAX_NLL_DELTA=${MAX_NLL_DELTA:-0.01}
 SPEED_ABORT=${SPEED_ABORT:-1}
 
 if [ "$#" -lt 7 ]; then
-  sed -n '2,46p' "$0" >&2
+  sed -n '2,47p' "$0" >&2
   exit 2
 fi
 HOST=${HOST:?set HOST to the blood-host binary gufo_host/build.sh prints}
@@ -225,6 +226,7 @@ if ! cmp -s "$OUT/base.nll.txt" "$OUT/plumb.nll.txt"; then
 fi
 
 pair rf09-q4mask3 "$OUT/base" "$OUT/q4mask3"
+RF09_RC=$PAIR_RC
 
 pair known-bad-q4all "$OUT/base" "$OUT/q4all"
 if [ "$PAIR_RC" -eq 0 ]; then
@@ -238,3 +240,5 @@ fi
 say "done: arms in $OUT, verdicts in $PAIRS"
 say "rf09-q4mask3's NLL upper bound against the chosen tolerance, and its top-1"
 say "agreement, are the numbers that decide RF-09."
+if [ "$PAIR_RC" -eq 0 ]; then exit 5; fi
+if [ "$RF09_RC" -ne 0 ]; then exit 4; fi

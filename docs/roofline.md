@@ -518,3 +518,23 @@ the baseline top-1 at all 126 and 190 scored positions; 2-bit lost 11 and 16.
   - never in the prefill or weight-heavy batch passes, which use
     `gk_dense_f16`, `gk_dense_bf16` or the tiled `gk_dense_q8`; none of them
     reads the Q4 map.
+
+### RF-09 re-test through the decode path (2027-01-01)
+
+`tools/rf09_decode_nll.sh`, Qwen4-35B-A3B Q4_K_XL on `gfx1151`, `N=1024`,
+8,000 teacher-forced positions of this repo's Markdown, Blood and Python (one
+document), `halo-box` stopped. NLL change is against Q8 with a standard error
+over blocks of 128 positions; the tolerance of 0.01 was chosen beforehand.
+
+| Variant | NLL change | Upper 95% bound | Top-1 unchanged | Mean KL (125 rows) |
+|---|---:|---:|---:|---:|
+| repeat run; switch on with no group converted | 0 (identical) | 0 | 100% | 0 |
+| mask 3 (`ssm_in` + `qkv`) | -0.0006 (se 0.0024) | +0.0034, pass | 95.9% | 0.020 |
+| mask 63 (all groups) | +0.0157 (se 0.0035) | +0.0215, fail | 94.0% | 0.042 |
+
+Speed over 512 tokens, off/on/on/off: plain decode 61.7 -> 69.8 t/s (+13%).
+DFlash 92.6, 84.5, 92.3, 87.1 t/s: no gain resolved, and accepted tokens per
+pass fell from 2.17 to 2.07 on this one prompt. Mask 3 is therefore a candidate
+for plain `B = 1` decode only. The default is still Q8. Other languages, needle
+questions, chat prompts and contexts past 9k tokens were not tested. The host
+ran with Blood `w8a8_hcdown` disabled by a kernel ABI mismatch.
