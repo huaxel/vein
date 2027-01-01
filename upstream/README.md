@@ -28,6 +28,7 @@ requests** ("please open an issue instead").
 5. [issues/05-simd-gpu-lanes.md](issues/05-simd-gpu-lanes.md) — `simd<T, N>` lane → subgroup lowering.
 6. [issues/06-wmma-intrinsics.md](issues/06-wmma-intrinsics.md) — WMMA / cooperative-matrix and wave ops.
 7. [issues/07-cli-cpu.md](issues/07-cli-cpu.md) — `--cpu` on `build`/`run`/`profile`.
+8. [issues/08-ownership-false-refusals.md](issues/08-ownership-false-refusals.md) — four valid programs refused by the ownership checker.
 
 ## Proposed PR sequence
 
@@ -72,6 +73,21 @@ Each issue draft ends with the likely PR scope and acceptance test. See [prs/REA
 - Synced `feat/cli-cpu-flag` again onto upstream `origin/dev` (`285ef7a16`) on 2026-12-30: tip `ca3d4db49` (34 commits). Rebuilt `blood 0.0.28` fork compiler and 392-file std-store (`store vintage #b6a0044a`); `blood check compiler/`, `blood check compiler/own/`, and `blood check std/gpu.blood` ok; targeted native compiler tests 38/38; native GPU tests 42/42; all 36 vein pure kernels build for gfx1151 with strict 0-spill/0-private spill gate and all 6 cooperative SPIR-V kernels pass `spirv-val --target-env vulkan1.3`. With this toolchain on `~/.blood/bin`, vein's GPU-free `just check` passes (incl. host VM 34/34, spill VM 4/4, 72 Python tests) and `just test` passes 214/214 VM tests.
 - Synced `feat/cli-cpu-flag` onto upstream `origin/dev` (`e5765061b`) on 2026-12-30: tip `7018c5fa3` (34 commits, force-pushed with lease; previous tip `ca3d4db49` is local tag `archive/gpu-fork-285ef7a16`). Rebuilt the fork compiler and 392-file std-store at `~/.blood/toolchains/v0.0.28-gpu-7018c5fa3` and pointed `~/.blood/bin` at it; `blood check compiler/`, `compiler/own/`, and `std/gpu.blood` ok. Targeted compiler/GPU tests: 78/88 pass; the 10 failures are the known clang-23 judge tests whose `ir_judge_cc()` is empty without LLVM 23 here. All 36 vein pure kernels build for gfx1151 with the strict 0-spill/0-private gate, all 6 cooperative SPIR-V kernels validate, and `verify_pure.sh` reports `fails=0`. Vein's GPU-free `just check` passes (lint 0, host VM 34/34, spill VM 4/4, 72 Python tests) and `just test` passes 214/214 VM tests.
 - Added AMDGCN/SPIR-V host embedding on 2026-12-30: fork tip `27cb69e22`. `blood build --gpu-arch gfx1151,spirv-vulkan` now embeds HSACO and SPIR-V images for reachable kernel packages (recursive per-package compiler build; `--gpu-arch` accepts `gfx*`/`spirv-vulkan`; WMMA packages are skipped for `spirv-vulkan` with a warning; `gpu_parse_arch_list`, helper test, and CLI parse tests pass; docs updated). Verified end to end with a synthetic workspace and with real vein kernel packages: `blocksum` + `q8f16reg_wmma` retrieve ELF-magic HSACO for `gfx1151` and SPIR-V magic for `spirv-vulkan` (`run rc=0`); a temp workspace containing all 36 real kernel packages (with unique entries) embedded 36 `gfx1151` HSACO and 7 SPIR-V images (`moe_combine_slots_f32` also builds SPIR-V), skipped 29 WMMA packages for `spirv-vulkan` with warnings, and the host verified magic/counts (`run rc=0`). Vein's host build now uses this path: `gufo_host/host` depends on all 36 kernel packages, `gufo_host/build.sh` builds `blood-host` with `--gpu-arch gfx1151`, and the C++ loaders read `BLDGPU01` from `/proc/self/exe`; `blood-host` passed all 36 `server_protocol_test.py` tests with no `kernels/` directory.
+
+- **`v0.0.30` merge (2027-01-01):** branch `huaxel/blood:feat/gpu-0.0.30` (`7537327f5`, worktree
+  `~/worktrees/blood/gpu-0.0.30`) merges tags `v0.0.29` and `v0.0.30` into the fork, including the
+  unpushed `063687814`. Pushed, not tagged. On macOS arm64: `blood check compiler` and `std/gpu.blood` pass,
+  and 1,720 tests pass in 57 files: GPU-related, some of the conflicted ones, and those `v0.0.30` changed. All 41 kernels in `kernels.manifest`
+  build for gfx1151 and the 6 cooperative ones for SPIR-V. Of those 47 outputs, 45 are byte-identical
+  to the `v0.0.28` fork's, one has identical code, and `w8a8_hcdown_wmma` differs in three constants.
+  The spill reports are identical. Built with LLVM 22 Clang, not ROCm Clang, and not run on a GPU:
+  `build_pure.sh`, `verify_pure.sh` and lavapipe still need `fram`.
+- **Vein on that compiler:** `std.os.from_raw` now requires `std.os.Libc`, which reaches 88 lines in 11
+  files through callers. The source fix is on `main` (`d217bc6`). `043cd51` on local branch
+  `chore/blood-0.0.30` (worktree `~/worktrees/vein/blood-0.0.30`) moves `package.lock` to `v0.0.30`. There, `blood check`, lint,
+  256/256 VM tests, 40/40 host VM tests and a release CLI build pass on macOS. `d217bc6` alone also passes
+  `blood check` and 256/256 VM tests on the `v0.0.28` fork. Before landing `043cd51`: run the kernels on `fram`, tag the fork, and
+  move the `BLOOD_GPU_TAG` default in `blood_gpu/toolchain.sh`.
 
 ## Remaining Blood work for vein
 

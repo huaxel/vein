@@ -489,6 +489,14 @@ above:
   `vein roofline` + pinned baseline comparison before writing model-specific
   kernels for any future architecture or accelerator.
 
+### 16. Research experiment queue
+
+Longer-horizon, cross-platform, and compiler research bets (protected-driver
+fused multi-op subgraph hill-climbing on `gfx1151`/Metal, and autonomous
+adversarial fuzzing + delta-shrinking for Blood's ownership/effect checker and
+VM/LLVM/GPU backends) are tracked in
+[`docs/research-experiments.md`](docs/research-experiments.md).
+
 ## Already addressed in the cleanup batches
 
 - Strix multi-slot server request reads: accepted sockets are nonblocking and
