@@ -35,6 +35,7 @@ are treated as ledger paths.
 | `q4k-check` | `TENSOR...` | |
 | `doctor` | `[--kernels DIR] [--model MODEL] [--gpu-free]` | Linux/gfx1151 hardware and self-test entry point. Reports `driver` (sysfs DRM/amdgpu + kernel release), `vulkan` (physical device, API, driver name/info, vendor/device IDs), `kernel build` (manifest `.hsaco`/coop `.spv` presence), `kernel spill` (`llvm-readobj --notes` spill/private-segment gate), `memory` (free GTT from sysfs and RAM from `/proc/meminfo`), and `smoke token` (tokenizer round-trip using `--model`, `VEIN_DOCTOR_MODEL`, or the default Qwen4 GGUF). Kernel dir defaults to `VEIN_KERNELS_DIR`, `VEIN_BLOOD_FFN_DIR`, or `./kernels`; manifest defaults to `VEIN_KERNELS_MANIFEST` or `blood_gpu/kernels.manifest`; `llvm-readobj` can be overridden with `VEIN_LLVM_READOBJ`. Missing hardware, kernels, manifest, tool, or model is reported as `SKIP`, never `PASS`. Exits nonzero if any check fails or is skipped, unless `--gpu-free` explicitly allows skips. |
 | `gemma4` | `COMMAND ...` | macOS only; see table below. |
+| `muse` | `COMMAND ...` | macOS only; see table below. |
 | `qwen` | `COMMAND ...` | macOS only; see table below. |
 | `metal-probe` | `COMMAND ...` | macOS only; see table below. |
 | `blood-saxpy` | `SPV [N=1048576]` | Linux/Vulkan. |
@@ -91,6 +92,19 @@ are treated as ledger paths.
 | `prefill-profile` | `MODEL TOKENIZER FILE [SHADER=...] [CTX=512]` |
 | `profile` | `MODEL [SHADER=...] [CTX=512]` |
 | `debug` | `MODEL TOKENIZER TOKENS LAYER [SHADER=...] [CTX=512]` |
+
+### `vein muse COMMAND ...` (macOS)
+
+Muse Glimmer 1.5, all-Q4_K GGUF only. Token files are little-endian `u32` IDs.
+
+| Command | Arguments and defaults |
+|---|---|
+| `logits` | `MODEL IDS OUT [SHADER=shaders/mac/muse.metal] [CTX=512]` |
+| `gen` | `MODEL IDS N_GEN [SHADER=...] [CTX=512]` |
+| `bench` | `MODEL [REPS=32] [SHADER=...] [CTX=512]` |
+| `text` | `MODEL PROMPT_FILE N_GEN [SHADER=...] [CTX=512]` |
+| `chat` | `MODEL REQUEST_FILE N_GEN [SHADER=...] [CTX=512]` |
+| `prefill-bench` | `MODEL IDS [CTX=512] [SHADER=...] [REPS=4]` |
 
 ### `vein metal-probe COMMAND ...` (macOS)
 

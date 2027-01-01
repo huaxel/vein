@@ -282,5 +282,29 @@ benchmark the native Q4_K paths needed by Muse shapes:
   (system prompt, reasoning effort, tools/namespaces, `to=self`/commentary,
   `<|eom|>`/`<|eot|>`, content parts, `response_format`). Outputs match Jinja2
   rendering of the official template byte-for-byte.
-- Remaining before a Muse engine: dense transformer + Q4_K Metal kernels
-  (E55 prototype) and DFlash2 draft support.
+
+## Metal engine (E53c)
+
+`muse.blood` and `shaders/mac/muse.metal` run the official all-Q4_K GGUF with
+native Q4_K GEMV decode, TensorOps prefill and fused FlashAttention. Sliding
+layers use a bounded f16 KV ring.
+
+Prefill logits against llama.cpp on the same token IDs, `max_ctx=8192`:
+
+| Tokens | Top-1 | Top-10 | Mean abs diff | Max abs diff |
+|---:|---|---:|---:|---:|
+| 32 | match | 10/10 | 0.0014 | 0.0085 |
+| 512 | match | 10/10 | 0.0011 | 0.0114 |
+| 1000 | match | 10/10 | 0.0055 | 0.0553 |
+| 2600 | match | 10/10 | 0.0156 | 0.0842 |
+| 4100 | match | 10/10 | 0.0138 | 0.0868 |
+
+The last two cross the 2048-token sliding window. After decoding 8 tokens from
+the 2600-token prompt, the next token also matches llama.cpp.
+
+**Decode is about half the speed of llama.cpp.** Alternating runs on a loaded
+M5 Air (load average about 20) gave 3.0 t/s against 5.9 t/s. Prefill at 512
+tokens measured 95 t/s against 84 t/s, but not in paired runs, so treat that
+as roughly level. The Q4_K GEMV is the first thing to fix.
+
+Not supported: mixed-quant GGUFs, DFlash2, vision and serving.
