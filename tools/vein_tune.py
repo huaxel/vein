@@ -526,9 +526,12 @@ class Toolchain:
             version = (_run([self.blood, "--version"], timeout=120).stdout or "").strip()
         except (subprocess.SubprocessError, OSError):
             pass
+        # The linker does AMDGPU code generation, so its version changes the kernel.
+        # Resolve it: a profile path stays the same when the linker behind it changes.
+        linker = os.path.realpath(Path(self.lld_dir) / "ld.lld") if self.lld_dir else None
         return json.dumps(
-            [self.target, self.triple, self.cpu, self.clang, self.llvm_bin, version, TOOL_VERSION],
-            sort_keys=True)
+            [self.target, self.triple, self.cpu, self.clang, linker, self.llvm_bin, version,
+             TOOL_VERSION], sort_keys=True)
 
     def compile_env(self) -> Dict[str, str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_")}

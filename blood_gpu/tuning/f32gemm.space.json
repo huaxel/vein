@@ -8,7 +8,8 @@
   "default": {
     "tile_m": 16,
     "tile_n": 16,
-    "assume_multiple": false
+    "assume_multiple": false,
+    "w_pad": 1
   },
   "tier_docs": {
     "1": "Tier 1 (monomorphized before AMDGPU instruction selection / SPIR-V emission):",
@@ -70,6 +71,17 @@
         true
       ],
       "doc": "drop bounds predication; only valid when the caller guarantees the shape invariants"
+    },
+    {
+      "name": "w_pad",
+      "blood": "W_PAD",
+      "tier": 1,
+      "type": "int",
+      "domain": [
+        0,
+        1
+      ],
+      "doc": "unused f32 slots after each staged W row; 0 makes the lanes of a wave collide on shared-memory banks"
     }
   ],
   "derived": [
@@ -91,7 +103,7 @@
       "name": "lds_bytes",
       "tier": 1,
       "type": "int",
-      "expr": "2 * threads * 4"
+      "expr": "4 * (threads + tile_m * (tile_n + w_pad))"
     },
     {
       "name": "wide_smem",
@@ -125,7 +137,7 @@
     {
       "id": "lds_fits",
       "expr": "lds_bytes <= limit.smem16_bytes",
-      "msg": "A and W staging (one f32 each per thread) exceeds std.gpu's 16384 B smem16 window, so the tile would index past the array"
+      "msg": "A staging (one f32 per thread) plus tile_m padded W rows exceeds std.gpu's 16384 B smem16 window, so the tile would index past the array"
     }
   ],
   "resource_gate": {
