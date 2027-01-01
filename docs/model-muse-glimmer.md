@@ -315,4 +315,32 @@ limit, so a faster kernel has little left to gain. Speculative decoding is the
 next lever. Under heavier load vein fell further behind (about 4.7 against 5.9
 t/s in one window), and the cause is not known.
 
-Not supported: mixed-quant GGUFs, DFlash2, vision and serving.
+Not supported: mixed-quant GGUFs, vision and serving.
+
+## Speculative decoding (E58)
+
+`vein muse spec`, `spec-text` and `spec-chat` draft with the official DFlash2
+model. Output is greedy and matched plain decode token for token on six prompts
+of 128 tokens and on a 2,600-token prompt that crosses the sliding window.
+
+Tokens per second against llama.cpp with the same files, 15 drafts and 128
+tokens. Two alternating runs each on a busy M5 Air, so compare columns, not
+absolute values:
+
+| Prompt | vein | llama.cpp DFlash2 | Accepted per round (vein) |
+|---|---:|---:|---:|
+| Code | 20.5, 14.3 | 10.8, 14.4 | 7.8 |
+| Maths | 14.3, 16.7 | 8.4, 12.1 | 6.9 |
+| Prose | 6.7, 6.5 | 3.0, 4.3 | 2.3 |
+| List | 6.3, 6.5 | 3.4, 4.1 | 2.2 |
+| Non-English | 4.9, 5.1 | 3.5, 4.0 | 1.4 |
+| Chat | 5.3, 5.5 | 4.5, 4.6 | 1.5 |
+
+Plain llama.cpp decode measured 5.3 in the same window. On a quiet host plain
+vein decode is about 7.8 and code reached 34. Whether drafting pays depends on
+acceptance: it clearly helps code and maths, and gains little or nothing on
+non-English text and chat. There is no automatic fallback to plain decode yet.
+
+A verify round reads all the weights once. It takes about 190-220 ms of GPU
+time against 127 ms for a plain token, and depends little on the draft count,
+so fewer drafts do not help.

@@ -105,6 +105,9 @@ Muse Glimmer 1.5, all-Q4_K GGUF only. Token files are little-endian `u32` IDs.
 | `text` | `MODEL PROMPT_FILE N_GEN [SHADER=...] [CTX=512]` |
 | `chat` | `MODEL REQUEST_FILE N_GEN [SHADER=...] [CTX=512]` |
 | `prefill-bench` | `MODEL IDS [CTX=512] [SHADER=...] [REPS=4]` |
+| `spec` | `MODEL DRAFT IDS N [N_DRAFT=15] [SHADER=...] [DSHADER=shaders/mac/muse_dflash.metal] [CTX=8192]` |
+| `spec-text` | `MODEL DRAFT PROMPT_FILE N [N_DRAFT=15] [SHADER=...] [DSHADER=...] [CTX=8192]` |
+| `spec-chat` | `MODEL DRAFT REQUEST_FILE N [N_DRAFT=15] [SHADER=...] [DSHADER=...] [CTX=8192]` |
 
 ### `vein metal-probe COMMAND ...` (macOS)
 

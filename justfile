@@ -224,7 +224,8 @@ check-metal:
 	out=$(mktemp -d -t vein-metal.XXXXXX) && trap 'rm -rf "$out"' EXIT && \
 	xcrun clang -fobjc-arc -O1 -Wno-gnu-folding-constant -framework Foundation -framework Metal tools/metal_check.m -o "$out/metal-check" && \
 	"$out/metal-check" shaders/mac && \
-	xcrun -sdk macosx metal -fno-fast-math -c shaders/mac/muse.metal -o "$out/muse.air"
+	xcrun -sdk macosx metal -fno-fast-math -c shaders/mac/muse.metal -o "$out/muse.air" && \
+	xcrun -sdk macosx metal -fno-fast-math -c shaders/mac/muse_dflash.metal -o "$out/muse_dflash.air"
 
 # Manifest a classical auto-tuner consumes: tiers, domains, derived geometry, predicates.
 space-manifest kernel target="rocm:gfx1151":

@@ -1,0 +1,873 @@
+/// DFlash2 drafter for Muse Glimmer 1.5 30B on Metal.
+///
+/// Draft architecture from GGUF metadata: 5 layers, hidden 6656, FFN 19968,
+/// GQA 32 Q / 8 KV heads hd=128, grouped dynamic 2-tap conv (group 16),
+/// non-causal block attention over window 2048, NEOX RoPE, BF16 selector
+/// projections/codebooks, Q4_K layer and encoder weights, shared target raw
+/// embedding and output head + target logit scale/softcap.
+namespace phase0
+
+const MD_BLOCK_MAX: u64 = 16u64
+const MD_INJ_MAX: u64 = 512u64
+
+pub struct MdConfig {
+    pub n_layer: u64,
+    pub n_embd: u64,
+    pub n_ff: u64,
+    pub n_head: u64,
+    pub n_kv: u64,
+    pub hd: u64,
+    pub block: u64,
+    pub conv_kernel: u64,
+    pub conv_group: u64,
+    pub rank: u64,
+    pub top_k: u64,
+    pub rope_base: f64,
+    pub eps: f32,
+    pub window: u64,
+    pub slots: u64,
+    pub mask_id: u32,
+    pub n_taps: u64,
+    pub taps: Vec<u64>,
+    pub n_vocab: u64,
+    pub logit_scale: f32,
+    pub softcap: f32,
+}
+
+pub struct MdLayer {
+    pub attn_norm: u64,
+    pub ffn_norm: u64,
+    pub q_norm: u64,
+    pub k_norm: u64,
+    pub wq: u64,
+    pub wk: u64,
+    pub wv: u64,
+    pub wo: u64,
+    pub ffn_gate: u64,
+    pub ffn_up: u64,
+    pub ffn_down: u64,
+    pub attn_conv_base: u64,
+    pub ffn_conv_base: u64,
+    pub attn_conv_proj: u64,
+    pub ffn_conv_proj: u64,
+    pub rs_wq: u64,
+    pub rs_wk: u64,
+    pub rs_wv: u64,
+    pub rs_wo: u64,
+    pub rs_ffn_gate: u64,
+    pub rs_ffn_up: u64,
+    pub rs_ffn_down: u64,
+}
+
+pub struct MdEngine {
+    pub cfg: MdConfig,
+    pub ctx: MetalCtx,
+    pub wbuf: MetalBuf,
+    pub mapped: u64,
+    pub lib: u64,
+    pub layers: Vec<MdLayer>,
+    pub fc: u64,
+    pub fc_rs: u64,
+    pub enc_norm: u64,
+    pub out_norm: u64,
+    pub sel_hidden: u64,
+    pub sel_prev: u64,
+    pub sel_succ: u64,
+    pub tgt_wbuf: MetalBuf,
+    pub tok_embd: u64,
+    pub tok_embd_row: u64,
+    pub head_w: u64,
+    pub head_rs: u64,
+    // draft pipelines
+    pub p_gemv_q4k: u64,
+    pub p_gemv_bf16: u64,
+    pub p_conv: u64,
+    pub p_add: u64,
+    pub p_qk_post: u64,
+    pub p_v_store: u64,
+    pub p_inject_kv: u64,
+    pub p_attn: u64,
+    pub p_topk16: u64,
+    pub p_select: u64,
+    // reused target pipelines
+    pub p_tgt_gemm: u64,
+    pub p_tgt_gemm_n16: u64,
+    pub p_tgt_to_half: u64,
+    pub p_gemm_bf16_n16: u64,
+    pub p_tgt_norm: u64,
+    pub p_tgt_swiglu: u64,
+    pub p_tgt_embed_b: u64,
+    pub p_tgt_logit_post: u64,
+    // KV rings
+    pub kv_k: Vec<MetalBuf>,
+    pub kv_v: Vec<MetalBuf>,
+    // buffers
+    pub ids: MetalBuf,
+    pub h: MetalBuf,
+    pub res: MetalBuf,
+    pub xn: MetalBuf,
+    pub xc: MetalBuf,
+    pub xh: MetalBuf,
+    pub dyn: MetalBuf,
+    pub q: MetalBuf,
+    pub k: MetalBuf,
+    pub v: MetalBuf,
+    pub attn_out: MetalBuf,
+    pub ao: MetalBuf,
+    pub gate: MetalBuf,
+    pub up: MetalBuf,
+    pub act: MetalBuf,
+    pub ff: MetalBuf,
+    pub hidden: MetalBuf,
+    pub logits: MetalBuf,
+    pub unary: MetalBuf,
+    pub cand: MetalBuf,
+    pub hp: MetalBuf,
+    pub out_tokens: MetalBuf,
+    // injection scratch
+    pub inj_feats_h: MetalBuf,
+    pub inj_fc: MetalBuf,
+    pub inj_norm: MetalBuf,
+    pub inj_norm_h: MetalBuf,
+    pub inj_k: MetalBuf,
+    pub inj_v: MetalBuf,
+}
+
+priv fn md_params(vals: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in vals { b.push_u32_le(v) }
+    b.into_vec()
+}
+
+priv fn md_dispatch(
+    e: MdEngine, pipe: u64, bufs: [u64], offs: [u64],
+    gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32, params: [u8],
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let rc = MetalSys.vm_cmd_dispatch(e.ctx.h, pipe, bufs, offs, gx, gy, gz, tx, ty, tz, params)
+    if rc != 0i32 { fail EngineFail { at: 70_010u64 } }
+}
+
+priv fn md_sync(e: MdEngine) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+    let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+    if rc != 0i32 { fail EngineFail { at: 70_011u64 } }
+}
+
+priv fn md_tensor(tensors: Map<str, vein.gguf_quant.TensorInfo>, name: str) -> vein.gguf_quant.TensorInfo fails { std.Malformed, EngineFail } {
+    tensors.get(name) ?? fail std.Malformed { at: 70_005u64 }
+}
+
+priv fn md_i64(v: Vec<i64>, i: u64) -> i64 fails { std.Malformed, EngineFail } {
+    if i >= v.len() { fail std.Malformed { at: 70_001u64 } }
+    v[i]
+}
+
+priv fn md_ints(prefix: [u8], key: str) -> Vec<i64> fails { std.Malformed, EngineFail } {
+    if vein.gguf_quant.meta_get_ints(prefix, key)? is .Some(v) { return v }
+    fail std.Malformed { at: 70_002u64 }
+}
+
+priv fn md_int(prefix: [u8], key: str) -> u64 fails { std.Malformed, EngineFail } {
+    md_i64(md_ints(prefix, key)?, 0u64)?.to_u64()
+}
+
+priv fn md_f32(prefix: [u8], key: str) -> f32 fails { std.Malformed, EngineFail } {
+    if vein.gguf_quant.meta_find(prefix, key) is .Some((ty, at)) {
+        if ty == 6u32 { return std.f32.from_bits(std.bytes.load_u32_le(prefix, at)) }
+        if ty == 12u32 { return std.f64.from_bits(std.bytes.load_u64_le(prefix, at)).to_f32() }
+        if ty == 4u32 { return std.bytes.load_u32_le(prefix, at).to_f32() }
+    }
+    fail std.Malformed { at: 70_003u64 }
+}
+
+priv fn md_q4k_rs(k: u64) -> u64 { (k / 256u64) * 144u64 }
+
+pub fn md_load(
+    draft_path: str,
+    shader_path: str,
+    ctx: MetalCtx,
+    tgt_wbuf: MetalBuf,
+    tok_embd: u64,
+    tok_embd_row: u64,
+    head_w: u64,
+    head_rs: u64,
+    n_vocab: u64,
+    logit_scale: f32,
+    softcap: f32,
+    max_ctx: u64,
+    p_tgt_gemm: u64,
+    p_tgt_gemm_n16: u64,
+    p_tgt_to_half: u64,
+    p_tgt_norm: u64,
+    p_tgt_swiglu: u64,
+    p_tgt_embed_b: u64,
+    p_tgt_logit_post: u64,
+) -> MdEngine needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
+    let prefix = read_prefix(draft_path)?
+    let n_layer = md_int(prefix[..], "dflash.block_count")?
+    let n_embd = md_int(prefix[..], "dflash.embedding_length")?
+    let n_ff = md_int(prefix[..], "dflash.feed_forward_length")?
+    let n_head = md_int(prefix[..], "dflash.attention.head_count")?
+    let n_kv = md_int(prefix[..], "dflash.attention.head_count_kv")?
+    let hd = md_int(prefix[..], "dflash.attention.key_length")?
+    let block = md_int(prefix[..], "dflash.block_size")?
+    let conv_kernel = md_int(prefix[..], "dflash.conv_kernel_size")?
+    let conv_group = md_int(prefix[..], "dflash.conv_group_size")?
+    let rank = md_int(prefix[..], "dflash.selector_rank")?
+    let top_k = md_int(prefix[..], "dflash.selector_top_k")?
+    let rope_base = md_f32(prefix[..], "dflash.rope.freq_base")?.to_f64()
+    let eps = md_f32(prefix[..], "dflash.attention.layer_norm_rms_epsilon")?
+    let window = md_int(prefix[..], "dflash.attention.sliding_window")?
+    let mask_id = md_int(prefix[..], "tokenizer.ggml.mask_token_id")?.to_u32()
+    let taps = md_ints(prefix[..], "dflash.target_layers")?
+    let n_taps = taps.len()
+    if n_layer != 5u64 || n_embd != 6656u64 || n_ff != 19968u64 || n_head != 32u64 || n_kv != 8u64 ||
+       hd != 128u64 || block != 16u64 || conv_kernel != 2u64 || conv_group != 16u64 || rank != 256u64 ||
+       top_k != 16u64 || n_taps != 5u64 {
+        fail std.Malformed { at: 70_004u64 }
+    }
+    let slots = window + 64u64
+    let tap_u: Vec<u64> = Vec.new()
+    for tv in taps { tap_u.push(tv.to_u64()) }
+    let cfg = MdConfig {
+        n_layer, n_embd, n_ff, n_head, n_kv, hd, block, conv_kernel, conv_group,
+        rank, top_k, rope_base, eps, window, slots, mask_id, n_taps, taps: tap_u,
+        n_vocab, logit_scale, softcap,
+    }
+    let tensors: Map<str, vein.gguf_quant.TensorInfo> = Map.new()
+    for t in read_tensors(draft_path)? { tensors.insert(t.name.clone(), t.clone()) }
+    let (wbuf, mapped) = metal_map_file(ctx, draft_path)?
+    let src = std.sys.Fs.read_text(shader_path)?
+    let lib = metal_lib_new(ctx, src)?
+    let p_gemv_q4k = metal_pipe_new(ctx, lib, "muse_dflash_gemv_q4k")?
+    let p_gemv_bf16 = metal_pipe_new(ctx, lib, "muse_dflash_gemv_bf16")?
+    let p_gemm_bf16_n16 = metal_pipe_new(ctx, lib, "muse_dflash_gemm_bf16_n16")?
+    let p_conv = metal_pipe_new(ctx, lib, "muse_dflash_conv")?
+    let p_add = metal_pipe_new(ctx, lib, "muse_dflash_add")?
+    let p_qk_post = metal_pipe_new(ctx, lib, "muse_dflash_qk_post")?
+    let p_v_store = metal_pipe_new(ctx, lib, "muse_dflash_v_store")?
+    let p_inject_kv = metal_pipe_new(ctx, lib, "muse_dflash_inject_kv")?
+    let p_attn = metal_pipe_new(ctx, lib, "muse_dflash_attention")?
+    let p_topk16 = metal_pipe_new(ctx, lib, "muse_dflash_topk16")?
+    let p_select = metal_pipe_new(ctx, lib, "muse_dflash_select")?
+
+    let layers: Vec<MdLayer> = Vec.new()
+    let il: u64 = 0
+    while il < n_layer {
+        let pre = "blk.${il}."
+        let wq = md_tensor(tensors, pre.concat("attn_q.weight"))?
+        let wk = md_tensor(tensors, pre.concat("attn_k.weight"))?
+        let wv = md_tensor(tensors, pre.concat("attn_v.weight"))?
+        let wo = md_tensor(tensors, pre.concat("attn_output.weight"))?
+        let fg = md_tensor(tensors, pre.concat("ffn_gate.weight"))?
+        let fu = md_tensor(tensors, pre.concat("ffn_up.weight"))?
+        let fd = md_tensor(tensors, pre.concat("ffn_down.weight"))?
+        layers.push(MdLayer {
+            attn_norm: md_tensor(tensors, pre.concat("attn_norm.weight"))?.offset,
+            ffn_norm: md_tensor(tensors, pre.concat("ffn_norm.weight"))?.offset,
+            q_norm: md_tensor(tensors, pre.concat("attn_q_norm.weight"))?.offset,
+            k_norm: md_tensor(tensors, pre.concat("attn_k_norm.weight"))?.offset,
+            wq: wq.offset, wk: wk.offset, wv: wv.offset, wo: wo.offset,
+            ffn_gate: fg.offset, ffn_up: fu.offset, ffn_down: fd.offset,
+            attn_conv_base: md_tensor(tensors, pre.concat("attn_conv_base"))?.offset,
+            ffn_conv_base: md_tensor(tensors, pre.concat("ffn_conv_base"))?.offset,
+            attn_conv_proj: md_tensor(tensors, pre.concat("attn_conv_proj.weight"))?.offset,
+            ffn_conv_proj: md_tensor(tensors, pre.concat("ffn_conv_proj.weight"))?.offset,
+            rs_wq: md_q4k_rs(n_embd),
+            rs_wk: md_q4k_rs(n_embd),
+            rs_wv: md_q4k_rs(n_embd),
+            rs_wo: md_q4k_rs(n_head * hd),
+            rs_ffn_gate: md_q4k_rs(n_embd),
+            rs_ffn_up: md_q4k_rs(n_embd),
+            rs_ffn_down: md_q4k_rs(n_ff),
+        })
+        il += 1u64
+    }
+    let fc = md_tensor(tensors, "fc.weight")?
+    let enc_norm = md_tensor(tensors, "enc.output_norm.weight")?.offset
+    let out_norm = md_tensor(tensors, "output_norm.weight")?.offset
+    let sel_hidden = md_tensor(tensors, "selector_hidden.weight")?.offset
+    let sel_prev = md_tensor(tensors, "selector_predecessor.weight")?.offset
+    let sel_succ = md_tensor(tensors, "selector_successor.weight")?.offset
+
+    let kv_k: Vec<MetalBuf> = Vec.new()
+    let kv_v: Vec<MetalBuf> = Vec.new()
+    let li: u64 = 0
+    while li < n_layer {
+        let bytes = n_kv * slots * hd * 2u64
+        kv_k.push(metal_buf_new(ctx, bytes)?)
+        kv_v.push(metal_buf_new(ctx, bytes)?)
+        li += 1u64
+    }
+    let nb = MD_BLOCK_MAX
+    let qdim = n_head * hd
+    let kdim = n_kv * hd
+    let dyn_dim = 2u64 * conv_kernel * (n_embd / conv_group)
+    let ids = metal_buf_new(ctx, nb * 4u64)?
+    let h = metal_buf_new(ctx, nb * n_embd * 4u64)?
+    let res = metal_buf_new(ctx, nb * n_embd * 4u64)?
+    let xn = metal_buf_new(ctx, nb * n_embd * 4u64)?
+    let xc = metal_buf_new(ctx, nb * n_embd * 4u64)?
+    let xh = metal_buf_new(ctx, nb * n_ff * 2u64)?
+    let dyn = metal_buf_new(ctx, nb * dyn_dim * 4u64)?
+    let q = metal_buf_new(ctx, nb * qdim * 4u64)?
+    let k = metal_buf_new(ctx, nb * kdim * 4u64)?
+    let v = metal_buf_new(ctx, nb * kdim * 4u64)?
+    let attn_out = metal_buf_new(ctx, nb * qdim * 4u64)?
+    let ao = metal_buf_new(ctx, nb * n_embd * 4u64)?
+    let gate = metal_buf_new(ctx, nb * n_ff * 4u64)?
+    let up = metal_buf_new(ctx, nb * n_ff * 4u64)?
+    let act = metal_buf_new(ctx, nb * n_ff * 4u64)?
+    let ff = metal_buf_new(ctx, nb * n_embd * 4u64)?
+    let hidden = metal_buf_new(ctx, nb * n_embd * 4u64)?
+    let logits = metal_buf_new(ctx, (nb - 1u64) * n_vocab * 4u64)?
+    let unary = metal_buf_new(ctx, (nb - 1u64) * 16u64 * 4u64)?
+    let cand = metal_buf_new(ctx, (nb - 1u64) * 16u64 * 4u64)?
+    let hp = metal_buf_new(ctx, (nb - 1u64) * rank * 4u64)?
+    let out_tokens = metal_buf_new(ctx, nb * 4u64)?
+    let inj = MD_INJ_MAX
+    let k_in = n_taps * n_embd
+    let inj_feats_h = metal_buf_new(ctx, inj * k_in * 2u64)?
+    let inj_fc = metal_buf_new(ctx, inj * n_embd * 4u64)?
+    let inj_norm = metal_buf_new(ctx, inj * n_embd * 4u64)?
+    let inj_norm_h = metal_buf_new(ctx, inj * n_embd * 2u64)?
+    let inj_k = metal_buf_new(ctx, inj * kdim * 4u64)?
+    let inj_v = metal_buf_new(ctx, inj * kdim * 4u64)?
+    MdEngine {
+        cfg, ctx, wbuf, mapped, lib, layers,
+        fc: fc.offset, fc_rs: md_q4k_rs(k_in), enc_norm, out_norm,
+        sel_hidden, sel_prev, sel_succ,
+        tgt_wbuf, tok_embd, tok_embd_row, head_w, head_rs,
+        p_gemv_q4k, p_gemv_bf16, p_conv, p_add, p_qk_post, p_v_store, p_inject_kv, p_attn, p_topk16, p_select,
+        p_tgt_gemm, p_tgt_gemm_n16, p_tgt_to_half, p_gemm_bf16_n16, p_tgt_norm, p_tgt_swiglu, p_tgt_embed_b, p_tgt_logit_post,
+        kv_k, kv_v, ids, h, res, xn, xc, xh, dyn, q, k, v, attn_out, ao, gate, up, act, ff,
+        hidden, logits, unary, cand, hp, out_tokens,
+        inj_feats_h, inj_fc, inj_norm, inj_norm_h, inj_k, inj_v,
+    }
+}
+
+pub fn md_free(mut e: MdEngine) needs { MetalSys } {
+    metal_pipe_free(e.p_gemv_q4k)
+    metal_pipe_free(e.p_gemv_bf16)
+    metal_pipe_free(e.p_gemm_bf16_n16)
+    metal_pipe_free(e.p_conv)
+    metal_pipe_free(e.p_add)
+    metal_pipe_free(e.p_qk_post)
+    metal_pipe_free(e.p_v_store)
+    metal_pipe_free(e.p_inject_kv)
+    metal_pipe_free(e.p_attn)
+    metal_pipe_free(e.p_topk16)
+    metal_pipe_free(e.p_select)
+    for b in e.kv_k { metal_buf_free(b) }
+    for b in e.kv_v { metal_buf_free(b) }
+    metal_buf_free(e.ids)
+    metal_buf_free(e.h)
+    metal_buf_free(e.res)
+    metal_buf_free(e.xn)
+    metal_buf_free(e.xc)
+    metal_buf_free(e.xh)
+    metal_buf_free(e.dyn)
+    metal_buf_free(e.q)
+    metal_buf_free(e.k)
+    metal_buf_free(e.v)
+    metal_buf_free(e.attn_out)
+    metal_buf_free(e.ao)
+    metal_buf_free(e.gate)
+    metal_buf_free(e.up)
+    metal_buf_free(e.act)
+    metal_buf_free(e.ff)
+    metal_buf_free(e.hidden)
+    metal_buf_free(e.logits)
+    metal_buf_free(e.unary)
+    metal_buf_free(e.cand)
+    metal_buf_free(e.hp)
+    metal_buf_free(e.out_tokens)
+    metal_buf_free(e.inj_feats_h)
+    metal_buf_free(e.inj_fc)
+    metal_buf_free(e.inj_norm)
+    metal_buf_free(e.inj_norm_h)
+    metal_buf_free(e.inj_k)
+    metal_buf_free(e.inj_v)
+    metal_lib_free(e.lib)
+    metal_buf_free(e.wbuf)
+    metal_unmap_file(e.wbuf.ptr, e.mapped)
+}
+
+priv fn md_norm(mut e: MdEngine, src: MetalBuf, src_off: u64, w: u64, dst: MetalBuf, dst_off: u64, rows: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let p = md_params([e.cfg.n_embd.to_u32(), e.cfg.eps.to_bits(), 1u32, 0u32])
+    md_dispatch(e, e.p_tgt_norm, [src.h, e.wbuf.h, dst.h], [src_off, w, dst_off],
+        rows.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+}
+
+priv fn md_to_half(mut e: MdEngine, src: MetalBuf, dst: MetalBuf, total: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let p = md_params([total.to_u32(), 0u32, 0u32, 0u32])
+    md_dispatch(e, e.p_tgt_to_half, [src.h, dst.h], [0u64, 0u64],
+        ((total + 1023u64) / 1024u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+}
+
+priv fn md_gemm_q4k_h(mut e: MdEngine, wbuf: u64, w: u64, xh: MetalBuf, x_off: u64, y: MetalBuf, m: u64, n: u64, k: u64, rs: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let p = md_params([m.to_u32(), n.to_u32(), k.to_u32(), rs.to_u32()])
+    if n <= 16u64 {
+        md_dispatch(e, e.p_tgt_gemm_n16, [wbuf, xh.h, y.h], [w, x_off, 0u64],
+            ((m + 31u64) / 32u64).to_u32(), 1u32, 1u32,
+            128u32, 1u32, 1u32, p[..])?
+    } else {
+        md_dispatch(e, e.p_tgt_gemm, [wbuf, xh.h, y.h], [w, x_off, 0u64],
+            ((m + 63u64) / 64u64).to_u32(), ((n + 127u64) / 128u64).to_u32(), 1u32,
+            128u32, 1u32, 1u32, p[..])?
+    }
+}
+
+priv fn md_gemm_q4k(mut e: MdEngine, w: u64, xh: MetalBuf, x_off: u64, y: MetalBuf, m: u64, n: u64, k: u64, rs: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    md_gemm_q4k_h(mut e, e.wbuf.h, w, xh, x_off, y, m, n, k, rs)?
+}
+
+priv fn md_gemm_bf16_h(mut e: MdEngine, wbuf: u64, w: u64, xh: MetalBuf, x_off: u64, y: MetalBuf, m: u64, n: u64, k: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let p = md_params([m.to_u32(), n.to_u32(), k.to_u32(), 0u32])
+    md_dispatch(e, e.p_gemm_bf16_n16, [wbuf, xh.h, y.h], [w, x_off, 0u64],
+        ((m + 63u64) / 64u64).to_u32(), ((n + 15u64) / 16u64).to_u32(), 1u32,
+        128u32, 1u32, 1u32, p[..])?
+}
+
+priv fn md_gemv_q4k(mut e: MdEngine, w: u64, x: MetalBuf, x_off: u64, y: MetalBuf, y_off: u64, m: u64, k: u64, rs: u64, n: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let p = md_params([m.to_u32(), k.to_u32(), rs.to_u32(), n.to_u32()])
+    md_dispatch(e, e.p_gemv_q4k, [e.wbuf.h, x.h, y.h], [w, x_off, y_off],
+        ((m + 1u64) / 2u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, p[..])?
+}
+
+priv fn md_gemv_bf16(mut e: MdEngine, w: u64, x: MetalBuf, x_off: u64, y: MetalBuf, m: u64, k: u64, n: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let p = md_params([m.to_u32(), k.to_u32(), n.to_u32(), 0u32])
+    md_dispatch(e, e.p_gemv_bf16, [e.wbuf.h, x.h, y.h], [w, x_off, 0u64],
+        ((m + 1u64) / 2u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, p[..])?
+}
+
+priv fn md_conv(mut e: MdEngine, x: MetalBuf, dyn: MetalBuf, base: u64, out: MetalBuf, rows: u64, side: u32) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let cfg = e.cfg
+    let total = rows * cfg.n_embd
+    let dyn_stride = 2u64 * cfg.conv_kernel * (cfg.n_embd / cfg.conv_group)
+    let p = md_params([rows.to_u32(), cfg.n_embd.to_u32(), cfg.conv_group.to_u32(), side, dyn_stride.to_u32(), 0u32, 0u32, 0u32])
+    md_dispatch(e, e.p_conv, [x.h, dyn.h, e.wbuf.h, out.h], [0u64, 0u64, base, 0u64],
+        ((total + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+}
+
+priv fn md_add(mut e: MdEngine, a: MetalBuf, b: MetalBuf, out: MetalBuf, n: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let p = md_params([n.to_u32(), 0u32, 0u32, 0u32])
+    md_dispatch(e, e.p_add, [a.h, b.h, out.h], [0u64, 0u64, 0u64],
+        ((n + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p[..])?
+}
+
+/// Inject target features [n, n_taps*n_embd] f32 into the draft KV ring at
+/// positions pos0..pos0+n-1. n <= MD_INJ_MAX.
+pub fn md_inject(mut e: MdEngine, feats: MetalBuf, n: u64, pos0: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
+    if n == 0u64 { return () }
+    if n > MD_INJ_MAX { fail std.Malformed { at: 70_020u64 } }
+    let cfg = e.cfg
+    let k_in = cfg.n_taps * cfg.n_embd
+    let total = n * k_in
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    // f32 features -> half
+    let pp = md_params([total.to_u32(), 0u32, 0u32, 0u32])
+    md_dispatch(e, e.p_tgt_to_half, [feats.h, e.inj_feats_h.h], [0u64, 0u64],
+        ((total + 1023u64) / 1024u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pp[..])?
+    // fc Q4_K via target TensorOps GEMM
+    md_gemm_q4k(mut e, e.fc, e.inj_feats_h, 0u64, e.inj_fc, cfg.n_embd, n, k_in, e.fc_rs)?
+    // enc output norm f32
+    md_norm(mut e, e.inj_fc, 0u64, e.enc_norm, e.inj_norm, 0u64, n)?
+    // norm -> half
+    let nh = n * cfg.n_embd
+    let np = md_params([nh.to_u32(), 0u32, 0u32, 0u32])
+    md_dispatch(e, e.p_tgt_to_half, [e.inj_norm.h, e.inj_norm_h.h], [0u64, 0u64],
+        ((nh + 1023u64) / 1024u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, np[..])?
+    let kdim = cfg.n_kv * cfg.hd
+    let il: u64 = 0
+    while il < cfg.n_layer {
+        let L = e.layers[il]
+        md_gemm_q4k(mut e, L.wk, e.inj_norm_h, 0u64, e.inj_k, kdim, n, cfg.n_embd, L.rs_wk)?
+        md_gemm_q4k(mut e, L.wv, e.inj_norm_h, 0u64, e.inj_v, kdim, n, cfg.n_embd, L.rs_wv)?
+        let ip = md_params([cfg.n_kv.to_u32(), cfg.hd.to_u32(), pos0.to_u32(), cfg.slots.to_u32(),
+            cfg.rope_base.to_f32().to_bits(), cfg.eps.to_bits(), 0u32, 0u32])
+        md_dispatch(e, e.p_inject_kv,
+            [e.inj_k.h, e.inj_v.h, e.wbuf.h, e.kv_k[il].h, e.kv_v[il].h],
+            [0u64, 0u64, L.k_norm, 0u64, 0u64],
+            cfg.n_kv.to_u32(), n.to_u32(), 1u32, 128u32, 1u32, 1u32, ip[..])?
+        il += 1u64
+    }
+    md_sync(e)?
+}
+
+/// Run the DFlash2 draft block of `n_block` rows (anchor + n_block-1 masks)
+/// at positions pos0..pos0+n_block-1 and write the n_block-1 drafted token ids
+/// into e.out_tokens.
+pub fn md_propose(mut e: MdEngine, anchor: u32, pos0: u64, n_block: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
+    if n_block < 2u64 || n_block > MD_BLOCK_MAX { fail std.Malformed { at: 70_030u64 } }
+    let cfg = e.cfg
+    let N = n_block
+    let nd = N - 1u64
+    metal_write_u32(e.ids, 0u64, anchor)
+    let ti: u64 = 1
+    while ti < N {
+        metal_write_u32(e.ids, ti * 4u64, cfg.mask_id)
+        ti += 1u64
+    }
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    // raw target embedding (no embed norm)
+    let ep = md_params([cfg.n_embd.to_u32(), e.tok_embd_row.to_u32(), N.to_u32(), 0u32])
+    md_dispatch(e, e.p_tgt_embed_b, [e.tgt_wbuf.h, e.ids.h, e.h.h], [e.tok_embd, 0u64, 0u64],
+        ((N * cfg.n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ep[..])?
+    let qdim = cfg.n_head * cfg.hd
+    let kdim = cfg.n_kv * cfg.hd
+    let scale = 1.0f32 / std.f32.sqrt(cfg.hd.to_f32())
+    let il: u64 = 0
+    while il < cfg.n_layer {
+        let L = e.layers[il]
+        // attention block
+        md_norm(mut e, e.h, 0u64, L.attn_norm, e.xn, 0u64, N)?
+        md_gemv_bf16(mut e, L.attn_conv_proj, e.xn, 0u64, e.dyn, 1664u64, cfg.n_embd, N)?
+        md_conv(mut e, e.xn, e.dyn, L.attn_conv_base, e.xc, N, 0u32)?
+        md_to_half(mut e, e.xc, e.xh, N * cfg.n_embd)?
+        md_gemm_q4k(mut e, L.wq, e.xh, 0u64, e.q, qdim, N, cfg.n_embd, L.rs_wq)?
+        md_gemm_q4k(mut e, L.wk, e.xh, 0u64, e.k, kdim, N, cfg.n_embd, L.rs_wk)?
+        md_gemm_q4k(mut e, L.wv, e.xh, 0u64, e.v, kdim, N, cfg.n_embd, L.rs_wv)?
+        let qp = md_params([cfg.n_head.to_u32(), cfg.n_kv.to_u32(), cfg.hd.to_u32(), N.to_u32(),
+            pos0.to_u32(), cfg.slots.to_u32(), cfg.rope_base.to_f32().to_bits(), cfg.eps.to_bits()])
+        md_dispatch(e, e.p_qk_post, [e.q.h, e.k.h, e.wbuf.h, e.wbuf.h, e.kv_k[il].h],
+            [0u64, 0u64, L.q_norm, L.k_norm, 0u64],
+            (cfg.n_head + cfg.n_kv).to_u32(), N.to_u32(), 1u32, 128u32, 1u32, 1u32, qp[..])?
+        let vp = md_params([cfg.n_kv.to_u32(), cfg.hd.to_u32(), N.to_u32(), pos0.to_u32(), cfg.slots.to_u32(), 0u32, 0u32, 0u32])
+        md_dispatch(e, e.p_v_store, [e.v.h, e.kv_v[il].h], [0u64, 0u64],
+            cfg.n_kv.to_u32(), N.to_u32(), 1u32, 128u32, 1u32, 1u32, vp[..])?
+        let ap = md_params([cfg.n_head.to_u32(), cfg.n_kv.to_u32(), cfg.hd.to_u32(), N.to_u32(),
+            pos0.to_u32(), cfg.slots.to_u32(), cfg.window.to_u32(), scale.to_bits()])
+        md_dispatch(e, e.p_attn, [e.q.h, e.kv_k[il].h, e.kv_v[il].h, e.attn_out.h], [0u64, 0u64, 0u64, 0u64],
+            cfg.n_head.to_u32(), N.to_u32(), 1u32, 32u32, 1u32, 1u32, ap[..])?
+        md_to_half(mut e, e.attn_out, e.xh, N * qdim)?
+        md_gemm_q4k(mut e, L.wo, e.xh, 0u64, e.ao, cfg.n_embd, N, qdim, L.rs_wo)?
+        md_conv(mut e, e.ao, e.dyn, L.attn_conv_base, e.ff, N, 1u32)?
+        md_add(mut e, e.ff, e.h, e.res, N * cfg.n_embd)?
+        // FFN block
+        md_norm(mut e, e.res, 0u64, L.ffn_norm, e.xn, 0u64, N)?
+        md_gemv_bf16(mut e, L.ffn_conv_proj, e.xn, 0u64, e.dyn, 1664u64, cfg.n_embd, N)?
+        md_conv(mut e, e.xn, e.dyn, L.ffn_conv_base, e.xc, N, 0u32)?
+        md_to_half(mut e, e.xc, e.xh, N * cfg.n_embd)?
+        md_gemm_q4k(mut e, L.ffn_gate, e.xh, 0u64, e.gate, cfg.n_ff, N, cfg.n_embd, L.rs_ffn_gate)?
+        md_gemm_q4k(mut e, L.ffn_up, e.xh, 0u64, e.up, cfg.n_ff, N, cfg.n_embd, L.rs_ffn_up)?
+        let swp = md_params([(N * cfg.n_ff).to_u32(), 0u32, 0u32, 0u32])
+        md_dispatch(e, e.p_tgt_swiglu, [e.gate.h, e.up.h, e.act.h], [0u64, 0u64, 0u64],
+            ((N * cfg.n_ff + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp[..])?
+        md_to_half(mut e, e.act, e.xh, N * cfg.n_ff)?
+        md_gemm_q4k(mut e, L.ffn_down, e.xh, 0u64, e.ff, cfg.n_embd, N, cfg.n_ff, L.rs_ffn_down)?
+        md_conv(mut e, e.ff, e.dyn, L.ffn_conv_base, e.xc, N, 1u32)?
+        md_add(mut e, e.xc, e.res, e.h, N * cfg.n_embd)?
+        il += 1u64
+    }
+    md_norm(mut e, e.h, 0u64, e.out_norm, e.hidden, 0u64, N)?
+    // head logits for hidden rows 1..N-1 (target output head in tgt_wbuf)
+    md_to_half(mut e, e.hidden, e.xh, N * cfg.n_embd)?
+    md_gemm_q4k_h(mut e, e.tgt_wbuf.h, e.head_w, e.xh, cfg.n_embd * 2u64, e.logits, cfg.n_vocab, nd, cfg.n_embd, e.head_rs)?
+    // Draft logits stay raw: the draft GGUF has no logit scale/softcap keys.
+    let tkp = md_params([cfg.n_vocab.to_u32(), 0u32, 0u32, 0u32])
+    md_dispatch(e, e.p_topk16, [e.logits.h, e.unary.h, e.cand.h], [0u64, 0u64, 0u64],
+        nd.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, tkp[..])?
+    // selector hidden projection (BF16)
+    md_gemm_bf16_h(mut e, e.wbuf.h, e.sel_hidden, e.xh, cfg.n_embd * 2u64, e.hp, cfg.rank, nd, cfg.n_embd)?
+    let sp = md_params([cfg.rank.to_u32(), nd.to_u32(), anchor.to_u64().to_u32(), 0u32])
+    md_dispatch(e, e.p_select, [e.hp.h, e.unary.h, e.cand.h, e.wbuf.h, e.wbuf.h, e.out_tokens.h],
+        [0u64, 0u64, 0u64, e.sel_prev, e.sel_succ, 0u64],
+        1u32, 1u32, 1u32, 256u32, 1u32, 1u32, sp[..])?
+    md_sync(e)?
+}
+
+pub fn md_read_token(e: MdEngine, i: u64) -> u32 needs { std.Unsafe } {
+    metal_read_u32(e.out_tokens, i * 4u64)
+}
+
+pub struct MuseSpecResult {
+    pub tokens: Vec<u32>,
+    pub rounds: u64,
+    pub proposed: u64,
+    pub accepted: u64,
+    pub draft_ms: f64,
+    pub verify_ms: f64,
+    pub decode_ms: f64,
+    pub decode_steps: u64,
+    pub total_ms: f64,
+    pub finish: str,
+}
+
+priv fn md_stop_token(tok: u32) -> bool {
+    tok == 200001u32 || tok == 200008u32
+}
+
+pub fn muse_spec_core(
+    mut e: MuseEngine,
+    mut d: MdEngine,
+    ids: [u32],
+    n_gen: u64,
+    n_draft: u64,
+    stop_at_eos: bool,
+) -> MuseSpecResult needs { MetalSys, std.Unsafe, std.sys.Clock } fails { std.Malformed, EngineFail } {
+    if ids.len() == 0u64 { fail std.Malformed { at: 70_101u64 } }
+    if ids.len() >= e.max_ctx { fail std.Malformed { at: 70_102u64 } }
+    let max_ctx = e.max_ctx
+    let cfg = d.cfg
+    let n_taps = cfg.n_taps
+    let n_embd = cfg.n_embd
+    let feat_row_bytes = n_taps * n_embd * 4u64
+    let n_prompt = ids.len()
+    let max_drafts = cfg.block - 1u64
+    let block_drafts = if n_draft > 0u64 && n_draft <= max_drafts { n_draft } else { max_drafts }
+    let n_block = block_drafts + 1u64
+
+    // Prompt prefill with target taps + draft KV injection, in 512-token chunks.
+    let chunk_max: u64 = 512u64
+    let prompt_rows = if n_prompt > chunk_max { chunk_max } else { n_prompt }
+    let tap_rows = if prompt_rows > n_block { prompt_rows } else { n_block }
+    let tap_buf = metal_buf_new(e.ctx, tap_rows * feat_row_bytes)?
+    defer metal_buf_free(tap_buf)
+    let poff: u64 = 0
+    while poff < n_prompt {
+        let left = n_prompt - poff
+        let t = if left > chunk_max { chunk_max } else { left }
+        let cids: Vec<u32> = Vec.new()
+        let ci: u64 = 0
+        while ci < t {
+            cids.push(ids[poff + ci])
+            ci += 1u64
+        }
+        muse_prefill_taps_chunk(mut e, cids[..], poff, cfg.taps[..], tap_buf)?
+        md_inject(mut d, tap_buf, t, poff)?
+        poff += t
+    }
+    // Sample the first token from the last prompt position.
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    muse_argmax(mut e)?
+    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+    let rc0 = MetalSys.vm_cmd_wait(e.ctx.h)
+    if rc0 != 0i32 { fail EngineFail { at: 70_104u64 } }
+    let tok0 = metal_read_u32(e.am_out, 0u64)
+
+    let logits_v = metal_buf_new(e.ctx, n_block * e.cfg.n_vocab * 4u64)?
+    defer metal_buf_free(logits_v)
+    let argmax_v = metal_buf_new(e.ctx, n_block * 4u64)?
+    defer metal_buf_free(argmax_v)
+    let vt: Vec<u32> = Vec.new()
+    let drafts: Vec<u32> = Vec.new()
+    let out_ids: Vec<u32> = Vec.new()
+
+    let id_last: u32 = tok0
+    let pos: u64 = n_prompt
+    let generated: u64 = 0
+    let rounds: u64 = 0
+    let total_proposed: u64 = 0
+    let total_accepted: u64 = 0
+    let draft_ns: u64 = 0
+    let verify_ns: u64 = 0
+    let decode_ns: u64 = 0
+    let decode_steps: u64 = 0
+    let stop_hit = false
+    let inj_pending = false
+    let inj_rows: u64 = 0
+    let inj_pos: u64 = 0
+    if n_gen > 0u64 {
+        out_ids.push(tok0)
+        generated = 1u64
+        if stop_at_eos && md_stop_token(tok0) { stop_hit = true }
+    }
+    let t0 = std.sys.Clock.now()
+    while generated < n_gen && pos + 1u64 <= max_ctx && !stop_hit {
+        if pos + n_block <= max_ctx {
+            let td0 = std.sys.Clock.now()
+            if inj_pending {
+                md_inject(mut d, tap_buf, inj_rows, inj_pos)?
+                inj_pending = false
+            }
+            md_propose(mut d, id_last, pos, n_block)?
+            let td1 = std.sys.Clock.now()
+            draft_ns += td1 - td0
+            drafts.clear()
+            vt.clear()
+            vt.push(id_last)
+            let di: u64 = 0
+            while di < block_drafts {
+                let tok = md_read_token(d, di)
+                drafts.push(tok)
+                vt.push(tok)
+                di += 1u64
+            }
+            let tv0 = std.sys.Clock.now()
+            muse_verify(mut e, vt[..], pos, cfg.taps[..], tap_buf, logits_v, argmax_v)?
+            let tv1 = std.sys.Clock.now()
+            verify_ns += tv1 - tv0
+            let acc: u64 = 0
+            let j: u64 = 0
+            while j < block_drafts {
+                let ta = metal_read_u32(argmax_v, j * 4u64)
+                let dr = drafts[j]
+                if ta == dr {
+                    acc += 1u64
+                    j += 1u64
+                } else {
+                    j = block_drafts
+                }
+            }
+            inj_pending = true
+            inj_rows = acc + 1u64
+            inj_pos = pos
+            let ci: u64 = 0
+            while ci < acc && generated < n_gen && !stop_hit {
+                let tok = drafts[ci]
+                out_ids.push(tok)
+                generated += 1u64
+                if stop_at_eos && md_stop_token(tok) { stop_hit = true }
+                ci += 1u64
+            }
+            let bonus = metal_read_u32(argmax_v, acc * 4u64)
+            if generated < n_gen && !stop_hit {
+                out_ids.push(bonus)
+                generated += 1u64
+                if stop_at_eos && md_stop_token(bonus) { stop_hit = true }
+            }
+            total_proposed += block_drafts
+            total_accepted += acc
+            rounds += 1u64
+            id_last = bonus
+            pos += acc + 1u64
+        } else {
+            let tdec0 = std.sys.Clock.now()
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            muse_forward(mut e, id_last, pos)?
+            muse_argmax(mut e)?
+            let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+            let rcd = MetalSys.vm_cmd_wait(e.ctx.h)
+            if rcd != 0i32 { fail EngineFail { at: 70_103u64 } }
+            let tok = metal_read_u32(e.am_out, 0u64)
+            let tdec1 = std.sys.Clock.now()
+            decode_ns += tdec1 - tdec0
+            decode_steps += 1u64
+            out_ids.push(tok)
+            generated += 1u64
+            id_last = tok
+            pos += 1u64
+            if stop_at_eos && md_stop_token(tok) { stop_hit = true }
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let total_ms = (t1 - t0).to_f64() / 1.0e6
+    MuseSpecResult {
+        tokens: out_ids, rounds, proposed: total_proposed, accepted: total_accepted,
+        draft_ms: draft_ns.to_f64() / 1.0e6, verify_ms: verify_ns.to_f64() / 1.0e6,
+        decode_ms: decode_ns.to_f64() / 1.0e6, decode_steps, total_ms,
+        finish: if stop_hit { "stop" } else { "length" },
+    }
+}
+
+pub fn muse_spec_stats(r: MuseSpecResult) -> str {
+    let out = "spec_ms="
+    std.text.push_f64(mut out, r.total_ms, 3u8)
+    out.push(" tps=")
+    if r.total_ms > 0.0 {
+        std.text.push_f64(mut out, r.tokens.len().to_f64() / (r.total_ms / 1000.0), 2u8)
+    } else {
+        out.push("0")
+    }
+    out.push(" rounds=")
+    out.push_u64(r.rounds)
+    out.push(" proposed=")
+    out.push_u64(r.proposed)
+    out.push(" accepted=")
+    out.push_u64(r.accepted)
+    out.push(" draft_ms=")
+    std.text.push_f64(mut out, r.draft_ms, 2u8)
+    out.push(" verify_ms=")
+    std.text.push_f64(mut out, r.verify_ms, 2u8)
+    out.push(" decode_steps=")
+    out.push_u64(r.decode_steps)
+    out.push(" decode_ms=")
+    std.text.push_f64(mut out, r.decode_ms, 2u8)
+    out.push("\n")
+    out
+}
+
+pub fn muse_spec_run_tokens(
+    model_path: str, draft_path: str, ids_path: str, n_gen: u64, n_draft: u64,
+    shader_path: str, dshader_path: str, max_ctx: u64,
+) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
+    let raw = std.sys.Fs.read(ids_path)?
+    let ids: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i + 4u64 <= raw.len() {
+        ids.push(std.bytes.load_u32_le(raw[..], i))
+        i += 4u64
+    }
+    let e = muse_load(model_path, shader_path, max_ctx)?
+    let d = md_load(draft_path, dshader_path, e.ctx, e.wbuf, e.tok_embd, e.tok_embd_rs,
+        e.output_w, e.output_rs, e.cfg.n_vocab, e.cfg.logit_scale, e.cfg.softcap, max_ctx,
+        e.p_gemm, e.p_gemm_n16, e.p_to_half, e.p_norm, e.p_swiglu, e.p_embed_b, e.p_logit_post)?
+    let r = muse_spec_core(mut e, mut d, ids[..], n_gen, n_draft, false)?
+    let out = "generated:"
+    for tok in r.tokens {
+        out.push(" ")
+        out.push_u64(tok.to_u64())
+    }
+    out.push("\n")
+    out.push(muse_spec_stats(r))
+    md_free(mut d)
+    muse_free(mut e)
+    out
+}
+
+priv fn md_detok_tokens(st: u64, toks: [u32]) -> str needs { std.Unsafe, lbt.CAlloc } fails { lbt.OutOfMemory } {
+    let mut_bytes: Vec<u8> = Vec.new()
+    for tok in toks {
+        if !md_stop_token(tok) {
+            lbt.token_piece(st, tok, mut mut_bytes, false)
+        }
+    }
+    std.text.from_utf8_lossy(mut_bytes[..])
+}
+
+pub fn muse_spec_text_core(
+    model_path: str, draft_path: str, text: str, n_gen: u64, n_draft: u64,
+    add_special: bool, shader_path: str, dshader_path: str, max_ctx: u64,
+) -> (str, MuseSpecResult) needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let st = tokenizer_open_file(model_path)?
+    defer lbt.destroy(st)
+    if st == 0u64 { fail std.Malformed { at: 70_110u64 } }
+    let ids = lbt.tokenize_text(st, text[..], add_special, true)?
+    let e = muse_load(model_path, shader_path, max_ctx)?
+    let d = md_load(draft_path, dshader_path, e.ctx, e.wbuf, e.tok_embd, e.tok_embd_rs,
+        e.output_w, e.output_rs, e.cfg.n_vocab, e.cfg.logit_scale, e.cfg.softcap, max_ctx,
+        e.p_gemm, e.p_gemm_n16, e.p_to_half, e.p_norm, e.p_swiglu, e.p_embed_b, e.p_logit_post)?
+    let r = muse_spec_core(mut e, mut d, ids[..], n_gen, n_draft, true)?
+    let out = md_detok_tokens(st, r.tokens[..])?
+    md_free(mut d)
+    muse_free(mut e)
+    (out, r)
+}
+
+pub fn muse_spec_text(
+    model_path: str, draft_path: str, prompt_path: str, n_gen: u64, n_draft: u64,
+    shader_path: str, dshader_path: str, max_ctx: u64,
+) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let raw = std.sys.Fs.read(prompt_path)?
+    let text = std.text.from_utf8_lossy(raw[..])
+    let (out, r) = muse_spec_text_core(model_path, draft_path, text, n_gen, n_draft, true, shader_path, dshader_path, max_ctx)?
+    if (std.sys.Env.var("VEIN_SPEC_STATS") ?? "1") != "0" {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(muse_spec_stats(r))[..])?
+    }
+    out
+}
+
+pub fn muse_spec_chat(
+    model_path: str, draft_path: str, request_path: str, n_gen: u64, n_draft: u64,
+    shader_path: str, dshader_path: str, max_ctx: u64,
+) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let body = std.sys.Fs.read(request_path)?
+    let text = vein.chat_template.chat_muse_atem_json(body[..])?
+    let (raw, r) = muse_spec_text_core(model_path, draft_path, text, n_gen, n_draft, false, shader_path, dshader_path, max_ctx)?
+    if (std.sys.Env.var("VEIN_SPEC_STATS") ?? "1") != "0" {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(muse_spec_stats(r))[..])?
+    }
+    let reply = muse_chat_parse_reply(raw)
+    reply.text
+}
