@@ -93,7 +93,7 @@ and prints each one's paired speedup over the default config. The `A/A` row time
 the default against itself: a speedup inside its spread is noise. Variants are
 only timed once every configuration has passed.
 
-Limits: each target needs its own run, and the gfx1151 run has not been done yet;
+Limits: each target needs its own run;
 neither runner can see an out-of-bounds *read* whose value is unused. On Linux,
 `vein blood-f32gemm <variant>.spv M N K TILE_M TILE_N` makes the same comparison.
 
@@ -131,12 +131,37 @@ saturated: tile_n=64
   element per k-step, so a 16x32 tile leaves half of its W rows unstaged. It also
   compiles and passes the resource gate.
 - **`tile_m` costs no VGPRs; `tile_n` does** (33 -> 41 at 32x32), and
-  **`assume_multiple` raises VGPR** 33 -> 48, or 41 -> 87 at 32x32. Whether any of
-  them is faster needs a benchmark.
+  **`assume_multiple` raises VGPR** 33 -> 48, or 41 -> 87 at 32x32. None of
+  them is faster (below).
 
-On an Apple M5 all 8 feasible configurations pass every applicable shape in the
-schema's `verify` block. Tiles above 1024 elements hit the per-workgroup thread
+On an Apple M5 (SPIR-V) and a Radeon 8060S (gfx1151 HSACO) all 8 feasible
+configurations pass every applicable shape in the schema's `verify` block. Tiles above 1024 elements hit the per-workgroup thread
 cap, so going further needs more than one output element per thread.
+
+### Timing on gfx1151
+
+Speedup over the 16x16 default (above 1 is faster), median of 48 interleaved
+rounds on a Radeon 8060S, 2027-01-01. A second run agreed within 0.01.
+
+| tile, `assume_multiple` | 64x64x64 | 256x256x256 | 1024x256x512 |
+|---|---|---|---|
+| 16x16, true | 1.016 | 0.999 | 1.000 |
+| 32x16, false | 0.717 | 0.922 | 0.976 |
+| 32x16, true | 0.720 | 0.921 | 0.984 |
+| 32x32, false | 0.161 | 0.269 | 0.263 |
+| 32x32, true | 0.161 | 0.267 | 0.261 |
+| 64x16, false | 0.457 | 0.888 | 0.904 |
+| 64x16, true | 0.459 | 0.889 | 0.914 |
+| 16x16, false again (noise) | 0.999 | 0.999 | 1.001 |
+
+**Keep 16x16.** Every larger tile is slower at every shape, and 32x32 is about four
+times slower or worse. `assume_multiple` gains 1.6% at the smallest shape and
+nothing measurable at the other two with 16x16 tiles. VGPR count did not predict
+this: 64x16 uses the same 33 VGPRs as the default. The cause of the 32x32 slowdown
+has not been investigated.
+
+These are f32 kernels without WMMA, timed back to back with the same inputs, so the
+numbers rank these variants only and say nothing about a production GEMM.
 
 ## What the lint enforces
 
@@ -170,8 +195,8 @@ introduced without touching the baseline kernel's codegen.
 
 ## Not done, deliberately
 
-- **Timing.** Static resources are a ceiling, not a ranking. Ranking needs the
-  `--bench` run on a gfx1151 host, so the sweep reports `timing: null`.
+- **Timing in the sweep.** Static resources are a ceiling, not a ranking, so the
+  sweep reports `timing: null`. Ranking needs `space-verify --bench` on a gfx1151 host.
 - **Metal.** Blood has no Metal/AIR backend: Metal kernels in this repo are MSL
   compiled separately (`shaders/mac`, `just check-metal`). A Metal target row
   would need an MSL emitter or `[[function_constant]]` declarations generated

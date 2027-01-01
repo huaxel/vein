@@ -573,9 +573,11 @@ Design, measured results and limits in
   an Apple M5 through KosmicKrisp). `just check` runs the lint and the unit tests
   but not `space-verify`, which needs a device. `vein blood-f32gemm` takes the
   variant's tiles as arguments.
-- **Open — HSACO numeric gate and timing:** the runner exists but has not been run on
-  a gfx1151 host: `just space-verify f32gemm --target rocm:gfx1151 --bench`. Then
-  have `vein-verify` refuse promotion of a tuned variant without it.
+- **Measured — keep 16x16:** all 8 configurations are bit-exact on gfx1151, and
+  every larger tile is slower at all three bench shapes (32x32 about 4x or worse).
+  More tile sizes for this kernel are not worth pursuing without a structural change.
+- **Open — promotion gate:** have `vein-verify` refuse a tuned variant that has not
+  passed `just space-verify <kernel> --target rocm:gfx1151`.
 - **Open — production adoption:** port the tier-1 tile set to a weight-bearing
   kernel (`bf16gemm_wmma`, `f16gemm_wmma`, `w8a8gemm_wmma`) with a numeric gate on
   gfx1151 before any tuning claim; those kernels need WMMA fragment shaping per
