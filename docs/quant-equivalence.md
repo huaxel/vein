@@ -397,9 +397,16 @@ Two things this does not give:
   changes, this anchor drifts instead of failing. The mitigation is that the
   Metal suite still has to pass, so a changed reference shows up as a parity
   failure rather than a silent divergence.
-- **IQ4_XS is unanchored.** `ref_iq4xs_row` is graded by `check-metal` but link 1
-  proves only Q4_K/Q5_K/Q6_K/Q8_0, so there is nothing proved to compare it with.
-  That gap is open, not covered.
+- **IQ4_XS is unanchored, and not for a small reason.** `ref_iq4xs_row` is
+  graded by `check-metal`, but link 1 proves only Q4_K/Q5_K/Q6_K/Q8_0. Reading
+  the three implementations, the chain is three hops rather than one: the GGUF
+  block is repacked by a Metal kernel (`p_repack_iq4xs` in `qwen.blood`) into the
+  split layout the GEMV consumes (a `qs` plane plus 6-bit scale headers), and the
+  harness reference decodes *that* layout. So anchoring it needs the repack
+  proved value-preserving, not just the decode formula, and the decode itself
+  exists twice: `iq4nl_row` in `gufo_host/host/layer.blood` is IQ4_**NL** (18-byte
+  blocks, the -127..113 book), a different format from IQ4_XS. That is the work
+  item, stated with its size.
 
 **What this does not establish.** The quant check is a tolerance comparison over
 the shapes `verify_pure.sh` lists and the blocks the fixed xorshift corpus
