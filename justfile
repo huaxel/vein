@@ -23,7 +23,7 @@ check:
     for space in blood_gpu/tuning/*.space.json; do python3 tools/vein_tune.py lint "$(basename "$space" .space.json)"; done
     harness/build.sh
     python3 harness/tests/run_tests.py
-    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh blood_gpu/verify_routes.sh blood_gpu/verify_radv.sh blood_gpu/toolchain.sh shaders/build.sh harness/build.sh
+    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh blood_gpu/verify_routes.sh blood_gpu/verify_routes_remote.sh blood_gpu/verify_radv.sh blood_gpu/toolchain.sh shaders/build.sh harness/build.sh
     git diff --check
 
 # Build the trusted verification harness (native, GPU-free).
@@ -245,10 +245,11 @@ space-sweep kernel *args:
 routes-verify kernels host:
     blood_gpu/verify_routes.sh {{kernels}} {{host}}
 
-# The same check on a remote gfx1151 host (default: fram), after building both.
+# Copy the tree to a temp directory on the host and build both sides in it, so the
+# host's own checkouts and kernel directories are left alone.
+# The same check on a remote gfx1151 host (default: fram):
 routes-verify-remote host="fram":
-    rsync -a --exclude=.git ./ "{{host}}:vein/"
-    ssh "{{host}}" 'cd vein && export PATH="$HOME/.blood/bin:$PATH" && blood_gpu/build_pure.sh "$HOME/vein-kernels" >/dev/null && BLOOD_CC="$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang" gufo_host/build.sh "$HOME/vein-host" >/dev/null && blood_gpu/verify_routes.sh "$HOME/vein-kernels" "$HOME/vein-host"'
+    blood_gpu/verify_routes_remote.sh {{host}}
 
 # Run every feasible SPIR-V variant on a Vulkan device and compare bit for bit with
 # the CPU (macOS: Mesa KosmicKrisp from Nix; elsewhere set VK_DRIVER_FILES to choose).

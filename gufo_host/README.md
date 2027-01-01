@@ -1081,8 +1081,10 @@ It times the production `gk_*` entry point against the Gufo function behind it,
 1% of the peak value, when a call that should use Blood has it declined, or when
 the run is too noisy to judge (A/A further than 3% from 1). It also proves it can
 fail: every kernel kept off for being slower is switched back on with its opt-in
-and has to be caught. On 2027-01-01, 50 cases pass on gfx1151 and all three
-controls are caught.
+controls are caught. `just routes-verify-remote HOST` (default `fram`) copies the
+tree to a fresh temp directory on that host, builds the kernels and the host
+library there, and runs the same check, so the host's own checkouts and kernel
+directories are never written to.
 
 On Qwen4-35B-A3B Q4_K_XL at 4,096 tokens in one call, the whole prefill took
 1,235.8 ms with these defaults against 1,237.2 ms with the Blood dense kernels
