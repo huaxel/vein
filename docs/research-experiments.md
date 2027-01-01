@@ -51,11 +51,13 @@ Kill if:     the budget runs out with no sealed-shape win larger than the spread
              of the baseline timed against itself
 ```
 
-**First target:** `hc_mix_to` ([8192,256], 78 calls). It takes 64.3 ms of the
-1,082 ms pass at 20.8 TF, while the best dense kernel reaches 41.0 TF; matching
-that rate would save about 32 ms. A Blood version exists in
-`blood_gpu/pure/hcmix_to`. The fused gate and activation may explain part of the
-gap, so profile it before starting.
+**First target:** undecided between `hc_mix_to` ([8192,256], 78 calls, 64.3 ms) and
+`ssm_in` ([12288,2048], 30 calls, 172.0 ms). Memory traffic limits the saving on
+`hc_mix_to` to about 30 ms of the 1,082 ms pass. At 41.0 TF, the best dense rate so
+far, `ssm_in` would save about 21 ms, and a GDN layout change may take most of that.
+The baseline for `hc_mix_to` is Gufo's kernel: the Blood port that is now the default
+measured 1.33-1.53x slower in one contended run. Repeat that run on a quiet GPU
+before choosing. See [`hcmix-profile.md`](hcmix-profile.md).
 
 **Not a target:** fusing MoE gate/up into down. RF-05 in
 [`roofline.md`](roofline.md) bounds its traffic saving at 0.03% of `pp4096`.
