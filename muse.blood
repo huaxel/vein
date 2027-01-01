@@ -461,7 +461,7 @@ priv fn muse_gemv(
 ) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
     let p = muse_params([m.to_u32(), k.to_u32(), rs.to_u32(), 0u32])
     muse_dispatch(mut e, e.p_gemv, [e.wbuf.h, x.h, y.h], [w, x_off, y_off],
-        ((m + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, p[..])?
+        ((m + 3u64) / 4u64).to_u32(), 1u32, 1u32, 64u32, 1u32, 1u32, p[..])?
 }
 
 priv fn muse_gemm(
@@ -864,23 +864,32 @@ pub fn muse_bench(model_path: str, reps: u64, shader_path: str, max_ctx: u64) ->
     while w < 8u64 {
         MetalSys.vm_cmd_begin(e.ctx.h)
         muse_forward(mut e, 200000u32, w)?
-        muse_sync(mut e)?
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rcw != 0i32 { fail EngineFail { at: 60_013u64 } }
         w += 1u64
     }
     let t0 = std.sys.Clock.now()
+    let gpu_ns: u64 = 0
     let r: u64 = 0
     while r < reps {
         MetalSys.vm_cmd_begin(e.ctx.h)
         muse_forward(mut e, 200000u32, 8u64 + r)?
-        muse_sync(mut e)?
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rc != 0i32 { fail EngineFail { at: 60_014u64 } }
+        gpu_ns += (MetalSys.vm_cmd_gpu_ms(e.ctx.h) * 1.0e6).to_u64()
         r += 1u64
     }
     let t1 = std.sys.Clock.now()
     let ms = (t1 - t0).to_f64() / 1.0e6 / reps.to_f64()
+    let gpu_ms = gpu_ns.to_f64() / 1.0e6 / reps.to_f64()
     let out = "reps="
     out.push_u64(reps)
     out.push(" ms_per_token=")
     std.text.push_f64(mut out, ms, 3u8)
+    out.push(" gpu_ms_per_token=")
+    std.text.push_f64(mut out, gpu_ms, 3u8)
     out.push(" tps=")
     std.text.push_f64(mut out, 1000.0 / ms, 2u8)
     out.push("\n")

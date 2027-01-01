@@ -302,9 +302,17 @@ Prefill logits against llama.cpp on the same token IDs, `max_ctx=8192`:
 The last two cross the 2048-token sliding window. After decoding 8 tokens from
 the 2600-token prompt, the next token also matches llama.cpp.
 
-**Decode is about half the speed of llama.cpp.** Alternating runs on a loaded
-M5 Air (load average about 20) gave 3.0 t/s against 5.9 t/s. Prefill at 512
-tokens measured 95 t/s against 84 t/s, but not in paired runs, so treat that
-as roughly level. The Q4_K GEMV is the first thing to fix.
+Speed against llama.cpp, alternating runs at load average about 2 on an M5
+Air (E57):
+
+| | vein | llama.cpp |
+|---|---:|---:|
+| Decode, 4 runs each | 7.69-7.89 t/s | 7.81-8.15 t/s |
+| Prefill, 512 tokens, 2 runs each | 174-187 t/s | 167 t/s |
+
+Decode trails by about 2-3%. Both engines are close to the memory bandwidth
+limit, so a faster kernel has little left to gain. Speculative decoding is the
+next lever. Under heavier load vein fell further behind (about 4.7 against 5.9
+t/s in one window), and the cause is not known.
 
 Not supported: mixed-quant GGUFs, DFlash2, vision and serving.

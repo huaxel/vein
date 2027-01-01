@@ -34,7 +34,13 @@ inline float muse_q4k_dq(const device uchar* block, uint kk) {
     return d * float(sc) * float(nib) - dmin * float(mn);
 }
 
-// ---- Q4_K decode GEMV (one simdgroup per output row, 4 rows/tg) ----------
+// ---- Q4_K decode GEMV (2 rows/simdgroup, 2 simdgroups/tg) ----------------
+//
+// Native ggml block_q4_K layout. Adapted from llama.cpp's Metal
+// kernel_mul_mv_q4_K_f32: each simdgroup computes 2 output rows sharing one
+// activation load, 4 lanes (ir) cover each 32-element sub-block, and scales
+// are applied per sub-block after accumulating masked nibble products, with
+// the min term factored into four precomputed activation sub-block sums.
 
 struct MuseGemvParams {
     uint M;
@@ -52,63 +58,92 @@ kernel void muse_gemv_q4k(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    const uint row = tg * 4u + sg;
-    if (row >= p.M) return;
-    const uint nblocks = p.K >> 8;
-    const device uchar* wrow = W + (size_t)row * p.row_stride;
-    const uint qs_row = lane >> 3u;
-    const uint pos = (lane & 7u) << 2u;
-    const uint j0 = qs_row * 2u;
-    const uint j1 = j0 + 1u;
-    float acc = 0.0f;
-    for (uint blk = 0; blk < nblocks; ++blk) {
-        const device uchar* block = wrow + (size_t)blk * 144u;
-        const float d = float(*(const device half*)block);
-        const float dmin = float(*(const device half*)(block + 2u));
-        const uint s0 = *(const device uint*)(block + 4u);
-        const uint s1 = *(const device uint*)(block + 8u);
-        const uint s2 = *(const device uint*)(block + 12u);
-        uint sc0, mn0, sc1, mn1;
-        if (qs_row < 2u) {
-            const uint sh0 = qs_row * 16u;
-            const uint sh1 = sh0 + 8u;
-            sc0 = (s0 >> sh0) & 63u;
-            sc1 = (s0 >> sh1) & 63u;
-            mn0 = (s1 >> sh0) & 63u;
-            mn1 = (s1 >> sh1) & 63u;
-        } else {
-            const uint sh0 = (qs_row - 2u) * 16u;
-            const uint sh1 = sh0 + 8u;
-            sc0 = (((s0 >> sh0) & 0xC0u) >> 2u) | ((s2 >> sh0) & 0x0Fu);
-            sc1 = (((s0 >> sh1) & 0xC0u) >> 2u) | ((s2 >> sh1) & 0x0Fu);
-            mn0 = (((s1 >> sh0) & 0xC0u) >> 2u) | (((s2 >> sh0) & 0xF0u) >> 4u);
-            mn1 = (((s1 >> sh1) & 0xC0u) >> 2u) | (((s2 >> sh1) & 0xF0u) >> 4u);
+    constexpr uint16_t kmask1 = 0x3f3fu;
+    constexpr uint16_t kmask2 = 0x0f0fu;
+    constexpr uint16_t kmask3 = 0xc0c0u;
+
+    const uint ix = lane / 8u;   // 0..3: block group
+    const uint it = lane % 8u;   // 0..7
+    const uint iq = it / 4u;     // 0 or 1
+    const uint ir = it % 4u;     // 0..3
+
+    const uint nb = p.K >> 8u;
+    // Muse shapes are all multiples of 4 rows, so every simdgroup pair is full.
+    const uint first_row = tg * 4u + sg * 2u;
+    if (first_row >= p.M) return;
+
+    device const uchar* xbase = W + (size_t)first_row * p.row_stride;
+    const device float* y = X;
+
+    float yl[16];
+    float yh[16];
+    float sumf[2] = { 0.0f, 0.0f };
+
+    const device float* y4 = y + ix * 256u + 64u * iq + 8u * ir;
+    uint16_t sc16[4];
+    thread const uchar* sc8 = (thread const uchar*)sc16;
+
+    device const uchar* blk = xbase + (size_t)ix * 144u;
+    for (uint ib = ix; ib < nb; ib += 4u) {
+        float4 sumy = { 0.0f, 0.0f, 0.0f, 0.0f };
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            yl[i + 0] = y4[i + 0];   sumy[0] += yl[i + 0];
+            yl[i + 8] = y4[i + 32];  sumy[1] += yl[i + 8];
+            yh[i + 0] = y4[i + 128]; sumy[2] += yh[i + 0];
+            yh[i + 8] = y4[i + 160]; sumy[3] += yh[i + 8];
         }
-        const float sd0 = d * float(sc0);
-        const float sm0 = dmin * float(mn0);
-        const float sd1 = d * float(sc1);
-        const float sm1 = dmin * float(mn1);
-        const uint qw = *(const device uint*)(block + 16u + qs_row * 32u + pos);
-        const device float* xb = X + ((size_t)blk << 8);
-        const float4 x0 = *(const device float4*)(xb + j0 * 32u + pos);
-        const float4 x1 = *(const device float4*)(xb + j1 * 32u + pos);
-        const uint b0 = qw & 0xFFu;
-        const uint b1 = (qw >> 8) & 0xFFu;
-        const uint b2 = (qw >> 16) & 0xFFu;
-        const uint b3 = qw >> 24;
-        float sum = 0.0f;
-        sum += (sd0 * float(b0 & 0xFu) - sm0) * x0.x;
-        sum += (sd1 * float(b0 >> 4) - sm1) * x1.x;
-        sum += (sd0 * float(b1 & 0xFu) - sm0) * x0.y;
-        sum += (sd1 * float(b1 >> 4) - sm1) * x1.y;
-        sum += (sd0 * float(b2 & 0xFu) - sm0) * x0.z;
-        sum += (sd1 * float(b2 >> 4) - sm1) * x1.z;
-        sum += (sd0 * float(b3 & 0xFu) - sm0) * x0.w;
-        sum += (sd1 * float(b3 >> 4) - sm1) * x1.w;
-        acc += sum;
+
+        const device uint16_t* sc = (const device uint16_t*)(blk + 4u) + iq;
+        const device uint16_t* q1 = (const device uint16_t*)(blk + 16u) + 16u * iq + 4u * ir;
+        const device half* dh = (const device half*)blk;
+
+        #pragma unroll
+        for (uint row = 0; row < 2u; ++row) {
+            sc16[0] = sc[0] & kmask1;
+            sc16[1] = sc[2] & kmask1;
+            sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
+            sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
+
+            const device uint16_t* q2 = q1 + 32u;
+            float4 acc1 = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float4 acc2 = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+            #pragma unroll
+            for (uint i = 0; i < 4u; ++i) {
+                acc1[0] += yl[2u * i + 0] * float(q1[i] & 0x000Fu);
+                acc1[1] += yl[2u * i + 1] * float(q1[i] & 0x0F00u);
+                acc1[2] += yl[2u * i + 8] * float(q1[i] & 0x00F0u);
+                acc1[3] += yl[2u * i + 9] * float(q1[i] & 0xF000u);
+                acc2[0] += yh[2u * i + 0] * float(q2[i] & 0x000Fu);
+                acc2[1] += yh[2u * i + 1] * float(q2[i] & 0x0F00u);
+                acc2[2] += yh[2u * i + 8] * float(q2[i] & 0x00F0u);
+                acc2[3] += yh[2u * i + 9] * float(q2[i] & 0xF000u);
+            }
+
+            sumf[row] += float(dh[0]) * (
+                (acc1[0] + 1.0f / 256.0f * acc1[1]) * float(sc8[0]) +
+                (acc1[2] + 1.0f / 256.0f * acc1[3]) * float(sc8[1]) * (1.0f / 16.0f) +
+                (acc2[0] + 1.0f / 256.0f * acc2[1]) * float(sc8[4]) +
+                (acc2[2] + 1.0f / 256.0f * acc2[3]) * float(sc8[5]) * (1.0f / 16.0f))
+                - float(dh[1]) * (
+                    sumy[0] * float(sc8[2]) + sumy[1] * float(sc8[3]) +
+                    sumy[2] * float(sc8[6]) + sumy[3] * float(sc8[7]));
+
+            q1 += p.row_stride / 2u;
+            sc += p.row_stride / 2u;
+            dh += p.row_stride / 2u;
+        }
+
+        y4 += 4u * 256u;
+        blk += 4u * 144u;
     }
-    acc = simd_sum(acc);
-    if (lane == 0u) Y[row] = acc;
+
+    #pragma unroll
+    for (uint row = 0; row < 2u; ++row) {
+        const float s = simd_sum(sumf[row]);
+        if (lane == 0u) Y[first_row + row] = s;
+    }
 }
 
 // ---- Q4_K prefill TensorOps GEMM (64 rows x 128 tokens, BK=128) -----------
