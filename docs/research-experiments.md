@@ -252,7 +252,9 @@ objects were run on the hardware vein targets. `just kernels-verify-remote`
 rsyncs the tree, builds the pure-Blood kernels there, and
 `blood_gpu/verify_pure.sh` compares each code object's output with a
 double-precision dequant reference inside `blood_gpu/native/run_native.cpp`:
-74 checks pass, 0 fail, including q4kgemm (max_err 5.44e-05 against mag
+74 checks pass, 0 fail (and the lane now fails on a Gufo fallback, after the Q5_K
+gate layer was found to have been graded as a fallback all along — the chain
+passes with the same `ulp_diffs=8` once the real kernel is mapped), including q4kgemm (max_err 5.44e-05 against mag
 2.04e+03), q6kgemm (2.11e-04 of 7.09e+03) and the f16 variants. Because the
 reference is the oracle, `tools/quant_gpu_ref.py` transcribes it and its
 xorshift corpus, reproduces the `max_mag` fingerprint the hardware printed on

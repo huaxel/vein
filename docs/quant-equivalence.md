@@ -266,6 +266,15 @@ On 2027-01-01 that lane ran on `fram` (gfx1151, ROCm 7.2.4 from nixpkgs):
 **74 checks PASS, 0 FAIL**, including the q4_K/q5_K/q6_K GEMM kernels and their
 f16 variants, the down-projection kernels, and the MoE chains.
 
+The lane now refuses a fallback. The FFN host warns and runs Gufo when a kernel
+is missing or has the wrong kernarg size, which produced a passing line that
+graded the fallback rather than the kernel: the Q5_K gate layer was never
+executed here while the lane still reported `fails=0`. Every kernel the host can
+load is mapped now, and any fallback fails the lane. With the kernel actually
+loaded, the Q5 chain passes with the same statistics it showed against the
+fallback (`bad=0 max_ulp=1 ulp_diffs=8`), which is the cross-check one would
+want but is not what the old line proved.
+
 | Kernel | Shape | bad | max_err | max_mag |
 |---|---|---:|---:|---:|
 | `q4kgemm` | 64x64x256 | 0 | 5.44e-05 | 2.04e+03 |

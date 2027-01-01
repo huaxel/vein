@@ -48,6 +48,13 @@ their compiler/tool paths before doing work; `verify_pure.sh` preflights the
 required `.hsaco` files so a partial build fails immediately instead of midway
 through the HIP host tests.
 
+The FFN chain gets every kernel `gufo_host/blood_ffn.hip.cpp` can load, and any
+fallback fails the lane. Both halves matter: the host warns and falls back to
+Gufo when a kernel is missing or has the wrong kernarg size, so a mapped
+directory with a gap produces a *passing* line that graded the fallback. Three
+kernels were absent from that directory, which is how the Q5_K gate layer went
+unverified while the lane reported `fails=0`.
+
 ## Tuning spaces (`knobs.blood`, `tools/vein_tune.py`)
 
 A kernel package may carry a generated `knobs.blood` holding its tuning values as
