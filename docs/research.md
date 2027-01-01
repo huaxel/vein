@@ -29,6 +29,10 @@ as the bar. Quality gates apply before any speed claim.
 | M5, Qwen3.6-35B-A3B decode | 57.2 t/s | llama.cpp: 42 t/s | 1.36x | oMLX (MLX 4-bit): 56.9 t/s |
 | M5, Gemma-4-26B-A4B decode | 51.6 t/s | llama.cpp: 41.6 t/s | 1.24x | oMLX (MLX 4-bit): 48.4 t/s |
 
+**The Gufo bar is out of date.** Gufo 0.45.0 measured 3,510 t/s at `pp1024` on
+2026-12-25; `vein` measured 2,847 t/s there on 2026-12-30, 19% lower. No `pp4096`
+figure for 0.45.0 is recorded, so the 1.01x above holds only against 0.44.0.
+
 The two sides of each row come from different sessions, so small differences mean
 nothing. On M5, `vein` also converts some weights to Q4 on load. Sources:
 [`roofline.md`](roofline.md), [`mac-experiments.md`](mac-experiments.md), and
@@ -64,7 +68,8 @@ that the verifier accepts and a repeat run confirms.
 
 **State:** unlikely. Faster dense and MoE kernels alone can't get there.
 
-1.5x Gufo means a 721 ms pass at `pp4096`. The traced pass takes 1,082 ms: 756 ms
+1.5x Gufo 0.44.0 means a 721 ms pass at `pp4096`. A faster current Gufo would make
+the target harder. The traced pass takes 1,082 ms: 756 ms
 in dense and MoE kernels (23.58 TFLOP, about 31 TF) and 326 ms in everything else.
 
 | Dense + MoE rate | Full pass, rest unchanged | vs Gufo | Cut needed in the rest for 1.5x |
@@ -80,7 +85,8 @@ covers `pp4096` only.
 **Already ruled out:** fusing MoE gate/up into down (RF-05, at most 0.03% of the
 pass from traffic) and switching dense shapes to existing Blood kernels (RF-06).
 
-**Next:** break down the 326 ms (mixers 145, GDN 75, attention 59, other 47) and
+**Next:** measure `vein` against a pinned current Gufo in one session, interleaved,
+at 1,024 and 4,096 tokens. Then break down the 326 ms (mixers 145, GDN 75, attention 59, other 47) and
 give each part a best-case time. If a 55% cut isn't credible, record G1 as
 answered "no" for this stack and keep its kernels as G3 targets.
 
