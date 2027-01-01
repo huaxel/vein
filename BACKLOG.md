@@ -584,9 +584,19 @@ Design, measured results and limits in
   prefetch and launch order was bit-identical and 11-18% faster, still 1.3-1.6x
   Gufo's time. Cheaper division, LDS bank-free strides, two K blocks per barrier
   and larger token groups did not help; LDS-only fences gave 1-3%.
-- **Measured — full model:** these defaults cut Qwen4 pp4096 from 1,140.0 to
-  1,114.9 ms; decode speed is unchanged. Blood `hcmix_to` needs to beat Gufo's
-  before it can be the default again.
+- **Measured — dense routing reverted:** Blood `w8a8gemm_wmma`
+  (`gk_dense_q8`) and Blood `q8f16reg_wmma` (`gk_dense_f16`) had been on by default
+  since the 2026-12-30 merges. Timed through `gk_*` on Qwen4 shapes, they spend
+  0.54-1.07 of Gufo's time depending on batch and shape, worst at 128-1,024
+  tokens. Both now use Gufo by default (`VEIN_BLOOD_W8A8`,
+  `VEIN_BLOOD_DENSEF16` opt in); only the padded `mix_out` dense_f16 path from
+  1,024 tokens stays on Blood, where it is 1.09-1.14x. Table in
+  `gufo_host/README.md`, "Blood or Gufo per call".
+- **Open — the shorter batches:** at 4,096 tokens in one call the routing
+  change is inside noise (1,235.8 against 1,237.2 ms) because every switched
+  call is within 2% at that length. The server prefills in 512-row slices, where
+  the Blood kernels lost 10-46%, so the whole-model effect there still needs the
+  paired run.
 - **Open — Metal and SPIR-V tiers:** Blood has no Metal/AIR backend, so Metal
   needs generated MSL with `[[function_constant]]` declarations; the SPIR-V path
   re-specializes per config today and has no `OpSpecConstant` plumbing. The

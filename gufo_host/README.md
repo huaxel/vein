@@ -1029,9 +1029,12 @@ not kept.
 Blood dense prefill path (`VEIN_BLOOD_DENSE_DIR`, or `kernels/` beside the
 binary): optional `gufo_host/blood_dense.hip.cpp` launcher loads `q8f16reg_wmma.hsaco`
 (`k_q8f16reg_wmma_kernel`, kernarg ABI 36 B contiguous or 40 B with row
-stride) from the directory and routes `gk_dense_f16` calls with `k % 64 == 0`
+stride) from the directory and can route `gk_dense_f16` calls with `k % 64 == 0`
 and either contiguous or padded F16 rows through it, falling back to Gufo's
-`DenseF16Gemm` otherwise (and validating the kernarg size before launch). The
+`DenseF16Gemm` otherwise (and validating the kernarg size before launch).
+`shim.cpp` only asks for it on the padded `mix_out` path from 1,024 tokens, or
+with `VEIN_BLOOD_DENSEF16=1`; on the unpadded Qwen4 shapes it spends 0.80-0.99
+of Gufo's time (table in "Blood or Gufo per call"). The
 40-byte ABI supports the padded `ssm_out` stride (`k + 32` for batch >= 1024)
 so the dominant Qwen4 dense projection also runs in pure Blood. Full-model checks with Qwen4-35B-A3B UD-Q4_K_XL: `decode-check N=1024`
 identical top1 43771 and mean KL 0.001842; `decode-gen N=1024 K=16` identical
@@ -1049,7 +1052,8 @@ most Qwen4 shapes; see `blood_gpu/README.md` and `native/dense_regw_bench.cpp`.
 
 `shim.cpp` uses a Blood kernel only where it is at least as fast as Gufo's. Blood
 time relative to Gufo through the same `gk_*` entry points, on a Radeon 8060S
-with synthetic Qwen4-shaped inputs (2027-01-01, above 1 means Blood is faster):
+with synthetic Qwen4-shaped inputs (2027-01-01, medians of 16 interleaved
+rounds, A/A control within 0.3%; above 1 means Blood is faster):
 
 | Call | 128 tokens | 1,024 | 4,096 | Default |
 |---|---:|---:|---:|---|
@@ -1058,15 +1062,25 @@ with synthetic Qwen4-shaped inputs (2027-01-01, above 1 means Blood is faster):
 | `gk_hc_down` | 0.49 | 1.03 | 0.86 | Gufo (`VEIN_BLOOD_HCDOWN=1` for Blood) |
 | `gk_small_f16`, router 257x2048 | 0.76 | 1.11 | 1.05 | Blood from 1,024 tokens |
 | `gk_small_f16`, `ssm_ab` 64x2048 | 0.73 | 1.24 | 1.28 | Blood from 1,024 tokens |
+| `gk_dense_q8`, 512x2048 (`sh_gate`, `sh_up`) | 0.54 | 0.85 | 0.98 | Gufo (`VEIN_BLOOD_W8A8=1` for Blood) |
+| `gk_dense_q8`, 2048x4096 (`mix_out`) | 1.04 | 1.01 | 0.99 | Gufo (same switch) |
+| `gk_dense_q8`, 256x8192 (`attn_down`) | - | - | - | Gufo: the Blood kernel declines this shape |
+| `gk_dense_f16`, 2048x512 (`sh_down`) | 0.92 | 0.94 | 0.92 | Gufo (`VEIN_BLOOD_DENSEF16=1` for Blood) |
+| `gk_dense_f16`, 8192x256 (`attn_up`) | 0.99 | 0.80 | 0.93 | Gufo (same switch) |
+| `gk_dense_f16`, 9216x2048 (`qkv`) | 0.97 | 0.85 | 1.01 | Gufo (same switch) |
+| `gk_dense_f16`, 12288x2048 (`ssm_in`) | 0.97 | 0.88 | 0.99 | Gufo (same switch) |
+| `gk_dense_f16`, 2048x4096 padded (`mix_out`) | 0.97 | 1.09 | 1.14 | Blood from 1,024 tokens |
 
-`gk_small_f16` outputs are bit-identical either way. The other two differ from
+`gk_small_f16` outputs are bit-identical either way. The others differ from
 Gufo by F16 rounding in a few values per 10,000 or fewer.
 
-On Qwen4-35B-A3B Q4_K_XL, these defaults against Blood for every supported call:
-4,096-token prefill took 1,114.9 ms instead of 1,140.0 ms (2.2% less, medians of five
-alternating runs each, ranges do not overlap). The decode step did not change
-(16.07 and 16.06 ms at N=1024). Over 512 positions of one 4,096-token text, NLL
-changed by -0.007 +- 0.008 and top-1 agreed at 96.9%.
+On Qwen4-35B-A3B Q4_K_XL at 4,096 tokens in one call, the whole prefill is
+1,235.8 ms with these defaults against 1,237.2 ms with the Blood dense kernels
+on, i.e. inside run-to-run noise. That is what the table predicts: at 4,096
+tokens every switched call is within 2% either way. The Blood dense kernels stay
+off because of the shorter batches, where they spend 10-46% more time than Gufo,
+and server prefill runs in 512-row slices. That regime's whole-model effect is not
+measured yet.
 
 ### HcMix prefill kernel (`hcmix_to`)
 
@@ -1094,12 +1108,12 @@ paired runs (router 0.236 vs 0.254 ms, ssm_ab 0.067 vs 0.089 ms on gfx1151).
 
 `VEIN_BLOOD_DENSE_DIR` can also contain `w8a8gemm_wmma.hsaco` (built by
 `blood_gpu/build_pure.sh`). The launcher validates the 36-byte kernarg ABI and
-routes `gk_dense_q8` to the Blood W8A8 kernel when:
-`m >= 512`, `batch >= 96`, `k >= 64`, and `k % 32 == 0` — the wider
-projections and the shared-expert `m=512` gate/up shape, where it matches
-or beats Gufo's `W8A8BlockedWmmaGEMMKernel` (including tail token counts).
-The narrower `m=256` mixer-down shapes and short batches keep Gufo's
-64x128 BK=4 / tail kernels.
+tries the Blood W8A8 kernel for `gk_dense_q8` when:
+`m >= 512`, `batch >= 96`, `k >= 64`, and `k % 32 == 0`, and keeps the
+result only with `VEIN_BLOOD_W8A8=1`. The narrower `m=256` mixer-down shape
+declines in the launcher and keeps Gufo's 64x128 BK=4 / tail kernels.
+Timed through `gk_dense_q8`, the Blood tile is 0.54-0.98 of Gufo's time at
+every size it accepts (table above), so Gufo answers by default.
 
 The kernel consumes Gufo's tiled Q8 activation layout directly, needs no
 extra quantization pass, and is bit-exact with Gufo's W8A8 GEMM

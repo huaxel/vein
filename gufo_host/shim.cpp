@@ -105,6 +105,32 @@ bool Q4GroupEnabled(unsigned group) {
   const unsigned long mask = std::strtoul(v, &end, 0);
   return end != v && (mask & (1u << group)) != 0;
 }
+
+// Blood kernels measured slower than Gufo's stay off unless asked for; timings
+// are in README.md, "Blood or Gufo per call".
+bool OptIn(const char* name) {
+  const char* v = std::getenv(name);
+  return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+bool BloodHcMix() {
+  static const bool on = OptIn("VEIN_BLOOD_HCMIX");
+  return on;
+}
+bool BloodHcDown() {
+  static const bool on = OptIn("VEIN_BLOOD_HCDOWN");
+  return on;
+}
+bool BloodW8A8() {
+  static const bool on = OptIn("VEIN_BLOOD_W8A8");
+  return on;
+}
+bool BloodDenseF16() {
+  static const bool on = OptIn("VEIN_BLOOD_DENSEF16");
+  return on;
+}
+// Below this many tokens Gufo wins on the padded mix_out path; the outputs are
+// identical either way.
+constexpr std::uint64_t kBloodDenseF16MinTokens = 1024;
 }  // namespace
 
 extern "C" std::int32_t gk_set_send_timeout(std::int32_t fd, std::uint32_t ms) {
@@ -122,7 +148,9 @@ std::int32_t gk_quantize_q8(const void* x, void* out, std::uint64_t n, std::uint
 }
 std::int32_t gk_dense_q8(const void* w, const void* xq, void* y, std::uint64_t n, std::uint64_t m,
                          std::uint64_t k) {
-  const int bw = blood_w8a8_gemm(w, xq, y, n, m, k, g_stream);
+  // Blood's w8a8 tile is 0.54-0.98 of Gufo's time wherever it accepts the call
+  // (it declines 256x8192), so Gufo answers unless asked otherwise.
+  const int bw = BloodW8A8() ? blood_w8a8_gemm(w, xq, y, n, m, k, g_stream) : 0;
   if (bw == 1) return 0;
   if (bw < 0) return -1;
   return q::W8A8Gemm(w, xq, static_cast<float*>(y), n, m, k, g_stream) ? 0 : -1;
@@ -286,9 +314,15 @@ std::int32_t gk_silu_scale(F* x, F scale, std::uint64_t count) {
 std::uint64_t gk_padded_stride(std::uint64_t n, std::uint64_t m, std::uint64_t k) {
   return q::DenseF16PaddedStride(n, m, k);
 }
+// Blood's dense kernels lose to Gufo's on every shape vein runs except one
+// (README.md, "Blood or Gufo per call"): the padded mix_out path wins from
+// 1024 tokens (1.09x at 1024, 1.14x at 4096) and loses at 128. The unpadded
+// shapes spend 0.80-0.99 of Gufo's time, so they use Gufo unless asked.
 std::int32_t gk_dense_f16(const void* w, const H* x, F* out, std::uint64_t n, std::uint64_t m,
                           std::uint64_t k, std::uint64_t stride) {
-  const int bd = blood_dense_f16(w, x, out, n, m, k, stride, g_stream);
+  const bool use_blood =
+      BloodDenseF16() || (stride != 0 && n >= kBloodDenseF16MinTokens);
+  const int bd = use_blood ? blood_dense_f16(w, x, out, n, m, k, stride, g_stream) : 0;
   if (bd == 1) {
     return 0;
   }
@@ -296,20 +330,6 @@ std::int32_t gk_dense_f16(const void* w, const H* x, F* out, std::uint64_t n, st
     return -1;
   }
   return q::DenseF16Gemm(w, x, out, n, m, k, g_stream, stride) ? 0 : -1;
-}
-// Blood kernels measured slower than Gufo's stay off unless asked for; timings
-// are in README.md, "Blood or Gufo per call".
-static bool OptIn(const char* name) {
-  const char* v = std::getenv(name);
-  return v != nullptr && v[0] == '1' && v[1] == '\0';
-}
-static bool BloodHcMix() {
-  static const bool on = OptIn("VEIN_BLOOD_HCMIX");
-  return on;
-}
-static bool BloodHcDown() {
-  static const bool on = OptIn("VEIN_BLOOD_HCDOWN");
-  return on;
 }
 // Below this many tokens Gufo's 64-token tile wins; the outputs are identical.
 constexpr std::uint64_t kBloodSmallF16MinTokens = 1024;
