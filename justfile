@@ -12,15 +12,37 @@ check:
     (cd blood_gpu/check_spills && PATH="$HOME/.blood/bin:$PATH" blood check)
     (cd blood_gpu/check_spills && PATH="$HOME/.blood/bin:$PATH" blood test --engine vm)
     gufo_host/check.sh
-    python3 -m py_compile tools/*.py blood_gpu/*.py \
+    python3 -m py_compile tools/*.py tools/hillclimb/*.py blood_gpu/*.py \
+      harness/tests/*.py \
       hub/vein-q4-gemv/tests/*.py hub/vein-q4-gemv/benchmarks/*.py \
       hub/vein-q4-gemv/torch-ext/vein_q4_gemv/*.py \
       hub/vein-gdn-rocm/tests/*.py hub/vein-gdn-rocm/benchmarks/*.py \
       hub/vein-gdn-rocm/torch-ext/vein_gdn_rocm/*.py
     python3 -m unittest discover -s tools -p 'test_*.py'
     for space in blood_gpu/tuning/*.space.json; do python3 tools/vein_tune.py lint "$(basename "$space" .space.json)"; done
-    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh blood_gpu/toolchain.sh shaders/build.sh
+    harness/build.sh
+    python3 harness/tests/run_tests.py
+    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh blood_gpu/toolchain.sh shaders/build.sh harness/build.sh
     git diff --check
+
+# Build the trusted verification harness (native, GPU-free).
+harness:
+    harness/build.sh
+
+# Harness gate self-tests: known-bad mutants must fail, known-good must pass.
+# Adds the Metal device cases when this host has a GPU.
+harness-test: harness
+    python3 harness/tests/run_tests.py
+
+# Report whether this host can run Metal candidates (device, denormals).
+metal-probe: harness
+    harness/bin/vein-verify metal-probe
+
+# Drive candidate proposals through the verifier and archive verified winners.
+# Example: just hillclimb --contract harness/contracts/gemm_f32.public.json \
+#   --sealed harness/contracts/gemm_f32.sealed.json --proposals P --state S --bench
+hillclimb *args:
+    python3 tools/hillclimb/run.py {{args}}
 
 # Paired ABBA A/B benchmark runner; pass tools/bench_ab.py arguments after `--`.
 bench-ab *args:

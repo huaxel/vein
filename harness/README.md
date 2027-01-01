@@ -1,0 +1,198 @@
+# vein verification harness
+
+A trusted verifier plus an untrusted search driver. The optimizing agent may only
+submit kernel source; every decision about correctness, timing, and promotion is
+made by `vein-verify`, a native binary that owns the FP64 oracle, the tolerance
+math, the adversarial generators, the cache-cold benchmark, and the sealed
+holdout shapes. The design rationale and the full gate specification are in
+[`docs/hillclimb-harness.md`](../docs/hillclimb-harness.md).
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `include/vein_candidate_abi.h` | The only header a candidate sees: one POD call struct, one ABI version, four op entries |
+| `src/oracle.cpp` | FP64 CPU reference plus per-element Higham error bounds |
+| `src/generators.cpp` | Benign, cancellation, dynamic-range/subnormal, non-finite, unaligned, edge-shape inputs |
+| `src/check.cpp` | Bitwise / ULP / condition-scaled comparisons, poisoned payloads, 4 KiB guard bands |
+| `src/verify.cpp` | Tier 0-3 pipeline, counterexample shrinking, compressed diagnostic |
+| `src/static_gate.cpp` | Compile-flag allowlist, source scan, register/LDS/occupancy budgets |
+| `src/amdgpu_meta.cpp` | ELF64 `NT_AMDGPU_METADATA` + msgpack parser for real `.hsaco` files |
+| `src/bench.cpp` | Cache-cold ring buffer, GPU-free timing, IQR median/p95/CoV, post-timing slot checks |
+| `src/main.cpp` | CLI: `verify`, `bench`, `static`, `metadata`, `selftest` |
+| `contracts/` | Example public/sealed contract pair |
+| `tests/candidates/` | Known-good kernels and one mutant per gate |
+| `tests/run_tests.py` | The self-test matrix: every mutant must fail its gate |
+| `tests/make_hsaco.py` | Synthetic code objects for testing the resource gate without ROCm |
+
+## Build and run
+
+```sh
+harness/build.sh                       # -> harness/bin/vein-verify
+harness/bin/vein-verify selftest       # SHA-256/HMAC vectors, ULP math, JSON
+python3 harness/tests/run_tests.py     # 70 gate self-tests (device cases skip without Metal)
+```
+
+```sh
+# Adversarial verification of one candidate source (compiles, verifies, returns JSON).
+harness/bin/vein-verify verify \
+  --contract harness/contracts/gemm_f32.public.json \
+  --sealed   harness/contracts/gemm_f32.sealed.json \
+  --source   harness/tests/candidates/known_good.cpp \
+  --bench
+```
+
+```sh
+# A Metal candidate: the verifier compiles and launches it, so no
+# candidate-authored code executes in the verifier process.
+harness/bin/vein-verify metal-probe   # device present? denormals preserved?
+harness/bin/vein-verify verify \
+  --contract harness/contracts/metal_gemm_f32.public.json \
+  --source   harness/tests/candidates/metal_gemm_known_good.metal \
+  --bench
+```
+
+Exit codes: `0` pass, `1` gate failure, `2` usage/contract error, `3` harness
+integrity error. The JSON diagnostic on stdout is the complete agent-visible
+feedback (self-tests assert it stays under 4 KiB).
+
+## What the gates do
+
+1. **Contract + sandbox.** The public contract fixes the op, shape suite,
+   tolerance class, resource budgets, and compile flags. The sealed contract
+   holds holdout shapes and the verification key; it never reaches the agent.
+2. **Static gates.** Compile flags must be allowlisted; source may not use
+   `#pragma clang fp`, mention forbidden flags, or reference harness internals
+   (`dlopen`, `getenv`, oracle symbols). On ROCm artifacts, the parsed
+   `.amdgpu.metadata` must show zero spills, scratch and LDS within budget, and
+   occupancy above the floor when a calibrated device profile is supplied. A
+   Metal candidate is gated on the compiled `MTLComputePipelineState`
+   (`maxTotalThreadsPerThreadgroup`, `staticThreadgroupMemoryLength`): a
+   `threads_per_group` above the pipeline limit or threadgroup memory above
+   `lds_bytes_max` is refused before any dispatch. Register pressure is not
+   public API on Metal, so the occupancy floor is skipped and reported as
+   skipped rather than guessed.
+3. **Isolated execution.** Candidate code runs in a supervised worker process
+   with shared arenas allocated *before* it starts. The parent keeps the oracle,
+   the comparison, and the verdict, so a candidate can only produce wrong output,
+   crash, hang, or quit early - each of which is a failed case with class
+   `crash`/`timeout`, never a lost or forged verdict. The worker deliberately
+   persists across cases: a per-call fork would erase static state and hide real
+   bugs such as a result cache keyed by shape or a call-count-dependent reduction
+   order. `--child-timeout MS` sets the watchdog (default 60 s); `--no-isolate`
+   exists only for debugging the harness itself. A Metal candidate never enters
+   a worker at all: the verifier compiles and launches it, so the only channel
+   back is the bytes it writes to its output buffer. Those bytes are audited the
+   same way: the poison payload and a 4 KiB sentinel tail are written into the
+   device arena before the dispatch and read back after it
+   (`unwritten_output`, `guard_band`), and the input arenas are read back to
+   catch a kernel that scribbles on read-only data (`input_corruption`).
+4. **Tiered numerics.** Tier 0 smoke, tier 1 class tolerance on every tuning
+   shape, tier 2 all adversarial generators, tier 3 bitwise multi-run
+   determinism with shifted base addresses. Outputs are pre-poisoned with a NaN
+   payload and wrapped in `0xA5` guard bands, and read-only inputs are hashed
+   before and after the call.
+5. **Cache-cold timing.** A rotating ring of per-slot inputs (each slot has
+   different values) is timed with warmup and reports a 10-90 percentile trimmed
+   median, p95 and CoV; a `CoV > 2%` candidate is reported as `FAIL_NOISY` with
+   `correctness: PASS` and `timing.status: NOISY`, so the agent learns the kernel
+   is right but unmeasurable instead of "fixing" correct code. After timing,
+   every slot's output is re-checked against the oracle, so cached or hardcoded
+   results fail. The CPU-plugin backend times thread CPU time (preemption is not
+   kernel behaviour); the Metal backend times
+   `commandBuffer.GPUStartTime/GPUEndTime` and names the clock `gpu_timestamp`
+   in `timing.clock`. A pair is only as good as its weaker side: if the candidate
+   measures but the baseline does not, the verdict is `FAIL_NOISY` carrying the
+   candidate's own medians, never a PASS with a missing speedup.
+   `timing.ring_met_target` says whether the ring reached the requested bust
+   size, which a small operand set cannot.
+6. **Holdout promotion.** Holdout shapes run only inside the verifier and report
+   pass/fail without dimensions or values.
+
+## Tolerance model
+
+| Class | Check |
+|---|---|
+| `bitwise_exact` | `memcmp` equality with the FP64 reference cast to the target dtype |
+| `ulp` | ULP distance <= `ulp_max` (1) or `transcendental_ulp_max` (4) |
+| `reduction` | `|candidate - oracle| <= gamma_k * sum|terms|` with `gamma_k = k*u/(1-k*u)`, where `u` is the **contracted** accumulation precision |
+
+Using the contracted `u` is what catches a kernel that silently narrows its
+accumulator: the bound stays tight while the candidate's error grows. Legitimate
+reassociation stays inside the bound, which the `known_good_blocked` kernel
+demonstrates.
+
+## Evidence
+
+`python3 harness/tests/run_tests.py` currently reports **70 passed, 0 failed**
+(it also passes with the host at load average 25-90, which is why the timing
+cases use short iterations and an explicit noise outcome):
+
+- known-good kernels pass for all four ops, and a cache-blocked GEMM with a
+  different reduction order is accepted;
+- an fp16 GEMM accumulator, a bf16 RMSNorm accumulator, a skipped edge tile, an
+  out-of-bounds write, a fast-math NaN flush, output caching, a saturating
+  `exp`, and a per-call reduction-order flip each fail the intended gate with a
+  shrunk counterexample;
+- a kernel specialized to power-of-two `K` passes the public shapes and fails
+  the sealed holdout, with no holdout dimensions in the diagnostic;
+- flagged source, harness probing, and a contract with a forbidden flag are
+  refused before any numeric work;
+- the AMDGPU metadata parser and register/LDS/occupancy gates accept in-budget
+  code objects and reject spills, oversized LDS, and occupancy collapse;
+- a kernel that segfaults, one that loops forever, and one that exits the
+  process before writing are each reported as failed cases (`crash`,
+  `timeout`, `crash`) while the verifier stays alive, and isolated and
+  in-process runs agree on the same failing case;
+- the benchmark verifies every ring slot, rotates a cache-cold ring, separates
+  a faster kernel from a slower one, reports a paired speedup when the host is
+  measurable, and rejects a deliberately jittery kernel as `FAIL_NOISY` while
+  still reporting it as numerically correct;
+- on a Metal host a device kernel passes every tier and every dispatch is
+  audited from the GPU's own buffers: a device fp16 accumulator, a skipped edge
+  tile, an out-of-bounds write, and input corruption fail with `numeric`,
+  `unwritten_output`, `guard_band`, and `input_corruption`; one kernel using
+  16 KiB of threadgroup memory passes at a 16 KiB budget and is refused at
+  1 KiB; a contract that demands IEEE denormals is refused as a target mismatch
+  rather than blamed on the kernel; device timestamps stay within an order of
+  the wall clock and grow with 8x the flops; and the orchestrator itself runs a
+  device contract end to end, promoting the verified kernel and rejecting the
+  device mutants;
+- identical patch and seed reproduce identical margins, and a different
+  timestamp bucket rotates the seed;
+- the orchestrator isolates proposals in git worktrees, refuses targets outside
+  `allowed_paths`, archives the verified candidate, emits a dispatch table that
+  contains only measured elites, keeps diagnostics under 4 KiB, and skips
+  repeated proposals from session memory.
+
+## Known limitations
+
+- **Timing is measured with the candidate in this process.** Correctness is
+  isolated (see gate 3) and cannot be forged, but the CPU-plugin benchmark and
+  its post-timing slot checks run in the verifier's own process, so a candidate
+  that deliberately corrupts memory could distort *its own* timing number. That
+  cannot produce a verified-but-wrong kernel; it can only mis-rank a candidate
+  that already passed. Device backends avoid this by timing GPU work through
+  device timestamps.
+- **The worker inherits the parent's permissions.** It is a separate address
+  space, not an OS sandbox: no syscall filtering, no UID change. Running
+  deliberately hostile code still belongs in a container or a separate user.
+- **Computed step is not free.** One fork per verification run plus one socket
+  round trip per case costs tens of microseconds per case on this host, which is
+  fine for verification and the reason the timed pass stays in-process.
+- **Metal is the only device backend.** Candidates declaring `backend: "metal"`
+  run on the GPU; ROCm candidates still go through the CPU-plugin path and their
+  device timestamps are the ELF-metadata gate only. Neither backend has a counter
+  or roofline pass: `ProfileReport` and `roofline` return
+  `telemetry_degraded: true` with null fields. `MTLCounterSampleBuffer` per-PC
+  counters and `rocprofv3 --pmc/--att` are the next stage.
+- **Device timing still needs a quiet device.** The same 512^3 GEMM dispatch
+  showed 2.5-7.7% CoV at load average 37-91 (0.7-1.0% at 256^3), so a long
+  kernel turns the 2% gate into a host-load detector. Gated device runs use
+  short dispatches and the ungated `bench` subcommand is used to inspect timing.
+- **No parametric tuner yet.** The contract already carries a `knobs` block, but
+  the shipped op set has no knob-consuming kernel, so there is nothing honest to
+  sweep. `tools/hillclimb/run.py` therefore drives structural proposals only.
+- **Occupancy needs a calibrated device profile.** Without one, the occupancy
+  gate is skipped and reported as skipped instead of guessed from marketing
+  numbers.

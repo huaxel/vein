@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "kernel": "gemm_f32",
+  "backend": "cpu-plugin",
+  "op": "gemm",
+  "entry": "k_gemm",
+  "class": "reduction",
+  "accum_precision": "fp32",
+  "subnormal_policy": "strict",
+  "allowed_paths": ["harness/tests/candidates/"],
+  "compile": {
+    "flags": ["-O3"],
+    "forbid": ["-ffast-math", "-Ofast", "-ffinite-math-only", "-funsafe-math-optimizations"]
+  },
+  "budgets": {
+    "spill_bytes_max": 0,
+    "lds_bytes_max": 65536,
+    "occupancy_min_pct": 20.0,
+    "compute_bound_exception": false
+  },
+  "shapes": {
+    "tuning": [[128, 128, 128], [127, 33, 65]],
+    "regimes": {"decode": "M<=16", "prefill": "M>=512"}
+  },
+  "knobs": {
+    "TILE_M": [32, 64, 128],
+    "TILE_N": [32, 64, 128],
+    "TILE_K": [16, 32, 64]
+  },
+  "cache_bust": {"mode": "ring", "min_bytes": 8388608}
+}

@@ -1,5 +1,6 @@
 .blood/
 /vein
+harness/bin/
 __pycache__/
 *.py[cod]
 .pytest_cache/

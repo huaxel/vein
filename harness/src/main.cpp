@@ -1,0 +1,719 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <map>
+#include <string>
+#include <vector>
+
+#include <filesystem>
+#include <limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "bench.h"
+#include "candidate.h"
+#include "check.h"
+#include "contract.h"
+#include "json.h"
+#include "metal_backend.h"
+#include "oracle.h"
+#include "proc.h"
+#include "sha256.h"
+#include "static_gate.h"
+#include "verify.h"
+
+using namespace vharness;
+
+namespace {
+
+const int kExitPass = 0;
+const int kExitGateFail = 1;
+const int kExitUsage = 2;
+const int kExitHarness = 3;
+
+struct Args {
+  std::map<std::string, std::string> kv;
+  bool has(const std::string &k) const { return kv.count(k) != 0; }
+  std::string get(const std::string &k, const std::string &def = "") const {
+    auto it = kv.find(k);
+    return it == kv.end() ? def : it->second;
+  }
+  long long num(const std::string &k, long long def) const {
+    auto it = kv.find(k);
+    return it == kv.end() ? def : std::atoll(it->second.c_str());
+  }
+};
+
+Args parse_args(int argc, char **argv, int start) {
+  Args a;
+  for (int i = start; i < argc; ++i) {
+    std::string key = argv[i];
+    if (key.rfind("--", 0) != 0) continue;
+    key = key.substr(2);
+    if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) {
+      a.kv[key] = argv[++i];
+    } else {
+      a.kv[key] = "true";
+    }
+  }
+  return a;
+}
+
+bool read_text(const std::string &path, std::string &out) {
+  FILE *f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
+  char buf[65536];
+  size_t n;
+  while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+  std::fclose(f);
+  return true;
+}
+
+bool write_text(const std::string &path, const std::string &text) {
+  FILE *f = std::fopen(path.c_str(), "wb");
+  if (!f) return false;
+  std::fwrite(text.data(), 1, text.size(), f);
+  std::fclose(f);
+  return true;
+}
+
+std::string exe_dir(const char *argv0) {
+  char resolved[PATH_MAX];
+  if (!realpath(argv0, resolved)) return ".";
+  std::string s(resolved);
+  size_t slash = s.find_last_of('/');
+  return slash == std::string::npos ? "." : s.substr(0, slash);
+}
+
+std::string find_include_dir(const char *argv0) {
+  const std::string bin = exe_dir(argv0);
+  const std::string candidates[] = {
+      bin + "/../include",
+      bin + "/../../harness/include",
+      "harness/include",
+  };
+  for (const auto &c : candidates) {
+    struct stat st;
+    if (stat((c + "/vein_candidate_abi.h").c_str(), &st) == 0) {
+      char resolved[PATH_MAX];
+      if (realpath(c.c_str(), resolved)) return std::string(resolved);
+      return c;
+    }
+  }
+  return "";
+}
+
+// Owns a temporary work directory: removes it on scope exit unless the caller
+// asked to keep the artifacts.
+struct WorkDir {
+  std::string path;
+  bool owned = false;
+  ~WorkDir() {
+    if (owned && !path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  }
+};
+
+std::string make_temp_dir() {
+  const char *tmp = std::getenv("TMPDIR");
+  std::string tmpl = std::string(tmp && *tmp ? tmp : "/tmp") + "/vein-verify.XXXXXX";
+  std::vector<char> buf(tmpl.begin(), tmpl.end());
+  buf.push_back('\0');
+  if (!mkdtemp(buf.data())) return "";
+  return std::string(buf.data());
+}
+
+std::string timestamp_bucket() {
+  const char *env = std::getenv("VEIN_TIMESTAMP_BUCKET");
+  if (env && *env) return env;
+  return std::to_string(std::time(nullptr) / 3600);
+}
+
+std::string run_id() {
+  const char *env = std::getenv("VEIN_RUN_ID");
+  if (env && *env) return env;
+  return std::to_string(std::time(nullptr));
+}
+
+vjson::Value static_failure_report(const Contract &c, const std::string &detail,
+                                   const std::vector<std::string> &reasons,
+                                   const StaticGateResult *gate) {
+  vjson::Value rep = vjson::Value::object();
+  rep.set("schema", vjson::Value::number(1));
+  rep.set("target", vjson::Value::string(c.backend));
+  rep.set("kernel", vjson::Value::string(c.kernel));
+  rep.set("op", vjson::Value::string(c.op));
+  rep.set("status", vjson::Value::string("FAIL_STATIC"));
+  vjson::Value f = vjson::Value::object();
+  f.set("class", vjson::Value::string("static"));
+  std::string msg = detail;
+  for (const auto &r : reasons) msg += (msg.empty() ? "" : "; ") + r;
+  f.set("detail", vjson::Value::string(msg));
+  rep.set("failure", f);
+  vjson::Value res = vjson::Value::object();
+  if (gate && gate->matched_kernel) {
+    res.set("vgprs", vjson::Value::number(double(gate->matched.vgprs)));
+    res.set("sgprs", vjson::Value::number(double(gate->matched.sgprs)));
+    res.set("lds_bytes", vjson::Value::number(double(gate->matched.lds_bytes)));
+    res.set("scratch_spill_bytes",
+            vjson::Value::number(double(gate->matched.private_bytes)));
+    res.set("theoretical_occupancy_pct",
+            gate->occupancy_checked ? vjson::Value::number(gate->occupancy_pct)
+                                    : vjson::Value::null());
+  }
+  rep.set("resources", res);
+  return rep;
+}
+
+int emit(const vjson::Value &rep, const Args &args, int code) {
+  const std::string text = vjson::dump(rep, 2);
+  if (args.has("json-out")) {
+    if (!write_text(args.get("json-out"), text + "\n")) {
+      std::fprintf(stderr, "vein-verify: cannot write %s\n",
+                   args.get("json-out").c_str());
+      return kExitHarness;
+    }
+  }
+  std::printf("%s\n", text.c_str());
+  return code;
+}
+
+void attach_timing(vjson::Value &rep, const BenchStats &s,
+                   double baseline_median_ns, bool have_baseline,
+                   const char *clock = "thread_cpu_time") {
+  vjson::Value t = vjson::Value::object();
+  t.set("median_us", vjson::Value::number(s.median_ns / 1000.0));
+  t.set("p95_us", vjson::Value::number(s.p95_ns / 1000.0));
+  t.set("cov_pct", vjson::Value::number(s.cov_pct));
+  t.set("reps", vjson::Value::number(double(s.reps)));
+  t.set("slots", vjson::Value::number(double(s.slots)));
+  t.set("ring_bytes", vjson::Value::number(double(s.ring_bytes)));
+  t.set("ring_met_target", vjson::Value::boolean(s.ring_met_target));
+  t.set("slots_verified", vjson::Value::boolean(s.slots_verified));
+  t.set("clock", vjson::Value::string(clock));
+  t.set("wall_median_us", vjson::Value::number(s.wall_median_ns / 1000.0));
+  if (have_baseline && s.median_ns > 0) {
+    t.set("speedup_vs_baseline",
+          vjson::Value::number(baseline_median_ns / s.median_ns));
+  }
+  rep.set("timing", t);
+}
+
+int cmd_metal_probe(const Args &args) {
+  vjson::Value out = vjson::Value::object();
+  const bool ok = metal_available();
+  out.set("available", vjson::Value::boolean(ok));
+  out.set("device", vjson::Value::string(metal_device_name()));
+  if (ok) {
+    out.set("subnormals_preserved",
+            vjson::Value::boolean(metal_subnormals_preserved()));
+  }
+  return emit(out, args, ok ? kExitPass : kExitHarness);
+}
+
+// Best-of-N timing pass: the least noisy attempt wins, and a candidate whose CoV
+// stays above 2% is reported as unmeasurable rather than promoted.
+struct Measured {
+  BenchStats stats;
+  bool measured = false;
+  bool harness_error = false;
+};
+
+Measured measure_best(Candidate *plugin, MetalRunner *metal, Contract &c,
+                      const BenchConfig &cfg) {
+  Measured out;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    BenchStats trial;
+    const bool ok = metal ? benchmark_metal(*metal, c, c.tuning_shapes.front(), cfg, trial)
+                          : benchmark_candidate(*plugin, c, c.tuning_shapes.front(), cfg, trial);
+    if (!ok) {
+      out.stats = trial;
+      out.harness_error = attempt == 0;
+      break;
+    }
+    if (attempt == 0 || trial.cov_pct < out.stats.cov_pct) out.stats = trial;
+    out.measured = out.stats.cov_pct <= 2.0;
+    if (out.measured) break;
+  }
+  return out;
+}
+
+bool prepare_metal(MetalRunner &runner, const std::string &source,
+                   const Contract &c, int slots, std::string &err) {
+  if (!runner.prepare(source, c.entry, c.threads_per_group, c.fast_math, err)) {
+    return false;
+  }
+  size_t a = 0, b = 0, o = 0;
+  std::string e;
+  for (const auto &dims : c.tuning_shapes) {
+    size_t a_n = 0, b_n = 0, o_n = 0;
+    if (op_input_elems(c.op, dims, a_n, b_n, e) && op_out_elems(c.op, dims, o_n, e)) {
+      if (a_n > a) a = a_n;
+      if (b_n > b) b = b_n;
+      if (o_n > o) o = o_n;
+    }
+  }
+  return runner.configure(slots, (long long)a * 4, (long long)b * 4,
+                          (long long)o * 4, err);
+}
+
+int cmd_static(const Args &args, const std::string &include_dir) {
+  Contract c;
+  std::string err;
+  if (!load_contract(args.get("contract"), c, err)) {
+    std::fprintf(stderr, "vein-verify static: %s\n", err.c_str());
+    return kExitUsage;
+  }
+  if (!validate_contract(c, err)) {
+    std::fprintf(stderr, "vein-verify static: %s\n", err.c_str());
+    return kExitUsage;
+  }
+  (void)include_dir;
+  vjson::Value out = vjson::Value::object();
+  bool ok = true;
+  if (args.has("source")) {
+    std::string text;
+    if (!read_text(args.get("source"), text)) {
+      std::fprintf(stderr, "vein-verify static: cannot read %s\n",
+                   args.get("source").c_str());
+      return kExitUsage;
+    }
+    StaticGateResult g = gate_source(c, text);
+    vjson::Value src = vjson::Value::object();
+    src.set("ok", vjson::Value::boolean(g.ok));
+    vjson::Value reasons = vjson::Value::array();
+    for (const auto &r : g.reasons) reasons.arr.push_back(vjson::Value::string(r));
+    src.set("reasons", reasons);
+    out.set("source_gate", src);
+    ok = ok && g.ok;
+  }
+  if (args.has("hsaco")) {
+    std::vector<KernelResources> kernels;
+    if (!parse_hsaco_metadata(args.get("hsaco"), kernels, err)) {
+      std::fprintf(stderr, "vein-verify static: %s\n", err.c_str());
+      return kExitUsage;
+    }
+    KernelResources matched;
+    bool found = false;
+    for (const auto &k : kernels) {
+      if (k.name == c.entry ||
+          (k.name.size() >= c.entry.size() &&
+           k.name.compare(k.name.size() - c.entry.size(), c.entry.size(),
+                          c.entry) == 0)) {
+        matched = k;
+        found = true;
+        break;
+      }
+    }
+    StaticGateResult g;
+    g.matched = matched;
+    g.matched_kernel = found;
+    if (!found) {
+      g.ok = false;
+      std::string names;
+      for (const auto &k : kernels) names += " " + k.name;
+      g.reasons.push_back("kernel '" + c.entry + "' not found in metadata:" + names);
+    } else {
+      g = gate_resources(c, matched);
+      g.matched_kernel = true;
+    }
+    vjson::Value res = vjson::Value::object();
+    res.set("ok", vjson::Value::boolean(g.ok));
+    vjson::Value reasons = vjson::Value::array();
+    for (const auto &r : g.reasons) reasons.arr.push_back(vjson::Value::string(r));
+    res.set("reasons", reasons);
+    res.set("vgprs", vjson::Value::number(double(g.matched.vgprs)));
+    res.set("sgprs", vjson::Value::number(double(g.matched.sgprs)));
+    res.set("lds_bytes", vjson::Value::number(double(g.matched.lds_bytes)));
+    res.set("occupancy_pct",
+            g.occupancy_checked ? vjson::Value::number(g.occupancy_pct)
+                                : vjson::Value::null());
+    out.set("resource_gate", res);
+    ok = ok && g.ok;
+  }
+  out.set("status", vjson::Value::string(ok ? "PASS_STATIC" : "FAIL_STATIC"));
+  return emit(out, args, ok ? kExitPass : kExitGateFail);
+}
+
+int cmd_metadata(const Args &args) {
+  std::vector<KernelResources> kernels;
+  std::string err;
+  if (!parse_hsaco_metadata(args.get("hsaco"), kernels, err)) {
+    std::fprintf(stderr, "vein-verify metadata: %s\n", err.c_str());
+    return kExitUsage;
+  }
+  vjson::Value out = vjson::Value::array();
+  for (const auto &k : kernels) {
+    vjson::Value o = vjson::Value::object();
+    o.set("name", vjson::Value::string(k.name));
+    o.set("vgprs", vjson::Value::number(double(k.vgprs)));
+    o.set("sgprs", vjson::Value::number(double(k.sgprs)));
+    o.set("lds_bytes", vjson::Value::number(double(k.lds_bytes)));
+    o.set("private_bytes", vjson::Value::number(double(k.private_bytes)));
+    o.set("vgpr_spills", vjson::Value::number(double(k.vgpr_spills)));
+    o.set("sgpr_spills", vjson::Value::number(double(k.sgpr_spills)));
+    out.arr.push_back(o);
+  }
+  return emit(out, args, kExitPass);
+}
+
+int cmd_bench(const Args &args) {
+  Contract c;
+  std::string err;
+  if (!load_contract(args.get("contract"), c, err) || !validate_contract(c, err)) {
+    std::fprintf(stderr, "vein-verify bench: %s\n", err.c_str());
+    return kExitUsage;
+  }
+  BenchConfig cfg;
+  cfg.reps = int(args.num("reps", cfg.reps));
+  cfg.warmup = int(args.num("warmup", cfg.warmup));
+  cfg.ring_min_bytes = args.num("min-bytes", c.cache_min_bytes);
+  BenchStats stats;
+  const auto &dims = c.tuning_shapes.front();
+  const bool metal_backend = c.backend == "metal";
+  const char *clock = metal_backend ? "gpu_timestamp" : "thread_cpu_time";
+  if (metal_backend) {
+    std::string src, merr;
+    if (!read_text(args.get("source"), src)) {
+      std::fprintf(stderr, "vein-verify bench: cannot read source %s\n",
+                   args.get("source").c_str());
+      return kExitUsage;
+    }
+    MetalRunner runner;
+    if (!prepare_metal(runner, src, c, cfg.max_slots, merr) ||
+        !benchmark_metal(runner, c, dims, cfg, stats)) {
+      std::fprintf(stderr, "vein-verify bench: %s\n",
+                   merr.empty() ? stats.err.c_str() : merr.c_str());
+      return kExitGateFail;
+    }
+  } else {
+    c.artifact = args.get("artifact");
+    Candidate cand;
+    if (!cand.load(c, err)) {
+      std::fprintf(stderr, "vein-verify bench: %s\n", err.c_str());
+      return kExitGateFail;
+    }
+    if (!benchmark_candidate(cand, c, dims, cfg, stats)) {
+      std::fprintf(stderr, "vein-verify bench: %s\n", stats.err.c_str());
+      return kExitGateFail;
+    }
+  }
+  vjson::Value rep = vjson::Value::object();
+  rep.set("kernel", vjson::Value::string(c.kernel));
+  rep.set("shape", vjson::Value::string(shape_str(dims)));
+  attach_timing(rep, stats, 0.0, false, clock);
+  return emit(rep, args, kExitPass);
+}
+
+int cmd_verify(const Args &args, const std::string &include_dir,
+               const char *argv0) {
+  Contract c;
+  std::string err;
+  if (!load_contract(args.get("contract"), c, err) || !validate_contract(c, err)) {
+    std::fprintf(stderr, "vein-verify: %s\n", err.c_str());
+    return kExitUsage;
+  }
+  Sealed sealed;
+  bool have_sealed = args.has("sealed");
+  if (have_sealed) {
+    if (!load_sealed(args.get("sealed"), sealed, err)) {
+      std::fprintf(stderr, "vein-verify: %s\n", err.c_str());
+      return kExitHarness;
+    }
+  }
+
+  std::string source;
+  if (!read_text(args.get("source"), source)) {
+    std::fprintf(stderr, "vein-verify: cannot read source %s\n",
+                 args.get("source").c_str());
+    return kExitUsage;
+  }
+  const std::string patch_sha =
+      args.has("patch-sha") ? args.get("patch-sha") : vhash::sha256_hex(source);
+
+  VerifyOptions opt;
+  opt.patch_sha = patch_sha;
+  opt.timestamp_bucket = timestamp_bucket();
+  opt.run_id = run_id();
+  opt.max_tier = int(args.num("tier", 3));
+  opt.holdout = have_sealed && !sealed.holdout_shapes.empty();
+  opt.holdout_shapes = sealed.holdout_shapes;
+  opt.cache_min_bytes = args.num("min-bytes", c.cache_min_bytes);
+  opt.isolate = !args.has("no-isolate");
+  opt.child_timeout_ms = int(args.num("child-timeout", opt.child_timeout_ms));
+
+  std::string key = sealed.verify_key;
+  if (key.empty()) {
+    const char *env = std::getenv("VEIN_VERIFY_KEY");
+    key = (env && *env) ? env : "insecure-default-key";
+  }
+  opt.seed_hex = derive_seed_hex(key, patch_sha, c.hash, opt.timestamp_bucket,
+                                 opt.run_id, 0);
+
+  // Gate 1a: source and flag gate.
+  StaticGateResult src_gate = gate_source(c, source);
+  if (!src_gate.ok) {
+    return emit(static_failure_report(c, "source gate", src_gate.reasons, nullptr),
+                args, kExitGateFail);
+  }
+
+  // Gate 1b: build the candidate for its backend. The CPU plugin is compiled to
+  // a shared object here; a Metal candidate is compiled and launched by the
+  // verifier itself, so nothing candidate-authored runs on the host.
+  const bool metal_backend = c.backend == "metal";
+  WorkDir work_dir;
+  const std::string work_root = args.get("work-dir", "");
+  work_dir.owned = work_root.empty() && !args.has("keep-work");
+  const std::string work = work_root.empty() ? make_temp_dir() : work_root;
+  if (work.empty()) {
+    std::fprintf(stderr, "vein-verify: cannot create work directory\n");
+    return kExitHarness;
+  }
+  work_dir.path = work;
+  std::string artifact;
+  if (metal_backend) {
+    opt.metal_source = source;
+  } else {
+#if defined(__APPLE__)
+    artifact = work + "/candidate.dylib";
+#else
+    artifact = work + "/candidate.so";
+#endif
+    CompileResult comp = compile_candidate(c, args.get("source"), artifact,
+                                           include_dir, 120);
+    if (!comp.ok) {
+      vjson::Value rep = static_failure_report(c, "compile failed", {comp.error}, nullptr);
+      vjson::Value cmd = vjson::Value::object();
+      cmd.set("command", vjson::Value::string(comp.command));
+      cmd.set("log", vjson::Value::string(comp.log.substr(0, 2000)));
+      rep.set("compile", cmd);
+      return emit(rep, args, kExitGateFail);
+    }
+  }
+
+  // Gate 1c: static resource gate on device metadata when supplied.
+  StaticGateResult gate;
+  if (args.has("hsaco")) {
+    std::vector<KernelResources> kernels;
+    if (!parse_hsaco_metadata(args.get("hsaco"), kernels, err)) {
+      vjson::Value rep = static_failure_report(c, "hsaco metadata: " + err, {}, nullptr);
+      return emit(rep, args, kExitGateFail);
+    }
+    bool found = false;
+    KernelResources matched;
+    for (const auto &k : kernels) {
+      if (k.name == c.entry) { matched = k; found = true; break; }
+    }
+    if (!found) {
+      std::string names;
+      for (const auto &k : kernels) names += " " + k.name;
+      vjson::Value rep = static_failure_report(
+          c, "kernel '" + c.entry + "' not found in hsaco metadata:" + names, {}, nullptr);
+      return emit(rep, args, kExitGateFail);
+    }
+    gate = gate_resources(c, matched);
+    gate.matched_kernel = true;
+    if (!gate.ok) {
+      return emit(static_failure_report(c, "resource gate", gate.reasons, &gate),
+                  args, kExitGateFail);
+    }
+  }
+
+  c.artifact = artifact;
+  Candidate cand;
+  if (!metal_backend && !cand.load(c, err)) {
+    return emit(static_failure_report(c, "load", {err}, &gate), args, kExitGateFail);
+  }
+
+  // A contract that demands IEEE denormals on hardware that flushes them is a
+  // target mismatch, not a candidate failure.
+  if (metal_backend && c.subnormal_policy != "flush_to_zero" &&
+      !metal_subnormals_preserved()) {
+    vjson::Value rep = static_failure_report(
+        c, "target/contract mismatch",
+        {"contract demands strict subnormals but the Metal device flushes "
+         "denormals; set subnormal_policy to flush_to_zero"}, nullptr);
+    rep.set("status", vjson::Value::string("FAIL_HARNESS"));
+    return emit(rep, args, kExitHarness);
+  }
+
+  VerifyOutcome outcome =
+      verify_candidate(c, cand, opt, gate.resources_checked ? &gate : nullptr);
+  int code = outcome.ok ? kExitPass
+                        : (outcome.status == "FAIL_HARNESS" ? kExitHarness
+                                                            : kExitGateFail);
+
+  if (outcome.ok && args.has("bench")) {
+    BenchConfig cfg;
+    cfg.reps = int(args.num("reps", cfg.reps));
+    cfg.ring_min_bytes = opt.cache_min_bytes;
+    const char *clock = metal_backend ? "gpu_timestamp" : "thread_cpu_time";
+    MetalRunner device;
+    bool device_ready = false;
+    if (metal_backend) {
+      std::string merr;
+      device_ready = prepare_metal(device, source, c, cfg.max_slots, merr);
+      if (!device_ready) {
+        outcome.report.set("status", vjson::Value::string("FAIL_STATIC"));
+        outcome.report.set("failure", vjson::Value::object());
+        outcome.ok = false;
+        return emit(outcome.report, args, kExitGateFail);
+      }
+    }
+    Measured cand_measure =
+        measure_best(metal_backend ? nullptr : &cand, metal_backend ? &device : nullptr, c, cfg);
+    BenchStats stats = cand_measure.stats;
+    // Correctness already passed; only the measurement is unusable. Say both so
+    // the agent does not start "fixing" a numerically correct kernel.
+    auto noisy = [&](const std::string &detail) {
+      outcome.report.set("status", vjson::Value::string("FAIL_NOISY"));
+      outcome.report.set("correctness", vjson::Value::string("PASS"));
+      vjson::Value t = vjson::Value::object();
+      t.set("status", vjson::Value::string("NOISY"));
+      t.set("cov_pct", vjson::Value::number(stats.cov_pct));
+      t.set("clock", vjson::Value::string(clock));
+      if (cand_measure.measured) {
+        // The candidate measured; the pair did not, so its own numbers are still
+        // worth reporting without a speedup attached to them.
+        t.set("median_us", vjson::Value::number(stats.median_ns / 1000.0));
+        t.set("wall_median_us",
+              vjson::Value::number(stats.wall_median_ns / 1000.0));
+      }
+      t.set("detail", vjson::Value::string(detail));
+      outcome.report.set("timing", t);
+      outcome.ok = false;
+      code = kExitGateFail;
+      outcome.status = "FAIL_NOISY";
+    };
+    if (cand_measure.measured) {
+      double base_median = 0.0;
+      bool have_base = false;
+      std::string base_noise;
+      if (metal_backend && args.has("baseline-source")) {
+        std::string bsrc;
+        if (!read_text(args.get("baseline-source"), bsrc)) {
+          base_noise = "cannot read baseline source " + args.get("baseline-source");
+        } else {
+          MetalRunner base;
+          std::string merr;
+          if (!prepare_metal(base, bsrc, c, cfg.max_slots, merr)) {
+            base_noise = "baseline pipeline failed: " + merr;
+          } else {
+            Measured bs = measure_best(nullptr, &base, c, cfg);
+            if (bs.measured) {
+              base_median = bs.stats.median_ns;
+              have_base = true;
+            } else {
+              base_noise = "baseline CoV above 2% after retries";
+            }
+          }
+        }
+      } else if (!metal_backend && args.has("baseline-artifact")) {
+        Contract bc = c;
+        bc.artifact = args.get("baseline-artifact");
+        Candidate base;
+        if (!base.load(bc, err)) {
+          base_noise = "cannot load baseline artifact: " + err;
+        } else {
+          Measured bs = measure_best(&base, nullptr, bc, cfg);
+          if (bs.measured) {
+            base_median = bs.stats.median_ns;
+            have_base = true;
+          } else {
+            base_noise = "baseline CoV above 2% after retries";
+          }
+        }
+      }
+      if (base_noise.empty()) {
+        attach_timing(outcome.report, stats, base_median, have_base, clock);
+      } else {
+        noisy(base_noise);
+      }
+    } else {
+      noisy(stats.err.empty() ? "CoV above 2% after retries" : stats.err);
+    }
+  }
+
+  (void)argv0;
+  return emit(outcome.report, args, code);
+}
+
+int cmd_selftest() {
+  struct Case {
+    const char *name;
+    bool ok;
+  };
+  std::vector<Case> cases;
+  cases.push_back({"sha256(abc)", vhash::sha256_hex("abc") ==
+                                      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"});
+  cases.push_back({"hmac_sha256(Jefe)",
+                   vhash::hmac_sha256_hex("Jefe", "what do ya want for nothing?") ==
+                       "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"});
+  float one = 1.0f, next = 1.00000011920928955f;
+  cases.push_back({"ulp distance 1", ulp_distance(one, next) == 1.0});
+  cases.push_back({"float key monotonic", float_key(-1.0f) < float_key(0.0f) &&
+                                              float_key(0.0f) < float_key(1.0f)});
+  vjson::Value v;
+  std::string err;
+  cases.push_back({"json roundtrip",
+                   vjson::parse("{\"a\":[1,2.5,\"x\"],\"b\":true}", v, err) &&
+                       vjson::parse(vjson::dump(v, -1), v, err)});
+  int failed = 0;
+  for (const auto &c : cases) {
+    std::printf("%s %s\n", c.ok ? "ok  " : "FAIL", c.name);
+    if (!c.ok) ++failed;
+  }
+  return failed == 0 ? kExitPass : kExitGateFail;
+}
+
+void usage() {
+  std::fprintf(stderr,
+               "vein-verify: tamper-proof kernel evaluation harness\n"
+               "  vein-verify verify  --contract F --source S [--sealed F] [--patch-sha H]\n"
+               "                      [--hsaco F] [--tier N] [--bench] [--baseline-artifact A]\n"
+               "                      [--min-bytes N] [--reps N] [--json-out F]\n"
+               "                      [--work-dir D | --keep-work]\n"
+               "                      [--child-timeout MS] [--no-isolate]\n"
+               "                      [--baseline-source BASELINE.metal]\n"
+               "  vein-verify bench   --contract F (--artifact A | --source S.metal)\n"
+               "                      [--reps N] [--min-bytes N]\n"
+               "  vein-verify metal-probe\n"
+               "  vein-verify static  --contract F (--source S | --hsaco F)\n"
+               "  vein-verify metadata --hsaco F\n"
+               "  vein-verify selftest\n");
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  if (argc < 2) {
+    usage();
+    return kExitUsage;
+  }
+  const std::string cmd = argv[1];
+  const Args args = parse_args(argc, argv, 2);
+  const std::string include_dir = find_include_dir(argv[0]);
+
+  if (cmd == "selftest") return cmd_selftest();
+  if (cmd == "metal-probe") return cmd_metal_probe(args);
+  if (cmd == "metadata") {
+    if (!args.has("hsaco")) { usage(); return kExitUsage; }
+    return cmd_metadata(args);
+  }
+  if (cmd == "help" || cmd == "--help" || cmd == "-h") { usage(); return kExitPass; }
+  if (!args.has("contract")) { usage(); return kExitUsage; }
+  if (cmd == "static") return cmd_static(args, include_dir);
+  if (cmd == "bench") return cmd_bench(args);
+  if (cmd == "verify") {
+    if (!args.has("source") || include_dir.empty()) {
+      std::fprintf(stderr, "vein-verify: missing --source or candidate ABI header\n");
+      return kExitUsage;
+    }
+    return cmd_verify(args, include_dir, argv[0]);
+  }
+  usage();
+  return kExitUsage;
+}
