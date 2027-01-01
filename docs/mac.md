@@ -664,17 +664,23 @@ state ~43 MB).
   Q4_0 vs llama.cpp 41.5 t/s in the same window (was 25 t/s before fusion).
   Per-kernel bandwidth: head 131 GB/s (DRAM), QKV 126, MoE gate_up 119,
   MoE down 110, O gemv 140, dense gate_up 141.
-- **Batched server (E16)**: `gemma4 serve` accepts up to 8 concurrent chat or
-  completion requests through one poll loop and advances all active sequences
-  with `g4_decode_batch` (per-sequence KV slots, prefill then copy into slot,
-  one token per slot per tick). Non-streaming and SSE, greedy and sampled are
-  supported; static endpoints still respond while requests are active.
-  **Known problems:** the original 63-68 t/s figures used identical prompts.
-  With different prompts on a noisy host, 2 to 8 concurrent requests ran at
-  33-38 t/s in total, against 25-38 t/s when served one at a time, and mean
-  completion time was about 15-70% longer across the two rounds. `/v1/messages`
-  returns 503 while a batch is running; before E16 it waited its turn. Time to
-  first token was not measured.
+- **Batched server mode (E16)**: `gemma4 serve` handles one request at a time
+  by default. `VEIN_BATCH=1` runs up to 8 chat or completion requests together
+  with `g4_decode_batch`. Batching makes streams start much sooner and finish
+  later. Different prompts, 96-token streamed replies, mean seconds over two
+  rounds on a loaded M5 Air:
+
+  | Requests | First token, default | First token, batched | Finished, default | Finished, batched |
+  |---:|---:|---:|---:|---:|
+  | 1 | 0.06 | 0.21 | 3.1 | 3.8 |
+  | 2 | 1.7 | 0.3 | 4.9 | 7.0 |
+  | 4 | 5.2 | 0.6 | 8.4 | 12.9 |
+  | 8 | 12.1 | 1.3 | 15.4 | 25.8 |
+
+  Use it when several people watch replies stream. Keep the default for agents
+  and scripts, which wait for whole replies. In batched mode `/v1/messages` and
+  constrained requests wait for the running batch to finish, and requests start
+  in arrival order. The mode is ignored when a draft model is loaded.
 - **Qwen batched decode (E13b)**: `q_decode_batch` runs B=2..8 sequences with
   separate GDN, conv and KV state. It is not wired to the server yet. With the
   same token in every row, which is the best case for expert sharing, one noisy

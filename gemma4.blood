@@ -3446,7 +3446,8 @@ priv fn g4_conn_step(raw: i32, mut rx: std.bytes.Bytes) -> G4ConnStep needs { st
 
 priv fn g4_accept_conns(listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<G4Conn>) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let accepting = true
-    while accepting {
+    // Clients past the limit stay in the listen backlog.
+    while accepting && conns.len() < G4_SERVE_MAX_CONNS {
         let next: Option<std.os.Fd> = try {
             .Some(std.sys.Net.accept_nonblocking(listener)?)
         } catch {
@@ -3457,9 +3458,7 @@ priv fn g4_accept_conns(listener: std.os.Fd, mut poller: std.sys.Poller, mut con
             .Some(client) => {
                 let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(client))
                 let _ = std.os.into_raw(move client)
-                if conns.len() >= G4_SERVE_MAX_CONNS {
-                    g4_close_raw(raw)
-                } else if !g4_set_nonblocking_raw(raw, true) {
+                if !g4_set_nonblocking_raw(raw, true) {
                     g4_close_raw(raw)
                 } else {
                     let token = std.sys.Token { raw: raw.to_u64() + 2u64 }
@@ -3931,11 +3930,31 @@ priv fn g4_serve_ready(
 
 // ---- local OpenAI-compatible HTTP server -----------------------------------
 
+priv fn g4_is_inference_path(path: str) -> bool {
+    path == "/v1/chat/completions" || path == "/chat/completions" || path == "/completion" ||
+        path == "/v1/completion" || path == "/v1/completions" || path == "/v1/messages"
+}
+
+/// Whether an inference request can start while `active` batch slots are busy.
+/// Anthropic and constrained requests use the single-request path, so they
+/// need an idle engine. A malformed body starts at once to get its 400.
+priv fn g4_can_start(req: HttpRequest, active: u64) -> bool {
+    if active == 0u64 { return true }
+    if req.path == "/v1/messages" || active >= G4_SERVE_SLOTS { return false }
+    let root = std.json.Value.parse_bytes(req.body[..]) catch { std.json.Bad { .. } => return true }
+    !q_constraint_spec(root).present
+}
+
 pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, draft_path: str, dshader_path: str, n_draft: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 40_100u64 } }
     let chat_tmpl = tokenizer_chat_template_file(model_path) ?? ""
+    // Requests are served one at a time unless batching is asked for.
+    let batch = (std.sys.Env.var("VEIN_BATCH") ?? "0") == "1"
+    if batch && draft_path.len() > 0u64 {
+        std.sys.Stdio.eprintln("vein gemma4 serve: VEIN_BATCH is ignored with a draft model")
+    }
     let mut_e = g4_load(model_path, shader_path, max_ctx)?
     let e = mut_e
     if draft_path.len() > 0u64 {
@@ -3970,11 +3989,30 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
     }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 16 })?
     defer std.sys.Net.close_quiet(move listener)
-    let line = "vein gemma4 serve: http://127.0.0.1:"
+    let line = if batch { "vein gemma4 serve (batched): http://127.0.0.1:" } else { "vein gemma4 serve: http://127.0.0.1:" }
     line.push_u64(port)
     line.push("\n")
     std.sys.Stdio.eprintln(line)
     let vcache = q_vocab_csr_init()
+    if !batch {
+        let running_seq = true
+        while running_seq {
+            let fd = std.sys.Net.accept(listener)?
+            let ok = try {
+                g4_serve_conn(fd, mut e, st, chat_tmpl, mut vcache)?
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+                std.Malformed { .. } => true,
+                EngineFail { .. } => true,
+                lbt.OutOfMemory { .. } => true,
+            }
+            let _ = ok
+            std.sys.Net.close_quiet(move fd)
+        }
+        g4_free(mut e)
+        return ()
+    }
     let logits_all = metal_buf_new(e.ctx, G4_SERVE_SLOTS * e.cfg.n_vocab * 4u64)?
     defer metal_buf_free(logits_all)
     let argmax_out = metal_buf_new(e.ctx, G4_SERVE_SLOTS * 4u64)?
@@ -4001,23 +4039,30 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
     let lraw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(listener))
     std.sys.Poll.register(mut poller, lraw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
     let conns: Vec<G4Conn> = Vec.new()
+    let waiting: Vec<G4ReadyReq> = Vec.new()
     let evs: Vec<std.sys.PollEvent> = Vec.new()
     let running = true
     while running {
         let active = g4_active_count(slots)
-        let timeout: Option<u64> = if active > 0u64 { Option.Some(0u64) } else { Option.None }
+        let timeout: Option<u64> = if active > 0u64 || waiting.len() > 0u64 { Option.Some(0u64) } else { Option.None }
         let _ = std.sys.Poll.wait(mut poller, mut evs, timeout)?
-        g4_accept_conns(listener, mut poller, mut conns)
-        let ready: Vec<G4ReadyReq> = Vec.new()
-        g4_read_conns(mut poller, mut conns, mut ready)
-        while ready.len() > 0u64 {
-            let rr = try {
-                ready.swap_remove(0u64)?
-            } catch {
-                std.NotFound { .. } => break,
+        // A full queue leaves new clients in the listen backlog.
+        if waiting.len() < G4_SERVE_MAX_CONNS { g4_accept_conns(listener, mut poller, mut conns) }
+        g4_read_conns(mut poller, mut conns, mut waiting)
+        // Inference starts in arrival order: once one request has to wait,
+        // later ones wait behind it so it cannot be starved.
+        let blocked = false
+        let held: Vec<G4ReadyReq> = Vec.new()
+        for rr in move waiting {
+            let inference = g4_is_inference_path(rr.req.path)
+            if inference && (blocked || !g4_can_start(rr.req, g4_active_count(slots))) {
+                blocked = true
+                held.push(rr)
+            } else {
+                g4_serve_ready(rr.raw, rr.req, mut e, st, chat_tmpl, mut slots, mut mut_work, logits_all, argmax_out, mut vcache)
             }
-            g4_serve_ready(rr.raw, rr.req, mut e, st, chat_tmpl, mut slots, mut mut_work, logits_all, argmax_out, mut vcache)
         }
+        waiting = held
         if g4_active_count(slots) > 0u64 {
             let ok = try {
                 g4_batch_step(mut e, st, mut slots, mut mut_work, logits_all, argmax_out)?
