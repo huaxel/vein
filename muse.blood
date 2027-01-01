@@ -502,6 +502,12 @@ pub fn muse_argmax(mut e: MuseEngine) -> () needs { MetalSys } fails { std.Malfo
 }
 
 pub fn muse_forward(mut e: MuseEngine, token: u32, pos: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
+    let no_taps: Vec<u64> = Vec.new()
+    muse_forward_taps(mut e, token, pos, no_taps[..], e.x, 0u64)?
+}
+
+/// One decode step that also copies the layer-input taps into `row` of `tap_buf`.
+pub fn muse_forward_taps(mut e: MuseEngine, token: u32, pos: u64, taps: [u64], tap_buf: MetalBuf, row: u64) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
     if pos >= e.max_ctx { fail std.Malformed { at: 60_020u64 } }
     let cfg = e.cfg
     let n_embd = cfg.n_embd
@@ -524,6 +530,16 @@ pub fn muse_forward(mut e: MuseEngine, token: u32, pos: u64) -> () needs { Metal
 
     let il: u64 = 0
     while il < cfg.n_layer {
+        let ti: u64 = 0
+        while ti < taps.len() {
+            if taps[ti] == il {
+                let tp = muse_params([n_embd.to_u32(), taps.len().to_u32(), ti.to_u32(), 0u32])
+                muse_dispatch(mut e, e.p_tap_copy, [e.x.h, tap_buf.h],
+                    [0u64, row * taps.len() * n_embd * 4u64],
+                    1u32, 1u32, 1u32, 256u32, 1u32, 1u32, tp[..])?
+            }
+            ti += 1u64
+        }
         let L = e.layers[il]
         let win = if L.is_swa { cfg.swa_window } else { 0u64 }
         muse_rmsnorm(mut e, e.x, 0u64, L.attn_norm, e.xn, 0u64, n_embd, cfg.eps, true, 1u64)?

@@ -339,7 +339,40 @@ absolute values:
 Plain llama.cpp decode measured 5.3 in the same window. On a quiet host plain
 vein decode is about 7.8 and code reached 34. Whether drafting pays depends on
 acceptance: it clearly helps code and maths, and gains little or nothing on
-non-English text and chat. There is no automatic fallback to plain decode yet.
+non-English text and chat.
+
+### Adaptive fallback to plain decode
+
+`muse spec`, `spec-text` and `spec-chat` time each speculative round (draft,
+injection and verify) and switch to plain decode when drafting is not paying.
+After six speculative rounds they decode eight plain steps and compare the two
+rates measured back to back, so a slow stretch of host load slows both sides
+instead of looking like drafting lost. Drafting pauses only after two checks
+in a row show it at least a quarter slower than plain decode, and a prompt
+clearly ahead (1.5x plain) stops checking. A pause lasts 32 plain steps,
+doubling to 64 and 128 after repeated failures, then drafting is retried. The
+draft model still sees the plainly decoded tokens, so it resumes without a
+gap.
+
+Output is greedy and the same either way; the fallback only changes speed. On
+a busy M5 Air (plain decode 3.1-4.7 t/s against 7.8 on a quiet host) drafting
+won on every prompt, so the fallback mostly stayed on drafting and landed
+within about 13% of always drafting, far above plain decode. Two alternating
+runs each, 256 tokens, 15 drafts:
+
+| Prompt | Plain | Always draft | With fallback | Rounds / plain steps |
+|---|---:|---:|---:|---|
+| Code | 4.1, 4.5 | 14.3, 17.8 | 15.0, 16.3 | 32/8, 32/8 |
+| Maths | 3.9, 4.5 | 15.6, 16.5 | 14.8, 17.7 | 28/8, 28/8 |
+| Prose | 3.3, 4.0 | 8.2, 8.7 | 8.9, 9.9 | 35/40, 49/8 |
+| List | 4.0, 4.4 | 8.4, 9.1 | 7.4, 7.7 | 51/16, 44/40 |
+| Non-English | 3.1, 4.7 | 7.4, 7.0 | 6.9, 6.6 | 41/64, 40/72 |
+| Chat | 4.1, 3.6 | 5.7, 6.2 | 6.8, 5.6 | 78/8, 78/8 |
+
+Output matched plain decode token for token on all six prompts and on the
+2,600-token prompt (17.1 t/s, 17 rounds, 8 plain steps). The pause rule is
+unit tested for the quiet-host case: 2 tokens per 450 ms against 128 ms per
+plain token pauses, while 8 tokens per 250 ms stays on without probing.
 
 A verify round reads all the weights once. It takes about 190-220 ms of GPU
 time against 127 ms for a plain token, and depends little on the draft count,

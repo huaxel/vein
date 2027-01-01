@@ -598,6 +598,272 @@ priv fn md_stop_token(tok: u32) -> bool {
     tok == 200001u32 || tok == 200008u32
 }
 
+/// Chooses between speculative rounds and plain decode from measured time per
+/// token. Greedy output is the same either way, so only speed depends on it.
+/// While drafting is clearly ahead it runs without probing. Otherwise it
+/// measures a short plain block and compares it with the speculative rounds
+/// just before it, so both sides see the same host load. It pauses only after
+/// two checks in a row say drafting is slower, so one noisy stretch does not
+/// switch a winning prompt to plain decode.
+pub struct MdPace {
+    pub mode: u64,
+    pub spec_ms: f64,
+    pub spec_tokens: f64,
+    pub spec_rounds: u64,
+    pub probe_steps: u64,
+    pub probe_ms: f64,
+    pub hold_left: u64,
+    pub hold_len: u64,
+    pub bad_checks: u64,
+}
+
+const MD_PACE_CHECK_ROUNDS: u64 = 6
+const MD_PACE_PROBE_STEPS: u64 = 8
+const MD_PACE_KEEP_RATIO: f64 = 0.75
+const MD_PACE_CONFIDENT_RATIO: f64 = 1.5
+const MD_PACE_HOLD_MIN: u64 = 32
+const MD_PACE_HOLD_MAX: u64 = 128
+
+pub fn md_pace_new() -> MdPace {
+    MdPace {
+        mode: 0u64, spec_ms: 0.0, spec_tokens: 0.0, spec_rounds: 0u64,
+        probe_steps: 0u64, probe_ms: 0.0, hold_left: 0u64,
+        hold_len: MD_PACE_HOLD_MIN, bad_checks: 0u64,
+    }
+}
+
+fn md_pace_reset(mut p: MdPace) -> () {
+    p.spec_ms = 0.0
+    p.spec_tokens = 0.0
+    p.spec_rounds = 0u64
+    p.probe_ms = 0.0
+    p.probe_steps = 0u64
+}
+
+/// Record one speculative round, including draft, injection and verify.
+pub fn md_pace_round(mut p: MdPace, tokens: u64, ms: f64) -> () {
+    p.spec_ms += ms
+    p.spec_tokens += tokens.to_f64()
+    p.spec_rounds += 1u64
+}
+
+/// Record one plain decode step during a probe.
+pub fn md_pace_plain(mut p: MdPace, ms: f64) -> () {
+    if p.mode == 1u64 {
+        p.probe_ms += ms
+        p.probe_steps += 1u64
+    }
+}
+
+/// Whether the next step should be speculative.
+pub fn md_pace_next(mut p: MdPace) -> bool {
+    if p.mode == 2u64 { return true }
+    if p.mode == 1u64 {
+        if p.probe_steps < MD_PACE_PROBE_STEPS { return false }
+        let spec_rate = if p.spec_ms > 0.0 { p.spec_tokens / p.spec_ms } else { 0.0 }
+        let plain_rate = p.probe_steps.to_f64() / p.probe_ms
+        if spec_rate >= plain_rate * MD_PACE_KEEP_RATIO {
+            p.mode = if spec_rate >= plain_rate * MD_PACE_CONFIDENT_RATIO { 2u64 } else { 0u64 }
+            p.bad_checks = 0u64
+            md_pace_reset(mut p)
+            return true
+        }
+        p.bad_checks += 1u64
+        if p.bad_checks < 2u64 {
+            p.mode = 0u64
+            md_pace_reset(mut p)
+            return true
+        }
+        p.bad_checks = 0u64
+        p.mode = 3u64
+        p.hold_left = p.hold_len - 1u64
+        if p.hold_len < MD_PACE_HOLD_MAX { p.hold_len = p.hold_len * 2u64 }
+        return false
+    }
+    if p.mode == 3u64 {
+        if p.hold_left > 0u64 {
+            p.hold_left -= 1u64
+            return false
+        }
+        p.mode = 0u64
+        md_pace_reset(mut p)
+        return true
+    }
+    if p.spec_rounds >= MD_PACE_CHECK_ROUNDS {
+        p.mode = 1u64
+        p.probe_ms = 0.0
+        p.probe_steps = 0u64
+        return false
+    }
+    true
+}
+
+test "muse speculation pauses when slower and stays on when clearly faster" {
+    // Clearly ahead: 8 tokens per 250 ms against 128 ms per plain token.
+    // The first check comes after six rounds; after that it stops probing.
+    let p = md_pace_new()
+    let i: u64 = 0
+    while i < 6u64 {
+        assert md_pace_next(mut p)
+        md_pace_round(mut p, 8u64, 250.0)
+        i += 1u64
+    }
+    assert !md_pace_next(mut p)
+    let pp: u64 = 0
+    while pp < 8u64 {
+        assert !md_pace_next(mut p)
+        md_pace_plain(mut p, 128.0)
+        pp += 1u64
+    }
+    assert md_pace_next(mut p)
+    assert p.mode == 2u64
+    i = 0
+    while i < 12u64 {
+        assert md_pace_next(mut p)
+        md_pace_round(mut p, 8u64, 250.0)
+        i += 1u64
+    }
+    assert p.mode == 2u64
+    assert p.probe_steps == 0u64
+
+    // Losing clearly: 2 tokens per 450 ms (4.4 tokens/s) against 128 ms per
+    // plain token (7.8 tokens/s). One slow check keeps drafting; two in a row
+    // pause for 32 plain steps.
+    let q = md_pace_new()
+    let spec: u64 = 0
+    let plain: u64 = 0
+    while md_pace_next(mut q) {
+        md_pace_round(mut q, 2u64, 450.0)
+        spec += 1u64
+    }
+    assert spec == 6u64
+    while !md_pace_next(mut q) {
+        md_pace_plain(mut q, 128.0)
+        plain += 1u64
+    }
+    assert plain == 8u64
+    assert q.mode == 0u64
+    assert q.bad_checks == 1u64
+    assert q.hold_len == 32u64
+    spec = 0u64
+    while md_pace_next(mut q) {
+        md_pace_round(mut q, 2u64, 450.0)
+        spec += 1u64
+    }
+    assert spec == 6u64
+    while !md_pace_next(mut q) {
+        md_pace_plain(mut q, 128.0)
+        plain += 1u64
+    }
+    assert plain == 48u64
+    assert q.mode == 0u64
+    assert q.hold_len == 64u64
+    assert q.bad_checks == 0u64
+    assert q.spec_rounds == 0u64
+
+    // The retry loses twice again, so the next pause is 64 plain steps.
+    spec = 0u64
+    plain = 0u64
+    while md_pace_next(mut q) {
+        md_pace_round(mut q, 2u64, 450.0)
+        spec += 1u64
+    }
+    assert spec == 6u64
+    while !md_pace_next(mut q) {
+        md_pace_plain(mut q, 128.0)
+        plain += 1u64
+    }
+    assert plain == 8u64
+    spec = 0u64
+    while md_pace_next(mut q) {
+        md_pace_round(mut q, 2u64, 450.0)
+        spec += 1u64
+    }
+    assert spec == 6u64
+    while !md_pace_next(mut q) {
+        md_pace_plain(mut q, 128.0)
+        plain += 1u64
+    }
+    assert plain == 8u64 + 8u64 + 64u64
+    assert q.hold_len == 128u64
+
+    // Now 8 tokens per 300 ms is over 1.5x plain: after the first check it
+    // drafts without probing again.
+    spec = 0u64
+    while md_pace_next(mut q) {
+        md_pace_round(mut q, 8u64, 300.0)
+        spec += 1u64
+    }
+    assert spec == 6u64
+    plain = 0u64
+    while !md_pace_next(mut q) {
+        md_pace_plain(mut q, 128.0)
+        plain += 1u64
+    }
+    assert plain == 8u64
+    assert q.mode == 2u64
+    spec = 0u64
+    while spec < 12u64 {
+        assert md_pace_next(mut q)
+        md_pace_round(mut q, 8u64, 300.0)
+        spec += 1u64
+    }
+    assert q.probe_steps == 0u64
+
+    // A modest win keeps drafting but stays open to checking: 2 tokens in
+    // 200 ms is 10 tokens/s against 7.8 for 128 ms plain.
+    let s = md_pace_new()
+    while s.spec_rounds < 6u64 {
+        assert md_pace_next(mut s)
+        md_pace_round(mut s, 2u64, 200.0)
+    }
+    assert !md_pace_next(mut s)
+    let ps: u64 = 0
+    while ps < 8u64 {
+        assert !md_pace_next(mut s)
+        md_pace_plain(mut s, 128.0)
+        ps += 1u64
+    }
+    assert md_pace_next(mut s)
+    assert s.mode == 0u64
+    assert s.spec_rounds == 0u64
+
+    // A 14% deficit is tolerated: 2 tokens in 300 ms is 6.67 tokens/s against
+    // 7.8, above the quarter margin, so it keeps drafting.
+    let t = md_pace_new()
+    while t.spec_rounds < 6u64 {
+        assert md_pace_next(mut t)
+        md_pace_round(mut t, 2u64, 300.0)
+    }
+    assert !md_pace_next(mut t)
+    let tp: u64 = 0
+    while tp < 8u64 {
+        assert !md_pace_next(mut t)
+        md_pace_plain(mut t, 128.0)
+        tp += 1u64
+    }
+    assert md_pace_next(mut t)
+    assert t.mode == 0u64
+
+    // The decision follows the plain probe, not an older fast measurement:
+    // 2 tokens in 450 ms wins when the probe measures 800 ms per plain token,
+    // and is over 1.5x, so it stops probing.
+    let u = md_pace_new()
+    while u.spec_rounds < 6u64 {
+        assert md_pace_next(mut u)
+        md_pace_round(mut u, 2u64, 450.0)
+    }
+    assert !md_pace_next(mut u)
+    let up: u64 = 0
+    while up < 8u64 {
+        assert !md_pace_next(mut u)
+        md_pace_plain(mut u, 800.0)
+        up += 1u64
+    }
+    assert md_pace_next(mut u)
+    assert u.mode == 2u64
+}
+
 pub fn muse_spec_core(
     mut e: MuseEngine,
     mut d: MdEngine,
@@ -668,6 +934,7 @@ pub fn muse_spec_core(
     let inj_pending = false
     let inj_rows: u64 = 0
     let inj_pos: u64 = 0
+    let pace = md_pace_new()
     if n_gen > 0u64 {
         out_ids.push(tok0)
         generated = 1u64
@@ -675,7 +942,7 @@ pub fn muse_spec_core(
     }
     let t0 = std.sys.Clock.now()
     while generated < n_gen && pos + 1u64 <= max_ctx && !stop_hit {
-        if pos + n_block <= max_ctx {
+        if pos + n_block <= max_ctx && md_pace_next(mut pace) {
             let td0 = std.sys.Clock.now()
             if inj_pending {
                 md_inject(mut d, tap_buf, inj_rows, inj_pos)?
@@ -730,12 +997,25 @@ pub fn muse_spec_core(
             total_proposed += block_drafts
             total_accepted += acc
             rounds += 1u64
+            md_pace_round(mut pace, acc + 1u64, (tv1 - td0).to_f64() / 1.0e6)
             id_last = bonus
             pos += acc + 1u64
         } else {
             let tdec0 = std.sys.Clock.now()
+            // Plain steps add their taps to the pending rows, so the draft
+            // context stays complete when speculation resumes.
+            if inj_pending && inj_rows >= n_block {
+                md_inject(mut d, tap_buf, inj_rows, inj_pos)?
+                inj_pending = false
+            }
+            if !inj_pending {
+                inj_rows = 0u64
+                inj_pos = pos
+            }
             MetalSys.vm_cmd_begin(e.ctx.h)
-            muse_forward(mut e, id_last, pos)?
+            muse_forward_taps(mut e, id_last, pos, cfg.taps[..], tap_buf, inj_rows)?
+            inj_rows += 1u64
+            inj_pending = true
             muse_argmax(mut e)?
             let _ = MetalSys.vm_cmd_commit(e.ctx.h)
             let rcd = MetalSys.vm_cmd_wait(e.ctx.h)
@@ -744,6 +1024,7 @@ pub fn muse_spec_core(
             let tdec1 = std.sys.Clock.now()
             decode_ns += tdec1 - tdec0
             decode_steps += 1u64
+            md_pace_plain(mut pace, (tdec1 - tdec0).to_f64() / 1.0e6)
             out_ids.push(tok)
             generated += 1u64
             id_last = tok
