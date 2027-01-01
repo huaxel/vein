@@ -93,20 +93,41 @@ and prints each one's paired speedup over the default config. The `A/A` row time
 the default against itself: a speedup inside its spread is noise. Variants are
 only timed once every configuration has passed.
 
-Limits: each target needs its own run, and the gfx1151 run has not been done yet;
-neither runner can see an out-of-bounds *read* whose value is unused. On Linux,
+Limits: each target needs its own run; neither runner can see an out-of-bounds
+*read* whose value is unused. On Linux,
 `vein blood-f32gemm <variant>.spv M N K TILE_M TILE_N` makes the same comparison.
+
+Both targets have now run the gate. On a gfx1151 host (Strix Halo, 2027-01-01) all
+8 feasible configurations pass every shape whose invariants hold, and the negative
+control is rejected: the 16x16 variant at `m=64 n=64 k=64` returns
+`bad=1024/4096 unwritten=1024` and exit 1 with one grid column missing, against
+`bad=0/4096` and exit 0 for the declared grid. So the control catches a real
+wrong answer on this path, not a crash (exit 2/3 would have aborted the run) and
+not a silent skip. The control is evaluated once per run, on the first passing
+shape with more than one grid column; it is not re-checked per configuration.
 
 Compiled artifacts are cached under `~/.cache/vein-tuning/<sha256>` keyed by the
 space file, the kernel sources, the configuration, the target triple/CPU and the
 compiler version — not by mtime, so a reverted experiment returns instantly.
+
+Resource numbers are only comparable within one toolchain, and the toolchain is
+resolved PATH-first: `VEIN_TUNE_CLANG`, then `clang` on PATH, then the pinned Nix
+LLVM. A `clang` on PATH also brings its sibling `ld.lld` and `llvm-readobj`, so
+the pinned Nix LLVM 22.1.8 toolchain is only used when no `clang` is on PATH. That
+matters: the same `f32gemm` source and configuration emits a different schedule
+with LLVM 23.1.7's `ld.lld` (max register `v31`, `.vgpr_count: 32` for 16x16 with
+`assume_multiple`) than with 22.1.8's (max `v47`, `.vgpr_count: 48`). The table
+below, and the cache key, name the pinned 22.1.8 toolchain. The cache key records
+the clang and the `llvm-readobj` directory but not `ld.lld`, so two hosts that
+resolve the same clang and different linkers would share keys.
 
 ## Measured for f32gemm on gfx1151
 
 `f32gemm` is the row-major f32 GEMM probe (`y[m,n] = sum_k a[m,k] * w[n,k]`). Its
 knobs are `tile_m` and `tile_n` (tier 1) and `assume_multiple` (tier 2); `threads`,
 `log2_tile_n`, `lds_bytes` and `wide_smem` are derived. 18 combinations, 8 feasible
-on both targets:
+on both targets. Measured on gfx1151 with Blood 0.0.28 (`#27e34842`, store vintage
+`#b6a0044a`), clang 22.1.8 and lld 22.1.8 from Nix, `--release`:
 
 ```
 tile_m=16 tile_n=16 assume_multiple=False   ok  vgpr=33 sgpr=17 lds=12288B priv=0B spill=(v:0,s:0)
@@ -131,12 +152,62 @@ saturated: tile_n=64
   element per k-step, so a 16x32 tile leaves half of its W rows unstaged. It also
   compiles and passes the resource gate.
 - **`tile_m` costs no VGPRs; `tile_n` does** (33 -> 41 at 32x32), and
-  **`assume_multiple` raises VGPR** 33 -> 48, or 41 -> 87 at 32x32. Whether any of
-  them is faster needs a benchmark.
+  **`assume_multiple` raises VGPR** 33 -> 48, or 41 -> 87 at 32x32, under the
+  pinned LLVM 22.1.8 toolchain. Under the LLVM 23.1.7 linker the same source
+  reports 33 -> 32 and 41 -> 40 instead, so treat the direction as a property of
+  the toolchain, not of the knob.
 
 On an Apple M5 all 8 feasible configurations pass every applicable shape in the
 schema's `verify` block. Tiles above 1024 elements hit the per-workgroup thread
 cap, so going further needs more than one output element per thread.
+
+## Timed on gfx1151, provisional
+
+`just space-verify f32gemm --target rocm:gfx1151 --bench` (48 rounds, 20 warm-up
+launches per variant, sample length about 5 ms) on 2027-01-01. Speedup is the
+baseline's median time over the variant's, paired per round; the `A/A` row times
+the default against itself and is the noise floor. Three separate runs, pinned
+LLVM 22.1.8 toolchain:
+
+```
+shape         m=64 n=64 k=64        m=256 n=256 k=256     m=1024 n=256 k=512
+baseline ms   0.00416               0.0922                0.6215
+16x16  False  1.0000                1.0000                1.0000
+16x16  True   1.016 1.016 1.016     0.998 1.002 1.003     1.000 1.000 1.000
+32x16  False  0.717 0.718 0.718     0.921 0.923 0.927     0.978 0.975 0.974
+32x16  True   0.721 0.721 0.721     0.921 0.925 0.923     0.986 0.985 0.984
+32x32  False  0.161 0.161 0.161     0.268 0.269 0.269     0.263 0.263 0.263
+32x32  True   0.162 0.162 0.161     0.267 0.268 0.267     0.262 0.261 0.261
+64x16  False  0.457 0.458 0.457     0.888 0.889 0.889     0.904 0.905 0.905
+64x16  True   0.460 0.459 0.459     0.887 0.888 0.888     0.914 0.914 0.912
+A/A           1.001 1.000 1.000     1.000 1.001 1.002     0.999 1.001 1.001
+A/A [p25 p75] 0.999-1.003           0.991-1.014           0.996-1.003
+```
+
+- **Nothing in this space is a win at a realistic shape.** The only variant outside
+  the A/A spread in every run is 16x16 with `assume_multiple`, by 1.6% at 64x64x64,
+  where 4.2 us of work is mostly launch overhead; at 256x256x256 and 1024x256x512 it
+  is inside the spread. Better tiles need a different structure, not a different
+  value.
+- **A bigger tile is slower here, not faster.** 32x32 costs 3.7x, and the two
+  1024-thread tiles (32x32, 64x16) are the slow ones. The W staging read
+  `THREADS + tc * TILE_N + kk` gives a wave one address per distinct `tc` at a
+  stride of `TILE_N` f32, so at `TILE_N = 32` all 32 lanes of a wave land in one
+  shared-memory bank (a 32-way conflict) where `TILE_N = 16` gives 16 addresses in
+  two banks. That arithmetic matches the 32/8 = 4x ratio and leaves the barrier
+  cost of a 32-wave workgroup as the ~10% 64x16 pays. It is a hypothesis, not a
+  measurement: the decisive test is padding the staging stride
+  (`THREADS + tc * (TILE_N + 1)`) as a structural change, which needs its own
+  numeric gate. This probe cannot separate the two costs with the knobs it has.
+- **The machine was not quiet.** A `llama-server` (Vulkan0) and a `tts-server` hold
+  the GPU, GTT is 26.5 GB of 45 GB, and `/proc/loadavg` moved from 4.3 to 6.7
+  across the three runs while `gpu_busy_percent` read 8-90% before and 96-97%
+  after each run. The paired interleaving and the A/A row keep the comparison
+  valid, but treat the absolute times as provisional.
+- On a quiet host repeat exactly:
+  `flock -x /tmp/vein-gpu.lock just space-verify f32gemm --target rocm:gfx1151 --bench`,
+  with no other GPU client and without a `clang` on PATH, so the pinned toolchain
+  is the one measured above.
 
 ## What the lint enforces
 
@@ -170,8 +241,10 @@ introduced without touching the baseline kernel's codegen.
 
 ## Not done, deliberately
 
-- **Timing.** Static resources are a ceiling, not a ranking. Ranking needs the
-  `--bench` run on a gfx1151 host, so the sweep reports `timing: null`.
+- **A quiet-host ranking.** Static resources are a ceiling, not a ranking: the
+  sweep reports `timing: null` and only `--bench` on a device ranks anything. One
+  provisional gfx1151 bench exists (above) but the host was shared, so the ranking
+  is not final.
 - **Metal.** Blood has no Metal/AIR backend: Metal kernels in this repo are MSL
   compiled separately (`shaders/mac`, `just check-metal`). A Metal target row
   would need an MSL emitter or `[[function_constant]]` declarations generated

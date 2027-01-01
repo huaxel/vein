@@ -573,9 +573,42 @@ Design, measured results and limits in
   an Apple M5 through KosmicKrisp). `just check` runs the lint and the unit tests
   but not `space-verify`, which needs a device. `vein blood-f32gemm` takes the
   variant's tiles as arguments.
-- **Open — HSACO numeric gate and timing:** the runner exists but has not been run on
-  a gfx1151 host: `just space-verify f32gemm --target rocm:gfx1151 --bench`. Then
-  have `vein-verify` refuse promotion of a tuned variant without it.
+- **Landed 2027-01-01 — HSACO numeric gate and provisional timing on gfx1151:**
+  `just space-verify f32gemm --target rocm:gfx1151 --bench` now runs. All 8 feasible
+  configurations match the CPU bit for bit on every shape whose invariants hold,
+  and the built-in short-grid control is genuinely rejected (16x16 at 64x64x64 with
+  one grid column missing: `bad=1024/4096`, exit 1). The sweep's resource table
+  reproduces the documented one exactly under the pinned Nix LLVM 22.1.8 toolchain.
+  Timing, three runs with `llama-server` and `tts-server` sharing the GPU (load
+  average 4.3-6.7, `gpu_busy_percent` 8-90% before, 96-97% after each run) and a
+  per-shape `A/A` spread of 0.991-1.014: no configuration beats the default outside
+  that spread at 256x256x256 or 1024x256x512; 16x16 with `assume_multiple` wins
+  1.6% at 64x64x64 (launch-overhead regime) and 32x32 costs 3.7x. Provisional, and
+  no claim about model speed: `f32gemm` is a probe. Numbers and the repeat command
+  are in [docs/tuning-space.md](docs/tuning-space.md).
+- **Fixed 2027-01-01 — the sweep could not build its resource gate.** `gate_binary`
+  built the host-side gate with `BLOOD_*` stripped and no compiler, so a host
+  without `clang` on PATH (Nix, CI) failed before compiling a single configuration;
+  it also shared one temporary output across the sweep's worker threads, which
+  failed intermittently on a cold cache. It now builds with the resolved toolchain
+  and a per-process/thread temporary file.
+- **Open — toolchain pinning.** Resource numbers are comparable only within one
+  toolchain, and discovery is PATH-first, so a `clang` on PATH also selects its
+  sibling `ld.lld`. The same source and configuration then reports 32 VGPRs with
+  LLVM 23.1.7's linker and 48 with the pinned 22.1.8's (different schedule, max
+  `v31` vs `v47`). `cache_key` records the clang and the `llvm-readobj` directory but
+  not `ld.lld`, so two hosts could share keys across linkers. Pin the LLVM
+  toolchain (or add `ld.lld` to `Toolchain.signature`) before any tuning claim
+  spans hosts.
+- **Open — a bigger `f32gemm` tile needs a structure change, not a value.** 32x32
+  is 3.7x slower than 16x16, consistent with a shared-memory bank conflict on the W
+  staging read: `THREADS + tc * TILE_N + kk` puts all 32 lanes of a wave in one bank
+  when `TILE_N = 32`. The decisive test is padding that stride
+  (`tc * (TILE_N + 1)`) behind its own numeric gate, together with the derived
+  `lds_bytes`.
+- **Open — `vein-verify` promotion refusal.** The harness does not yet refuse a
+  tuned variant that has no device gate; `numeric_gate.how` in the sweep report
+  names the command it would have to require.
 - **Open — production adoption:** port the tier-1 tile set to a weight-bearing
   kernel (`bf16gemm_wmma`, `f16gemm_wmma`, `w8a8gemm_wmma`) with a numeric gate on
   gfx1151 before any tuning claim; those kernels need WMMA fragment shaping per
