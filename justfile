@@ -39,12 +39,30 @@ harness-test: harness
 metal-probe: harness
     harness/bin/vein-verify metal-probe
 
+# Generate a sealed holdout contract for a public one. Writes mode 0600 outside
+# every git checkout; the driver refuses a contract in a checkout, readable by
+# group or others, or carrying the example key. Prints no shapes and no key.
+# Example: just hillclimb-seal --contract harness/contracts/gemm_f32.public.json \
+#   --out ~/.vein-sealed/gemm_f32.sealed.json
+hillclimb-seal *args:
+    python3 tools/hillclimb/seal.py {{args}}
+
 # Drive candidate proposals through the verifier and archive verified winners.
 # Example: just hillclimb --contract harness/contracts/gemm_f32.public.json \
-#   --sealed harness/contracts/gemm_f32.sealed.json --proposals P --state S \
+#   --proposals P --state S \
 #   --bench --baseline harness/tests/candidates/known_good.cpp
+# The search never uses the sealed contract; run.py refuses --sealed.
 hillclimb *args:
     python3 tools/hillclimb/run.py {{args}}
+
+# One-shot holdout check of the archived elites, run after the search stops.
+# It uses the sealed contract up (records that beside it) and writes its report
+# beside the contract, not in the search state directory.
+# Example: just hillclimb-final --state S --contract harness/contracts/gemm_f32.public.json \
+#   --sealed ~/.vein-sealed/gemm_f32.sealed.json \
+#   --baseline harness/tests/candidates/known_good.cpp
+hillclimb-final *args:
+    python3 tools/hillclimb/final.py {{args}}
 
 # Paired ABBA A/B benchmark runner; pass tools/bench_ab.py arguments after `--`.
 bench-ab *args:

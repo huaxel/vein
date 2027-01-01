@@ -2,7 +2,10 @@
 """Drive candidate proposals through the trusted verifier.
 
 The orchestrator never evaluates numerics, never sees the oracle, and never
-holds the holdout shapes. It only:
+touches the sealed contract: search scores are public-shape scores. The holdout
+is a one-shot check that runs after the search stops, in
+`tools/hillclimb/final.py`, so no answer about a hidden shape can reach the
+search loop. It only:
 
   1. rejects proposals that touch paths outside the contract allowlist,
   2. installs each proposal in an isolated git worktree at the frozen commit,
@@ -19,9 +22,11 @@ Proposal layout (one directory per candidate):
 Example:
 
     python3 tools/hillclimb/run.py --contract harness/contracts/gemm_f32.public.json \
-        --sealed harness/contracts/gemm_f32.sealed.json \
         --proposals /tmp/props --state /tmp/hc-state \
         --bench --baseline harness/tests/candidates/known_good.cpp
+
+Then, once the search has stopped, `final.py` checks the archived elites against
+the sealed contract. run.py refuses `--sealed` on purpose.
 """
 
 import argparse
@@ -114,11 +119,14 @@ def discover(proposals_dir, contract):
     return out
 
 
-def run_verifier(args, contract_path, sealed_path, source_path, extra):
+def run_verifier(args, contract_path, source_path, extra):
+    """Verify without the sealed contract; this is the only run that is reported.
+
+    Its verdict, error text and stderr are the agent-facing diagnostics, so they
+    are kept in full. The sealed contract is never passed here.
+    """
     cmd = [args.verifier, "verify", "--contract", contract_path,
            "--source", source_path] + extra
-    if sealed_path:
-        cmd += ["--sealed", sealed_path]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
     report = {}
     if p.stdout.strip():
@@ -163,8 +171,7 @@ def prepare_baseline(args, contract, work_root):
     with open(source, "wb") as f:
         f.write(data)
 
-    _, report = run_verifier(args, args.contract, args.sealed, source,
-                             ["--work-dir", build])
+    _, report = run_verifier(args, args.contract, source, ["--work-dir", build])
     if not is_correct(report):
         raise RuntimeError("baseline failed verification: %s"
                            % json.dumps(sandbox.summarize(report), sort_keys=True))
@@ -176,7 +183,7 @@ def prepare_baseline(args, contract, work_root):
         os.replace(os.path.join(build, "candidate" + ext), artifact)
         flags = ["--baseline-artifact", artifact]
 
-    _, report = run_verifier(args, args.contract, args.sealed, source,
+    _, report = run_verifier(args, args.contract, source,
                              ["--bench", "--reps", str(args.reps)] + flags)
     timing = report.get("timing") or {}
     if not is_correct(report) or timing.get("win"):
@@ -201,7 +208,10 @@ def regime_and_dims(report, contract):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--contract", required=True)
-    ap.add_argument("--sealed")
+    # Rejected on purpose: the search never sees the holdout.
+    ap.add_argument("--sealed", help=argparse.SUPPRESS)
+    ap.add_argument("--allow-example-sealed", action="store_true",
+                    help=argparse.SUPPRESS)
     ap.add_argument("--proposals", required=True)
     ap.add_argument("--state", required=True)
     ap.add_argument("--repo", default=os.path.abspath(os.path.join(HERE, "..", "..")))
@@ -218,6 +228,11 @@ def main():
         ap.error("--bench and --baseline must be given together")
     if args.baseline and not os.path.isfile(args.baseline):
         ap.error("baseline not found: %s" % args.baseline)
+    if args.sealed or args.allow_example_sealed:
+        print("run.py never uses the sealed contract: search scores are "
+              "public-shape scores. Check the archived elites once, after the "
+              "search stops, with tools/hillclimb/final.py", file=sys.stderr)
+        return 2
 
     repo = os.path.abspath(args.repo)
     if not args.verifier:
@@ -235,7 +250,8 @@ def main():
     op = contract.get("op", "")
     target_name = contract.get("backend", "cpu-plugin")
     mem = memory_mod.Memory(args.state, target_name)
-    arch = archive_mod.Archive.load(os.path.join(args.state, "archive.json"))
+    arch = archive_mod.Archive.load(os.path.join(args.state, "archive.json"),
+                                    sources=os.path.join(args.state, "sources"))
 
     props = discover(args.proposals, contract)
     if args.max:
@@ -281,9 +297,8 @@ def main():
             try:
                 wt = Worktree(repo, args.base, work_root)
                 source_path = wt.install(prop["target"], prop["bytes"])
-
-                _, report = run_verifier(args, args.contract, args.sealed,
-                                         source_path, bench_flags)
+                _, report = run_verifier(args, args.contract, source_path,
+                                         bench_flags)
             except Exception as e:  # sandbox/setup failure is a harness failure
                 entry.update({"status": "FAIL_HARNESS", "detail": str(e)})
                 results.append(entry)
@@ -298,18 +313,19 @@ def main():
             speedup = measured_speedup(report) if correct and baseline_sha else None
             measured = speedup is not None
             summary = sandbox.summarize(report)
+            win = measured and summary.get("win") is True
+
             with open(os.path.join(feedback_dir, prop["id"] + ".json"), "w") as f:
                 json.dump(summary, f, indent=2, sort_keys=True)
 
             entry.update({"status": status, "correct": correct,
-                          "measured": measured,
-                          "win": measured and summary.get("win") is True,
+                          "measured": measured, "win": win,
                           "baseline_sha256": baseline_sha,
                           "patch_sha256": prop["sha256"],
                           "target": prop["target"],
                           "failure_class": summary.get("failure_class"),
                           "median_us": summary.get("median_us"),
-                          "speedup_vs_baseline": summary.get("speedup_vs_baseline")})
+                          "speedup_vs_baseline": speedup})
 
             if correct:
                 dims = regime_and_dims(report, contract)
@@ -321,6 +337,7 @@ def main():
                     "baseline_sha256": baseline_sha,
                     "patch_sha256": prop["sha256"],
                     "contract_sha256": contract_sha, "shape": dims,
+                    "source": prop["bytes"],
                     "timing": {"median_us": summary.get("median_us"),
                                "cov_pct": summary.get("cov_pct")},
                 })
@@ -360,7 +377,7 @@ def main():
         "proposals": len(results),
         "passed": sum(1 for r in results if r.get("correct")),
         "promoted": promoted,
-        "wins": sum(1 for r in results if r.get("win")),
+        "public_wins": sum(1 for r in results if r.get("win")),
         "unmeasured": sum(1 for r in results if r.get("status") == "FAIL_NOISY"),
         "rejected": sum(1 for r in results
                         if str(r.get("status", "")).startswith("FAIL")
@@ -368,7 +385,7 @@ def main():
         "skipped": sum(1 for r in results if r.get("status") == "SKIPPED_REPEAT"),
         "results": results,
         "archive_cells": len(arch.cells),
-        "dispatch_table": arch.dispatch_table(),
+        "final_candidates": arch.final_candidates(),
         "lessons": mem.lessons_text(10),
     }
     with open(os.path.join(args.state, "report.json"), "w") as f:

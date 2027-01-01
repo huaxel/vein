@@ -471,13 +471,14 @@ def main():
         check(summary.get("archive_cells") == 1 and arch_entry.get("promoted") is True,
               "orchestrator archives the verified candidate",
               json.dumps(arch_entry)[:300])
-        check("dispatch_table" in summary,
-              "orchestrator emits a dispatch table from the archive",
-              json.dumps(summary.get("dispatch_table"))[:300])
+        check("final_candidates" in summary and "dispatch_table" not in summary,
+              "the search report offers final-check candidates, not a routing table",
+              json.dumps(sorted(summary))[:300])
         # The candidate is the baseline itself, so it must not be routed to.
-        check(summary.get("dispatch_table") == {} and summary.get("wins") == 0,
-              "an elite that does not beat the baseline is not dispatched",
-              json.dumps(summary.get("dispatch_table"))[:300])
+        check(summary.get("final_candidates") == {} and
+              summary.get("public_wins") == 0,
+              "an elite that does not beat the baseline is not a candidate",
+              json.dumps(summary.get("final_candidates"))[:300])
         feedback = os.path.join(state, "feedback")
         sizes = [os.path.getsize(os.path.join(feedback, f))
                  for f in os.listdir(feedback)] if os.path.isdir(feedback) else []
@@ -497,6 +498,130 @@ def main():
               "repeat proposals are skipped from session memory",
               json.dumps(summary2.get("results"))[:400])
 
+        # 10b. The holdout is a one-shot check after the search, never an input
+        # to it: the driver refuses it, the search happily promotes a kernel
+        # that only fits the public shapes, and final.py is what rejects it.
+        driver = [sys.executable, os.path.join(repo, "tools", "hillclimb",
+                                              "run.py"),
+                  "--contract", hc_path, "--proposals", props,
+                  "--verifier", verifier, "--repo", repo, "--max", "1"]
+        denied = subprocess.run(
+            driver + ["--state", os.path.join(work, "sealeddenied"),
+                      "--sealed", os.path.join(ROOT, "contracts",
+                                               "gemm_f32.sealed.json")],
+            capture_output=True, text=True, timeout=900)
+        check(denied.returncode == 2 and
+              "never uses the sealed contract" in denied.stderr and
+              "final.py" in denied.stderr and
+              not os.path.exists(os.path.join(work, "sealeddenied", "report.json")),
+              "the search driver refuses the sealed contract",
+              "code=%s err=%s" % (denied.returncode, denied.stderr[-300:]))
+
+        sealed_dir = os.path.join(work, "sealed")
+        os.makedirs(sealed_dir, mode=0o700)
+        seal_runs = []
+        for name in ("overfit", "known_good", "fast"):
+            path = os.path.join(sealed_dir, name + ".sealed.json")
+            run = subprocess.run(
+                [sys.executable, os.path.join(repo, "tools", "hillclimb",
+                                              "seal.py"),
+                 "--contract", hc_path, "--out", path],
+                capture_output=True, text=True, timeout=120)
+            seal_runs.append((path, run))
+        sealed_path, sealed_run = seal_runs[0]
+        sealed_doc = {}
+        if os.path.exists(sealed_path):
+            with open(sealed_path) as f:
+                sealed_doc = json.load(f)
+        check(all(r.returncode == 0 for _p, r in seal_runs) and
+              sealed_doc.get("holdout") and
+              (os.stat(sealed_path).st_mode & 0o777) == 0o600,
+              "seal.py writes a 0600 sealed contract outside the checkout",
+              "err=%s" % sealed_run.stderr[-300:])
+        holdout = sealed_doc.get("holdout") or []
+        key = (sealed_doc.get("keys") or {}).get("verify_key") or ""
+        printed = "".join(r.stdout + r.stderr for _p, r in seal_runs)
+        check(bool(key) and key not in printed and
+              not any(",".join(str(d) for d in dims) in printed
+                      for dims in holdout),
+              "seal.py never prints the key or the shapes", printed[:200])
+
+        def final_check(state, sealed, baseline, extra=None):
+            p = subprocess.run(
+                [sys.executable, os.path.join(repo, "tools", "hillclimb",
+                                              "final.py"),
+                 "--state", state, "--contract", hc_path,
+                 "--sealed", sealed, "--baseline", baseline,
+                 "--verifier", verifier] + (extra or []),
+                capture_output=True, text=True, timeout=900)
+            rep = json.loads(p.stdout) if p.stdout.strip() else {}
+            return p, rep
+
+        # A kernel that only fits the public shapes passes the search.
+        overfit_props = os.path.join(work, "overfitprops")
+        os.makedirs(os.path.join(overfit_props, "01_overfit"))
+        with open(os.path.join(overfit_props, "01_overfit", "patch.json"), "w") as f:
+            json.dump({"target": "harness/tests/candidates/overfit.cpp",
+                       "source": "kernel.cpp"}, f)
+        shutil.copy(os.path.join(CANDIDATES, "mut_hardcoded_shape.cpp"),
+                    os.path.join(overfit_props, "01_overfit", "kernel.cpp"))
+        overfit_state = os.path.join(work, "overfitstate")
+        over = subprocess.run(
+            [sys.executable, os.path.join(repo, "tools", "hillclimb", "run.py"),
+             "--contract", hc_path, "--proposals", overfit_props,
+             "--state", overfit_state, "--verifier", verifier, "--repo", repo],
+            capture_output=True, text=True, timeout=900)
+        over_summary = json.loads(over.stdout) if over.stdout.strip() else {}
+        row = (over_summary.get("results") or [{}])[0]
+        check(over.returncode == 0 and row.get("status") == "PASS_CORRECTNESS"
+              and row.get("correct") is True and
+              over_summary.get("archive_cells") == 1,
+              "a public-shape-only kernel is an elite in the search",
+              "code=%s row=%s" % (over.returncode, json.dumps(row)[:300]))
+
+        baseline_src = os.path.join(CANDIDATES, "known_good.cpp")
+        p, final = final_check(overfit_state, sealed_path, baseline_src)
+        first = (final.get("results") or [{}])[0]
+        check(p.returncode == 0 and final.get("candidates_checked") == 1 and
+              first.get("holdout") == "failed" and final.get("sealed_wins") == 0,
+              "the final check rejects the public-shape-only elite",
+              "code=%s final=%s err=%s" % (p.returncode,
+                                           json.dumps(final)[:400],
+                                           p.stderr[-200:]))
+        check(os.path.exists(sealed_path + ".final.json") and
+              not os.path.exists(os.path.join(overfit_state, "final.json")) and
+              (os.stat(sealed_path + ".final.json").st_mode & 0o777) == 0o600,
+              "the final report lands beside the sealed contract",
+              sealed_path + ".final.json")
+        used = sealed_path + ".used.json"
+        check(os.path.exists(used) and
+              (os.stat(used).st_mode & 0o777) == 0o600 and
+              json.load(open(used)).get("candidates") == 1,
+              "the final check records that it used the contract",
+              used)
+
+        p2, _ = final_check(overfit_state, sealed_path, baseline_src)
+        check(p2.returncode == 0,
+              "an exact re-run of the final check continues",
+              "code=%s err=%s" % (p2.returncode, p2.stderr[-300:]))
+        p3, _ = final_check(overfit_state, sealed_path,
+                            os.path.join(CANDIDATES, "bench_slow.cpp"))
+        check(p3.returncode == 2 and "already used" in p3.stderr,
+              "a used sealed contract is refused for different inputs",
+              "code=%s err=%s" % (p3.returncode, p3.stderr[-300:]))
+
+        # The same check on a kernel that really holds up: the known-good elite
+        # from the orchestrator search above passes the holdout.
+        p4, good = final_check(state, seal_runs[1][0], baseline_src)
+        good_row = (good.get("results") or [{}])[0]
+        check(p4.returncode == 0 and good.get("candidates_checked") >= 1 and
+              good.get("passed_holdout") == good.get("candidates_checked") and
+              good_row.get("win") is False,
+              "a verified kernel passes the holdout and does not win against itself",
+              "code=%s final=%s err=%s" % (p4.returncode,
+                                           json.dumps(good)[:400],
+                                           p4.stderr[-200:]))
+
         # Ranking on real timings: the slow kernel is the baseline, and it is also
         # proposed after the fast one so a promotion by order would show up.
         rank_props = os.path.join(work, "rankprops")
@@ -507,10 +632,11 @@ def main():
                 json.dump({"target": "harness/tests/candidates/rank.cpp",
                            "source": "kernel.cpp"}, f)
             shutil.copy(os.path.join(CANDIDATES, src), os.path.join(d, "kernel.cpp"))
+        rank_state = os.path.join(work, "rankstate")
         p = subprocess.run(
             [sys.executable, os.path.join(repo, "tools", "hillclimb", "run.py"),
              "--contract", hc_path, "--proposals", rank_props,
-             "--state", os.path.join(work, "rankstate"), "--verifier", verifier,
+             "--state", rank_state, "--verifier", verifier,
              "--repo", repo, "--bench", "--reps", "64",
              "--baseline", os.path.join(CANDIDATES, "bench_slow.cpp")],
             capture_output=True, text=True, timeout=900)
@@ -528,11 +654,26 @@ def main():
             check(fast["score"] > 1.5 and 0.98 < same["score"] < 1.02 and
                   fast["promoted"] and not same["promoted"] and
                   fast["win"] and not same["win"] and
-                  "gemm" in rank.get("dispatch_table", {}),
+                  "gemm" in rank.get("final_candidates", {}),
                   "orchestrator ranks a faster kernel above the baseline", detail)
         else:
             print("      info  host too noisy to rank real kernels")
         print("      info  ranking " + detail)
+
+        # And one that is really faster wins on the sealed shapes too.
+        p5, fast = final_check(rank_state, seal_runs[2][0],
+                               os.path.join(CANDIDATES, "bench_slow.cpp"))
+        fast_row = (fast.get("results") or [{}])[0]
+        if fast_row.get("holdout") == "unmeasured":
+            print("      info  host too noisy for a sealed win")
+        else:
+            check(p5.returncode == 0 and fast_row.get("holdout") == "passed" and
+                  fast.get("sealed_wins") == 1 and fast_row.get("win") is True,
+                  "the final check reports a sealed win for a faster kernel",
+                  "code=%s final=%s err=%s" % (p5.returncode,
+                                               json.dumps(fast)[:400],
+                                               p5.stderr[-200:]))
+
 
         # 12. Metal device backend: the candidate is a GPU kernel and the oracle
         # stays on the host, so no candidate-authored code runs in the verifier.

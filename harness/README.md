@@ -20,7 +20,8 @@ holdout shapes. The design rationale and the full gate specification are in
 | `src/amdgpu_meta.cpp` | ELF64 `NT_AMDGPU_METADATA` + msgpack parser for real `.hsaco` files |
 | `src/bench.cpp` | Cache-cold ring buffer, GPU-free timing, IQR median/p95/CoV, post-timing slot checks |
 | `src/main.cpp` | CLI: `verify`, `bench`, `static`, `metadata`, `selftest` |
-| `contracts/` | Example public/sealed contract pair |
+| `contracts/` | Example public/sealed contract pair (placeholder key; not for scoring) |
+| `../tools/hillclimb/seal.py` | Generates a sealed contract and audits a `--sealed` file |
 | `tests/candidates/` | Known-good kernels and one mutant per gate |
 | `tests/run_tests.py` | The self-test matrix: every mutant must fail its gate |
 | `tests/make_hsaco.py` | Synthetic code objects for testing the resource gate without ROCm |
@@ -35,6 +36,7 @@ python3 harness/tests/run_tests.py     # gate self-tests (device cases skip with
 
 ```sh
 # Adversarial verification of one candidate source (compiles, verifies, returns JSON).
+# The checked-in pair is an example: its sealed key is public.
 harness/bin/vein-verify verify \
   --contract harness/contracts/gemm_f32.public.json \
   --sealed   harness/contracts/gemm_f32.sealed.json \
@@ -122,8 +124,49 @@ it is wrong or beats itself. Each correct candidate is then scored by its speedu
   is timed again on the next run.
 - A measured candidate replaces an elite only if its worst session beats the
   elite's score. Only elites with a `win` enter the dispatch table.
-- Scores only compare within one contract and one baseline, so use a new `--state`
-  directory when either changes.
+- Scores only compare within one contract, one baseline and one sealed contract:
+  a different holdout asks a different question. Use a new `--state` directory
+  when any of the three changes, and see the next section.
+
+## Sealed contracts
+
+The holdout is checked once, after the search stops. Until then nothing about it
+reaches the search loop: `run.py` has no `--sealed` flag, and its scores,
+feedback, lessons and archive entries are public-shape facts.
+
+```sh
+# after the search, once per sealed contract
+python3 tools/hillclimb/seal.py --contract harness/contracts/gemm_f32.public.json \
+  --out ~/.vein-sealed/gemm_f32.sealed.json \
+  --baseline harness/tests/candidates/known_good.cpp
+python3 tools/hillclimb/final.py --state S --contract harness/contracts/gemm_f32.public.json \
+  --sealed ~/.vein-sealed/gemm_f32.sealed.json \
+  --baseline harness/tests/candidates/known_good.cpp
+```
+
+- **Generation.** `seal.py` draws prime shapes for the op, writes outside every
+  git checkout (mode `0600` in a `0700` directory, never overwriting) and prints
+  only the path, a digest and the shape count. With `--baseline` it redraws any
+  shape too noisy to time; without it, a final check may end as unmeasured.
+- **Admission.** Both tools refuse a sealed file inside a git checkout, reachable
+  by group or others, or carrying a placeholder key.
+- **Final check.** `final.py` verifies each archived elite with `--sealed` and a
+  fresh timing against the baseline, and reports which pass and win. Its
+  `dispatch` block is the only routing table this design produces; the search
+  report lists `final_candidates` and no table.
+- **One use.** The first final check records that beside the contract
+  (`<sealed>.used.json`, mode `0600`) with the contract, baseline and elite set,
+  and a later run with different inputs is refused. An exact re-run continues.
+  A renamed copy of the contract is not detected, so don't copy it.
+  The report lands at `<sealed>.final.json`, not in the search state.
+- **Elites keep their source.** The archive stores each winner under its SHA-256
+  and verifies the hash on read, so a tampered source is reported, not verified.
+
+What this does **not** prevent: code running as the same user can read the
+sealed file, and a candidate sees the sealed dimensions while the final check
+runs (the CPU backend runs it in the verifier's process). Use a separate UID or
+a container against hostile code. Design reasoning is in
+[`docs/hillclimb-harness.md`](../docs/hillclimb-harness.md) section 3.
 
 ## Tolerance model
 
@@ -140,7 +183,7 @@ demonstrates.
 
 ## Evidence
 
-`python3 harness/tests/run_tests.py` passes 66 checks on a host without Metal
+`python3 harness/tests/run_tests.py` passes 77 checks on a host without Metal
 (it also passes with the host at load average 25-90, which is why the timing
 cases use short iterations and an explicit noise outcome):
 
@@ -185,7 +228,12 @@ cases use short iterations and an explicit noise outcome):
 - the orchestrator isolates proposals in git worktrees, refuses targets outside
   `allowed_paths`, archives the verified candidate, emits a dispatch table that
   contains only elites that beat the baseline, keeps diagnostics under 4 KiB, and skips
-  repeated proposals from session memory.
+  repeated proposals from session memory;
+- the search driver refuses `--sealed` outright, and the search promotes a
+  kernel that only fits the public shapes; the one-shot final check then rejects
+  that elite, passes a verified kernel, reports a sealed win for a faster one,
+  writes its report and a `0600` use record beside the sealed contract, refuses
+  a second check with different inputs and continues an exact re-run.
 
 ## Known limitations
 
@@ -203,6 +251,11 @@ cases use short iterations and an explicit noise outcome):
   cannot produce a verified-but-wrong kernel; it can only mis-rank a candidate
   that already passed. Device backends avoid this by timing GPU work through
   device timestamps.
+- **Sealed privacy stops at the account boundary.** A process running as the
+  same user can read the sealed file, and the timed pass runs candidate code in
+  the verifier's own process, so a hostile candidate can read its own arguments.
+  The driver's checks stop commits, loose permissions and plumbing mistakes; they
+  are not an OS sandbox.
 - **The worker inherits the parent's permissions.** It is a separate address
   space, not an OS sandbox: no syscall filtering, no UID change. Running
   deliberately hostile code still belongs in a container or a separate user.
