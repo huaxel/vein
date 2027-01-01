@@ -62,7 +62,7 @@ def prepare_baseline(args, contract, work_root):
     if not is_correct(report):
         raise RuntimeError("baseline failed verification: %s"
                            % json.dumps(report)[:300])
-    if contract.get("backend") == "metal":
+    if contract.get("backend") in ("metal", "rocm"):
         return ["--baseline-source", source]
     ext = ".dylib" if sys.platform == "darwin" else ".so"
     artifact = os.path.join(build, "baseline" + ext)

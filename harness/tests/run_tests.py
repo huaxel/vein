@@ -1272,6 +1272,42 @@ def main():
                       "code=%s after=%s" % (hung.returncode,
                                             (after_hang(log) or [])[:4]))
 
+                # The search driver and the final check, on the same fake device.
+                props = os.path.join(work, "rocm-props", "a")
+                os.makedirs(props)
+                shutil.copy(os.path.join(CANDIDATES, good),
+                            os.path.join(props, "k.hip.cpp"))
+                with open(os.path.join(props, "patch.json"), "w") as f:
+                    json.dump({"target": "harness/tests/candidates/r.hip.cpp",
+                               "source": "k.hip.cpp"}, f)
+                cpath = os.path.join(work, "rocm-search.json")
+                with open(cpath, "w") as f:
+                    json.dump(dict(rocm, allowed_paths=["harness/tests/candidates/"]), f)
+                sealed = os.path.join(work, "rocm-sealed", "s.json")
+                tools = os.path.join(ROOT, "..", "tools", "hillclimb")
+                base = os.path.join(CANDIDATES, good)
+                outs = []
+                for argv in (["run.py", "--contract", cpath, "--proposals",
+                              os.path.dirname(props), "--state",
+                              os.path.join(work, "rocm-state"), "--bench",
+                              "--baseline", base, "--reps", "12"],
+                             ["seal.py", "--contract", cpath, "--out", sealed],
+                             ["final.py", "--contract", cpath, "--sealed", sealed,
+                              "--state", os.path.join(work, "rocm-state"),
+                              "--baseline", base, "--reps", "12"]):
+                    outs.append(subprocess.run(
+                        [sys.executable, os.path.join(tools, argv[0])] + argv[1:],
+                        capture_output=True, text=True, timeout=600,
+                        env=dict(os.environ, **fake_env)))
+                try:
+                    row = json.loads(outs[2].stdout)["results"][0]
+                except (ValueError, KeyError, IndexError):
+                    row = {}
+                check(all(p.returncode == 0 for p in outs) and
+                      row.get("correct") is True and row.get("win") is not True,
+                      "the search driver and final check handle a ROCm kernel",
+                      "%s %s" % (row, [p.stderr[-200:] for p in outs]))
+
                 constants_case(r, info, work)
 
         # 13b. The real device. Off unless asked, because these cases launch

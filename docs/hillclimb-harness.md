@@ -615,8 +615,8 @@ just hillclimb-final --state S --contract harness/contracts/gemm_f32.public.json
 `run.py` refuses `--sealed`: the search has no holdout answer. The final check uses
 the contract up and writes its report beside it.
 
-Next, in order: the ROCm adapter behind the same seam (Metal landed
-2026-01-01, see the notes below), the `ProfileReport`/roofline pass with the
+Next, in order: the first ROCm launches on a real GPU
+([`harness-rocm.md`](harness-rocm.md)), the `ProfileReport`/roofline pass with the
 gfx1151 guardrails, then tuner wiring and the first measured hill-climb on
 gfx1151 and M5.
 

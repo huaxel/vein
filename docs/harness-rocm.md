@@ -106,7 +106,6 @@ kernel failure and never a pass.
 
     harness/bin/vein-verify verify \
       --contract harness/contracts/rocm_gemm_f32.public.json \
-      --sealed   harness/contracts/rocm_gemm_f32.sealed.json \
       --source   harness/tests/candidates/rocm_gemm_known_good.hip.cpp --bench
 
     harness/bin/vein-verify bench \

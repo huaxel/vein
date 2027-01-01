@@ -175,7 +175,7 @@ def prepare_baseline(args, contract, work_root):
     if not is_correct(report):
         raise RuntimeError("baseline failed verification: %s"
                            % json.dumps(sandbox.summarize(report), sort_keys=True))
-    if contract.get("backend") == "metal":
+    if contract.get("backend") in ("metal", "rocm"):
         flags = ["--baseline-source", source]
     else:
         ext = ".dylib" if sys.platform == "darwin" else ".so"

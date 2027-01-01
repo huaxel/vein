@@ -19,7 +19,9 @@ holdout shapes. The design rationale and the full gate specification are in
 | `src/static_gate.cpp` | Compile-flag allowlist, source scan, register/LDS/occupancy budgets |
 | `src/amdgpu_meta.cpp` | ELF64 `NT_AMDGPU_METADATA` + msgpack parser for real `.hsaco` files |
 | `src/bench.cpp` | Cache-cold ring buffer, GPU-free timing, IQR median/p95/CoV, post-timing slot checks |
-| `src/main.cpp` | CLI: `verify`, `bench`, `static`, `metadata`, `selftest` |
+| `src/rocm_backend.cpp` | ROCm compile, argument check, GPU lock, launch and watchdog |
+| `src/hip_fake.cpp` | Test-only HIP runtime that runs no GPU code |
+| `src/main.cpp` | CLI: `verify`, `bench`, `static`, `metadata`, `rocm-probe`, `selftest` |
 | `contracts/` | Example public/sealed contract pair (placeholder key; not for scoring) |
 | `../tools/hillclimb/seal.py` | Generates a sealed contract and audits a `--sealed` file |
 | `tests/candidates/` | Known-good kernels and one mutant per gate |
@@ -99,8 +101,8 @@ feedback (self-tests assert it stays under 4 KiB).
    copies of the baseline in rotating order, on each tuning shape and then each
    sealed shape. Five sessions with fresh buffers each give one speedup, plus one
    baseline-vs-itself ratio that shows what noise alone produces. `timing.win` is
-   true only when the worst session beats the largest such ratio and no shape is
-   slower, on the tuning shapes and again on the sealed ones. A session whose
+   true only when the worst session beats both the largest such ratio and a fixed
+   0.5%, and no shape is slower, on the tuning shapes and again on the sealed ones. A session whose
    spread exceeds 2% is discarded and retried; if too few remain, the verdict is
    `FAIL_NOISY` with `correctness: PASS` and no speedup, so the agent learns the
    kernel is right but unmeasurable. Without a baseline, only the first tuning
@@ -183,7 +185,7 @@ demonstrates.
 
 ## Evidence
 
-`python3 harness/tests/run_tests.py` passes 77 checks on a host without Metal
+`python3 harness/tests/run_tests.py` passes on a host without Metal or a GPU
 (it also passes with the host at load average 25-90, which is why the timing
 cases use short iterations and an explicit noise outcome):
 
@@ -262,12 +264,10 @@ cases use short iterations and an explicit noise outcome):
 - **Computed step is not free.** One fork per verification run plus one socket
   round trip per case costs tens of microseconds per case on this host, which is
   fine for verification and the reason the timed pass stays in-process.
-- **Metal is the only device backend.** Candidates declaring `backend: "metal"`
-  run on the GPU; ROCm candidates still go through the CPU-plugin path and their
-  device timestamps are the ELF-metadata gate only. Neither backend has a counter
-  or roofline pass: `ProfileReport` and `roofline` return
-  `telemetry_degraded: true` with null fields. `MTLCounterSampleBuffer` per-PC
-  counters and `rocprofv3 --pmc/--att` are the next stage.
+- **ROCm has not run on a real GPU yet.** Its tests use a fake HIP runtime, which
+  checks the launch protocol, not GPU results. A kernel with the right arguments can
+  still write to a bad address and hang the machine, so review each kernel first. See
+  [`docs/harness-rocm.md`](../docs/harness-rocm.md).
 - **Device timing still needs a quiet device.** The same 512^3 GEMM dispatch
   showed 2.5-7.7% CoV at load average 37-91 (0.7-1.0% at 256^3), so a long
   kernel turns the 2% gate into a host-load detector. Gated device runs use
