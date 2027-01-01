@@ -644,10 +644,14 @@ pub fn run_blood_f32sum(spv: str, n: u64, placement: u64) -> str needs { std.Uns
 
 /// Runs blood_gpu's tiled f32 GEMM kernel `f32gemm.spv` (kern/kern.blood `k_f32gemm`):
 /// binding 0 = a (f32 m*k), binding 1 = w (f32 n*k), binding 2 = y (f32 m*n),
-/// binding 3 = params [m, n, k], grid = (ceil(n/16), ceil(m/16)), 256 threads.
+/// binding 3 = params [m, n, k], grid = (ceil(n/tile_n), ceil(m/tile_m)).
+/// The tiles must be the ones the SPV was specialized with (TILE_M/TILE_N in knobs.blood).
 /// Every y[m,n] is checked bit for bit against the CPU sum in ascending k order
 /// (acc = acc + a[row,k]*w[col,k], uncontracted; same order as the kernel).
-pub fn run_blood_f32gemm(spv: str, m: u64, n: u64, k: u64, placement: u64) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+pub fn run_blood_f32gemm(spv: str, m: u64, n: u64, k: u64, tile_m: u64, tile_n: u64, placement: u64) -> str needs { std.Unsafe, CRt, VkSys, VkCompute, VkPush, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    if tile_m == 0 || tile_n == 0 {
+        fail std.Malformed { at: 41_001u64 }
+    }
     let ctx = vk_ctx_new_placed(placement)?
     let ab = vk_buf(ctx, m * k * 4, 460)?
     let wb = vk_buf(ctx, n * k * 4, 461)?
@@ -669,7 +673,7 @@ pub fn run_blood_f32gemm(spv: str, m: u64, n: u64, k: u64, placement: u64) -> st
         wp.write_at(i, ((r >> 11).to_f64() / 9_007_199_254_740_992.0 * 4.0 - 2.0).to_f32())
         i += 1
     }
-    let ns = launch_k_f32gemm(ctx, spv, ab, wb, yb, m.to_i32(), n.to_i32(), k.to_i32(), ((n + 15) / 16).to_u32(), ((m + 15) / 16).to_u32(), 1u32)?
+    let ns = launch_k_f32gemm(ctx, spv, ab, wb, yb, m.to_i32(), n.to_i32(), k.to_i32(), ((n + tile_n - 1) / tile_n).to_u32(), ((m + tile_m - 1) / tile_m).to_u32(), 1u32)?
     let ar = std.ffi.Ptr<f32>.from_raw(ab.mapped)
     let wr = std.ffi.Ptr<f32>.from_raw(wb.mapped)
     let yr = std.ffi.Ptr<f32>.from_raw(yb.mapped)

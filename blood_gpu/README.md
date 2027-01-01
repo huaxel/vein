@@ -682,7 +682,7 @@ bash blood_gpu/build.sh OUT   # emits the SPIR-V kernels and gfx1151 hsaco kerne
 ./vein blood-blocksum OUT/blocksum.spv [n]        # or blocksum_wave.spv
 ./vein blood-i8gemm OUT/i8gemm.spv [M] [N] [K]    # defaults 64 64 64
 ./vein blood-f32sum OUT/f32sum.spv [n]             # defaults 65537
-./vein blood-f32gemm OUT/f32gemm.spv [M] [N] [K]   # defaults 64 64 64
+./vein blood-f32gemm OUT/f32gemm.spv [M] [N] [K] [TILE_M] [TILE_N]   # defaults 64 64 64 16 16
 ./vein blood-rmsnorm OUT/rmsnorm.spv [rows]        # defaults 64 (256-wide rows)
 ```
 

@@ -94,7 +94,8 @@ the default against itself: a speedup inside its spread is noise. Variants are
 only timed once every configuration has passed.
 
 Limits: each target needs its own run, and the gfx1151 run has not been done yet;
-neither runner can see an out-of-bounds *read* whose value is unused.
+neither runner can see an out-of-bounds *read* whose value is unused. On Linux,
+`vein blood-f32gemm <variant>.spv M N K TILE_M TILE_N` makes the same comparison.
 
 Compiled artifacts are cached under `~/.cache/vein-tuning/<sha256>` keyed by the
 space file, the kernel sources, the configuration, the target triple/CPU and the

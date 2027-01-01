@@ -44,7 +44,7 @@ are treated as ledger paths.
 | `blood-simd8` | `SPV [GROUPS=131072] [sum]` | Optional trailing `sum` mode. |
 | `blood-i8gemm` | `SPV [M=64] [N=64] [K=64]` | |
 | `blood-rmsnorm` | `SPV [ROWS=64]` | Epsilon fixed at 1e-6. |
-| `blood-f32gemm` | `SPV [M=64] [N=64] [K=64]` | |
+| `blood-f32gemm` | `SPV [M=64] [N=64] [K=64] [TILE_M=16] [TILE_N=16]` | Tiles must match the variant's `knobs.blood`. |
 | `blood-f32sum` | `SPV [N=65537]` | |
 | `blood-blocksum` | `SPV [N=65537]` | |
 | `dense-probe` | `[M=256] [K=2048] [N=16] [REPS=5] [SPV=shaders/dense_q8_0.spv]` | Linux/Vulkan. |

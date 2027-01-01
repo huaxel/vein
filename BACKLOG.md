@@ -513,7 +513,8 @@ Design, measured results and limits in
   4096 B `smem` window and by `tile_m >= tile_n`. `just space-verify` runs each
   feasible SPIR-V variant on a Vulkan device and compares bit for bit (passes on
   an Apple M5 through KosmicKrisp). `just check` runs the lint and the unit tests
-  but not `space-verify`, which needs a device.
+  but not `space-verify`, which needs a device. `vein blood-f32gemm` takes the
+  variant's tiles as arguments.
 - **Open — wider tiles:** stage through the 16 KiB `smem16` window so 32x32 and
   64x16 become feasible; this changes the baseline kernel's codegen.
 - **Open — HSACO numeric gate and timing:** the runner exists but has not been run on
