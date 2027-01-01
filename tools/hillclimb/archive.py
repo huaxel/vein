@@ -63,35 +63,52 @@ class Archive:
     def offer(self, entry):
         """Promote entry when it beats the current elite for its cell.
 
-        entry needs: target, op, regime, score (higher is better), plus
-        patch_sha, contract_sha256, timing, shape. Returns (promoted, reason).
+        entry needs: target, op, regime, measured, win, score and score_low
+        (speedup over the baseline and its worst session, or None when
+        unmeasured), plus patch_sha256, contract_sha256, baseline_sha256, timing,
+        shape. Returns (promoted, reason).
+
+        A measured entry always replaces an unmeasured one and never the other
+        way round. Two measured scores only compare when they share a contract
+        and a baseline, and the newcomer's worst session must beat the elite.
         """
         key = cell(entry["op"], entry["regime"], entry["target"])
         current = self.cells.get(key)
-        if current is not None and float(current.get("score", 0)) >= float(entry["score"]):
-            return False, "not better than elite %.3f" % float(current.get("score", 0))
+        measured = bool(entry.get("measured", False))
+        if current is not None:
+            if not measured:
+                return False, "unmeasured entry cannot replace an elite"
+            if current.get("measured", False):
+                for field in ("contract_sha256", "baseline_sha256"):
+                    if current.get(field) != entry.get(field):
+                        return False, ("elite was scored with a different %s; "
+                                       "use a new --state" % field)
+                if float(current["score"]) >= float(entry["score_low"]):
+                    return False, "not better than elite %.3f" % float(current["score"])
         self.cells[key] = {
             "target": entry["target"],
             "op": entry["op"],
             "regime": entry["regime"],
-            "score": float(entry["score"]),
-            "measured": bool(entry.get("measured", False)),
+            "score": float(entry["score"]) if measured else None,
+            "measured": measured,
+            "win": measured and bool(entry.get("win", False)),
             "patch_sha256": entry.get("patch_sha256", ""),
             "contract_sha256": entry.get("contract_sha256", ""),
+            "baseline_sha256": entry.get("baseline_sha256"),
             "shape": entry.get("shape"),
             "timing": entry.get("timing"),
         }
         return True, "new elite"
 
-    def dispatch_table(self, require_measured=True):
+    def dispatch_table(self):
         """Shape-regime dispatch decisions for the runtime to embed.
 
-        Routing needs a measured win, so correctness-only archive entries (kept
-        so the agent does not re-explore them) are excluded by default.
+        Routing needs a win over the baseline. Other elites stay in the archive
+        only as the best attempt so far.
         """
         table = {}
         for key, e in self.cells.items():
-            if require_measured and not e.get("measured", False):
+            if not e.get("win", False):
                 continue
             table.setdefault(e["op"], {})[e["regime"]] = {
                 "patch_sha256": e["patch_sha256"],

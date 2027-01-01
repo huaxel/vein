@@ -30,7 +30,7 @@ holdout shapes. The design rationale and the full gate specification are in
 ```sh
 harness/build.sh                       # -> harness/bin/vein-verify
 harness/bin/vein-verify selftest       # SHA-256/HMAC vectors, ULP math, JSON
-python3 harness/tests/run_tests.py     # 70 gate self-tests (device cases skip without Metal)
+python3 harness/tests/run_tests.py     # gate self-tests (device cases skip without Metal)
 ```
 
 ```sh
@@ -92,22 +92,38 @@ feedback (self-tests assert it stays under 4 KiB).
    determinism with shifted base addresses. Outputs are pre-poisoned with a NaN
    payload and wrapped in `0xA5` guard bands, and read-only inputs are hashed
    before and after the call.
-5. **Cache-cold timing.** A rotating ring of per-slot inputs (each slot has
-   different values) is timed with warmup and reports a 10-90 percentile trimmed
-   median, p95 and CoV; a `CoV > 2%` candidate is reported as `FAIL_NOISY` with
-   `correctness: PASS` and `timing.status: NOISY`, so the agent learns the kernel
-   is right but unmeasurable instead of "fixing" correct code. After timing,
-   every slot's output is re-checked against the oracle, so cached or hardcoded
-   results fail. The CPU-plugin backend times thread CPU time (preemption is not
-   kernel behaviour); the Metal backend times
-   `commandBuffer.GPUStartTime/GPUEndTime` and names the clock `gpu_timestamp`
-   in `timing.clock`. A pair is only as good as its weaker side: if the candidate
-   measures but the baseline does not, the verdict is `FAIL_NOISY` carrying the
-   candidate's own medians, never a PASS with a missing speedup.
-   `timing.ring_met_target` says whether the ring reached the requested bust
-   size, which a small operand set cannot.
+5. **Cache-cold, paired timing.** Each kernel runs over a rotating ring of slots
+   with different inputs. With a baseline, every round times the candidate and two
+   copies of the baseline in rotating order, on each tuning shape and then each
+   sealed shape. Five sessions with fresh buffers each give one speedup, plus one
+   baseline-vs-itself ratio that shows what noise alone produces. `timing.win` is
+   true only when the worst session beats the largest such ratio and no shape is
+   slower, on the tuning shapes and again on the sealed ones. A session whose
+   spread exceeds 2% is discarded and retried; if too few remain, the verdict is
+   `FAIL_NOISY` with `correctness: PASS` and no speedup, so the agent learns the
+   kernel is right but unmeasurable. Without a baseline, only the first tuning
+   shape is timed and no speedup is reported.
+   After timing, every slot is re-checked against the oracle, and wrong output is
+   a correctness failure. The CPU-plugin backend times thread CPU time (preemption
+   is not kernel behaviour); the Metal backend times
+   `commandBuffer.GPUStartTime/GPUEndTime`. `timing.clock` names the clock, and
+   `timing.ring_met_target` says whether the ring reached the requested bust size,
+   which a small operand set cannot.
 6. **Holdout promotion.** Holdout shapes run only inside the verifier and report
    pass/fail without dimensions or values.
+
+## Scoring in the search driver
+
+`tools/hillclimb/run.py --bench` requires `--baseline SOURCE`. The driver verifies
+the baseline like any candidate and proposes it against itself; the run stops if
+it is wrong or beats itself. Each correct candidate is then scored by its speedup.
+
+- A candidate without a measured speedup gets no score, can't replace an elite and
+  is timed again on the next run.
+- A measured candidate replaces an elite only if its worst session beats the
+  elite's score. Only elites with a `win` enter the dispatch table.
+- Scores only compare within one contract and one baseline, so use a new `--state`
+  directory when either changes.
 
 ## Tolerance model
 
@@ -124,7 +140,7 @@ demonstrates.
 
 ## Evidence
 
-`python3 harness/tests/run_tests.py` currently reports **70 passed, 0 failed**
+`python3 harness/tests/run_tests.py` passes 66 checks on a host without Metal
 (it also passes with the host at load average 25-90, which is why the timing
 cases use short iterations and an explicit noise outcome):
 
@@ -148,6 +164,12 @@ cases use short iterations and an explicit noise outcome):
   a faster kernel from a slower one, reports a paired speedup when the host is
   measurable, and rejects a deliberately jittery kernel as `FAIL_NOISY` while
   still reporting it as numerically correct;
+- a 5% speedup is a win; an identical kernel, a 5% slowdown and a kernel that is
+  only fast on the public shape are not; a kernel that starts returning stale
+  output after 200 calls fails correctness;
+- outside the test suite, on a 32-thread x86 host with small f32 GEMMs, an
+  identical kernel won 0 of 400 comparisons (100 of them with 48 busy loops
+  running) and a speedup of about 2% won 30 of 30 under that load;
 - on a Metal host a device kernel passes every tier and every dispatch is
   audited from the GPU's own buffers: a device fp16 accumulator, a skipped edge
   tile, an out-of-bounds write, and input corruption fail with `numeric`,
@@ -162,15 +184,22 @@ cases use short iterations and an explicit noise outcome):
   timestamp bucket rotates the seed;
 - the orchestrator isolates proposals in git worktrees, refuses targets outside
   `allowed_paths`, archives the verified candidate, emits a dispatch table that
-  contains only measured elites, keeps diagnostics under 4 KiB, and skips
+  contains only elites that beat the baseline, keeps diagnostics under 4 KiB, and skips
   repeated proposals from session memory.
 
 ## Known limitations
 
+- **Paired timing has not run on Metal yet.** The Metal path shares the pairing
+  code, but the numbers above are for the CPU backend only.
+- **Speedups depend on machine load.** One kernel measured 2.76x on an idle host
+  and 2.40x on a loaded one. Each win is judged against a baseline timed in the
+  same rounds, but ranking two elites from different runs assumes similar load.
+- **Many proposals raise the odds of a lucky win.** Re-run a winner before relying
+  on it.
 - **Timing is measured with the candidate in this process.** Correctness is
   isolated (see gate 3) and cannot be forged, but the CPU-plugin benchmark and
   its post-timing slot checks run in the verifier's own process, so a candidate
-  that deliberately corrupts memory could distort *its own* timing number. That
+  that deliberately corrupts memory could distort its own timing or the baseline's. That
   cannot produce a verified-but-wrong kernel; it can only mis-rank a candidate
   that already passed. Device backends avoid this by timing GPU work through
   device timestamps.

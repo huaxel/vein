@@ -41,7 +41,8 @@ metal-probe: harness
 
 # Drive candidate proposals through the verifier and archive verified winners.
 # Example: just hillclimb --contract harness/contracts/gemm_f32.public.json \
-#   --sealed harness/contracts/gemm_f32.sealed.json --proposals P --state S --bench
+#   --sealed harness/contracts/gemm_f32.sealed.json --proposals P --state S \
+#   --bench --baseline harness/tests/candidates/known_good.cpp
 hillclimb *args:
     python3 tools/hillclimb/run.py {{args}}
 
