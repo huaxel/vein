@@ -16,8 +16,8 @@ a real disagreement rather than a rounding question), no division or remainder
 undefined), and no shift amount that reaches the operand width (poison in LLVM).
 
 The model implements the semantics Blood itself shows on the CPU for these
-operations: wrapping add/sub/mul/neg, sign-extending i32->i64 and u32->u64
-casts, truncating i64->i32 and u64->u32 casts, bitcast same-width casts,
+operations: wrapping add/sub/mul/neg, widening casts that extend by the
+source's signedness, truncating i64->i32 and u64->u32 casts, bitcast same-width casts,
 arithmetic >> on signed types and logical >> on unsigned ones, signed <, <=, >,
 >= on i32/i64 and unsigned on u32/u64. `--ops` re-checks every one of those
 claims against a real device before a campaign trusts it.
@@ -29,8 +29,13 @@ Lanes (both opt-in; nothing here runs unless asked):
 
 A missing device, ICD, compiler or runner is reported as SKIPPED, never as a
 pass. `--self-test` proves each lane can fail: a wrong expected value, an
-unwritten output slot and a write past the end of the output must all be
-caught before a campaign counts anything.
+unwritten output slot, a write past the end of the output and each seeded
+miscompile in FAULTS must all be caught before a campaign counts anything.
+
+Loop bounds, conditions and most operands depend on loaded data and every
+top-level local is folded into the stored word. Without that the optimizer
+deletes the code under test and every kernel passes; a campaign therefore also
+reports how many compiled kernels still contain a loop and a branch.
 
 Device ABI, shared with tools/spv_kernel_run.c and tools/hip_kernel_run.cpp:
 
@@ -338,40 +343,51 @@ class Assign(Stmt):
 
 
 @dataclass
-class IfAssign(Stmt):
-    """if cond { name = then } else { name = other }"""
+class If(Stmt):
+    """if cond { then } else { other }, over locals declared before it."""
 
     cond: Node
-    name: str
-    then: Node
-    other: Node
+    then: list[Stmt]
+    other: list[Stmt]
 
     def emit(self) -> list[str]:
-        return [f"if {self.cond.blood()} {{ {self.name} = {self.then.blood()} }} "
-                f"else {{ {self.name} = {self.other.blood()} }}"]
+        lines = [f"if {self.cond.blood()} {{"]
+        for stmt in self.then:
+            lines.extend("    " + line for line in stmt.emit())
+        lines.append("} else {")
+        for stmt in self.other:
+            lines.extend("    " + line for line in stmt.emit())
+        lines.append("}")
+        return lines
 
     def run(self, env: Env) -> None:
-        if self.cond.value(env):
-            env[self.name] = self.then.value(env)
-        else:
-            env[self.name] = self.other.value(env)
+        for stmt in self.then if self.cond.value(env) else self.other:
+            stmt.run(env)
+
+
+MAX_TRIPS = 8
 
 
 @dataclass
 class Loop(Stmt):
-    """A bounded while loop over the local accumulator `name`."""
+    """A while loop over the accumulator `name`, run `bound` times.
+
+    `bound` is read once, before the loop. The generator builds it from loaded
+    data as (x & 7) + 1, so the loop terminates but cannot be fully unrolled.
+    """
 
     name: str
     ty: str
     init: Node
-    iters: int
+    bound: Node
     counter: str
     body: list[Stmt]
 
     def emit(self) -> list[str]:
         lines = [f"let {self.name}: {self.ty} = {self.init.blood()}",
+                 f"let {self.counter}_n: i32 = {self.bound.blood()}",
                  f"let {self.counter}: i32 = 0i32",
-                 f"while {self.counter} < {self.iters}i32 {{"]
+                 f"while {self.counter} < {self.counter}_n {{"]
         for stmt in self.body:
             lines.extend("    " + line for line in stmt.emit())
         lines.append(f"    {self.counter} = {self.counter} + 1i32")
@@ -380,11 +396,14 @@ class Loop(Stmt):
 
     def run(self, env: Env) -> None:
         env[self.name] = self.init.value(env)
-        env[self.counter] = 0
-        for _ in range(self.iters):
+        trips = self.bound.value(env)
+        if trips > MAX_TRIPS:
+            raise AssertionError(f"loop bound {trips} exceeds {MAX_TRIPS}")
+        for trip in range(trips):
+            env[self.counter] = trip
             for stmt in self.body:
                 stmt.run(env)
-            env[self.counter] = (env[self.counter] + 1) & 0xFFFFFFFF
+        env[self.counter] = trips
 
 
 @dataclass
@@ -395,6 +414,7 @@ class Program:
     stmts: list[Stmt]
     result: Node
     sabotage: str | None = None
+    fault: str | None = None  # a FAULTS entry compiled in, unknown to the model
 
     def body(self) -> list[str]:
         lines: list[str] = []
@@ -431,33 +451,64 @@ def mask_index(rng: random.Random, words: int, gid: Node) -> Node:
     return index
 
 
-def leaf(rng: random.Random, ty: str, pool: Sequence[Node]) -> Node:
+def leaf(rng: random.Random, ty: str, pool: Sequence[Node], const_ok: bool) -> Node:
+    if const_ok and rng.random() < 0.4:
+        if rng.random() < 0.5:
+            return Const(ty, rng.choice(EDGE_BITS[ty]))
+        return Const(ty, rng.getrandbits(WIDTH[ty]))
     typed = [node for node in pool if node.ty == ty]
-    if typed and rng.random() < 0.6:
-        return typed[rng.randrange(len(typed))]
-    if rng.random() < 0.5:
-        return Const(ty, rng.choice(EDGE_BITS[ty]))
-    return Const(ty, rng.getrandbits(WIDTH[ty]))
+    if typed and rng.random() < 0.8:
+        return rng.choice(typed)
+    node = rng.choice(pool)
+    return node if node.ty == ty else Cast(ty, node)
 
 
-def expr(rng: random.Random, ty: str, depth: int, pool: Sequence[Node]) -> Node:
-    """A random expression of type `ty` over `pool` leaves."""
-    if depth <= 0 or rng.random() < 0.22:
-        return leaf(rng, ty, pool)
+def expr(rng: random.Random, ty: str, depth: int, pool: Sequence[Node],
+         const_ok: bool = False) -> Node:
+    """A random expression of type `ty` over `pool` leaves.
+
+    Only a right operand may be constant, so every expression depends on loaded
+    data or the work item and the compiler cannot fold it away.
+    """
+    if depth <= 0 or rng.random() < 0.15:
+        return leaf(rng, ty, pool, const_ok)
     roll = rng.random()
     if roll < 0.12:
         return Un(rng.choice(("neg", "not")), expr(rng, ty, depth - 1, pool), ty)
-    if roll < 0.24:
+    if roll < 0.3:
         other = rng.choice([t for t in INTS if t != ty])
         return Cast(ty, expr(rng, other, depth - 1, pool))
-    if roll < 0.45:
-        return Bin(rng.choice(SHIFT_OPS), expr(rng, ty, depth - 1, pool),
-                   expr(rng, ty, depth - 1, pool), ty)
-    if roll < 0.6:
-        return Bin(rng.choice(BITWISE_OPS), expr(rng, ty, depth - 1, pool),
-                   expr(rng, ty, depth - 1, pool), ty)
-    return Bin(rng.choice(ARITH_OPS), expr(rng, ty, depth - 1, pool),
-               expr(rng, ty, depth - 1, pool), ty)
+    if roll < 0.5:
+        op = rng.choice(SHIFT_OPS)
+    elif roll < 0.65:
+        op = rng.choice(BITWISE_OPS)
+    else:
+        op = rng.choice(ARITH_OPS)
+    left = expr(rng, ty, depth - 1, pool)
+    right = expr(rng, ty, depth - 1, pool, const_ok=True)
+    if left == right:  # x - x and x ^ x fold to a constant
+        right = Const(ty, rng.getrandbits(WIDTH[ty]) | 1)
+    return Bin(op, left, right, ty)
+
+
+def condition(rng: random.Random, pool: Sequence[Node]) -> Node:
+    """A data-dependent comparison.
+
+    Half compare values in -2..1 (wrapped for unsigned types), so equality is
+    common and signs often differ: `<` against `<=` and signed against unsigned
+    order both matter. The other half compare full-width values.
+    """
+    ty = rng.choice(INTS)
+    left = expr(rng, ty, 1, pool)
+    right = expr(rng, ty, 1, pool, const_ok=True)
+    if rng.random() < 0.5:
+        def near_zero(node: Node) -> Node:
+            return Bin("sub", Bin("and", node, Const(ty, 3), ty), Const(ty, 2), ty)
+
+        left = near_zero(left)
+        right = (Const(ty, rng.randrange(-2, 2) & MASK[WIDTH[ty]]) if rng.random() < 0.5
+                 else near_zero(right))
+    return Bin(rng.choice(CMP_OPS), left, right, "bool")
 
 
 # ---------------------------------------------------------------------------
@@ -465,63 +516,188 @@ def expr(rng: random.Random, ty: str, depth: int, pool: Sequence[Node]) -> Node:
 # ---------------------------------------------------------------------------
 
 
-def build_program(rng: random.Random, words: int, sabotage: str | None = None) -> Program:
-    """A random kernel body: loads, optional loops, an optional value branch."""
-    stmts: list[Stmt] = []
-    gid = Ref("gid", "u64")
-    pool: list[Node] = []
-    counter = [0]
+class Builder:
+    """Draws one kernel body, naming locals uniquely."""
 
-    def fresh(prefix: str) -> str:
-        counter[0] += 1
-        return f"{prefix}{counter[0]}"
+    def __init__(self, rng: random.Random, words: int) -> None:
+        self.rng = rng
+        self.words = words
+        self.count = 0
 
-    for _ in range(rng.randint(1, 3)):
-        name = fresh("v")
-        stmts.append(Let(name, "i32", Load(mask_index(rng, words, gid))))
-        pool.append(Ref(name, "i32"))
+    def fresh(self, prefix: str) -> str:
+        self.count += 1
+        return f"{prefix}{self.count}"
 
-    if rng.random() < 0.5:
-        # A wider local: exercises the 64-bit path and the i32 -> i64 cast.
-        wide = rng.choice(("i64", "u64"))
-        name = fresh("w")
-        stmts.append(Let(name, wide, Cast(wide, rng.choice(pool))))
-        pool.append(Ref(name, wide))
-
-    for _ in range(rng.randint(0, 2)):
-        acc = fresh("acc")
-        ctr = fresh("i")
-        ty = rng.choice(INTS)
-        init = expr(rng, ty, 1, pool)
-        body_pool = list(pool) + [Ref(acc, ty), Ref(ctr, "i32")]
-        body: list[Stmt] = []
-        if rng.random() < 0.5:
-            body.append(Assign(acc, expr(rng, ty, rng.randint(1, 2), body_pool)))
+    def load(self, pool: list[Node], data_dependent: bool = False) -> Stmt:
+        """Bind a new local to a[...] and add it to `pool`."""
+        if data_dependent:
+            index: Node = Bin("and", Cast("u64", expr(self.rng, "i32", 1, pool)),
+                              Const("u64", self.words - 1), "u64")
         else:
-            left_ty = rng.choice((ty, ty, "i32", "u32"))
-            cond = Bin(rng.choice(CMP_OPS),
-                       expr(rng, left_ty, 1, body_pool),
-                       expr(rng, left_ty, 1, body_pool), "bool")
-            body.append(IfAssign(cond, acc,
-                                 expr(rng, ty, 1, body_pool),
-                                 expr(rng, ty, 1, body_pool)))
-        stmts.append(Loop(acc, ty, init, rng.randint(1, 6), ctr, body))
-        pool.append(Ref(acc, ty))
+            index = mask_index(self.rng, self.words, Ref("gid", "u64"))
+        name = self.fresh("v")
+        pool.append(Ref(name, "i32"))
+        return Let(name, "i32", Load(index))
 
-    if rng.random() < 0.7:
-        ty = rng.choice(INTS)
-        name = fresh("b")
-        left_ty = rng.choice((ty, ty, "i32", "u32"))
-        cond = Bin(rng.choice(CMP_OPS),
-                   expr(rng, left_ty, rng.randint(1, 2), pool),
-                   expr(rng, left_ty, rng.randint(1, 2), pool), "bool")
-        stmts.append(Let(name, ty, IfExpr(ty, cond,
-                                          expr(rng, ty, rng.randint(1, 2), pool),
-                                          expr(rng, ty, rng.randint(1, 2), pool))))
-        pool.append(Ref(name, ty))
+    def update(self, target: Ref, pool: list[Node]) -> Stmt:
+        """target = target * odd <op> expr, so earlier values stay visible."""
+        odd = Const(target.ty, self.rng.getrandbits(WIDTH[target.ty]) | 1)
+        return Assign(target.name, Bin(self.rng.choice(("add", "sub", "xor")),
+                                       Bin("mul", target, odd, target.ty),
+                                       expr(self.rng, target.ty, 2, pool), target.ty))
 
-    result = expr(rng, "i32", rng.randint(1, 4), pool)
-    return Program(words=words, stmts=stmts, result=result, sabotage=sabotage)
+    def block(self, target: Ref, pool: Sequence[Node], depth: int) -> list[Stmt]:
+        """Statements for a loop body or branch arm; they update `target`."""
+        scope = list(pool)
+        stmts: list[Stmt] = []
+        if self.rng.random() < 0.6:
+            stmts.append(self.load(scope, data_dependent=True))
+        if depth > 0 and self.rng.random() < 0.4:
+            make = self.branch if self.rng.random() < 0.5 else self.loop
+            stmts.extend(make(scope, depth - 1))
+        stmts.append(self.update(target, scope))
+        return stmts
+
+    def loop(self, pool: list[Node], depth: int) -> list[Stmt]:
+        ty = self.rng.choice(INTS)
+        acc, counter = Ref(self.fresh("acc"), ty), Ref(self.fresh("i"), "i32")
+        init = expr(self.rng, ty, 1, pool)
+        bound = Bin("add", Bin("and", expr(self.rng, "i32", 1, pool),
+                               Const("i32", MAX_TRIPS - 1), "i32"), Const("i32", 1), "i32")
+        body = self.block(acc, [*pool, acc, counter], depth)
+        pool.append(acc)
+        return [Loop(acc.name, ty, init, bound, counter.name, body)]
+
+    def branch(self, pool: list[Node], depth: int) -> list[Stmt]:
+        ty = self.rng.choice(INTS)
+        out = Ref(self.fresh("b"), ty)
+        start = Let(out.name, ty, expr(self.rng, ty, 1, pool))
+        cond = condition(self.rng, pool)
+        scope = [*pool, out]
+        then, other = (self.block(out, scope, depth) for _ in range(2))
+        pool.append(out)
+        return [start, If(cond, then, other)]
+
+    def digest(self, pool: Sequence[Node]) -> tuple[list[Stmt], Node]:
+        """Fold every top-level local, all 64 bits of it, into one i32.
+
+        Each step is invertible in the running hash, so a single wrong local
+        always changes the stored word.
+        """
+        stmts: list[Stmt] = []
+        running: Node = Const("i32", 0x5BD1E995)
+        for node in pool:
+            part = low_word(node)
+            name = self.fresh("h")
+            mixed = Bin("mul", Bin("xor", running, part, "i32"),
+                        Const("i32", 0x01000193), "i32")
+            stmts.append(Let(name, "i32", mixed))
+            running = Ref(name, "i32")
+        return stmts, running
+
+
+def low_word(node: Node) -> Node:
+    """`node` as an i32, with a 64-bit value's high half folded in."""
+    if WIDTH[node.ty] == 64:
+        wide = Cast("u64", node)
+        node = Bin("xor", wide, Bin("shr", wide, Const("u64", 32), "u64"), "u64")
+    return node if node.ty == "i32" else Cast("i32", node)
+
+
+def build_program(rng: random.Random, words: int, sabotage: str | None = None) -> Program:
+    """Loads, a wide local, then loops, branches and straight-line code."""
+    build = Builder(rng, words)
+    pool: list[Node] = []
+    stmts: list[Stmt] = [build.load(pool) for _ in range(rng.randint(1, 3))]
+    wide = rng.choice(("i64", "u64"))
+    name = build.fresh("w")
+    stmts.append(Let(name, wide, expr(rng, wide, 2, pool)))
+    pool.append(Ref(name, wide))
+
+    kinds = [kind for kind in ("loop", "branch", "let") if rng.random() < 0.75]
+    rng.shuffle(kinds)
+    for kind in kinds:
+        if kind == "loop":
+            stmts.extend(build.loop(pool, 1))
+        elif kind == "branch":
+            stmts.extend(build.branch(pool, 1))
+        else:
+            ty = rng.choice(INTS)
+            name = build.fresh("x")
+            stmts.append(Let(name, ty, expr(rng, ty, 3, pool)))
+            pool.append(Ref(name, ty))
+    folded, result = build.digest(pool)
+    return Program(words=words, stmts=stmts + folded, result=result, sabotage=sabotage)
+
+
+# ---------------------------------------------------------------------------
+# Seeded miscompiles
+# ---------------------------------------------------------------------------
+
+UNSIGNED = {"i32": "u32", "i64": "u64"}
+
+# Each entry is a plausible lowering mistake. It is applied to the source that
+# gets compiled and not to the model, so the lane must report a mismatch.
+FAULTS = ("shr-logical", "cmp-unsigned", "cmp-boundary", "sext-zext", "mul-narrow",
+          "loop-short", "branch-swap")
+
+
+def children(item: Node | Stmt) -> dict[str, object]:
+    """The fields of an AST item that hold nodes, or lists of statements."""
+    values = {f.name: getattr(item, f.name) for f in dataclasses.fields(item)}
+    return {k: v for k, v in values.items() if isinstance(v, (Node, list))}
+
+
+def rewrite(item, change):
+    """Rebuild an AST bottom-up, passing every node and statement to `change`."""
+    if isinstance(item, list):
+        return [rewrite(entry, change) for entry in item]
+    return change(dataclasses.replace(
+        item, **{k: rewrite(v, change) for k, v in children(item).items()}))
+
+
+def faulty(item: Node | Stmt, fault: str) -> Node | Stmt:
+    if isinstance(item, Bin):
+        ty = item.left.ty
+        unsigned = UNSIGNED.get(ty)
+        if fault == "shr-logical" and item.op == "shr" and unsigned:
+            return Cast(ty, Bin("shr", Cast(unsigned, item.left),
+                                Cast(unsigned, item.right), unsigned))
+        if fault == "cmp-unsigned" and item.op in ("lt", "le", "gt", "ge") and unsigned:
+            return Bin(item.op, Cast(unsigned, item.left), Cast(unsigned, item.right), "bool")
+        if fault == "cmp-boundary" and item.op in ("le", "ge"):
+            return dataclasses.replace(item, op={"le": "lt", "ge": "gt"}[item.op])
+        if fault == "mul-narrow" and item.op == "mul" and WIDTH[item.ty] == 64:
+            return Cast(item.ty, Bin("mul", Cast("u32", item.left),
+                                     Cast("u32", item.right), "u32"))
+    if (fault == "sext-zext" and isinstance(item, Cast) and item.inner.ty == "i32"
+            and WIDTH[item.ty] == 64):
+        return Cast(item.ty, Cast("u32", item.inner))
+    if fault == "loop-short" and isinstance(item, Loop):
+        return dataclasses.replace(item, bound=Bin("sub", item.bound, Const("i32", 1), "i32"))
+    if fault == "branch-swap" and isinstance(item, If):
+        return dataclasses.replace(item, then=item.other, other=item.then)
+    return item
+
+
+def compiled(program: Program) -> Program:
+    """The program as it is handed to the compiler, with its fault applied."""
+    if program.fault is None:
+        return program
+    return dataclasses.replace(
+        program, fault=None,
+        stmts=rewrite(program.stmts, lambda item: faulty(item, program.fault)),
+        result=rewrite(program.result, lambda item: faulty(item, program.fault)))
+
+
+def faulty_case(fault: str, seed: int = 425000) -> Case:
+    """The first case from `seed` whose output the fault changes."""
+    for offset in range(200):
+        case = generate_case(seed + offset, "k_fuzz_0")
+        program = dataclasses.replace(case.program, fault=fault)
+        if compiled(program).expected(case.input_words) != case.expected:
+            return dataclasses.replace(case, program=program)
+    raise AssertionError(f"no generated case is sensitive to {fault}")
 
 
 def store_line(program: Program) -> str:
@@ -538,6 +714,7 @@ def module_blood(programs: Sequence[tuple[str, Program]]) -> str:
     """One Blood package holding every kernel of a batch."""
     lines = ["namespace fuzz;", ""]
     for kernel, program in programs:
+        program = compiled(program)
         lines.append("@overflow(wrap)")
         lines.append(f'@kernel("{kernel}")')
         lines.append(f"pub fn {kernel}(a: u64, out: u64, n: i32) {{")
@@ -592,15 +769,13 @@ class Case:
 
 
 def generate_case(seed: int, kernel: str, words: int | None = None,
-                  sabotage: str | None = None,
-                  depth_seed: int | None = None) -> Case:
+                  sabotage: str | None = None) -> Case:
     """A case is a function of its seed alone (plus the optional overrides)."""
-    rng = random.Random(seed if depth_seed is None else depth_seed)
+    rng = random.Random(seed)
     chosen = words if words is not None else rng.choice(WORD_SIZES)
     program = build_program(rng, chosen, sabotage)
-    for _ in range(8):
-        data_rng = random.Random(seed * 7919 + 13)
-        input_words = make_input(data_rng, chosen)
+    for attempt in range(8):
+        input_words = make_input(random.Random(seed * 7919 + 13 + attempt), chosen)
         expected = program.expected(input_words)
         # A result equal to the poison word would make "unwritten" ambiguous.
         if POISON not in expected:
@@ -956,9 +1131,7 @@ def _probe_value(node: Node) -> tuple[list[Stmt], Node]:
     if node.ty == "bool":
         binding = Let("r", "i32", IfExpr("i32", node, Const("i32", 1), Const("i32", 0)))
         return [binding], Ref("r", "i32")
-    if node.ty == "i32":
-        return [], node
-    return [], Cast("i32", node)
+    return [], low_word(node)
 
 
 def probe_cases() -> list[Case]:
@@ -1019,6 +1192,42 @@ class Observation:
     verdict: Verdict
 
 
+def lowered_shape(tc: Toolchain, lane: str, module: Path) -> dict[str, tuple[bool, bool]]:
+    """Per kernel: does the compiled code keep a loop, and a generated branch?
+
+    Source that the optimizer folds away tests nothing, so this reads the module
+    the device runs. Every kernel has one branch of its own, the `gid < n` guard.
+    """
+    if lane == "spv":
+        tool = tc.path("spirv", "bin", "spirv-dis")
+        args = ["--no-color"]
+        header = r"^\s*%(k_fuzz_\d+) = OpFunction .*$"
+    else:
+        tool = tc.path("rocm", "bin", "llvm-objdump")
+        args = ["-d", "--mcpu=gfx1151"]
+        header = r"^[0-9a-f]+ <(k_fuzz_\d+)>:$"
+    if tool is None:
+        return {}
+    text = subprocess.run([str(tool), *args, str(module)], capture_output=True, text=True,
+                          timeout=120).stdout
+    parts = re.split(header, text, flags=re.M)
+    shapes = {}
+    for kernel, body in zip(parts[1::2], parts[2::2]):
+        if lane == "spv":
+            body = body.split("OpFunctionEnd")[0]
+            shapes[kernel] = ("OpLoopMerge" in body, body.count("OpSelectionMerge") > 1)
+            continue
+        body = re.split(r"^[0-9a-f]+ <", body, flags=re.M)[0]
+        base = re.search(r"// ([0-9A-F]+):", body)
+        loop = False
+        for line in re.findall(r"^\s*s_c?branch.*$", body, flags=re.M):
+            at = re.search(r"// ([0-9A-F]+):.*<" + kernel + r"(?:\+0x([0-9a-f]+))?>", line)
+            if at and base:
+                loop |= int(base[1], 16) + int(at[2] or "0", 16) <= int(at[1], 16)
+        shapes[kernel] = (loop, len(re.findall(r"s_\w*saveexec|s_cbranch_[sv]cc", body)) > 1)
+    return shapes
+
+
 @dataclass
 class BatchRunner:
     tc: Toolchain
@@ -1028,6 +1237,8 @@ class BatchRunner:
     gpu_lock: str
     batch_size: int = 8
     counter: int = 0
+    # lane -> one (kept a loop, kept a branch) pair per compiled kernel
+    shapes: dict[str, list[tuple[bool, bool]]] = field(default_factory=dict)
 
     def lane_by_name(self, name: str) -> Lane:
         for lane in self.lanes:
@@ -1049,13 +1260,22 @@ class BatchRunner:
             built = compile_batch(self.tc, self.work, self.counter,
                                   [(c.kernel, c.program) for c in chunk],
                                   [lane.name for lane in active], self.timeout)
-            print(f"  {label}: batch {self.counter} "
-                  f"({start + len(chunk)}/{len(cases)} kernels)", flush=True)
+            if label != "shrink":
+                print(f"  {label}: batch {self.counter} "
+                      f"({start + len(chunk)}/{len(cases)} kernels)", flush=True)
             for lane in active:
                 if lane.name == "spv":
                     module, error = built.spirv, built.spirv_error
                 else:
                     module, error = built.hsaco, built.amdgcn_error
+                if module is None and len(chunk) > 1:
+                    # One refused kernel fails its whole module; find which.
+                    for case in chunk:
+                        observations += self.run_cases([case], label, [lane])
+                    continue
+                if module is not None and label != "shrink":
+                    self.shapes.setdefault(lane.name, []).extend(
+                        lowered_shape(self.tc, lane.name, module).values())
                 for case in chunk:
                     if module is None:
                         observations.append(Observation(
@@ -1068,48 +1288,137 @@ class BatchRunner:
         return observations
 
 
-def shrink(tc: Toolchain, runner: BatchRunner, lane: Lane, case: Case,
-           verdict: Verdict) -> tuple[Case, Verdict, str]:
-    """Reduce a failing case, keeping only steps that still fail.
-
-    Two reductions: re-draw the program from the same seed at the smallest
-    output size, then cut every loop to one iteration. Both are re-run on the
-    lane, so a "shrunk" reproducer is one that still fails.
-    """
-    best, best_verdict, steps = case, verdict, []
-    if case.words > WORD_SIZES[0]:
-        try:
-            attempt = generate_case(case.seed, case.kernel, words=WORD_SIZES[0],
-                                    sabotage=case.program.sabotage)
-        except AssertionError:
-            attempt = None
-        if attempt is not None:
-            smaller = first_failure(tc, runner, lane, attempt)
-            if smaller.failed:
-                best, best_verdict = attempt, smaller
-                steps.append(f"{WORD_SIZES[0]} words")
-    attempt = harden(best)
-    one_iteration = first_failure(tc, runner, lane, attempt)
-    if one_iteration.failed:
-        best, best_verdict = attempt, one_iteration
-        steps.append("one loop iteration")
-    return best, best_verdict, ", ".join(steps) if steps else "no reduction held"
+def size(item) -> int:
+    """AST weight; every reduction below lowers it, so shrinking terminates."""
+    if isinstance(item, Program):
+        return size(item.stmts) + size(item.result)
+    if isinstance(item, list):
+        return sum(size(entry) for entry in item)
+    if isinstance(item, Const):
+        return 1
+    if isinstance(item, Ref):
+        return 2
+    return 3 + sum(size(child) for child in children(item).values())
 
 
-def harden(case: Case) -> Case:
-    """The same program with every loop cut to a single iteration."""
-    stmts = [dataclasses.replace(s, iters=1) if isinstance(s, Loop) else s
-             for s in case.program.stmts]
-    program = dataclasses.replace(case.program, stmts=stmts)
-    return dataclasses.replace(case, program=program,
-                               expected=program.expected(case.input_words))
+def smaller_nodes(node: Node):
+    if isinstance(node, Const):
+        return
+    if node.ty != "bool":
+        yield Const(node.ty, 1)
+    if isinstance(node, Load):
+        # Any other index could leave the buffer.
+        if not isinstance(node.index, (Ref, Const)):
+            yield Load(Ref("gid", "u64"))
+        return
+    for name, child in children(node).items():
+        if child.ty == node.ty:
+            yield child
+        for option in smaller_nodes(child):
+            yield dataclasses.replace(node, **{name: option})
 
 
-def first_failure(tc: Toolchain, runner: BatchRunner, lane: Lane, case: Case) -> Verdict:
-    observations = runner.run_cases([case], "shrink", [lane])
-    if not observations:
-        return Verdict(Outcome.SKIP, "lane unusable")
-    return observations[0].verdict
+def smaller_blocks(stmts: list[Stmt]):
+    for i, stmt in enumerate(stmts):
+        before, after = stmts[:i], stmts[i + 1:]
+        yield before + after
+        if isinstance(stmt, If):
+            yield before + stmt.then + after
+            yield before + stmt.other + after
+        if isinstance(stmt, Loop):
+            yield before + [Let(stmt.name, stmt.ty, stmt.init)] + after
+        for name, child in children(stmt).items():
+            if name == "bound":  # other bounds could run away
+                options = [] if isinstance(child, Const) else [Const("i32", 2)]
+            elif isinstance(child, list):
+                options = smaller_blocks(child)
+            else:
+                options = smaller_nodes(child)
+            for option in options:
+                yield before + [dataclasses.replace(stmt, **{name: option})] + after
+
+
+def in_scope(stmts: Sequence[Stmt], scope: set[str]) -> bool:
+    """True if every local is declared before use; adds declarations to `scope`."""
+    def known(item) -> bool:
+        if isinstance(item, Ref):
+            return item.name in scope
+        return all(known(child) for child in children(item).values())
+
+    for stmt in stmts:
+        if isinstance(stmt, If):
+            if not (known(stmt.cond) and in_scope(stmt.then, set(scope))
+                    and in_scope(stmt.other, set(scope))):
+                return False
+        elif isinstance(stmt, Loop):
+            if not (known(stmt.init) and known(stmt.bound)):
+                return False
+            if not in_scope(stmt.body, scope | {stmt.name, stmt.counter}):
+                return False
+            scope |= {stmt.name, stmt.counter}
+        else:
+            if not known(stmt.expr) or (isinstance(stmt, Assign) and stmt.name not in scope):
+                return False
+            scope.add(stmt.name)
+    return True
+
+
+def inlined(program: Program):
+    """Replace one top-level local by its definition."""
+    for i, stmt in enumerate(program.stmts):
+        if isinstance(stmt, Let) and not isinstance(stmt.expr, IfExpr):
+            def put(item, stmt=stmt):
+                return stmt.expr if isinstance(item, Ref) and item.name == stmt.name else item
+            yield dataclasses.replace(
+                program, result=rewrite(program.result, put),
+                stmts=program.stmts[:i] + rewrite(program.stmts[i + 1:], put))
+
+
+def reductions(case: Case) -> list[Case]:
+    """Every valid one-step simplification of a case, smallest first."""
+    program = case.program
+    options = [dataclasses.replace(program, stmts=stmts)
+               for stmts in smaller_blocks(program.stmts)]
+    options += [dataclasses.replace(program, result=node)
+                for node in smaller_nodes(program.result)]
+    options += [option for option in inlined(program) if size(option) < size(program)]
+    cases = []
+    for option in sorted(options, key=size):
+        if not in_scope([*option.stmts, Let("result", "i32", option.result)], {"gid"}):
+            continue
+        expected = option.expected(case.input_words)
+        if POISON not in expected:
+            cases.append(dataclasses.replace(case, program=option, expected=expected))
+    return cases
+
+
+def same_failure(a: Verdict, b: Verdict) -> bool:
+    """The same kind of failure, so shrinking cannot drift to another bug."""
+    return a.failed and a.outcome == b.outcome and \
+        ("compile failed" in a.detail) == ("compile failed" in b.detail)
+
+
+def shrink(runner: BatchRunner, lane: Lane, case: Case, verdict: Verdict,
+           max_batches: int = 150) -> tuple[Case, Verdict, str]:
+    """Greedily simplify a failing case while the lane still fails the same way."""
+    start, batches, settled = size(case.program), 0, False
+    while not settled and batches < max_batches:
+        settled = True
+        options = reductions(case)
+        for at in range(0, len(options), runner.batch_size):
+            if batches >= max_batches:
+                settled = False
+                break
+            batches += 1
+            found = [o for o in runner.run_cases(options[at:at + runner.batch_size],
+                                                 "shrink", [lane])
+                     if same_failure(o.verdict, verdict)]
+            if found:
+                case = dataclasses.replace(found[0].case, kernel=case.kernel)
+                verdict, settled = found[0].verdict, False
+                break
+    end = "minimal" if settled else "stopped at the batch limit"
+    return case, verdict, f"size {start} -> {size(case.program)}, {batches} batches, {end}"
 
 
 def save_reproducer(directory: Path, case: Case, observation: Observation,
@@ -1341,6 +1650,8 @@ def self_test(tc: Toolchain, runner: BatchRunner, work: Path) -> ModeResult:
         ("write past the output",
          generate_case(424245, "k_fuzz_0", sabotage="oob"), Outcome.OOB),
     ]
+    checks += [(f"seeded miscompile {fault}", faulty_case(fault), Outcome.MISMATCH)
+               for fault in FAULTS]
     # The "wrong expected value" control perturbs the model, not the kernel.
     wrong = checks[1][1]
     perturbed = list(wrong.expected)
@@ -1357,7 +1668,7 @@ def self_test(tc: Toolchain, runner: BatchRunner, work: Path) -> ModeResult:
         return ModeResult(False, coverages)
     ok = True
     # A control passes when the lane produces the outcome it must, so coverage
-    # counts caught controls, not clean ones: three of the four are meant to fail.
+    # counts caught controls, not clean ones: all but the first are meant to fail.
     caught: dict[str, list[bool]] = {lane.name: [] for lane in runner.lanes}
     missed: dict[str, int] = {lane.name: 0 for lane in runner.lanes}
     for lane in active:
@@ -1382,14 +1693,17 @@ def self_test(tc: Toolchain, runner: BatchRunner, work: Path) -> ModeResult:
                   f"{'' if hit else '  <-- MISSED'}{detail}")
         if lane.device:
             print(f"  device: {lane.device}")
-        # The shrinker must produce a reproducer that still fails.
-        if len(observations) > 1:
-            _shrunken, verdict, steps = shrink(tc, runner, lane, checks[1][1],
-                                               observations[1].verdict)
-            kept = verdict.failed
+        # The shrinker must reduce a seeded miscompile and keep it failing.
+        target = len(checks) - len(FAULTS)
+        if len(observations) > target and observations[target].verdict.failed:
+            before = checks[target][1]
+            after, verdict, steps = shrink(runner, lane, before, observations[target].verdict)
+            kept = verdict.failed and size(after.program) < size(before.program)
             ok = ok and kept
-            print(f"  shrinker: {steps} and still {verdict.outcome}"
-                  f"{'' if kept else '  <-- LOST THE FAILURE'}")
+            print(f"  shrinker: {steps}, still {verdict.outcome}"
+                  f"{'' if kept else '  <-- DID NOT REDUCE'}")
+            print("    " + "\n    ".join([*compiled(after.program).body(),
+                                         store_line(compiled(after.program))]))
     coverages = []
     for lane in runner.lanes:
         row = Coverage(lane=lane.name, expected=len(checks),
@@ -1434,6 +1748,9 @@ def ops_mode(tc: Toolchain, runner: BatchRunner) -> ModeResult:
     return ModeResult(ok, coverages)
 
 
+MAX_SHRINKS = 4
+
+
 def campaign(tc: Toolchain, runner: BatchRunner, count: int, seed: int,
              repro_dir: Path | None) -> ModeResult:
     cases = [generate_case(seed + i, "k_fuzz_0") for i in range(count)]
@@ -1447,8 +1764,18 @@ def campaign(tc: Toolchain, runner: BatchRunner, count: int, seed: int,
     for lane in runner.lanes:
         if lane.usable and lane.device:
             print(f"  {lane.name} device: {lane.device}")
+    hollow = False
+    for name, shapes in runner.shapes.items():
+        loops, branches = (sum(shape[i] for shape in shapes) for i in range(2))
+        print(f"  {name} compiled code: {loops}/{len(shapes)} kernels keep a loop, "
+              f"{branches}/{len(shapes)} a generated branch")
+        hollow |= count >= 20 and not (loops and branches)
     ok = run_verified(coverages, runner.lanes)
     failures = [o for o in observations if o.verdict.failed]
+    if hollow and not failures:
+        print("campaign: the optimizer removed every loop or every branch, so this run "
+              "does not test control flow")
+        return ModeResult(False, coverages)
     if not failures and ok:
         print("campaign: every kernel was compared on every lane and none disagreed")
         return ModeResult(True, coverages)
@@ -1467,8 +1794,12 @@ def campaign(tc: Toolchain, runner: BatchRunner, count: int, seed: int,
                 continue
             seen.add(key)
             lane = runner.lane_by_name(observation.lane)
-            shrunken, verdict, steps = shrink(tc, runner, lane, observation.case,
-                                              observation.verdict)
+            if len(seen) <= MAX_SHRINKS:
+                shrunken, verdict, steps = shrink(runner, lane, observation.case,
+                                                  observation.verdict)
+            else:
+                shrunken, verdict = observation.case, observation.verdict
+                steps = f"no, only the first {MAX_SHRINKS} failures are"
             target = repro_dir / f"seed{observation.case.seed}-{observation.lane}"
             save_reproducer(target, shrunken, Observation(shrunken, observation.lane, verdict),
                             [f"original: {observation.verdict.outcome} "

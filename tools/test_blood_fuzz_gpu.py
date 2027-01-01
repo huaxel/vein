@@ -12,6 +12,7 @@ out-of-bounds result.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import re
 import struct
@@ -204,7 +205,8 @@ class GeneratorInvariants(unittest.TestCase):
                 saw_loop = True
                 for line in module.splitlines():
                     if "while " in line:
-                        self.assertRegex(line, r"while i\d+ < [1-6]i32 \{")
+                        # The bound itself is checked by Loop.run.
+                        self.assertRegex(line, r"while (i\d+) < \1_n \{")
             if " else {" in module:
                 saw_branch = True
         self.assertTrue(saw_loop, "no generated program used a loop")
@@ -218,13 +220,77 @@ class GeneratorInvariants(unittest.TestCase):
         self.assertIn("if gid !=", fuzz.store_line(unwritten.program))
         self.assertIn("gid + n.to_u64()", fuzz.store_line(past.program))
 
-    def test_harden_cuts_loops_and_recomputes_expectations(self) -> None:
+    def test_output_depends_on_the_work_item(self) -> None:
+        for seed in self.SEEDS:
+            case = fuzz.generate_case(seed, "k")
+            self.assertGreater(len(set(case.expected)), 1, f"seed {seed} is constant")
+
+    def test_most_seeded_miscompiles_change_the_output(self) -> None:
+        """A generator whose faults stay invisible would pass on a broken backend."""
+        cases = [fuzz.generate_case(seed, "k") for seed in self.SEEDS]
+        # Signed-compare and shift faults need a negative operand, and the
+        # boundary fault needs equal ones, so those floors are lower.
+        floors = {"shr-logical": 0.4, "cmp-unsigned": 0.5, "cmp-boundary": 0.3}
+        for fault in fuzz.FAULTS:
+            present = detected = 0
+            for case in cases:
+                wrong = fuzz.compiled(dataclasses.replace(case.program, fault=fault))
+                if wrong != case.program:
+                    present += 1
+                    detected += wrong.expected(case.input_words) != case.expected
+            self.assertGreater(present, 20, fault)
+            self.assertGreater(detected / present, floors.get(fault, 0.6), fault)
+
+    def test_fault_reaches_the_source_but_not_the_model(self) -> None:
+        for fault in fuzz.FAULTS:
+            case = fuzz.faulty_case(fault)
+            clean = dataclasses.replace(case.program, fault=None)
+            self.assertEqual(case.expected, clean.expected(case.input_words))
+            self.assertNotEqual(fuzz.module_blood([("k", case.program)]),
+                                fuzz.module_blood([("k", clean)]))
+
+
+class DeviceWithFault:
+    """A runner that executes the compiled (faulty) program in the model."""
+
+    batch_size = 8
+
+    def run_cases(self, cases, label, lanes):
+        return [fuzz.Observation(case, lanes[0].name, fuzz.judge(
+            case.expected,
+            struct.pack(f"<{case.words}I",
+                        *fuzz.compiled(case.program).expected(case.input_words)), 0))
+                for case in cases]
+
+
+class Shrinking(unittest.TestCase):
+    def test_seeded_miscompiles_shrink_and_still_fails(self) -> None:
+        lane = fuzz.Lane(name="spv", target="x")
+        for fault in ("shr-logical", "loop-short"):  # one expression, one statement
+            case = fuzz.faulty_case(fault)
+            start = fuzz.Verdict(fuzz.Outcome.MISMATCH)
+            small, verdict, _ = fuzz.shrink(DeviceWithFault(), lane, case, start, 2000)
+            self.assertEqual(verdict.outcome, fuzz.Outcome.MISMATCH)
+            self.assertLess(fuzz.size(small.program), 40, fault)
+            # The reproducer fails because of the fault and nothing else.
+            clean = dataclasses.replace(small.program, fault=None)
+            self.assertEqual(clean.expected(small.input_words), small.expected)
+
+    def test_reductions_are_smaller_and_well_scoped(self) -> None:
         case = fuzz.generate_case(910400, "k")
-        reduced = fuzz.harden(case)
-        loops = [s for s in reduced.program.stmts if isinstance(s, fuzz.Loop)]
-        self.assertTrue(all(loop.iters == 1 for loop in loops))
-        self.assertEqual(reduced.expected,
-                         reduced.program.expected(reduced.input_words))
+        options = fuzz.reductions(case)
+        self.assertGreater(len(options), 50)
+        for option in options:
+            self.assertLess(fuzz.size(option.program), fuzz.size(case.program))
+
+    def test_scope_check_rejects_undeclared_locals(self) -> None:
+        ref = fuzz.Ref("v1", "i32")
+        self.assertFalse(fuzz.in_scope([fuzz.Assign("v1", fuzz.Const("i32", 1))], {"gid"}))
+        self.assertFalse(fuzz.in_scope([fuzz.Let("v2", "i32", ref)], {"gid"}))
+
+    def test_shrinking_does_not_drift_to_another_failure(self) -> None:
+        mismatch = fuzz.Verdict(fuzz.Outcome.MISMATCH)
+        self.assertFalse(fuzz.same_failure(fuzz.Verdict(fuzz.Outcome.ERROR), mismatch))
 
 
 class Comparison(unittest.TestCase):
@@ -376,6 +442,8 @@ class FakeRunner:
 
     def __init__(self, lanes: list[fuzz.Lane], outcomes: dict[str, list[str]]) -> None:
         self.lanes = lanes
+        self.batch_size = 8
+        self.shapes = {}
         self.outcomes = outcomes
 
     def lane_by_name(self, name: str) -> fuzz.Lane:
@@ -387,7 +455,8 @@ class FakeRunner:
         for lane in active:
             for index, case in enumerate(cases):
                 sequence = self.outcomes.get(lane.name, [fuzz.Outcome.PASS])
-                outcome = sequence[min(index, len(sequence) - 1)]
+                outcome = (sequence[-1] if label == "shrink"
+                           else sequence[min(index, len(sequence) - 1)])
                 observations.append(fuzz.Observation(case, lane.name,
                                                      fuzz.Verdict(outcome, outcome)))
         return observations
@@ -436,6 +505,15 @@ class ModesReportSkips(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertIn("hip verified 2/2", text)
 
+    def test_campaign_whose_control_flow_was_optimized_away_fails(self) -> None:
+        lanes = [fuzz.Lane(name="hip", target="amdgcn", runner=Path("/bin/true"))]
+        for shape, ok in (((False, True), False), ((True, True), True)):
+            runner = FakeRunner(lanes, {"hip": [fuzz.Outcome.PASS]})
+            runner.shapes = {"hip": [shape] * 20}
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = fuzz.campaign(fuzz.Toolchain(blood="blood"), runner, 20, 5, None)
+            self.assertEqual(result.ok, ok)
+
     def test_ops_with_every_dispatch_skipped_fails(self) -> None:
         result, text = self.run_mode("ops", {"hip": [fuzz.Outcome.SKIP]})
         self.assertFalse(result.ok)
@@ -448,15 +526,15 @@ class ModesReportSkips(unittest.TestCase):
         self.assertIn("MISSED", text)
 
     def test_self_test_counts_caught_controls_not_clean_ones(self) -> None:
-        # The controls are meant to fail three times; self-test must still pass.
+        # Every control but the first is meant to fail; self-test must still pass.
         lanes = [fuzz.Lane(name="hip", target="amdgcn", runner=Path("/bin/true"))]
         outcomes = [fuzz.Outcome.PASS, fuzz.Outcome.MISMATCH, fuzz.Outcome.UNWRITTEN,
-                    fuzz.Outcome.OOB]
+                    fuzz.Outcome.OOB, fuzz.Outcome.MISMATCH]
         runner = FakeRunner(lanes, {"hip": outcomes})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             result = fuzz.self_test(fuzz.Toolchain(blood="blood"), runner, Path("/tmp"))
-        self.assertIn("hip verified 4/4", out.getvalue())
+        self.assertIn("hip verified 11/11", out.getvalue())
         self.assertTrue(result.ok)
 
 
