@@ -6,7 +6,8 @@ Phase 0 measurement harness, plus the macOS Metal engine
 kill criteria for the phase-0 work live in the separate `ai-inference-bench`
 repo, in the phase-0 experiment (`20261223-strix-halo-vulkan-phase0/`).
 
-See [VISION.md](VISION.md) for the vision covering the Strix Halo
+See [docs/research.md](docs/research.md) for the research goals and what to run next,
+and [VISION.md](VISION.md) for the vision covering the Strix Halo
 (Vulkan/RADV and ROCm/HIP) and macOS Metal paths. It is expected to shift with measurements; the dated evidence
 and kill criteria stay in `ai-inference-bench`. Open work is tracked in
 [BACKLOG.md](BACKLOG.md).

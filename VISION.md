@@ -19,7 +19,12 @@ path from measured hardware behavior to a Blood inference engine.
 
 Where can model-specific Blood code beat the pinned baselines by at least 1.5x
 end-to-end — on Vulkan/RADV or ROCm/HIP for Strix Halo, or on Metal for Apple
-Silicon — without changing model quality?
+Silicon — without changing model quality? And can an automated search find the
+kernels that get there?
+
+The baseline is the fastest pinned engine running the same model file on the same
+machine: Gufo on Strix Halo and llama.cpp on Apple Silicon. The goals, current
+numbers and next experiments are in [`docs/research.md`](docs/research.md).
 
 If the answer is "nowhere on this stack," the repo should say so and keep the
 measurement harness. A measured "do not build" is a valid outcome.
@@ -71,9 +76,11 @@ measurement harness. A measured "do not build" is a valid outcome.
 
 - **Now:** Blood measurement harness, GGUF geometry, log/trace reducers,
   Vulkan copy probe, prefix-cache probe, and the pinned Phase 0 ledger.
-- **First candidate:** model-specific hybrid MoE prefill kernels, starting on
-  Vulkan/RADV and then testing ROCm/HIP against the same shapes and prompts.
-  The dense Qwen3.8 control must not regress.
+- **Lead:** automated kernel search behind a sealed verifier, using real kernels
+  from the hybrid MoE prefill path as targets.
+- **Strix Halo prefill:** level with Gufo on ROCm/HIP. Faster dense and MoE
+  kernels alone can't reach 1.5x; the rest of the pass has to shrink too. The
+  dense Qwen3.8 control must not regress.
 - **Later, only if a kernel win exists:** static graph specialization, packed
   quant layouts, or a narrow serving component. Packed formats require the
   quality gate. Speculative decode is matching baseline parity, not new

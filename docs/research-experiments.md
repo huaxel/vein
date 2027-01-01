@@ -4,7 +4,8 @@ Longer-horizon, cross-platform, and compiler research bets for `vein` that sit
 outside the Mac-only Metal kernel queue ([`docs/mac-experiments.md`](mac-experiments.md)).
 Each item has a bounded first slice, a fixed correctness oracle, and explicit
 kill criteria so it can be run in its own worktree and promoted or dropped on
-measured evidence.
+measured evidence. [`research.md`](research.md) says which goal each item serves
+and what to run next.
 
 ## Shared rules
 
@@ -24,7 +25,7 @@ measured evidence.
 
 | ID | Experiment | Scope | Effort | Impact | Depends on | Status |
 |---|---|---|---:|---|---|---|
-| R01 | Protected-driver fused multi-op subgraph hill-climbing (`gfx1151` first, Metal second) | `blood_gpu/`, `gufo_host/`, `tools/bench_ab.py`, `shaders/mac/` | L | 1.5× north-star prefill / UMA fusion | `fram` online (`gfx1151`), `tools/nll_gate.py` | QUEUED |
+| R01 | Automated kernel search campaign (`gfx1151`) | `tools/hillclimb/`, `harness/`, `blood_gpu/` | L | G3: does search beat hand-tuning? | driver baseline, private sealed contract, ROCm launch in `vein-verify` | BLOCKED on those three |
 | R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; four false refusals found, no unsoundness or miscompilation; first GPU slice: model-verified integer kernels 284/284 ops and 200/200 kernels on lavapipe, 50/50 on gfx1151, no compiler bug; next: services, maps, floats on the GPU side) |
 | R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0) plus the row-dot reference budget | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/quant_fuzz.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; local only | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls, boundary-dense corpus over 153,600 values with 4/4 reach controls; `just quant-equiv`; one encoder bug found and fixed) |
 
@@ -32,35 +33,41 @@ measured evidence.
 
 ## Detailed briefs
 
-### R01 — Protected-driver fused multi-op subgraph hill-climbing (`gfx1151` first, Metal second)
+### R01 — Automated kernel search campaign (`gfx1151`)
 
-**Source:** AMD ROCm Hyperloom / KernelForge (MIT: long-horizon agent loop
-with immutable measurement drivers and `rocprof-compute` counter feedback),
-paired with `vein`'s own finding in [`BACKLOG.md`](../BACKLOG.md) (#11) that
-per-kernel parity is tapped out and the 1.5× north-star requires
-cross-boundary fusion or scheduling wins.
+**Source:** AMD ROCm Hyperloom / KernelForge (MIT: long-horizon agent loop with
+immutable measurement drivers and `rocprof-compute` counter feedback).
 
-**Goal:** build a minimal KernelForge-style search loop over **fused multi-op
-subgraphs** rather than single GEMM kernels, keeping the **subgraph spec and
-parity oracle shared** while running **backend-specific hill-climbers**
-(do not build one cross-backend superoptimizer IR spanning AMDGCN and Metal).
-Start on `gfx1151` with:
-1. Fused MoE `gate/up/SwiGLU → down` (or remaining `HcMix` fused epilogue) on
-   real Qwen/Gemma shapes.
-2. Immutable verifier + benchmark driver that checks real-weight parity,
-   `blood_gpu/build_pure.sh`'s strict 0-spill/0-private gate, and `rocprofv3`
-   VGPR/LDS/stall counters on every candidate.
-3. Once the `gfx1151` loop validates end-to-end, reuse the same driver pattern
-   for Metal multi-op subgraphs backed by `tools/bench_ab.py` (ABBA paired
-   runs) and `tools/nll_gate.py`.
+```
+Goal:        G3
+Hypothesis:  model-proposed structural changes plus a parameter tuner beat the
+             tuner alone, because the remaining losses are structural
+Ceiling:     about 3% of pp4096 for the first target (below); the campaign is
+             judged on the kernel, not on the full pass
+Test:        same target, budget and verifier for three arms: tuner only, random
+             structural edits plus tuner, model proposals plus tuner; the
+             hand-tuned kernel is the baseline
+Kill if:     the budget runs out with no sealed-shape win larger than the spread
+             of the baseline timed against itself
+```
 
-**Acceptance:** the automated loop produces at least one fused multi-op
-subgraph that passes the strict 0-spill gate, real-weight parity, and
-end-to-end NLL/greedy checks while beating the current unfused `vein` path by
->5% on the target subgraph and showing a measurable full-pass win.
-**Kill:** register pressure / LDS caps force spills or neutral end-to-end
-latency across the candidate search space, or search/verification cost
-outweighs manual targeted fusion.
+**First target:** `hc_mix_to` ([8192,256], 78 calls). It takes 64.3 ms of the
+1,082 ms pass at 20.8 TF, while the best dense kernel reaches 41.0 TF; matching
+that rate would save about 32 ms. A Blood version exists in
+`blood_gpu/pure/hcmix_to`. The fused gate and activation may explain part of the
+gap, so profile it before starting.
+
+**Not a target:** fusing MoE gate/up into down. RF-05 in
+[`roofline.md`](roofline.md) bounds its traffic saving at 0.03% of `pp4096`.
+
+**Needs first:** a baseline in `tools/hillclimb/run.py`, a sealed contract kept
+outside the repo, ROCm launch in `vein-verify`, and an oracle for this op. Order
+and reasons are in [`research.md`](research.md#g3-automated-kernel-search). Fix
+the budget and win margin before the first proposal.
+
+**Acceptance:** a kernel that passes the 0-spill gate, real-weight parity and the
+NLL/greedy checks and beats the hand-tuned kernel on sealed shapes. Report all
+three arms, including failures.
 
 ### R02 — Autonomous adversarial fuzzer + delta-shrinker for Blood (`compiler/own/` & VM/LLVM/GPU)
 
