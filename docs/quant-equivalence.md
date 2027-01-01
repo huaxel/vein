@@ -21,6 +21,8 @@ into links, each checked by a different method against a different artifact:
 | row dot ≡ exact arithmetic | sum products with Fractions, bound the rounding | 6 cases, within budget |
 | `routed_ok` constant ⊇ kernel error | derive the constant from the shader's precision model | 8 widths, ≥2× headroom |
 | the corpus reaches what a hand-picked one misses | plant deviations the fixed corpus cannot contain | 4/4 reached and caught |
+| gfx1151 lowering ≡ double dequant reference | run the shipped code objects on the GPU | 74 checks, 0 fail |
+| that reference ≡ model | transcribe the oracle and compare with the proof | 49,152 weights equal |
 
 The last link exists because every other link is a statement about the *values
 it was run on*. A proof over all block bytes says nothing about which blocks the
@@ -252,6 +254,62 @@ is still sampling. What is *proved* remains link 2. What is *argued* here is
 that the sampled region now includes the boundary combinations a reviewer would
 ask about, and the argument is executable.
 
+## Link 6: the lowering, on the hardware
+
+Links 1 to 5 are about the source. `just kernels-verify-remote` copies the tree
+to the gfx1151 host, builds the pure-Blood kernels there, and
+`blood_gpu/verify_pure.sh` loads each AMDGPU code object and compares its output
+with a double-precision dequant reference computed inside
+`blood_gpu/native/run_native.cpp`.
+
+On 2027-01-01 that lane ran on `fram` (gfx1151, ROCm 7.2.4 from nixpkgs):
+**74 checks PASS, 0 FAIL**, including every kernel that carries the dequant.
+
+| Kernel | Shape | bad | max_err | max_mag |
+|---|---|---:|---:|---:|
+| `q4kgemm` | 64x64x256 | 0 | 5.44e-05 | 2.04e+03 |
+| `q6kgemm` | 64x64x512 | 0 | 2.11e-04 | 7.09e+03 |
+| `q4kf16gemm` | 256x64x256 | 0 | 0.101 | 1.38e+03 |
+| `q6kf16gemm` | 128x128x256 | 0 | 0.193 | 2.74e+03 |
+| `q6kf16gemm_h` | 128x128x256 | 0 | 0.327 | 2.74e+03 |
+| `w8a8_hcdown` | 256x96x512 | 0 | 0.0151 | 34.4 |
+
+The gate is `err <= 1e-4*mag + 1e-5` per output, where `mag` is the sum of the
+absolute products. The f32-accumulating variants land three to four orders
+inside it (`q4kgemm` at 2.7e-8 of `mag`); the `_h` variants, which write f16
+output, land at about 1e-4, which is the same boundary link 5 records for f16
+accumulation.
+
+### The oracle has to be the same arithmetic
+
+"That the kernel passes" means only what the reference means. So
+`tools/quant_gpu_ref.py` transcribes that reference and its corpus generator
+(xorshift64, same seeds, same draw order) and then:
+
+* **reproduces the corpus fingerprint** the hardware printed: `max_mag`
+  2.04e+03 for `q4kwmma` 64x64x256 and 7.09e+03 for `q6kwmma` 64x64x512. A slip
+  in the transcription of the generator or of the reference changes these, so
+  they cannot pass silently;
+* **compares all 49,152 reference weights with the proved model**, exactly, in
+  the scaled-integer domain (16,384 for q4_K, 32,768 for q6_K): every one is
+  equal;
+* **catches a model mutation per format** (`q_nibble`, `q6k_qh_shift`), so the
+  comparison is known to be sensitive.
+
+That closes the chain on hardware: code object output ≡ harness reference ≡
+proved model ≡ ggml.
+
+**What this does not establish.** The gfx1151 quant kernels are cooperative
+matrix (`wmma`) kernels, which exist only in the AMDGCN lowering. LLVM SPIR-V
+has no cooperative-matrix support, so there is no SPIR-V form of these kernels
+to check; the coop kernels' Vulkan lowering is covered by `just test-lavapipe`
+on lavapipe and can be pointed at RADV with
+`LAVAPIPE_ICD=<mesa>/share/vulkan/icd.d/radeon_icd.x86_64.json`. The check is a
+tolerance comparison over the shapes `verify_pure.sh` lists and the blocks the
+fixed xorshift corpus draws, not a proof about every shape or every block. Metal
+is a separate lane (`just check-metal`), graded by its own synthetic-tensor
+parity suite.
+
 ## Result
 
 ```
@@ -262,6 +320,8 @@ just quant-equiv      # 69/69 lemmas, 7/7 proof controls
                       # 6 row dots inside budget (both lanes), 7/7 controls
                       # gate: 8 widths covered with >=2x headroom, 3/3 controls
                       # fuzz: 153,600 values, 4/4 boundary controls
+                      # gpu oracle: 2 shapes, 49,152 weights equal the model
+just kernels-verify-remote   # gfx1151: 74 checks PASS, 0 FAIL
 ```
 
 ### Evidence from the cross-check
@@ -280,8 +340,12 @@ than trusted on its own.
 
 - The proof covers the **source**; link 2 samples that source through the native
   engine at both -O0 and -O3, which is a real check on optimization but not a
-  proof about every backend. Nothing here establishes that the GPU lowerings
-  (AMDGCN/SPIR-V) agree; that remains R02's differential lane.
+  proof about every backend.
+- Link 6 runs the AMDGPU code objects on gfx1151 and compares them with a
+  double dequant reference, so the *lowering* is checked on the hardware vein
+  targets. It is a tolerance check on the shapes that script lists, it covers
+  the `wmma` kernels only (they have no SPIR-V form), and it says nothing about
+  Metal, which has its own lane.
 - The -O3 lane reports at chunk granularity (1024 elements) because release
   builds print nothing; re-run without `--release` to localise a failure.
 - Link 2 samples the block space (9 fixed blocks per format, more with
@@ -326,6 +390,7 @@ python3 tools/quant_crosscheck.py --z3 "$Z3_BIN" --sweep 64     # wider corpus
 python3 tools/quant_fuzz.py --z3 "$Z3_BIN" --self-test --ggml   # boundary-dense
 python3 tools/quant_fuzz.py --z3 "$Z3_BIN" --blocks 32 --epochs 3 \
   --seed 0xbeef --self-test   # 76,800 values on a second seed, controls still caught
+python3 tools/quant_gpu_ref.py --z3 "$Z3_BIN" --self-test --fingerprint  # whole shapes
 
 # plumbing-only unit tests; the solver/oracle comparisons need Z3_BIN set
 Z3_BIN="$Z3_BIN" python3 -m unittest discover -s tools -p 'test_quant*.py'

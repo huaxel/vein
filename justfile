@@ -77,7 +77,8 @@ quant-equiv:
     Z3_BIN="$z3" python3 tools/quant_equiv.py --z3 "$z3" --self-test && \
     Z3_BIN="$z3" python3 tools/quant_crosscheck.py --z3 "$z3" --self-test --sweep 8 $ggml && \
     Z3_BIN="$z3" python3 tools/quant_dot.py --z3 "$z3" --self-test && \
-    Z3_BIN="$z3" python3 tools/quant_fuzz.py --z3 "$z3" --self-test $ggml
+    Z3_BIN="$z3" python3 tools/quant_fuzz.py --z3 "$z3" --self-test $ggml && \
+    Z3_BIN="$z3" python3 tools/quant_gpu_ref.py --z3 "$z3" --self-test --blocks 16
 
 # GPU-free C++/HIP syntax check for standalone shims/kernels, plus the Gufo-
 # dependent host shims when a Gufo checkout is available.
@@ -150,6 +151,13 @@ kernels-legacy:
 # Build and verify the pure-Blood kernels on gfx1151 (needs ROCm/HIP GPU + Nix).
 kernels-verify:
     out=$(mktemp -d -t vein-kernels-verify.XXXXXX) && trap 'rm -rf "$out"' EXIT && blood_gpu/build_pure.sh "$out" >/dev/null && blood_gpu/verify_pure.sh "$out"
+
+# Verify the pure-Blood kernels on a remote gfx1151 host (default: fram).
+# rsyncs the tree, builds the kernels there, then runs the HIP verify modes on
+# the real GPU. The host needs a GPU-capable Blood (blood-pr) and Nix.
+kernels-verify-remote host="fram":
+    rsync -a --exclude=.git ./ "{{host}}:vein/"
+    ssh "{{host}}" 'cd vein && export PATH="$HOME/.blood/bin:$PATH" && blood_gpu/build_pure.sh "$HOME/vein-kernels" >/dev/null && blood_gpu/verify_pure.sh "$HOME/vein-kernels"'
 
 # Rebuild every checked-in GLSL compute shader and fail if any checked-in SPIR-V drifted.
 shaders:

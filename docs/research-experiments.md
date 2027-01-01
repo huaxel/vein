@@ -26,7 +26,7 @@ measured evidence.
 |---|---|---|---:|---|---|---|
 | R01 | Protected-driver fused multi-op subgraph hill-climbing (`gfx1151` first, Metal second) | `blood_gpu/`, `gufo_host/`, `tools/bench_ab.py`, `shaders/mac/` | L | 1.5× north-star prefill / UMA fusion | `fram` online (`gfx1151`), `tools/nll_gate.py` | QUEUED |
 | R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; four false refusals found, no unsoundness or miscompilation; next: services, maps, `break`/`continue`) |
-| R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0) plus the row-dot reference budget | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/quant_fuzz.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; local only | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls, boundary-dense corpus over 153,600 values with 4/4 reach controls; `just quant-equiv`; one encoder bug found and fixed) |
+| R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0), the row-dot reference budget, and the gfx1151 lowering | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/quant_fuzz.py`, `tools/quant_gpu_ref.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; `fram` (gfx1151) for the lowering lane | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls, boundary-dense corpus over 153,600 values with 4/4 reach controls, gfx1151 lowering 74/74 checks with 49,152 oracle weights equal to the model; `just quant-equiv`, `just kernels-verify-remote`; one encoder bug found and fixed) |
 
 ---
 
@@ -240,6 +240,22 @@ difference 0, worst ggml difference 0.250 of the derived float32 bound, 4/4
 controls caught. No new disagreement found, so this stage buys coverage; what
 stays proved is still the SMT side.
 
+**Seventh stage (the lowering, on gfx1151):** with `fram` back, the AMDGPU code
+objects were run on the hardware vein targets. `just kernels-verify-remote`
+rsyncs the tree, builds the pure-Blood kernels there, and
+`blood_gpu/verify_pure.sh` compares each code object's output with a
+double-precision dequant reference inside `blood_gpu/native/run_native.cpp`:
+74 checks pass, 0 fail, including q4kgemm (max_err 5.44e-05 against mag
+2.04e+03), q6kgemm (2.11e-04 of 7.09e+03) and the f16 variants. Because the
+reference is the oracle, `tools/quant_gpu_ref.py` transcribes it and its
+xorshift corpus, reproduces the `max_mag` fingerprint the hardware printed on
+both shapes (2.04e+03 and 7.09e+03), and shows all 49,152 reference weights
+equal the proved model exactly, with one caught model mutation per format. So
+the chain is closed on hardware: code object output ≡ harness reference ≡
+proved model ≡ ggml. Two boundaries: the quant kernels are `wmma` kernels that
+exist only in the AMDGCN lowering (no SPIR-V form to compare), and the check is
+a tolerance comparison over the shapes that script lists.
+
 **Kill (if revisited):** a format whose scale/accumulation path cannot be
 expressed exactly in the scaled integer domain (e.g. row-dot accumulation,
 which is tolerance-gated instead).
@@ -247,8 +263,8 @@ which is tolerance-gated instead).
 **Status (2027-01-01):** DONE. Chain: shipped code ≡ model (executed), model ≡
 layout spec (proved), spec ≡ upstream ggml (anchored), row dot inside a derived
 budget (exact arithmetic), kernel gate derived from the shader's accuracy model,
-and a boundary-dense corpus that states what it reaches beyond the fixed one.
-GPU lowering is out of scope and stays with R02.
+a boundary-dense corpus that states what it reaches beyond the fixed one, and the
+gfx1151 lowering checked on hardware against an oracle anchored to the proof.
 `just check` runs the plumbing tests only; `just quant-equiv` runs every stage
 with controls and needs z3, plus `libggml-base` for the anchor (skipped
 automatically when absent).
