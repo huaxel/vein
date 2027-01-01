@@ -1060,8 +1060,13 @@ with synthetic Qwen4-shaped inputs (2027-01-01, above 1 means Blood is faster):
 | `gk_small_f16`, `ssm_ab` 64x2048 | 0.73 | 1.24 | 1.28 | Blood from 1,024 tokens |
 
 `gk_small_f16` outputs are bit-identical either way. The other two differ from
-Gufo by F16 rounding in a few values per 10,000 or fewer. The effect on full-model
-prefill time has not been measured.
+Gufo by F16 rounding in a few values per 10,000 or fewer.
+
+On Qwen4-35B-A3B Q4_K_XL, these defaults against Blood for every supported call:
+4,096-token prefill took 1,114.9 ms instead of 1,140.0 ms (2.2% less, medians of five
+alternating runs each, ranges do not overlap). The decode step did not change
+(16.07 and 16.06 ms at N=1024). Over 512 positions of one 4,096-token text, NLL
+changed by -0.007 +- 0.008 and top-1 agreed at 96.9%.
 
 ### HcMix prefill kernel (`hcmix_to`)
 

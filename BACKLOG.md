@@ -584,8 +584,9 @@ Design, measured results and limits in
   prefetch and launch order was bit-identical and 11-18% faster, still 1.3-1.6x
   Gufo's time. Cheaper division, LDS bank-free strides, two K blocks per barrier
   and larger token groups did not help; LDS-only fences gave 1-3%.
-- **Open — confirm on the full model:** compare Qwen4 pp4096 with and without
-  `VEIN_BLOOD_HCMIX=1` (needs about 21 GB of free GPU memory).
+- **Measured — full model:** these defaults cut Qwen4 pp4096 from 1,140.0 to
+  1,114.9 ms; decode speed is unchanged. Blood `hcmix_to` needs to beat Gufo's
+  before it can be the default again.
 - **Open — Metal and SPIR-V tiers:** Blood has no Metal/AIR backend, so Metal
   needs generated MSL with `[[function_constant]]` declarations; the SPIR-V path
   re-specializes per config today and has no `OpSpecConstant` plumbing. The
