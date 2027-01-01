@@ -1084,9 +1084,9 @@ fail: every kernel kept off for being slower is switched back on with its opt-in
 and has to be caught. On 2027-01-01, 50 cases pass on gfx1151 and all three
 controls are caught.
 
-On Qwen4-35B-A3B Q4_K_XL at 4,096 tokens in one call, the whole prefill is
+On Qwen4-35B-A3B Q4_K_XL at 4,096 tokens in one call, the whole prefill took
 1,235.8 ms with these defaults against 1,237.2 ms with the Blood dense kernels
-on, i.e. inside run-to-run noise. That is what the table predicts: at 4,096
+on (one alternating pair each), i.e. inside run-to-run noise. That is what the table predicts: at 4,096
 tokens every switched call is within 2% either way. The Blood dense kernels stay
 off because of the shorter batches, where they spend 10-46% more time than Gufo,
 and server prefill runs in 512-row slices. That regime's whole-model effect is not
