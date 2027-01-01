@@ -26,7 +26,7 @@ measured evidence.
 |---|---|---|---:|---|---|---|
 | R01 | Protected-driver fused multi-op subgraph hill-climbing (`gfx1151` first, Metal second) | `blood_gpu/`, `gufo_host/`, `tools/bench_ab.py`, `shaders/mac/` | L | 1.5× north-star prefill / UMA fusion | `fram` online (`gfx1151`), `tools/nll_gate.py` | QUEUED |
 | R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; four false refusals found, no unsoundness or miscompilation; next: services, maps, `break`/`continue`) |
-| R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0) plus the row-dot reference budget | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; local only | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls; `just quant-equiv`; one encoder bug found and fixed) |
+| R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0) plus the row-dot reference budget | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/quant_fuzz.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; local only | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls, boundary-dense corpus over 153,600 values with 4/4 reach controls; `just quant-equiv`; one encoder bug found and fixed) |
 
 ---
 
@@ -223,13 +223,32 @@ parity, not by `routed_ok`. The premise is read out of
 check fails if the kernel's precision model changes.
 Details and limits in [`quant-equivalence.md`](quant-equivalence.md).
 
+**Sixth stage (does the corpus reach the boundaries?):** every earlier link is
+a statement about the values it ran on, so `tools/quant_fuzz.py` builds a corpus
+dense at the branch boundaries the model has — a scale vocabulary from both
+zeros through the smallest normal to the largest finite value, a packed
+scale/min vocabulary, and quant-byte patterns — combined with five strategies
+(full vocabulary, sparse single element, alternating nibble phase, uniform
+random with finite scales, mutation of an earlier block), with the scale field
+swept by block index so each boundary appears under every strategy. Four
+controls plant a deviation in a block class the fixed corpus provably does not
+contain: the tool asserts the fixed corpus has zero such blocks *and* that the
+comparison reports the planted mismatch, so if the fixed corpus ever reaches one
+the control fails instead of proving nothing. Result: 153,600 values agree
+(76,800 through the shipped code, 76,800 through upstream ggml), worst model
+difference 0, worst ggml difference 0.250 of the derived float32 bound, 4/4
+controls caught. No new disagreement found, so this stage buys coverage; what
+stays proved is still the SMT side.
+
 **Kill (if revisited):** a format whose scale/accumulation path cannot be
 expressed exactly in the scaled integer domain (e.g. row-dot accumulation,
 which is tolerance-gated instead).
 
 **Status (2027-01-01):** DONE. Chain: shipped code ≡ model (executed), model ≡
 layout spec (proved), spec ≡ upstream ggml (anchored), row dot inside a derived
-budget (exact arithmetic). GPU lowering is out of scope and stays with R02.
+budget (exact arithmetic), kernel gate derived from the shader's accuracy model,
+and a boundary-dense corpus that states what it reaches beyond the fixed one.
+GPU lowering is out of scope and stays with R02.
 `just check` runs the plumbing tests only; `just quant-equiv` runs every stage
 with controls and needs z3, plus `libggml-base` for the anchor (skipped
 automatically when absent).

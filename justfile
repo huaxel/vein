@@ -76,7 +76,8 @@ quant-equiv:
     ggml=""; if ls ${GGML_BASE_LIB:-$HOME/.nix-profile/lib/libggml-base.dylib} >/dev/null 2>&1; then ggml="--ggml"; fi; \
     Z3_BIN="$z3" python3 tools/quant_equiv.py --z3 "$z3" --self-test && \
     Z3_BIN="$z3" python3 tools/quant_crosscheck.py --z3 "$z3" --self-test --sweep 8 $ggml && \
-    Z3_BIN="$z3" python3 tools/quant_dot.py --z3 "$z3" --self-test
+    Z3_BIN="$z3" python3 tools/quant_dot.py --z3 "$z3" --self-test && \
+    Z3_BIN="$z3" python3 tools/quant_fuzz.py --z3 "$z3" --self-test $ggml
 
 # GPU-free C++/HIP syntax check for standalone shims/kernels, plus the Gufo-
 # dependent host shims when a Gufo checkout is available.
