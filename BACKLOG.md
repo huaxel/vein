@@ -294,7 +294,7 @@ is a proposal, not a measured claim; pick them by expected value and keep
   replenishment. Acceptance: a replenishing bench mode reports steady_tps,
   agg_tps, and tail_s on the Linux server, and the opt-in trace distinguishes
   prefill stalls from decode waves without changing output.
-  Client landed, GPU run still open: `tools/serving_load_bench.py` keeps C
+  Client landed and run on gfx1151 (results in `docs/serving-bench.md`): `tools/serving_load_bench.py` keeps C
   requests in flight and reports `steady_tps` (full-occupancy window only,
   opening once every one of the first C requests has a first token so the
   initial prefill burst is excluded), `agg_tps`, `tail_s`, TTFT and
@@ -310,9 +310,9 @@ is a proposal, not a measured claim; pick them by expected value and keep
   tests (multi-token chunk, injected 260 ms prefill stall, excluded initial
   prefill burst, error and truncation accounting) run in `just check`;
   definitions, limits and the real-run commands are in
-  [`docs/serving-bench.md`](docs/serving-bench.md). Still unmeasured on
-  hardware: steady throughput, p95 inter-token latency and tail time under
-  continuous arrivals.
+  [`docs/serving-bench.md`](docs/serving-bench.md). Open: test
+  advancing several packed-prefill layers per tick, since about half of request
+  time passes before the first token.
 - **Smaller/format-specific:** `qwen3.blood` (MIT) removes redundant MLX 4-bit
   scale+bias metadata losslessly (5.6% fewer bytes read/token); useful only if
   vein adds its own packed formats where metadata is derivable, not for

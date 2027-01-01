@@ -913,7 +913,7 @@ concurrent; wall time was 2.41 s cold vs 1.09 s sequential and 0.86 s
 concurrent. Run-to-run variance is still significant, so use the JSON fields
 as measurements, not a fixed claim.
 
-Sustained-load serving benchmark (client only, numbers open):
+Sustained-load serving benchmark (client only):
 `tools/serving_load_bench.py` keeps C requests in flight against a running
 `serve` instance and issues a new one as each finishes, from a seeded mix of
 short and long prompts and answer lengths. It reports steady-window
@@ -931,8 +931,7 @@ prompt tokens than sent. It needs no GPU and no model: the fake-server
 tests in `tools/test_serving_load_bench.py` run in `just check`.
 Definitions, the client-view limits, and the exact commands for the real
 GPU run are in
-[`docs/serving-bench.md`](../docs/serving-bench.md). No real run has been
-made yet; an external `llama-server` held the GPU when this landed.
+[`docs/serving-bench.md`](../docs/serving-bench.md). Measured gfx1151 results are in the same file.
 
 Blood GPU MoE FFN prefill (2026-12-27): setting `VEIN_BLOOD_FFN_DIR=<dir>`
 (or placing the kernels in `kernels/` beside the binary) routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written

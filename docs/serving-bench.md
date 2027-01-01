@@ -139,3 +139,26 @@ Repeat a run with the same `--seed` for the same prompt and answer sequence.
 Each prompt starts with a per-run salt (`--salt`) and requests set
 `cache_prompt: false`, so no run is warmed by a previous run prefix cache;
 pass the recorded `salt` to reproduce a sequence exactly.
+
+## Measured on gfx1151 (2027-01-01)
+
+Qwen4-35B-A3B Q4_K_XL with DFlash2, `--warmup 2 --duration 120 --seed 7`,
+`halo-box` stopped, no failed requests. Short prompts average about 140 tokens
+and long ones about 1,750.
+
+| Run | `steady_tps` | TTFT p50 / p95 | p95 gap between deltas | `tail_s` |
+|---|---:|---:|---:|---:|
+| C=4, mixed | 156.7 | 1.49 / 2.70 s | 45 ms | 4.9 s |
+| C=4, mixed, repeat | 155.4 | 1.51 / 2.61 s | 43 ms | 4.2 s |
+| C=4, short prompts only | 158.4 | 1.00 / 1.36 s | 34 ms | 1.4 s |
+| C=8, mixed | 193.4 | 2.55 / 4.10 s | 64 ms | 6.5 s |
+
+About half of all request time passes before the first token, even for short
+prompts. While decode is active, packed prefill advances one of 40 layers per
+scheduler tick, and the median gap between decode bursts is 28 ms (short, C=4),
+33 ms (mixed, C=4) and 51 ms (C=8). Forty ticks predict 1.1, 1.3 and 2.0 s,
+close to the measured medians. That is an inference from client timing, not a
+server trace; advancing several layers per tick would test it. One short
+request in the short-only run waited 16.2 s and one at C=8 waited 8.9 s; the
+cause is unknown. The host ran with Blood `w8a8_hcdown` disabled by a kernel ABI
+mismatch.
