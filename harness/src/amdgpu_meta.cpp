@@ -1,5 +1,6 @@
 #include "amdgpu_meta.h"
 
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <limits>

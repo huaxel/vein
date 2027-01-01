@@ -471,8 +471,15 @@ def main():
         except json.JSONDecodeError:
             pinfo = {}
         metal_ok = probe.returncode == 0 and bool(pinfo.get("available"))
-        check(metal_ok, "metal device is available",
-              probe.stdout[-200:] + probe.stderr[-200:])
+        if sys.platform == "darwin":
+            check(metal_ok, "metal device is available",
+                  probe.stdout[-200:] + probe.stderr[-200:])
+        else:
+            # No Metal on this host: the stub must report that and exit with the
+            # unavailable status (3) instead of pretending a device exists.
+            check(probe.returncode == 3 and not metal_ok,
+                  "non-Apple host reports no Metal device",
+                  "code=%s %s" % (probe.returncode, probe.stdout[-200:]))
         if metal_ok:
             check(pinfo.get("subnormals_preserved") is False,
                   "device flushes denormals, so the contract must model it",

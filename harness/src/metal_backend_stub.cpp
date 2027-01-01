@@ -29,6 +29,14 @@ bool MetalRunner::dispatch(int, int, int, int, float, int, int, std::string &err
   err = "Metal backend not built on this platform";
   return false;
 }
+bool MetalRunner::write_out(int, long long, const void *, long long, std::string &err) {
+  err = "Metal backend not built on this platform";
+  return false;
+}
+bool MetalRunner::read_back(int, int, long long, void *, long long, std::string &err) {
+  err = "Metal backend not built on this platform";
+  return false;
+}
 bool MetalRunner::download(int, float *, long long, std::string &err) {
   err = "Metal backend not built on this platform";
   return false;
