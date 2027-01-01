@@ -672,7 +672,7 @@ state ~43 MB).
   **Known problems:** the original 63-68 t/s figures used identical prompts.
   With different prompts on a noisy host, 2 to 8 concurrent requests ran at
   33-38 t/s in total, against 25-38 t/s when served one at a time, and mean
-  completion time was generally 45-70% longer in matched runs. `/v1/messages`
+  completion time was about 15-70% longer across the two rounds. `/v1/messages`
   returns 503 while a batch is running; before E16 it waited its turn. Time to
   first token was not measured.
 - **Qwen batched decode (E13b)**: `q_decode_batch` runs B=2..8 sequences with
