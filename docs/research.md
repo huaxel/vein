@@ -85,12 +85,20 @@ covers `pp4096` only.
 **Already ruled out:** fusing MoE gate/up into down (RF-05, at most 0.03% of the
 pass from traffic) and switching dense shapes to existing Blood kernels (RF-06).
 
-**Next:** measure `vein` against a pinned current Gufo in one session, interleaved,
-at 1,024 and 4,096 tokens. Then break down the 326 ms (mixers 145, GDN 75, attention 59, other 47) and
-give each part a best-case time. If a 55% cut isn't credible, record G1 as
-answered "no" for this stack and keep its kernels as G3 targets.
+**Best case:** with today's kernel layout the 326 ms can't go below about 221 ms, so
+1.5x needs dense and MoE to average 47.2 TF. Two untested layout changes could lower
+that to 43.5-45.0 TF. A realistic estimate is 1.27x. These figures are modelled, not
+measured; see [`prefill-floor.md`](prefill-floor.md).
 
-**Kill:** best-case times for every part still sum to more than 721 ms.
+**Next, in order:**
+
+1. Measure `vein` against a pinned current Gufo in one session, interleaved, at 1,024
+   and 4,096 tokens.
+2. Try GDN doing its own convolution (`gk_gdn_unconv`), worth up to 36 ms per pass.
+
+**Kill:** the best-case total is above 721 ms at the fastest average rate that dense
+and MoE kernels can be shown to reach. At 41 TF it is 796 ms today, or about 755 ms
+with both layout changes.
 
 ## G2: M5 decode gap
 
@@ -107,7 +115,7 @@ attention, GDN and gaps between dispatches. Then pick from the open items below.
 | Goal | Items |
 |---|---|
 | G3 | R01 |
-| G1 | Breakdown of the 326 ms |
+| G1 | Fresh Gufo comparison; GDN convolution change |
 | G2 | RF-14 (Qwen3.6 part), E41 |
 | Support | R02; R03 is done |
 | Parked | RF-13, RF-15, RF-16, RF-17 (same as E14), E26, E33, E35, E42 |
