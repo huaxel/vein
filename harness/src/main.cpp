@@ -416,6 +416,7 @@ std::string time_against_baseline(const Args &args, const Contract &c,
   t.set("speedup_vs_baseline", vjson::Value::number(v.speedup));
   t.set("speedup_low", vjson::Value::number(v.speedup_low));
   t.set("noise_pct", vjson::Value::number(v.noise_pct));
+  t.set("median_se_pct", vjson::Value::number(v.median_se_pct));
   t.set("worst_shape_speedup", vjson::Value::number(v.worst_shape_speedup));
   t.set("win", vjson::Value::boolean(v.win && sealed_win));
   t.set("holdout_win", sealed.empty() ? vjson::Value::null()

@@ -49,7 +49,9 @@ question yet:
 - The search never sees sealed shapes. `seal.py` generates them outside the repo and
   `final.py` checks the winners once, afterwards. Code running as the same user can
   still read the file, so a real campaign needs a separate account or machine.
-- Long, thin matrices are often too noisy to time, so sealed sets lean away from them.
+- Long, thin matrices took a 3.7x kernel to `FAIL_NOISY` until the verdict judged
+  the medians' error instead of the spread of single rounds; `[7,269,347]` is now
+  measured and an identical kernel still wins nothing there.
 - The verifier covers `gemm` (f32), `rmsnorm`, `exp` and `transpose`. It has no
   quantized ops. Its ROCm backend has only run against a fake GPU runtime so far
   ([`harness-rocm.md`](harness-rocm.md)).

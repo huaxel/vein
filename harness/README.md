@@ -101,9 +101,14 @@ feedback (self-tests assert it stays under 4 KiB).
    copies of the baseline in rotating order, on each tuning shape and then each
    sealed shape. Five sessions with fresh buffers each give one speedup, plus one
    baseline-vs-itself ratio that shows what noise alone produces. `timing.win` is
-   true only when the worst session beats both the largest such ratio and a fixed
-   0.5%, and no shape is slower, on the tuning shapes and again on the sealed ones. A session whose
-   spread exceeds 2% is discarded and retried; if too few remain, the verdict is
+   true only when the worst session beats the largest such ratio, the error of its
+   own medians, a fixed 0.5%, and is slower on no shape, on the tuning shapes and
+   again on the sealed ones. Precision is measured on the medians, not on the
+   individual rounds: a long thin shape whose rounds spread 3% still reports a 3.7x
+   speedup, and a blurry session makes a claim harder to support instead of
+   vanishing. A session whose medians cannot be pinned down to 1% is retried with
+   twice the rounds, up to eight attempts for each session still needed, because
+   round-to-round error averages down; if too few remain, the verdict is
    `FAIL_NOISY` with `correctness: PASS` and no speedup, so the agent learns the
    kernel is right but unmeasurable. Without a baseline, only the first tuning
    shape is timed and no speedup is reported.
@@ -270,7 +275,7 @@ cases use short iterations and an explicit noise outcome):
   [`docs/harness-rocm.md`](../docs/harness-rocm.md).
 - **Device timing still needs a quiet device.** The same 512^3 GEMM dispatch
   showed 2.5-7.7% CoV at load average 37-91 (0.7-1.0% at 256^3), so a long
-  kernel turns the 2% gate into a host-load detector. Gated device runs use
+  kernel turns the gates into a host-load detector. Gated device runs use
   short dispatches and the ungated `bench` subcommand is used to inspect timing.
 - **No parametric tuner yet.** The contract already carries a `knobs` block, but
   the shipped op set has no knob-consuming kernel, so there is nothing honest to

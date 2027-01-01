@@ -248,17 +248,33 @@ double median(std::vector<double> v) {
   return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
-// Standard deviation of the 10th-90th percentile body, in percent. The inputs
-// are log ratios, so this reads like a CoV of the ratio.
-double body_spread_pct(std::vector<double> v) {
-  std::sort(v.begin(), v.end());
-  const size_t cut = v.size() / 10;
-  const std::vector<double> kept(v.begin() + long(cut), v.end() - long(cut));
+// Standard error of the median, in log units, by a fixed-seed bootstrap.
+//
+// The median is what a session reports, so its own error is the yardstick for
+// whether a shape can be measured. The spread of the individual rounds overstates
+// that error by about sqrt(n): on a long thin GEMM the rounds spread 2.4-3.8%,
+// which used to discard every session even against a 3.7x kernel. A bootstrap
+// needs no assumption that the rounds are normal.
+double median_se(const std::vector<double> &v) {
+  const size_t n = v.size();
+  if (n < 8) return 0.0;
+  std::vector<double> buf(n), medians;
+  medians.reserve(200);
+  uint64_t s = 0x243F6A8885A308D3ull;  // fixed, so a verdict is reproducible
+  for (int b = 0; b < 200; ++b) {
+    for (size_t i = 0; i < n; ++i) {
+      s ^= s << 13;
+      s ^= s >> 7;
+      s ^= s << 17;
+      buf[i] = v[size_t(s % n)];
+    }
+    medians.push_back(median(buf));
+  }
   double mean = 0.0, var = 0.0;
-  for (double x : kept) mean += x;
-  mean /= double(kept.size());
-  for (double x : kept) var += (x - mean) * (x - mean);
-  return 100.0 * std::sqrt(var / double(kept.size()));
+  for (double x : medians) mean += x;
+  mean /= double(medians.size());
+  for (double x : medians) var += (x - mean) * (x - mean);
+  return std::sqrt(var / double(medians.size()));
 }
 
 }  // namespace
@@ -306,11 +322,13 @@ bool benchmark_shape(BenchArm &cand, BenchArm &base, BenchArm &control,
   // Every order of the three arms, so none always runs first or after another.
   static const int kOrders[6][3] = {{0, 1, 2}, {2, 1, 0}, {1, 2, 0},
                                     {0, 2, 1}, {2, 0, 1}, {1, 0, 2}};
-  const int rounds = std::max(1, (cfg.reps + 5) / 6) * 6;
+  int rounds_wanted = cfg.reps;
   std::vector<double> samples, wall_samples;
   double quietest = -1.0;
-  for (int attempt = 0; attempt < 3 * cfg.sessions &&
+  for (int attempt = 0; attempt < cfg.session_attempts * cfg.sessions &&
                         int(out.speedup_log.size()) < cfg.sessions; ++attempt) {
+    // A multiple of six, so every rotation is used equally.
+    const int rounds = std::max(1, std::max(rounds_wanted, 6) / 6) * 6;
     // Fresh buffers each session, so memory placement is part of the noise.
     for (BenchArm *arm : arms) {
       if (!arm->setup(d, out.stats.err) || !warm_up(*arm, d, cfg, out.stats.err)) {
@@ -340,11 +358,21 @@ bool benchmark_shape(BenchArm &cand, BenchArm &base, BenchArm &control,
         return false;
       }
     }
-    const double spread = std::max(body_spread_pct(ratio), body_spread_pct(self_ratio));
-    if (quietest < 0.0 || spread < quietest) quietest = spread;
-    if (spread > cfg.max_spread_pct) continue;
+    // How well this session pins the two medians it reports, in percent. A
+    // session too blurry to say anything is retried; one that is measurable is
+    // kept and its error is carried into the verdict.
+    const double se = std::max(median_se(ratio), median_se(self_ratio));
+    const double se_pct = 100.0 * se;
+    if (quietest < 0.0 || se_pct < quietest) quietest = se_pct;
+    if (se_pct > cfg.max_median_se_pct) {
+      // Spend time rather than precision: twice the rounds halves the error of
+      // the median, so the next attempt has a real chance at the gate.
+      rounds_wanted = std::min(rounds_wanted * 2, cfg.max_rounds);
+      continue;
+    }
     out.speedup_log.push_back(median(ratio));
     out.self_log.push_back(median(self_ratio));
+    out.err_log.push_back(se);
     samples.insert(samples.end(), ns_body.begin(), ns_body.end());
     wall_samples.insert(wall_samples.end(), wall_body.begin(), wall_body.end());
   }
@@ -360,31 +388,36 @@ PairVerdict judge_pair(const std::vector<ShapeTiming> &shapes) {
   const size_t sessions = shapes.empty() ? 0 : shapes.front().speedup_log.size();
   if (sessions == 0) return v;
   std::vector<double> overall;
-  double noise = 0.0;
+  double noise = 0.0, se_bar = 0.0;
   for (size_t i = 0; i < sessions; ++i) {
-    double sum = 0.0, self = 0.0;
+    double sum = 0.0, self = 0.0, se = 0.0;
     for (const ShapeTiming &s : shapes) {
       sum += s.speedup_log[i];
       self += s.self_log[i];
+      if (i < s.err_log.size()) se += s.err_log[i];
     }
     overall.push_back(sum / double(shapes.size()));
     noise = std::max(noise, std::fabs(self / double(shapes.size())));
+    se_bar = std::max(se_bar, se / double(shapes.size()));
   }
   const double low = *std::min_element(overall.begin(), overall.end());
   bool regressed = false;
   double worst = 0.0;
   for (size_t i = 0; i < shapes.size(); ++i) {
-    double shape_noise = 0.0;
+    double shape_noise = 0.0, shape_se = 0.0;
     for (double x : shapes[i].self_log) shape_noise = std::max(shape_noise, std::fabs(x));
+    for (double x : shapes[i].err_log) shape_se = std::max(shape_se, x);
     const double m = median(shapes[i].speedup_log);
     worst = i == 0 ? m : std::min(worst, m);
-    regressed = regressed || m < -shape_noise;
+    regressed = regressed || m < -std::max(shape_noise, shape_se);
   }
   v.speedup = std::exp(median(overall));
   v.speedup_low = std::exp(low);
   v.noise_pct = 100.0 * (std::exp(noise) - 1.0);
+  v.median_se_pct = 100.0 * (std::exp(se_bar) - 1.0);
   v.worst_shape_speedup = std::exp(worst);
-  v.win = low > std::max(noise, std::log1p(kMinWinPct / 100.0)) && !regressed;
+  v.win = low > std::max(std::max(noise, se_bar), std::log1p(kMinWinPct / 100.0)) &&
+          !regressed;
   return v;
 }
 

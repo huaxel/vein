@@ -537,15 +537,31 @@ Operational notes that changed from the design above:
   cannot be measured is `FAIL_NOISY` with the candidate's own medians, never a
   PASS with no speedup.
 - **Variance estimator.** CoV is computed on the 10th-90th percentile sample
-  window with up to five attempts, keeping the least noisy one. The 2% threshold
-  is unchanged, and the verdict now separates the two facts: `status:
+  window with up to five attempts, keeping the least noisy one; the 2% threshold
+  applies to that ungated `bench` measurement. A paired comparison instead judges
+  the error of its medians (see below). Both separate the two facts: `status:
   FAIL_NOISY` with `correctness: PASS` and `timing.status: NOISY`. The
   orchestrator archives a correct-but-unmeasured candidate but keeps it out of
   the dispatch table, which only carries elites that beat the baseline.
 - **Paired verdict.** A comparison interleaves the candidate with two copies of the
   baseline and repeats over five sessions. The second copy measures the noise, and
-  a win must exceed it on every tuning and sealed shape set. The 2% threshold
-  applies to the spread of the ratio, so drift that hits all three arms cancels.
+  a win must exceed it on every tuning and sealed shape set. Drift that hits all
+  three arms cancels.
+- **Precision is measured on the median, not on the rounds.** A session reports the
+  median of its rounds, so the yardstick is that median's standard error (a
+  fixed-seed bootstrap over the same rounds), not the spread of the rounds, which
+  overstates it by about sqrt(n). Before this, every round of a long thin shape
+  spread 2.4-3.8%, so every session was discarded and a 3.7x kernel on
+  `[7,269,347]` read as `FAIL_NOISY`.
+- **A session that misses 1% spends time, not precision.** It is retried with twice
+  the rounds (`session_attempts` attempts, up to `max_rounds`), since the error of a
+  median falls as 1/sqrt(n). On `[7,269,347]` a 5x kernel was measurable in 2 of 20
+  runs at 48 rounds and 6 of 6 once the rounds grew. The gate itself stays at 1%: a
+  session that passes is kept and its error (`timing.median_se_pct`) enters the
+  verdict, so a blurry one makes a win harder instead of being thrown away, but
+  loosening the gate to 5% let one identical kernel in 300 win on a thin shape,
+  because the bootstrap assumes independent rounds and a thin shape drifts inside a
+  session. At 1% none did in 776 measured pairs.
 - **Benchmark case selection.** Small shapes (0.2-0.3 ms per iteration) survive
   a contended host; a 2.7 ms iteration gets preempted and trips the CoV gate
   legitimately. The self-tests therefore time 64x64x64 and assert the gated A/B

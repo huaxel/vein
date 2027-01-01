@@ -17,8 +17,22 @@ struct BenchConfig {
   long long ring_min_bytes = 8LL << 20;
   int max_slots = 16;
   int min_slots = 2;
-  int sessions = 5;             // independent repeats of a paired comparison
-  double max_spread_pct = 2.0;  // noisier sessions are discarded and retried
+  int sessions = 5;  // independent repeats of a paired comparison
+  // Sessions whose medians the rounds cannot pin down to this precision are
+  // discarded and retried.
+  //
+  // This has to stay tight even though judge_pair also weighs a win against the
+  // same error: the bootstrap assumes independent rounds, and a thin shape drifts
+  // within a session, so its error is understated. At 5% one identical kernel in
+  // 300 won on a thin shape; at 1% none did.
+  double max_median_se_pct = 1.0;
+  // Attempts allowed per session the comparison needs, and the most rounds one
+  // attempt may use. A session that misses the precision gate is retried with
+  // twice the rounds, because round-to-round error averages down as 1/sqrt(n):
+  // that measures a hard shape by spending time on it, instead of loosening the
+  // gate and letting a blurry median count.
+  int session_attempts = 8;
+  int max_rounds = 384;
 };
 
 struct BenchStats {
@@ -66,9 +80,13 @@ bool benchmark_one(BenchArm &arm, const Contract &c, const std::vector<int> &dim
 // agree within a few hundredths of a percent and understate the noise.
 struct ShapeTiming {
   std::vector<int> dims;
-  BenchStats stats;  // candidate times; cov_pct is the quietest session's spread
+  BenchStats stats;  // candidate times; cov_pct is the quietest session's error
   std::vector<double> speedup_log;
   std::vector<double> self_log;
+  // Per session, the standard error of the two medians, in log units. The
+  // verdict is judged against it, so a blurry session makes a claim harder to
+  // support instead of being thrown away unexamined.
+  std::vector<double> err_log;
   bool measured = false;
 };
 
@@ -82,6 +100,7 @@ struct PairVerdict {
   double speedup = 0;      // geomean over shapes, median over sessions
   double speedup_low = 0;  // geomean over shapes in the worst session
   double noise_pct = 0;    // largest baseline-vs-itself difference in a session
+  double median_se_pct = 0;  // worst session's standard error of its medians
   double worst_shape_speedup = 0;
   bool win = false;  // worst session beats the noise and no shape is slower
 };

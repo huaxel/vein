@@ -67,7 +67,9 @@ per launch; `resources.launches_per_sample` states the batch, and `rocm-probe`
 measures the quantum against a single launch instead of assuming it.
 
 Paired comparisons use the five-session scheme: five speedups plus one
-baseline-vs-itself ratio, and a session whose spread exceeds 2% is discarded.
+baseline-vs-itself ratio, and a win must beat both that ratio and the standard
+error of its own medians. A session whose medians cannot be pinned down to 1% is
+retried.
 `FAIL_NOISY` with `correctness: PASS` means the kernel is right but the device was
 too noisy to score.
 

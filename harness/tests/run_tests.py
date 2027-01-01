@@ -589,6 +589,36 @@ def main():
                     check(t.get("speedup_low", 0) > 1.5 and "61" not in
                           json.dumps([t.get("detail"), rep.get("failure")]),
                           "the sealed shapes alone deny that win", json.dumps(t)[:400])
+        # A thin shape has few lines per round and its rounds spread about 3%,
+        # which used to discard every session: a 3.7x kernel read as NOISY. The
+        # verdict now judges the medians' error, which that much spread still
+        # pins down, so the speedup has to be reported.
+        thin = dict(bench_contract)
+        thin["shapes"] = dict(bench_contract["shapes"], tuning=[[7, 269, 347]])
+        code, rep, err = r.verify(thin, "bench_fast.cpp",
+                                 extra=["--bench", "--reps", "64",
+                                        "--baseline-artifact", arts["slow"]])
+        t = rep.get("timing") or {}
+        if t.get("status") == "NOISY":
+            print("      info  host too noisy for a thin shape (SE %.2f%%, noise "
+                  "%.3f%%)" % (t.get("median_se_pct", -1), t.get("noise_pct", -1)))
+            check("win" not in t, "an unmeasurable thin shape still claims no win")
+        else:
+            check(code == 0 and (t.get("speedup_vs_baseline") or 0) > 1.5 and
+                  (t.get("median_se_pct") or 0) > 0 and
+                  t.get("median_se_pct") <= 1.0,
+                  "a thin shape is measured by the error of its medians",
+                  "code=%s status=%s timing=%s" % (code, rep.get("status"),
+                                                   json.dumps(t)[:300]))
+            code, rep, err = r.verify(thin, "bench_slow.cpp",
+                                     extra=["--bench", "--reps", "64",
+                                            "--baseline-artifact", arts["slow"]])
+            t2 = rep.get("timing") or {}
+            check(t2.get("status") == "NOISY" or
+                  (t2.get("win") is False and (t2.get("speedup_low") or 0) > 0.9),
+                  "an identical kernel on a thin shape wins nothing",
+                  json.dumps(t2)[:300])
+
         rep, _ = pair("mut_late_cache.cpp", "slow")
         check(rep.get("status") == "FAIL_CORRECTNESS" and
               (rep.get("failure") or {}).get("test") == "timed_output",
