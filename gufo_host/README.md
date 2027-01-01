@@ -1086,13 +1086,26 @@ tree to a fresh temp directory on that host, builds the kernels and the host
 library there, and runs the same check, so the host's own checkouts and kernel
 directories are never written to.
 
-On Qwen4-35B-A3B Q4_K_XL at 4,096 tokens in one call, the whole prefill took
-1,235.8 ms with these defaults against 1,237.2 ms with the Blood dense kernels
-on (one alternating pair each), i.e. inside run-to-run noise. That is what the table predicts: at 4,096
-tokens every switched call is within 2% either way. The Blood dense kernels stay
-off because of the shorter batches, where they spend 10-46% more time than Gufo,
-and server prefill runs in 512-row slices. That regime's whole-model effect is not
-measured yet.
+Measured on Qwen4-35B-A3B Q4_K_XL, these defaults against the Blood dense
+kernels on (medians of three alternating runs each, GPU idle):
+
+| pass | Gufo where slower | Blood everywhere |
+|---|---:|---:|
+| one 512-row slice (server `PREFILL_SLICE`) | 188.9 ms | 189.3 ms |
+| one 1,024-row pass | 332.9 ms | 327.0 ms |
+| 4,096-token prefill, whole | 1,150.4 ms | 1,156.7 ms |
+
+The single-run spread at 4,096 tokens is 3% (1,132-1,207 ms), so only the 512-row
+pass separates: every run of it with Gufo landed at 186.8-188.9 ms and every run
+with Blood at 189.3-189.4 ms, a 0.2% win. The 1,024-row difference is 1.8% the
+other way and the 4,096-token one is 0.5% this way, both inside the noise. The
+whole model's logits hash was identical either way (`6871595141416134458`).
+
+So the row above is a guard against a slower default, not a speedup: the calls
+the switch affects are 10-20% slower on Blood at short batches, but at these
+batch sizes they are a small share of the pass and both kernels are limited by
+reading the weights, so the per-call gaps do not add up to a measurable whole-model
+difference.
 
 ### HcMix prefill kernel (`hcmix_to`)
 

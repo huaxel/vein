@@ -601,11 +601,15 @@ Design, measured results and limits in
   control is more than 3% from 1. Each kernel kept off for being slower is turned
   back on with its opt-in and must be caught, so the lane cannot pass by grading
   Gufo. 50 cases pass on gfx1151 with three controls caught.
-- **Open — the shorter batches:** at 4,096 tokens in one call the routing
-  change is inside noise (1,235.8 against 1,237.2 ms) because every switched
-  call is within 2% at that length. The server prefills in 512-row slices, where
-  the Blood kernels lost 10-46%, so the whole-model effect there still needs the
-  paired run.
+- **Measured — the shorter batches too:** one 512-row slice (the server's
+  `PREFILL_SLICE`) takes 188.9 ms with Gufo answering against 189.3 ms with Blood
+  everywhere, a 1,024-row pass 332.9 against 327.0 ms, and a 4,096-token prefill
+  1,150.4 against 1,156.7 ms (medians of three alternating runs each; single-run
+  spread 3% at 4,096 tokens). Only the 512-row pass separates, and by 0.2%. The
+  logits hash was identical either way. So this is a guard against a slower
+  default, not a speedup: the affected calls are 10-20% slower on Blood at short
+  batches, but at these sizes they are a minority of the pass and both kernels
+  are bound by reading the weights.
 - **Open — Metal and SPIR-V tiers:** Blood has no Metal/AIR backend, so Metal
   needs generated MSL with `[[function_constant]]` declarations; the SPIR-V path
   re-specializes per config today and has no `OpSpecConstant` plumbing. The
