@@ -51,7 +51,8 @@ yet:
   still read the file, so a real campaign needs a separate account or machine.
 - Long, thin matrices are often too noisy to time, so sealed sets lean away from them.
 - The verifier covers `gemm` (f32), `rmsnorm`, `exp` and `transpose`. It has no
-  quantized ops and can't launch ROCm kernels.
+  quantized ops. Its ROCm backend has only run against a fake GPU runtime so far
+  ([`harness-rocm.md`](harness-rocm.md)).
 
 **Hypothesis:** with a fixed budget, model-proposed structural changes plus a
 parameter tuner beat the tuner alone on sealed shapes.
@@ -59,7 +60,7 @@ parameter tuner beat the tuner alone on sealed shapes.
 **Next, in order:**
 
 1. Run a small pilot on Metal f32 GEMM. This tests the loop, not the hypothesis.
-2. Add ROCm launch, then run the campaign ([R01](research-experiments.md)) on one
+2. Prove the ROCm backend on a real GPU, then run the campaign ([R01](research-experiments.md)) on one
    real `gfx1151` kernel.
 
 **Kill:** the budget fixed before the campaign runs out with no sealed-shape win
