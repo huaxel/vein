@@ -252,9 +252,13 @@ xorshift corpus, reproduces the `max_mag` fingerprint the hardware printed on
 both shapes (2.04e+03 and 7.09e+03), and shows all 49,152 reference weights
 equal the proved model exactly, with one caught model mutation per format. So
 the chain is closed on hardware: code object output ≡ harness reference ≡
-proved model ≡ ggml. Two boundaries: the quant kernels are `wmma` kernels that
-exist only in the AMDGCN lowering (no SPIR-V form to compare), and the check is
-a tolerance comparison over the shapes that script lists.
+proved model ≡ ggml. The Vulkan lowering has its own hardware run:
+`just kernels-verify-vulkan-remote` puts the cooperative SPIR-V kernels through
+RADV on the same gfx1151 (12/12 pass), so the SPIR-V path is checked on a GPU
+instead of only on lavapipe. Two boundaries: the quant kernels are `wmma`
+kernels that exist only in the AMDGCN lowering, so the dequant itself has no
+SPIR-V form to compare, and the check is a tolerance comparison over the shapes
+that script lists.
 
 **Kill (if revisited):** a format whose scale/accumulation path cannot be
 expressed exactly in the scaled integer domain (e.g. row-dot accumulation,

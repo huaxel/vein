@@ -300,16 +300,18 @@ accumulation.
 That closes the chain on hardware: code object output ≡ harness reference ≡
 proved model ≡ ggml.
 
-**What this does not establish.** The gfx1151 quant kernels are cooperative
-matrix (`wmma`) kernels, which exist only in the AMDGCN lowering. LLVM SPIR-V
-has no cooperative-matrix support, so there is no SPIR-V form of these kernels
-to check; the coop kernels' Vulkan lowering is covered by `just test-lavapipe`
-on lavapipe and can be pointed at RADV with
-`LAVAPIPE_ICD=<mesa>/share/vulkan/icd.d/radeon_icd.x86_64.json`. The check is a
-tolerance comparison over the shapes `verify_pure.sh` lists and the blocks the
-fixed xorshift corpus draws, not a proof about every shape or every block. Metal
-is a separate lane (`just check-metal`), graded by its own synthetic-tensor
-parity suite.
+The Vulkan half has its own hardware run: `just kernels-verify-vulkan-remote`
+builds the cooperative (`coop`) SPIR-V kernels and runs them through RADV on
+the same gfx1151. **12 checks PASS, 0 fail** (blocksum, blocksum_wave, i8gemm,
+rmsnorm, f32gemm, f32sum at two shapes each), which is the Vulkan lowering
+checked on hardware rather than on lavapipe. Those kernels do not carry the
+dequant, though: the dequant lives in the `wmma` kernels, and LLVM SPIR-V has no
+cooperative-matrix support, so there is no SPIR-V form of the dequant to compare.
+
+**What this does not establish.** The quant check is a tolerance comparison over
+the shapes `verify_pure.sh` lists and the blocks the fixed xorshift corpus
+draws, not a proof about every shape or every block. Metal is a separate lane
+(`just check-metal`), graded by its own synthetic-tensor parity suite.
 
 ## Result
 

@@ -23,7 +23,7 @@ check:
     for space in blood_gpu/tuning/*.space.json; do python3 tools/vein_tune.py lint "$(basename "$space" .space.json)"; done
     harness/build.sh
     python3 harness/tests/run_tests.py
-    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh blood_gpu/toolchain.sh shaders/build.sh harness/build.sh
+    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh blood_gpu/verify_radv.sh blood_gpu/toolchain.sh shaders/build.sh harness/build.sh
     git diff --check
 
 # Build the trusted verification harness (native, GPU-free).
@@ -158,6 +158,12 @@ kernels-verify:
 kernels-verify-remote host="fram":
     rsync -a --exclude=.git ./ "{{host}}:vein/"
     ssh "{{host}}" 'cd vein && export PATH="$HOME/.blood/bin:$PATH" && blood_gpu/build_pure.sh "$HOME/vein-kernels" >/dev/null && blood_gpu/verify_pure.sh "$HOME/vein-kernels"'
+
+# Run the cooperative (Vulkan SPIR-V) kernels on a remote GPU through RADV,
+# i.e. the Vulkan lowering on hardware rather than on lavapipe.
+kernels-verify-vulkan-remote host="fram":
+    rsync -a --exclude=.git ./ "{{host}}:vein/"
+    ssh "{{host}}" 'cd vein && export PATH="$HOME/.blood/bin:$PATH" && blood_gpu/verify_radv.sh "$HOME/vein-radv"'
 
 # Rebuild every checked-in GLSL compute shader and fail if any checked-in SPIR-V drifted.
 shaders:
