@@ -25,7 +25,7 @@ and what to run next.
 
 | ID | Experiment | Scope | Effort | Impact | Depends on | Status |
 |---|---|---|---:|---|---|---|
-| R01 | Automated kernel search campaign (`gfx1151`) | `tools/hillclimb/`, `harness/`, `blood_gpu/` | L | G3: does search beat hand-tuning? | private sealed contract, ROCm launch and an oracle for the op in `vein-verify` | BLOCKED on those |
+| R01 | Automated kernel search campaign (`gfx1151`) | `tools/hillclimb/`, `harness/`, `blood_gpu/` | L | G3: does search beat hand-tuning? | ROCm launch and an oracle for the op in `vein-verify` | BLOCKED on those |
 | R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; four false refusals found, no unsoundness or miscompilation; first GPU slice: model-verified integer kernels 284/284 ops and 200/200 kernels on lavapipe, 50/50 on gfx1151, no compiler bug; next: services, maps, floats on the GPU side) |
 | R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0) plus the row-dot reference budget | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/quant_fuzz.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; local only | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls, boundary-dense corpus over 153,600 values with 4/4 reach controls; `just quant-equiv`; one encoder bug found and fixed) |
 
@@ -51,16 +51,19 @@ Kill if:     the budget runs out with no sealed-shape win larger than the spread
              of the baseline timed against itself
 ```
 
-**First target:** `hc_mix_to` ([8192,256], 78 calls). It takes 64.3 ms of the
-1,082 ms pass at 20.8 TF, while the best dense kernel reaches 41.0 TF; matching
-that rate would save about 32 ms. A Blood version exists in
-`blood_gpu/pure/hcmix_to`. The fused gate and activation may explain part of the
-gap, so profile it before starting.
+**First target:** undecided between `hc_mix_to` ([8192,256], 78 calls, 64.3 ms) and
+`ssm_in` ([12288,2048], 30 calls, 172.0 ms). Memory traffic limits the saving on
+`hc_mix_to` to about 30 ms of the 1,082 ms pass. At 41.0 TF, the best dense rate so
+far, `ssm_in` would save about 21 ms, and a GDN layout change may take most of that.
+The baseline for `hc_mix_to` is Gufo's kernel: the Blood port that is now the default
+measured 1.33-1.53x slower in one contended run. Repeat that run on a quiet GPU
+before choosing. See [`hcmix-profile.md`](hcmix-profile.md).
 
 **Not a target:** fusing MoE gate/up into down. RF-05 in
 [`roofline.md`](roofline.md) bounds its traffic saving at 0.03% of `pp4096`.
 
-**Needs first:** a sealed contract kept outside the repo, ROCm launch in `vein-verify`, and an oracle for this op. Order
+**Needs first:** ROCm launch in `vein-verify`, an oracle for this op, and a place to run
+where a bad kernel can do no harm. Order
 and reasons are in [`research.md`](research.md#g3-automated-kernel-search). Fix
 the budget and win margin before the first proposal.
 

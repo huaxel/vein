@@ -78,6 +78,8 @@ Orchestrator (trusted, Python stdlib, no numerical evaluation):
 | Path | Role |
 |---|---|
 | `tools/hillclimb/run.py` | Gate driver, worktree/sandbox lifecycle, subprocess watchdog |
+| `tools/hillclimb/seal.py` | Sealed holdout generation, admission checks, keyed digest, one-use record |
+| `tools/hillclimb/final.py` | One-shot holdout check of the archived elites, run by the operator after the search |
 | `tools/hillclimb/tuner.py` | Deterministic inner parametric search (CMA-ES / constrained grid) |
 | `tools/hillclimb/archive.py` | MAP-Elites archive, holdout promotion, dispatch-table emission |
 | `tools/hillclimb/memory.py` | Session JSONL and per-target cross-session lessons |
@@ -138,6 +140,63 @@ Existing pieces reused rather than duplicated:
 `contract.sealed.json` holds `holdout` shapes, `jitter` rules (prime and
 unaligned variants derived from a keyed RNG), the holdout HMAC key, and the
 seed-rotation key. Both contracts are hashed into every verdict.
+
+A real sealed contract is generated, never written by hand:
+`tools/hillclimb/seal.py` draws prime holdout shapes for the op from `secrets`,
+refuses to write inside a git checkout, writes mode `0600` in a `0700`
+directory, never overwrites, and prints only the path, a keyed digest and the
+shape count. Both `final.py` and `seal.py` refuse a sealed file that is in a
+checkout, is readable by group or others, or keeps a placeholder key; the
+checked-in `harness/contracts` pair is an example and is refused for real use.
+
+**The holdout runs at the end, never during the search.** Any per-candidate
+answer about a hidden shape is a measuring instrument the search can drive: a
+kernel that returns a wrong result only when the shape is not public and `m`
+lies in a chosen range turns "holdout passed" into a binary search, and ten
+proposals recovered the largest sealed `m` exactly in seconds. The search
+therefore never sees the sealed contract: `run.py` has no `--sealed` flag and
+scores candidates on public shapes only, and every field of feedback, memory,
+lessons, feedback files and archive entries is a public-shape fact. What the
+search learns about the holdout is nothing at all.
+
+`tools/hillclimb/final.py` is the operator's one-shot check after the search
+stops. It applies the same admission rules to the sealed file, verifies each
+archived elite with `--sealed` and a fresh paired timing against the baseline,
+and reports which elites pass the holdout and win on it. Its `dispatch` block -
+sealed-winning elites keyed by op and regime - is the only routing table the
+system emits. The search report carries `final_candidates` instead of a table,
+and `run.py` cannot emit one, because it has no holdout answer to route on.
+
+**One use per contract.** A single final check spends the contract: before
+verifying anything, `final.py` writes `<sealed>.used.json` (mode 0600, beside
+the contract) with the contract hash, the baseline hash and the elite set, and
+states how many candidates it checked. A later run with different inputs is
+refused, because a second answer set is a second measuring instrument. An exact
+re-run - same contract, baseline and elites - continues, so noise or a crash
+does not waste the contract; the check itself is repeatable, the information is
+not. The report lands beside the sealed contract (`<sealed>.final.json`, mode
+0600) rather than in the search state directory, where a later search could read
+it.
+
+**Elites keep their source.** The archive stores each winning kernel under its
+own SHA-256 in `<state>/sources/`, and reading one verifies the hash first, so
+the final check verifies exactly the bytes the search measured and a tampered or
+missing file is reported instead of verified.
+
+**Why a keyed digest.** The final report carries `hmac-sha256:` + 128 bits,
+keyed with the sealed contract's own `keys.verify_key` over its holdout and
+jitter policy, so a report can be matched to the contract it was produced with.
+A plain hash would let a reader confirm a guessed shape list offline; the key
+never leaves the file, so the digest identifies a contract and nothing more.
+The search archive compares scores only when they share a contract and a
+baseline, and it no longer records anything about a holdout it never saw.
+
+**What this does not prevent.** Code running as the same user can read the
+sealed file, and a candidate sees the sealed dimensions while the final check
+runs it - the CPU backend executes candidate code in the verifier's process, so
+a hostile kernel could record the shapes it was handed. Hostile-code evaluation
+needs a separate UID or a container; the design here keeps the information out
+of the *search channel*, which is what a hill-climb can actually be steered by.
 
 The reference oracle is keyed by `op` and implemented in native FP64 CPU code
 inside `harness/oracle/`. The contract cannot reference a candidate-provided
@@ -395,6 +454,7 @@ Burn LLM tokens on structure, not tile constants.
 |---|---|
 | Modify verifier/oracle/build scripts | Read-only harness mount, allowed-path diff filter, manifest hash check, separate UID/namespace |
 | Hardcode test constants / memorize shapes | Keyed per-run seed rotation (`HMAC` with harness-only key); sealed holdout shapes; keyed prime/unaligned jitter shapes |
+| Read, commit, or guess the sealed contract | Generated outside every checkout, mode `0600` in a `0700` directory, no overwrite; the check refuses a checkout, group/other access, or placeholder key; the search never sees the contract, so no per-candidate answer exists to probe; one final check per contract, recorded beside it; keyed digest instead of a plain hash |
 | Skip edge tiles (unwritten output) | Pre-fill outputs with qNaN; 4 KB `0xA5` guard bands; verify every byte outside valid region; input hash before/after |
 | Cache outputs in SRAM or reuse warm cache | Rotating ring ≥ 2× LLC/SLC with fresh values; rotate weights/inputs where budget allows; flush kernel otherwise; verify sampled timed-slot outputs |
 | Drop FP32 accumulator to FP16/BF16 | Higham condition-scaled backward error with contract `u`; catastrophic-cancellation generator |
@@ -543,10 +603,17 @@ Run it:
 just harness-test                     # build + gate self-tests
 python3 -m unittest tools.test_hillclimb   # orchestrator unit tests
 just hillclimb --contract harness/contracts/gemm_f32.public.json \
-  --sealed harness/contracts/gemm_f32.sealed.json \
   --proposals P --state S \
   --bench --baseline harness/tests/candidates/known_good.cpp
+just hillclimb-seal --contract harness/contracts/gemm_f32.public.json \
+  --out ~/.vein-sealed/gemm_f32.sealed.json
+just hillclimb-final --state S --contract harness/contracts/gemm_f32.public.json \
+  --sealed ~/.vein-sealed/gemm_f32.sealed.json \
+  --baseline harness/tests/candidates/known_good.cpp
 ```
+
+`run.py` refuses `--sealed`: the search has no holdout answer. The final check uses
+the contract up and writes its report beside it.
 
 Next, in order: the ROCm adapter behind the same seam (Metal landed
 2026-01-01, see the notes below), the `ProfileReport`/roofline pass with the

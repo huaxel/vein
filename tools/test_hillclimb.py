@@ -2,9 +2,12 @@
 """Unit tests for the hill-climb orchestrator support modules (stdlib only)."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
+import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -17,8 +20,10 @@ sys.path.insert(0, os.path.join(HERE, "hillclimb"))
 
 import archive  # noqa: E402
 import memory  # noqa: E402
+import final as hc_final  # noqa: E402
 import run as hc_run  # noqa: E402
 import sandbox  # noqa: E402
+import seal  # noqa: E402
 
 CONTRACT = {"op": "gemm", "kernel": "gemm_f32", "backend": "cpu-plugin",
             "allowed_paths": ["harness/tests/candidates/"],
@@ -71,7 +76,8 @@ class ArchiveTests(unittest.TestCase):
                 "regime": regime, "score": score, "score_low": score,
                 "patch_sha256": sha, "measured": measured,
                 "win": measured and score > 1.0,
-                "contract_sha256": "b" * 64, "baseline_sha256": "f" * 64, "shape": [128, 128, 128],
+                "contract_sha256": "b" * 64, "baseline_sha256": "f" * 64,
+                "shape": [128, 128, 128], "source": b"int x;",
                 "timing": {"median_us": 10.0} if measured else None}
 
     def test_only_better_candidate_is_promoted(self):
@@ -100,26 +106,52 @@ class ArchiveTests(unittest.TestCase):
             a.save()
             b = archive.Archive.load(path)
             self.assertEqual(a.cells, b.cells)
-            table = b.dispatch_table()
+            table = b.final_candidates()
             self.assertEqual(table["gemm"]["mid"]["contract_sha256"], "b" * 64)
 
     def test_unmeasured_elite_is_archived_but_not_dispatched(self):
         a = archive.Archive()
         self.assertTrue(a.offer(self.entry(measured=False))[0])
         self.assertEqual(len(a.cells), 1)
-        self.assertEqual(a.dispatch_table(), {})
+        self.assertEqual(a.final_candidates(), {})
         # Any later measurement fills the cell, even one slower than the baseline.
         self.assertTrue(a.offer(self.entry(score=0.8, sha="e" * 64))[0])
         self.assertFalse(a.offer(self.entry(measured=False))[0])
-        self.assertEqual(a.dispatch_table(), {})
+        self.assertEqual(a.final_candidates(), {})
         self.assertTrue(a.offer(self.entry(score=1.2))[0])
-        self.assertIn("gemm", a.dispatch_table())
+        self.assertIn("gemm", a.final_candidates())
 
     def test_worst_session_must_beat_the_elite(self):
         a = archive.Archive()
         a.offer(self.entry(score=1.10))
         self.assertFalse(a.offer(dict(self.entry(score=1.12), score_low=1.09))[0])
         self.assertTrue(a.offer(dict(self.entry(score=1.12), score_low=1.11))[0])
+
+    def test_an_unmeasured_elite_is_replaced_across_baselines(self):
+        # An elite with no score carries no ranking, so a newcomer scored under
+        # another baseline replaces it instead of being refused.
+        a = archive.Archive()
+        self.assertTrue(a.offer(self.entry(measured=False))[0])
+        promoted, why = a.offer(dict(self.entry(score=1.2),
+                                     baseline_sha256="e" * 64))
+        self.assertTrue(promoted, why)
+        stored = a.get("gemm", "mid", self.entry()["target"])
+        self.assertEqual(stored["baseline_sha256"], "e" * 64)
+        self.assertEqual(stored["score"], 1.2)
+
+    def test_an_elite_source_is_stored_by_hash_and_verified_on_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            sources = os.path.join(d, "sources")
+            a = archive.Archive(sources=sources)
+            sha = hashlib.sha256(b"kernel").hexdigest()
+            entry = dict(self.entry(sha=sha), patch_sha256=sha, source=b"kernel")
+            self.assertTrue(a.offer(entry)[0])
+            self.assertEqual(a.read_source(sha), b"kernel")
+            # A file that no longer hashes to its name is not trusted.
+            with open(os.path.join(sources, sha), "wb") as f:
+                f.write(b"tampered")
+            self.assertIsNone(a.read_source(sha))
+            self.assertIsNone(a.read_source("0" * 64))
 
     def test_scores_from_another_baseline_or_contract_do_not_compare(self):
         for field in ("baseline_sha256", "contract_sha256"):
@@ -153,6 +185,16 @@ class MemoryTests(unittest.TestCase):
             m.record_attempt(dict(attempt, measured=True))
             self.assertIsNotNone(m.seen("a", "b", "x"))
             self.assertIsNone(m.seen("a", "b", "y"))
+
+    def test_a_killed_verifier_run_is_retried(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = memory.Memory(d, "t")
+            m.record_attempt({"patch_sha256": "a", "contract_sha256": "b",
+                              "status": "FAIL_HARNESS"})
+            self.assertIsNone(m.seen("a", "b"))
+            m.record_attempt({"patch_sha256": "a", "contract_sha256": "b",
+                              "status": "FAIL_CORRECTNESS"})
+            self.assertIsNotNone(m.seen("a", "b"))
 
     def test_lessons_persist_and_render(self):
         with tempfile.TemporaryDirectory() as d:
@@ -211,13 +253,49 @@ FAKE_VERIFIER = r"""#!%s
 import json, os, sys
 a = sys.argv
 val = lambda flag: open(a[a.index(flag) + 1]).read().strip()
-src = val("--source")
+src = val("--source").splitlines()[0].strip()  # rest is comment
+sealed = "--sealed" in a
+# A verifier that leaks the holdout in every field it can and in stderr, so the
+# driver is judged on what it keeps, not on what the verifier says.
+leak = "[1,2,3]"
+if sealed:
+    leak = repr(json.load(open(a[a.index("--sealed") + 1]))["holdout"][0])
+    sys.stderr.write("leaky verifier saw holdout " + leak + "\n")
 if "--work-dir" in a:
     ext = ".dylib" if sys.platform == "darwin" else ".so"
     with open(os.path.join(a[a.index("--work-dir") + 1], "candidate" + ext), "w") as f:
         f.write(src)
 if src == "wrong":
     print(json.dumps({"status": "FAIL_CORRECTNESS"})); sys.exit(1)
+if src == "harness":
+    sys.stderr.write("worker died after " + leak + "\n"); sys.exit(3)
+if sealed:
+    state = os.environ.get("FAKE_SEALED_STATE", "pass")
+    if src == "overfit":
+        state = "fail_holdout"
+    if state == "junk":
+        print(json.dumps({"status": "MAYBE", "leak": leak})); sys.exit(0)
+    if state == "fail_holdout":
+        print(json.dumps({"status": "FAIL_HOLDOUT", "leak": leak,
+                          "failure": {"class": "holdout", "detail": leak}}))
+        sys.exit(1)
+    rep = {"status": "PASS_CORRECTNESS", "leak": leak,
+           "harness": {"shape": leak, "cases": 99123, "seed": leak},
+           "numerical_margin": {"worst_case_class": leak}}
+    if "--bench" in a:
+        if state == "noisy":
+            rep["timing"] = {"status": "NOISY", "median_us": 12345.678,
+                             "detail": leak}
+        else:
+            try:
+                ratio = float(src) / float(val("--baseline-artifact"))
+            except ValueError:
+                ratio = 2.0
+            rep["timing"] = {"median_us": 0.5, "speedup_vs_baseline": ratio,
+                             "speedup_low": ratio, "noise_pct": 0.5,
+                             "detail": leak, "win": state != "nowin",
+                             "holdout_win": state != "nowin"}
+    print(json.dumps(rep)); sys.exit(0)
 rep = {"status": "PASS_CORRECTNESS"}
 if "--bench" in a:
     base = val("--baseline-artifact")
@@ -225,8 +303,13 @@ if "--bench" in a:
         rep = {"status": "FAIL_NOISY", "correctness": "PASS",
                "timing": {"status": "NOISY", "median_us": 1.0}}
     else:
-        x = float(src) / float(base)
-        rep["timing"] = {"median_us": 1.0 / float(src), "speedup_vs_baseline": x,
+        try:
+            x = float(src) / float(base)
+            median = 1.0 / float(src)
+        except ValueError:
+            x = 2.0 / float(base)
+            median = 0.5
+        rep["timing"] = {"median_us": median, "speedup_vs_baseline": x,
                          "speedup_low": x, "noise_pct": 0.5,
                          "win": x > 1.005 or base == "1.25"}
 print(json.dumps(rep))
@@ -257,20 +340,28 @@ class RankingTests(unittest.TestCase):
             f.write(text)
         return path
 
-    def drive(self, proposals, baseline="1.0", run="p", code=0):
+    def drive(self, proposals, baseline="1.0", run="p", code=0,
+              sealed=None, extra=(), state=None, target=None, contract=None):
+        target = target or self.TARGET
+        state = state or os.path.join(self.dir, "state")
         for name, body in proposals.items():
             self.write("%s/%s/patch.json" % (run, name),
-                       json.dumps({"target": self.TARGET, "source": "k.cpp"}))
+                       json.dumps({"target": target, "source": "k.cpp"}))
             self.write("%s/%s/k.cpp" % (run, name), body)
-        argv = ["run.py", "--contract", self.contract, "--repo", self.repo,
+        argv = ["run.py", "--contract", contract or self.contract,
+                "--repo", self.repo,
                 "--proposals", os.path.join(self.dir, run),
-                "--state", os.path.join(self.dir, "state"),
+                "--state", state,
                 "--verifier", self.verifier, "--bench",
                 "--baseline", self.write("baseline.cpp", baseline)]
+        if sealed:
+            argv += ["--sealed", sealed]
+        argv += list(extra)
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.assertEqual(hc_run.main(), code, err.getvalue())
+        self.last_text = out.getvalue() + err.getvalue()
         if code:
             return err.getvalue()
         rep = json.loads(out.getvalue())
@@ -297,7 +388,7 @@ class RankingTests(unittest.TestCase):
     def test_best_attempt_without_a_win_is_not_dispatched(self):
         rep = self.drive({"a": "1.001"})
         self.assertTrue(rep["by_id"]["a"]["archive"]["promoted"])
-        self.assertEqual((rep["wins"], rep["dispatch_table"]), (0, {}))
+        self.assertEqual((rep["public_wins"], rep["final_candidates"]), (0, {}))
 
     def test_baseline_that_beats_itself_stops_the_run(self):
         # The fake verifier reports a win for any comparison with baseline 1.25.
@@ -306,7 +397,7 @@ class RankingTests(unittest.TestCase):
     def test_noisy_candidate_has_no_score_and_is_retried(self):
         rep = self.drive({"a": "noisy"})
         self.assertIsNone(rep["by_id"]["a"]["archive"]["score"])
-        self.assertEqual(rep["dispatch_table"], {})
+        self.assertEqual(rep["final_candidates"], {})
         rep = self.drive({"a": "noisy"})
         self.assertEqual(rep["skipped"], 0)
 
@@ -314,7 +405,7 @@ class RankingTests(unittest.TestCase):
         rep = self.drive({"a": "3.0"}, baseline="noisy")
         self.assertIsNone(rep["baseline"]["self_speedup"])
         self.assertFalse(rep["by_id"]["a"]["measured"])
-        self.assertEqual(rep["dispatch_table"], {})
+        self.assertEqual(rep["final_candidates"], {})
 
     def test_wrong_baseline_stops_the_run(self):
         self.assertIn("failed verification",
@@ -328,11 +419,350 @@ class RankingTests(unittest.TestCase):
                 self.assertRaises(SystemExit):
             hc_run.main()
 
-    def test_missing_or_invalid_speedup_is_not_a_measurement(self):
-        for timing in ({}, {"median_us": 5.0}, {"speedup_vs_baseline": 0},
-                       {"speedup_vs_baseline": float("nan")},
-                       {"status": "NOISY", "speedup_vs_baseline": 2.0}):
-            self.assertIsNone(hc_run.measured_speedup({"timing": timing}), timing)
+    SEALED_SHAPE = [61, 67, 59]
+
+    def sealed_file(self, name="sealed.json", holdout=None, key=None,
+                    mode=0o600):
+        doc = {"holdout": [holdout if holdout is not None else self.SEALED_SHAPE],
+               "jitter_shapes": True,
+               "keys": {"verify_key": key or secrets.token_hex(32)}}
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(doc, f)
+        os.chmod(path, mode)
+        return path
+
+    def sealed_variants(self):
+        joined = ",".join(map(str, self.SEALED_SHAPE))
+        return (joined, joined.replace(",", ", "), "[%s]" % joined,
+                "[%s]" % joined.replace(",", ", "))
+
+    def state_texts(self, state=None):
+        texts = [(self.last_text, "driver output")]
+        for root, _dirs, files in os.walk(state or os.path.join(self.dir, "state")):
+            for name in files:
+                path = os.path.join(root, name)
+                with open(path, errors="replace") as f:
+                    texts.append((f.read(), path))
+        return texts
+
+    def guessed(self, state):
+        """Agent-facing output of a run, with hashes and paths normalised.
+
+        The archive's stored sources are skipped: they hold the agent's own text
+        for the later final check, and no holdout fact is involved.
+        """
+        texts = [self.last_text]
+        for root, dirs, files in os.walk(state):
+            dirs[:] = [d for d in dirs if d != "sources"]
+            for name in files:
+                with open(os.path.join(root, name), errors="replace") as f:
+                    texts.append(f.read())
+        text = "\n".join(texts)
+        text = text.replace(state, "<STATE>").replace(self.dir, "<DIR>")
+        return re.sub(r"hmac-sha256:[0-9a-f]{32}|[0-9a-f]{64}", "<HASH>", text)
+
+    def final_check(self, sealed, baseline="1.0", state=None, code=0,
+                    report=None):
+        argv = ["final.py", "--state", state or os.path.join(self.dir, "state"),
+                "--contract", self.contract,
+                "--sealed", sealed,
+                "--baseline", self.write("final_baseline.cpp", baseline),
+                "--verifier", self.verifier]
+        if report:
+            argv += ["--report", report]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(hc_final.main(), code, err.getvalue())
+        self.last_text = out.getvalue() + err.getvalue()
+        if code:
+            return code, err.getvalue()
+        return code, json.loads(out.getvalue())
+
+    def test_run_py_refuses_the_sealed_contract(self):
+        err = self.drive({"a": "2.0"}, sealed=self.sealed_file(), code=2)
+        self.assertIn("never uses the sealed contract", err)
+        self.assertIn("final.py", err)
+        err = self.drive({"a": "2.0"}, extra=["--allow-example-sealed"], code=2)
+        self.assertIn("never uses the sealed contract", err)
+
+    def test_a_shape_probe_cannot_learn_from_the_search(self):
+        # The attack: a kernel that misbehaves only for sealed shapes in a chosen
+        # range. Every range must produce the same search output, or the search
+        # could binary-search the holdout.
+        sealed = self.sealed_file()
+        outputs = []
+        for hi in ("64", "128", "256", "512"):
+            state = os.path.join(self.dir, "state_%s" % hi)
+            rep = self.drive({"probe": "2.0\n// m <= %s" % hi},
+                             run="probe_%s" % hi, state=state)
+            self.assertEqual(rep["by_id"]["probe"]["status"], "PASS_CORRECTNESS")
+            self.assertTrue(rep["by_id"]["probe"]["win"])
+            outputs.append(self.guessed(state))
+        self.assertEqual(len(set(outputs)), 1)
+        for text, where in self.state_texts(os.path.join(self.dir, "state_64")):
+            for marker in self.sealed_variants():
+                self.assertNotIn(marker, text, where)
+        # And there is no flag that could ask the search about the holdout.
+        self.assertIn("never uses the sealed contract",
+                      self.drive({"a": "2.0"}, sealed=sealed, code=2))
+
+    def test_hashes_are_never_rewritten(self):
+        contract = self.write("exp.json", json.dumps(
+            dict(CONTRACT, op="exp", shapes={"tuning": [[4096]]})))
+        self.sealed_file(name="exp.sealed.json", holdout=[4099])
+        rep = self.drive({"a": "2.0"}, contract=contract)
+        entry = rep["by_id"]["a"]
+        self.assertEqual(entry["patch_sha256"],
+                         hashlib.sha256(b"2.0").hexdigest())
+        for text, where in self.state_texts():
+            for token in re.findall(r"[0-9a-f]{64}|hmac-sha256:[0-9a-f]{32}",
+                                    text):
+                self.assertTrue(
+                    re.fullmatch(r"hmac-sha256:[0-9a-f]{32}|[0-9a-f]{64}", token),
+                    "%s in %s" % (token, where))
+
+    def test_a_public_shape_only_kernel_fails_the_final_check(self):
+        sealed = self.sealed_file()
+        rep = self.drive({"overfit": "overfit"})
+        # The search cannot tell: on public shapes it is correct and fast enough
+        # to be the elite.
+        self.assertTrue(rep["by_id"]["overfit"]["correct"])
+        self.assertTrue(rep["by_id"]["overfit"]["win"])
+        self.assertEqual(rep["archive_cells"], 1)
+        code, final = self.final_check(sealed)
+        self.assertEqual(code, 0)
+        self.assertEqual(final["candidates_checked"], 1)
+        self.assertEqual(final["sealed_wins"], 0)
+        row = final["results"][0]
+        self.assertEqual(row["holdout"], "failed")
+        self.assertFalse(row["win"])
+
+    def test_a_passing_kernel_wins_the_final_check(self):
+        sealed = self.sealed_file()
+        self.drive({"good": "2.0"})
+        code, final = self.final_check(sealed)
+        self.assertEqual(code, 0)
+        self.assertEqual((final["passed_holdout"], final["sealed_wins"]), (1, 1))
+        row = final["results"][0]
+        self.assertEqual(row["holdout"], "passed")
+        self.assertTrue(row["win"])
+        self.assertEqual(row["speedup_vs_baseline"], 2.0)
+        # Only the final report carries a routing table.
+        self.assertIn("gemm", final["dispatch"])
+        self.assertIn("mid", final["dispatch"]["gemm"])
+        for text, where in self.state_texts():
+            for marker in self.sealed_variants():
+                self.assertNotIn(marker, text, where)
+
+    def test_the_final_report_lands_beside_the_sealed_contract(self):
+        sealed = self.sealed_file()
+        self.drive({"good": "2.0"})
+        self.final_check(sealed)
+        beside = sealed + ".final.json"
+        self.assertTrue(os.path.exists(beside))
+        self.assertEqual(os.stat(beside).st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.dir, "state", "final.json")))
+        with open(os.path.join(self.dir, "state", "report.json")) as f:
+            search = json.load(f)
+        self.assertNotIn("dispatch", search)
+        self.assertIn("final_candidates", search)
+
+    def test_a_used_sealed_contract_is_refused_but_an_exact_rerun_continues(self):
+        sealed = self.sealed_file()
+        self.drive({"good": "2.0"})
+        self.assertEqual(self.final_check(sealed)[0], 0)
+        record = sealed + ".used.json"
+        self.assertEqual(os.stat(record).st_mode & 0o777, 0o600)
+        with open(record) as f:
+            self.assertEqual(json.load(f)["candidates"], 1)
+        # Exact re-run: allowed, so noise or a crash does not cost the contract.
+        self.assertEqual(self.final_check(sealed)[0], 0)
+        # Anything else is refused, and the message says it was already used.
+        code, err = self.final_check(sealed, baseline="1.5", code=2)
+        self.assertEqual(code, 2)
+        self.assertIn("already used", err)
+        self.assertIn("1 candidate", err)
+
+    def test_a_tampered_stored_source_is_not_verified(self):
+        sealed = self.sealed_file()
+        rep = self.drive({"good": "2.0"})
+        sha = rep["by_id"]["good"]["patch_sha256"]
+        path = os.path.join(self.dir, "state", "sources", sha)
+        with open(path, "wb") as f:
+            f.write(b"2.5")
+        code, final = self.final_check(sealed)
+        self.assertEqual(code, 0)
+        row = final["results"][0]
+        self.assertEqual(row["holdout"], "not_checked")
+        self.assertIn("tampered", row["detail"])
+        self.assertEqual(final["sealed_wins"], 0)
+
+    def test_final_outcomes_keep_unmeasured_and_errors_apart(self):
+        def outcome(stdout, **kw):
+            args = mock.Mock(verifier="v", contract="c", sealed="s", reps=1,
+                             timeout=1)
+            with mock.patch.object(hc_final.subprocess, "run",
+                                   return_value=mock.Mock(stdout=stdout), **kw):
+                row = hc_final.verify_elite(args, "k", [])
+            return row["holdout"], row["correct"], row["win"]
+        noisy = json.dumps({"status": "FAIL_NOISY", "correctness": "PASS",
+                            "timing": {"status": "NOISY"}})
+        self.assertEqual(outcome(noisy), ("unmeasured", True, None))
+        self.assertEqual(outcome('{"status": "FAIL_HOLDOUT"}'),
+                         ("failed", False, None))
+        self.assertEqual(outcome(""), ("error", False, None))
+        hang = subprocess.TimeoutExpired("v", 1)
+        self.assertEqual(outcome("", side_effect=hang), ("error", False, None))
+
+    def test_generation_redraws_shapes_the_filter_rejects(self):
+        seen = []
+
+        def usable(dims):
+            seen.append(dims)
+            return len(seen) > 3
+        shapes = seal.generate_shapes("gemm", [], count=2, usable=usable)
+        self.assertEqual(shapes, seen[3:5])
+        with self.assertRaises(seal.SealError):
+            seal.generate_shapes("gemm", [], usable=lambda dims: False)
+
+    def test_the_final_check_refuses_an_unadmitted_sealed_file(self):
+        sealed = self.sealed_file(mode=0o644)
+        self.drive({"good": "2.0"})
+        code, err = self.final_check(sealed, code=2)
+        self.assertEqual(code, 2)
+        self.assertIn("group or others", err)
+        self.assertFalse(os.path.exists(sealed + ".used.json"))
+
+
+class SealTests(unittest.TestCase):
+    PUBLIC = {"schema": 1, "kernel": "gemm_f32", "op": "gemm",
+              "shapes": {"tuning": [[128, 128, 128], [127, 33, 65]]}}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+
+    def write(self, name, text):
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def test_shapes_suit_the_op_and_stay_small_enough_to_time(self):
+        for op, rank in (("gemm", 3), ("transpose", 2), ("exp", 1),
+                         ("rmsnorm", 1)):
+            doc = seal.build(dict(self.PUBLIC, op=op))
+            shapes = doc["holdout"]
+            self.assertEqual(len(shapes), 2, op)
+            self.assertNotEqual(shapes[0], shapes[1])
+            for dims in shapes:
+                self.assertEqual(len(dims), rank, (op, dims))
+                self.assertTrue(all(d > 1 for d in dims), dims)
+                self.assertTrue(all(d % 2 for d in dims), dims)
+                self.assertTrue(seal.within_budget(op, dims), dims)
+                self.assertFalse(seal.matches_tuning(
+                    dims, self.PUBLIC["shapes"]["tuning"]), dims)
+
+    def test_key_is_a_secret(self):
+        doc = seal.build(self.PUBLIC)
+        self.assertFalse(seal.is_placeholder_key(doc["keys"]["verify_key"]))
+        self.assertGreaterEqual(len(doc["keys"]["verify_key"]), 32)
+        # The checked-in example key, a short key, and a low-entropy key all
+        # fail the same admission check.
+        for weak in ("example-key-replace-before-use", "abc", "a" * 64,
+                     "REPLACE-ME", ""):
+            self.assertTrue(seal.is_placeholder_key(weak), weak)
+
+    def test_every_run_draws_different_shapes(self):
+        runs = {json.dumps(seal.build(self.PUBLIC)["holdout"]) for _ in range(3)}
+        self.assertGreater(len(runs), 1)
+
+    def test_write_sets_private_modes_and_refuses_to_overwrite(self):
+        out = os.path.join(self.dir, "private", "s.json")
+        path = seal.write_document(seal.build(self.PUBLIC), out)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(path)).st_mode & 0o777, 0o700)
+        with self.assertRaises(seal.SealError) as caught:
+            seal.write_document(seal.build(self.PUBLIC), out)
+        self.assertIn("refusing to overwrite", str(caught.exception))
+
+    def test_write_refuses_a_checkout_or_an_open_directory(self):
+        repo = os.path.join(self.dir, "repo")
+        os.makedirs(os.path.join(repo, ".git"))
+        with self.assertRaises(seal.SealError) as caught:
+            seal.write_document(seal.build(self.PUBLIC),
+                                os.path.join(repo, "s.json"))
+        self.assertIn("git checkout", str(caught.exception))
+        shared = os.path.join(self.dir, "shared")
+        os.makedirs(shared)
+        os.chmod(shared, 0o755)
+        with self.assertRaises(seal.SealError) as caught:
+            seal.write_document(seal.build(self.PUBLIC),
+                                os.path.join(shared, "s.json"))
+        self.assertIn("group or others", str(caught.exception))
+
+    def test_digest_is_keyed_stable_and_uninformative(self):
+        doc = seal.build(self.PUBLIC)
+        digest = seal.sealed_digest(doc)
+        self.assertTrue(digest.startswith(seal.DIGEST_PREFIX))
+        self.assertEqual(digest, seal.sealed_digest(json.loads(json.dumps(doc))))
+        other_key = dict(doc, keys={"verify_key": secrets.token_hex(32)})
+        self.assertNotEqual(digest, seal.sealed_digest(other_key))
+        self.assertNotEqual(digest, seal.sealed_digest(dict(doc, holdout=[[7, 11, 13]])))
+        self.assertNotIn(doc["keys"]["verify_key"], digest)
+        for dims in doc["holdout"]:
+            self.assertNotIn(",".join(map(str, dims)), digest)
+
+    def test_audit_reports_every_problem_without_echoing_a_dimension(self):
+        repo = os.path.join(self.dir, "repo")
+        os.makedirs(os.path.join(repo, ".git"))
+        path = os.path.join(repo, "s.json")
+        with open(path, "w") as f:
+            json.dump({"holdout": [[61, 67, 59]], "keys": {"verify_key": "example"}}, f)
+        os.chmod(path, 0o644)
+        problems, doc = seal.audit(path)
+        self.assertIsNotNone(doc)
+        self.assertEqual(len(problems), 3, problems)
+        # Messages may name the path, but never the holdout shape.
+        joined = "61,67,59"
+        for problem in problems:
+            for variant in (joined, joined.replace(",", ", "), "[%s]" % joined):
+                self.assertNotIn(variant, problem)
+
+    def test_digest_path_matches_the_document_digest(self):
+        doc = seal.build(self.PUBLIC)
+        path = seal.write_document(doc, os.path.join(self.dir, "private", "d.json"))
+        self.assertEqual(seal.digest_path(path), seal.sealed_digest(doc))
+
+    def test_git_root_finds_the_checkout_above_a_path(self):
+        root = seal.git_root(HERE)
+        self.assertIsNotNone(root)
+        self.assertTrue(os.path.exists(os.path.join(root, ".git")))
+
+    def test_cli_never_prints_the_shapes_or_the_key(self):
+        public = self.write("public.json", json.dumps(self.PUBLIC))
+        out = os.path.join(self.dir, "out", "s.json")
+        p = subprocess.run(
+            [sys.executable, os.path.join(HERE, "hillclimb", "seal.py"),
+             "--contract", public, "--out", out],
+            capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(out, p.stdout)
+        with open(out) as f:
+            doc = json.load(f)
+        printed = p.stdout + p.stderr
+        self.assertNotIn(doc["keys"]["verify_key"], printed)
+        for dims in doc["holdout"]:
+            joined = ",".join(map(str, dims))
+            self.assertNotIn(joined, printed)
+            self.assertNotIn("[%s]" % joined, printed)
+        self.assertIn(seal.sealed_digest(doc), printed)
 
 
 if __name__ == "__main__":

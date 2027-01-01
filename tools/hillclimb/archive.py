@@ -2,9 +2,12 @@
 
 Elites are indexed by workload regime and op so a decode-shaped kernel cannot
 displace a prefill-shaped one. Only the orchestrator writes this file; its
-entries carry the contract hash and patch hash that produced them.
+entries carry the contract hash and patch hash that produced them, and the
+winning source is kept beside it by content hash so the final holdout check can
+verify exactly what was searched without trusting the search log.
 """
 
+import hashlib
 import json
 import os
 
@@ -32,18 +35,49 @@ def cell(op, regime, target):
 
 
 class Archive:
-    def __init__(self, path=None, data=None):
+    def __init__(self, path=None, data=None, sources=None):
         self.path = path
+        self.sources = sources
         self.cells = {}
         if data:
             self.cells = dict(data.get("cells", {}))
 
     @classmethod
-    def load(cls, path):
+    def load(cls, path, sources=None):
         if not os.path.exists(path):
-            return cls(path=path)
+            return cls(path=path, sources=sources)
         with open(path) as f:
-            return cls(path=path, data=json.load(f))
+            return cls(path=path, data=json.load(f), sources=sources)
+
+    def store_source(self, sha, data):
+        """Keep the winning source under its own SHA-256."""
+        if not self.sources or not sha:
+            return None
+        os.makedirs(self.sources, exist_ok=True)
+        path = os.path.join(self.sources, sha)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+        return path
+
+    def read_source(self, sha):
+        """The stored source whose bytes hash to `sha`, or None.
+
+        A file that does not hash to its name is refused: the archive is the
+        only record of what the search actually measured.
+        """
+        if not self.sources or not sha:
+            return None
+        path = os.path.join(self.sources, sha)
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return None
+        if hashlib.sha256(data).hexdigest() != sha:
+            return None
+        return data
 
     def save(self):
         if not self.path:
@@ -65,12 +99,14 @@ class Archive:
 
         entry needs: target, op, regime, measured, win, score and score_low
         (speedup over the baseline and its worst session, or None when
-        unmeasured), plus patch_sha256, contract_sha256, baseline_sha256, timing,
-        shape. Returns (promoted, reason).
+        unmeasured), plus patch_sha256, contract_sha256, baseline_sha256,
+        timing, shape, and source bytes. Returns (promoted, reason).
 
         A measured entry always replaces an unmeasured one and never the other
         way round. Two measured scores only compare when they share a contract
-        and a baseline, and the newcomer's worst session must beat the elite.
+        and a baseline; an elite with no score carries no ranking to protect, so
+        a newcomer replaces it. The newcomer's worst session must also beat the
+        elite. A promoted entry stores its source under its patch hash.
         """
         key = cell(entry["op"], entry["regime"], entry["target"])
         current = self.cells.get(key)
@@ -78,6 +114,10 @@ class Archive:
         if current is not None:
             if not measured:
                 return False, "unmeasured entry cannot replace an elite"
+            # Only two measured scores are compared. An elite with no score
+            # carries no ranking to protect, so a newcomer scored under another
+            # contract or baseline simply replaces it and the cell records the
+            # new hashes.
             if current.get("measured", False):
                 for field in ("contract_sha256", "baseline_sha256"):
                     if current.get(field) != entry.get(field):
@@ -85,6 +125,8 @@ class Archive:
                                        "use a new --state" % field)
                 if float(current["score"]) >= float(entry["score_low"]):
                     return False, "not better than elite %.3f" % float(current["score"])
+        if entry.get("source"):
+            self.store_source(entry.get("patch_sha256", ""), entry["source"])
         self.cells[key] = {
             "target": entry["target"],
             "op": entry["op"],
@@ -100,11 +142,12 @@ class Archive:
         }
         return True, "new elite"
 
-    def dispatch_table(self):
-        """Shape-regime dispatch decisions for the runtime to embed.
+    def final_candidates(self):
+        """Elites that the final check would have to pass before routing.
 
-        Routing needs a win over the baseline. Other elites stay in the archive
-        only as the best attempt so far.
+        This is not a dispatch table: the search never saw the holdout, so
+        nothing here may be wired into the runtime. Only the final check's
+        report may do that.
         """
         table = {}
         for key, e in self.cells.items():

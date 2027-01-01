@@ -1,8 +1,9 @@
 """Dual memory: within-session attempt log plus per-target lessons.
 
 Both files are append-only JSONL so a crashed run loses nothing, and both are
-deduplicated by patch hash so a repeated proposal is answered from memory
-instead of burning GPU time again.
+deduplicated by patch, contract and baseline so a repeated proposal is answered
+from memory instead of burning GPU time again. A harness failure is not an
+answer: the verifier may have been killed, so that proposal is retried.
 """
 
 import json
@@ -45,10 +46,14 @@ class Memory:
         """Return a previous attempt that already answers this one, if any.
 
         With a baseline, a correct kernel only counts as answered once it was
-        measured against that baseline, so noisy timings are retried.
+        measured against that baseline, so noisy timings are retried. A
+        FAIL_HARNESS attempt says nothing about the kernel - the verifier may
+        have been killed or starved - so it never answers a repeat.
         """
         for a in self._attempts:
             if a.get("patch_sha256") != patch_sha or a.get("contract_sha256") != contract_sha:
+                continue
+            if a.get("status") == "FAIL_HARNESS":
                 continue
             if baseline_sha and a.get("correct") and not (
                     a.get("measured") and a.get("baseline_sha256") == baseline_sha):

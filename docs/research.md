@@ -46,8 +46,10 @@ gain every time and never reported one that wasn't there
 ([evidence](../harness/README.md#evidence)). The search can't answer the question
 yet:
 
-- The only sealed contract is a checked-in example with a placeholder key, so
-  its holdout shapes are public. The Metal contract has no sealed half.
+- The search never sees sealed shapes. `seal.py` generates them outside the repo and
+  `final.py` checks the winners once, afterwards. Code running as the same user can
+  still read the file, so a real campaign needs a separate account or machine.
+- Long, thin matrices are often too noisy to time, so sealed sets lean away from them.
 - The verifier covers `gemm` (f32), `rmsnorm`, `exp` and `transpose`. It has no
   quantized ops and can't launch ROCm kernels.
 
@@ -56,9 +58,8 @@ parameter tuner beat the tuner alone on sealed shapes.
 
 **Next, in order:**
 
-1. Keep real sealed contracts outside the repo and the agent's reach.
-2. Run a small pilot on Metal f32 GEMM. This tests the loop, not the hypothesis.
-3. Add ROCm launch, then run the campaign ([R01](research-experiments.md)) on one
+1. Run a small pilot on Metal f32 GEMM. This tests the loop, not the hypothesis.
+2. Add ROCm launch, then run the campaign ([R01](research-experiments.md)) on one
    real `gfx1151` kernel.
 
 **Kill:** the budget fixed before the campaign runs out with no sealed-shape win
