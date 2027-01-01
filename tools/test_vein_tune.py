@@ -441,6 +441,29 @@ class VerifyTests(unittest.TestCase):
 
 
 class ToolingTests(unittest.TestCase):
+    def gate_build_env(self, system_clang):
+        """Environment the spill gate is compiled with, for a host with or without clang."""
+        seen = []
+
+        def fake_run(cmd, *, env=None, **_):
+            seen.append(env)
+            Path(cmd[cmd.index("-o") + 1]).write_text("")
+            return mock.Mock(returncode=0)
+
+        tc = vt.Toolchain(blood="/b/blood", target="t", triple="amdgcn-amd-amdhsa", cpu="gfx1151",
+                          clang="/nix/clang")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(vt, "_run", fake_run), \
+                mock.patch.object(vt, "_which", lambda _: system_clang):
+            vt.gate_binary(ROOT, Path(tmp), tc)
+            vt.gate_binary(ROOT, Path(tmp), tc)
+        self.assertEqual(len(seen), 1)
+        return seen[0]
+
+    def test_gate_build_uses_the_discovered_clang_only_without_a_system_one(self):
+        self.assertEqual(self.gate_build_env(None)["BLOOD_CC"], "/nix/clang")
+        self.assertNotIn("BLOOD_CC", self.gate_build_env("/usr/bin/clang"))
+
     def test_gate_parser_matches_the_blood_gate_line(self):
         line = ("spill-gate: f32gemm.hsaco::k_f32gemm_kernel vgpr=33 sgpr=17 lds=12288B "
                 "priv=0B spill=(v:0,s:0) ok")

@@ -39,6 +39,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -472,11 +473,20 @@ def _nix_out(*attrs: str) -> List[str]:
     nix = _which("nix")
     if not nix:
         return []
+    # A missing package downloads here, which can take minutes.
+    slow = threading.Timer(5, lambda: print(
+        "vein-tune: waiting for nix to provide %s" % " ".join(attrs), file=sys.stderr, flush=True))
+    slow.daemon = True
+    slow.start()
     try:
         res = _run([nix, "build", "--no-link", "--print-out-paths", *attrs], timeout=900)
-    except (subprocess.SubprocessError, OSError):
+    except (subprocess.SubprocessError, OSError) as exc:
+        print("vein-tune: nix build failed: %s" % exc, file=sys.stderr)
         return []
+    finally:
+        slow.cancel()
     if res.returncode != 0:
+        print("vein-tune: nix build failed: %s" % res.stderr.strip()[-400:], file=sys.stderr)
         return []
     return [line.strip() for line in res.stdout.splitlines() if line.strip().startswith("/nix/store")]
 
@@ -653,14 +663,24 @@ def cache_key(space: Space, config: Mapping[str, Any], toolchain: Toolchain) -> 
     return digest.hexdigest()[:32]
 
 
-def gate_binary(root: Path, cache: Path, blood: str) -> Path:
-    out = cache / "_tool" / "check_spills"
-    if out.is_file():
-        return out
+_GATE_LOCK = threading.Lock()
+
+
+def gate_binary(root: Path, cache: Path, toolchain: Toolchain) -> Path:
+    """The spill gate, built once per cache even when parallel jobs ask for it."""
+    with _GATE_LOCK:
+        out = cache / "_tool" / "check_spills"
+        return out if out.is_file() else _build_gate(root, out, toolchain)
+
+
+def _build_gate(root: Path, out: Path, toolchain: Toolchain) -> Path:
+    blood = toolchain.blood
     out.parent.mkdir(parents=True, exist_ok=True)
     pkg = root / "blood_gpu" / "check_spills"
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_")}
     env["PATH"] = os.pathsep.join([str(Path(blood).parent), os.environ.get("PATH", "")])
+    if toolchain.clang and not _which("clang"):
+        env["BLOOD_CC"] = toolchain.clang  # NixOS has no clang on PATH
     tmp = out.with_suffix(".tmp")
     res = _run([blood, "build", "app.main", "-o", str(tmp)], cwd=pkg, env=env, timeout=900)
     if res.returncode != 0 or not tmp.is_file():
@@ -726,7 +746,7 @@ def build_config(space: Space, config: Mapping[str, Any], target_name: str,
                 reason = "spirv-val: %s" % " | ".join(
                     (vres.stderr or vres.stdout or "").strip().splitlines()[-2:])
     else:
-        gate = gate_binary(space.root, cache, toolchain.blood)
+        gate = gate_binary(space.root, cache, toolchain)
         gres = _run([str(gate), toolchain.readobj, str(artifact)], timeout=300)
         parsed = None
         for line in gres.stderr.splitlines():
