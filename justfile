@@ -65,7 +65,7 @@ golden-record *args:
 golden-check *args:
     python3 tools/golden_logits.py check {{args}}
 
-# R03: machine-checked GGUF quant equivalence. Proves the Q4_K/Q5_K/Q6_K/Q8_0
+# R03: machine-checked GGUF dequant equivalence. Proves the Q4_K/Q5_K/Q6_K/Q8_0
 # decode math equals an independent layout spec (SMT, z3), then cross-checks the
 # proved model against the shipped libs/gguf_quant code executed natively, and
 # against upstream ggml when libggml-base is installed (anchors the spec itself).
