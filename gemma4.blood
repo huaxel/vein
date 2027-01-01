@@ -3961,7 +3961,7 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
         let mask_id = d4_read_mask_id(model_path)?
         let mut_d = d4_load(draft_path, dshader_path, e.ctx, e.wbuf, e.tok_embd, e.tok_embd_row, e.head_q4, e.cfg.n_vocab, max_ctx, mask_id)?
         let d = mut_d
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 16 })?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 128 })?
         defer std.sys.Net.close_quiet(move listener)
         let line = "vein gemma4 serve (dflash): http://127.0.0.1:"
         line.push_u64(port)
@@ -3987,7 +3987,7 @@ pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, 
         g4_free(mut e)
         return ()
     }
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 16 })?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 128 })?
     defer std.sys.Net.close_quiet(move listener)
     let line = if batch { "vein gemma4 serve (batched): http://127.0.0.1:" } else { "vein gemma4 serve: http://127.0.0.1:" }
     line.push_u64(port)

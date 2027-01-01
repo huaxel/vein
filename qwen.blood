@@ -4519,7 +4519,7 @@ pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) ->
     let chat_tmpl = tokenizer_chat_template_file(model_path) ?? ""
     let mut_e = q_load(model_path, shader_path, max_ctx)?
     let e = mut_e
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 16 })?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 128 })?
     defer std.sys.Net.close_quiet(move listener)
     let line = "vein qwen serve: http://127.0.0.1:"
     line.push_u64(port)
