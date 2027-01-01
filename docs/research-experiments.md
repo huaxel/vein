@@ -25,7 +25,7 @@ measured evidence.
 | ID | Experiment | Scope | Effort | Impact | Depends on | Status |
 |---|---|---|---:|---|---|---|
 | R01 | Protected-driver fused multi-op subgraph hill-climbing (`gfx1151` first, Metal second) | `blood_gpu/`, `gufo_host/`, `tools/bench_ab.py`, `shaders/mac/` | L | 1.5× north-star prefill / UMA fusion | `fram` online (`gfx1151`), `tools/nll_gate.py` | QUEUED |
-| R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; four false refusals found, no unsoundness or miscompilation; next: services, maps, `break`/`continue`) |
+| R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; four false refusals found, no unsoundness or miscompilation; first GPU slice: model-verified integer kernels 284/284 ops and 200/200 kernels on lavapipe, 50/50 on gfx1151, no compiler bug; next: services, maps, floats on the GPU side) |
 | R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0) plus the row-dot reference budget | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/quant_fuzz.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; local only | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls, boundary-dense corpus over 153,600 values with 4/4 reach controls; `just quant-equiv`; one encoder bug found and fixed) |
 
 ---
@@ -145,7 +145,92 @@ program accepted, no miscompilation.
 - **Limits:** the typed family has no services, maps, trait-bound generics beyond
   `std.Clone`, or `break`/`continue`, and one error type. Twelve violation kinds do not
   cover the ownership rules, so this is not evidence that the checker is sound.
-- **Next:** add `view` and slice fields first, then services, maps and `break`/`continue`, to the typed generator, then AMDGCN/SPIR-V lanes on `fram`.
+- **Next:** add `view` and slice fields first, then services, maps and
+  `break`/`continue` to the typed generator, then floats and other kernel shapes
+  to the GPU generator.
+
+**GPU lanes (`tools/blood_fuzz_gpu.py`, 2027-01-01, `blood 0.0.28 #27e34842`,
+GPU fork `v0.0.28-gpu.1` of `huaxel/blood:feat/cli-cpu-flag` — the pinned fork,
+not upstream `dev` — on `fram`/`gfx1151`):** the first GPU slice of the oracle
+matrix. It fuzzes small compute kernels against a Python model on SPIR-V (Mesa
+lavapipe, CPU software Vulkan, no GPU lock) and on AMDGCN (`gfx1151` through
+HIP, inside `flock /tmp/vein-gpu.lock`).
+
+- **Subset:** `i32`/`u32`/`i64`/`u64` add, subtract and multiply under
+  `@overflow(wrap)`, bitwise and/or/xor/not, shifts whose amount the source
+  masks with `& (width-1)`, signed comparisons on `i32`/`i64` and unsigned on
+  `u32`/`u64`, widening/truncating/bitcast casts, bounded `while` loops over a
+  local accumulator, `if`/`else` branches, and `std.gpu.ld_i32` reads at an
+  index the source masks with `& (words-1)`. Each work item writes only
+  `out[gid]`. No floats (integer results are exact, so any disagreement is real
+  rather than a rounding question), no division or remainder (`%` on negative
+  operands is the kind of result Blood may leave undefined), and no shift amount
+  at or past the width (poison in LLVM).
+- **Model:** a Python expression tree that both emits the Blood text and
+  evaluates itself, so the expected output never comes from Blood. Its semantics
+  are the ones Blood shows on the CPU with `@overflow(wrap)`: wrapping
+  add/sub/mul/neg, sign-extending `i32->i64` and `u32->u64` (verified:
+  `i32(-1).to_u64()` is all ones), truncating `i64->i32`/`u64->u32`, bitcast
+  same-width casts, arithmetic `>>` on signed types, and signed `<` on `i32`.
+- **ABI:** fixed and shared by both runners (`tools/spv_kernel_run.c`,
+  `tools/hip_kernel_run.cpp`): `@kernel("name") pub fn f(a: u64, out: u64, n: i32)`
+  with `a` at binding 0 (SPIR-V) or a device pointer (HIP), `out` next, and `n`
+  as one `i32`. Every buffer carries a 64-word guard band and the output payload
+  starts as `0x7fc0dead`, so an unwritten slot and a write past the end are both
+  visible. Kernels are batched eight per Blood package and dispatched one entry
+  point at a time, so a batch costs one compile per lane.
+- **Controls (`--self-test`), both lanes:** a correct case passes; a single
+  perturbed expected word is caught as a mismatch at that slot; a kernel that
+  skips one work item's store is caught as unwritten; a kernel that stores at
+  `gid + n` is caught by the guard band. The shrinker is exercised on the
+  wrong-value control and keeps the failure.
+- **Semantics probe (`--ops`):** 284 single-operation kernels (every operator,
+  cast, comparison and unary op at every type against 0, 1, the signed minimum
+  and maximum, all ones and an alternating pattern) over a dense edge-case input.
+  284/284 agree with the model on lavapipe and 284/284 on `gfx1151`. Run it
+  before trusting a campaign: it is what caught the generator bug below.
+- **Campaign:** 200/200 kernels from seed 900000 agree with the model on
+  lavapipe (`spv verified 200/200`, 9.8 s) and 50/50 on `gfx1151`
+  (`hip verified 50/50`, 5.9 s); the same 50 kernels also agree on both lanes
+  together. No compiler bug found, so nothing was filed.
+- **Coverage, not silence:** every mode prints what each lane actually
+  compared (`spv verified 24/24`) and a run passes only if each lane that could
+  be set up compared every kernel. A kernel whose dispatch returns "no usable
+  device" is a skip, so a lane that hides its device mid-run cannot produce a
+  pass: `HIP_VISIBLE_DEVICES=-1 … --campaign 3 --lane hip` reports
+  `hip proved nothing (3 kernel(s) skipped)`, `result: fail`, exit 1. A lane
+  that could never be set up is named in the verdict instead
+  (`result: pass (spv proved nothing (no lavapipe ICD …); hip verified 2/2)`).
+  A partial skip inside a lane (`compared only 4/6`) is a failure too. Unit
+  tests drive all of this through a fake runner, and forcing the old
+  skip-counts-as-nothing logic makes 7 of them fail.
+- **Generator bug found and fixed:** the first lavapipe campaign reported 16 of
+  200 mismatches. They were all the model's fault, not the backend's: the
+  literal spelling of a signed minimum was rewritten (`-2147483648i32` to
+  `-2147483647i32`), so the emitted source computed a different value than the
+  model, and `-2147483647i32 & 31` is 1 where `-2147483648 & 31` is 0. Both
+  backends agreed with each other and disagreed with the model, and the CPU
+  agreed with them — which is what localised it. The fix spells the minimum as a
+  bitcast of the unsigned literal; a unit test now round-trips every spelling
+  back to its bit pattern and `--ops` uses the extremes. Re-running the 16 seeds
+  gives 16/16 pass. Reproducers from that run were deleted, not reported.
+- **GPU-free tests:** `tools/test_blood_fuzz_gpu.py` (27 tests, part of
+  `just check`) pins determinism, the model's semantics against an independent
+  reference, in-bounds reads for 120 seeds, exactly one store per kernel at
+  `out[gid]`, no division or remainder, bounded loops, the poison invariant, the
+  comparison's four outcomes, and that a missing toolchain is reported as skipped
+  rather than passed.
+- **Limits:** one kernel shape (a single input buffer, a single output slot per
+  work item, one scalar), integers only, no atomics, no shared memory, no wave or
+  WMMA ops, no `break`/`continue`, and at most two loops of at most six
+  iterations. The model is checked against Blood's CPU behaviour only through the
+  probe's edge cases, so a semantics gap both backends share could hide. Runs
+  used `~/.blood/bin/blood` = `v0.0.28-gpu.1`; the pinned fork differs from
+  upstream `dev`, so a clean result here is not evidence about upstream's
+  AMDGCN/SPIR-V lowering. The SPIR-V lane runs on lavapipe (llvmpipe), not on
+  RADV, so it says nothing about the Radeon driver's own compiler.
+- **Not run:** UBSan/ASan on GPU (Blood instruments only linked C), RADV or
+  hardware Vulkan, floats, and any campaign beyond the three above.
 
 ```sh
 # v0.0.28 is upstream's pinned seed compiler; run from the blood checkout.
@@ -155,6 +240,12 @@ DIR/blood build --std-store DIR/std-store
 python3 tools/blood_fuzz.py --blood-bin DIR/blood --self-test
 python3 tools/blood_fuzz.py --blood-bin DIR/blood --families typed --count 1500 \
   --batch-size 10 --seed 800000 --timeout 300 --out-dir OUT
+# GPU lanes (opt-in; needs a GPU-capable compiler, Nix and, for HIP, the GPU lock):
+python3 tools/blood_fuzz_gpu.py --self-test            # device controls, both lanes
+python3 tools/blood_fuzz_gpu.py --ops                 # model semantics vs each device
+python3 tools/blood_fuzz_gpu.py --campaign 200 --lane spv
+python3 tools/blood_fuzz_gpu.py --campaign 50  --lane hip --seed 900000
+# or: just fuzz-gpu, and just fuzz-gpu-run --campaign 200 --lane spv
 ```
 
 ### R03 — Machine-checked equivalence for GGUF block-dequant math

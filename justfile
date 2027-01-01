@@ -97,6 +97,17 @@ test-native:
     lib=${LIBRARY_PATH:-$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib}; \
     BLOOD_CC="$cc" LIBRARY_PATH="$lib" PATH="$HOME/.blood/bin:$PATH" blood test --engine native --tag native
 
+# R02 GPU lanes: differential-fuzz Blood compute kernels against a Python model.
+# Opt-in and GPU-scheduled: lavapipe first (CPU software Vulkan, no GPU lock), then
+# gfx1151 through HIP under the GPU lock. Controls first, then a bounded campaign.
+# See docs/research-experiments.md R02 for what these prove and what they do not.
+fuzz-gpu *args:
+    python3 tools/blood_fuzz_gpu.py --self-test {{args}}
+
+# The same tool with an explicit mode; pass --ops, --campaign N, --lane spv|hip.
+fuzz-gpu-run *args:
+    python3 tools/blood_fuzz_gpu.py {{args}}
+
 # Optional: run pure-Blood SPIR-V kernels on Mesa lavapipe (software Vulkan).
 test-lavapipe:
     out=$(mktemp -d -t vein-lavapipe.XXXXXX) && trap 'rm -rf "$out"' EXIT && \
