@@ -231,6 +231,32 @@ pub struct QEngine {
     pub p_attn_pv: u64,
     pub p_attn_gate: u64,
     pub p_attn_flash: u64,
+    // batched decode pipelines
+    pub p_q4_b2: u64,
+    pub p_q4_b4: u64,
+    pub p_q4_b8: u64,
+    pub p_half_f32_b1: u64,
+    pub p_half_f32_b2: u64,
+    pub p_half_f32_b4: u64,
+    pub p_half_f32_b8: u64,
+    pub p_conv_seq: u64,
+    pub p_gdn_step_seq: u64,
+    pub p_attn_q_seq: u64,
+    pub p_attn_k_seq: u64,
+    pub p_attn_v_seq: u64,
+    pub p_attn_seq: u64,
+    pub p_moe_f32_iq3s_1: u64,
+    pub p_moe_f32_iq3s_2: u64,
+    pub p_moe_f32_iq3s_4: u64,
+    pub p_moe_f32_iq3s_8: u64,
+    pub p_moe_f32_iq4xs_1: u64,
+    pub p_moe_f32_iq4xs_2: u64,
+    pub p_moe_f32_iq4xs_4: u64,
+    pub p_moe_f32_iq4xs_8: u64,
+    pub p_moe_f32_q6k_1: u64,
+    pub p_moe_f32_q6k_2: u64,
+    pub p_moe_f32_q6k_4: u64,
+    pub p_moe_f32_q6k_8: u64,
     // prefill buffers
     pub pre_x: MetalBuf,
     pub pre_xn: MetalBuf,
@@ -351,6 +377,12 @@ pub struct QEngine {
     pub cache_gconv: MetalBuf,
     pub cache_h: MetalBuf,
     pub cache_logits: MetalBuf,
+    pub bkv_b: u64,
+    pub bkv_k: Vec<MetalBuf>,
+    pub bkv_v: Vec<MetalBuf>,
+    pub bgstate: MetalBuf,
+    pub bgconv: MetalBuf,
+    pub bpositions: MetalBuf,
     pub max_ctx: u64,
     pub profile: bool,
     pub prof: Map<u64, f64>,
@@ -658,6 +690,31 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let p_attn_pv = metal_pipe_new(ctx, lib, "q_attn_pv_tensor")?
     let p_attn_gate = metal_pipe_new(ctx, lib, "q_attn_gate_half")?
     let p_attn_flash = metal_pipe_new(ctx, lib, "q_attn_flash")?
+    let p_q4_b2 = metal_pipe_new(ctx, lib, "q_gemv_q4_f32_batch2")?
+    let p_q4_b4 = metal_pipe_new(ctx, lib, "q_gemv_q4_f32_batch4")?
+    let p_q4_b8 = metal_pipe_new(ctx, lib, "q_gemv_q4_f32_batch8")?
+    let p_half_f32_b1 = metal_pipe_new(ctx, lib, "q_gemv_half_f32_batch1")?
+    let p_half_f32_b2 = metal_pipe_new(ctx, lib, "q_gemv_half_f32_batch2")?
+    let p_half_f32_b4 = metal_pipe_new(ctx, lib, "q_gemv_half_f32_batch4")?
+    let p_half_f32_b8 = metal_pipe_new(ctx, lib, "q_gemv_half_f32_batch8")?
+    let p_conv_seq = metal_pipe_new(ctx, lib, "q_conv_silu_seq")?
+    let p_gdn_step_seq = metal_pipe_new(ctx, lib, "q_gdn_step_seq")?
+    let p_attn_q_seq = metal_pipe_new(ctx, lib, "q_attn_q_prep_seq")?
+    let p_attn_k_seq = metal_pipe_new(ctx, lib, "q_attn_k_store_seq")?
+    let p_attn_v_seq = metal_pipe_new(ctx, lib, "q_attn_v_store_seq")?
+    let p_attn_seq = metal_pipe_new(ctx, lib, "q_attn_seq")?
+    let p_moe_f32_iq3s_1 = metal_pipe_new(ctx, lib, "q_moe_iq3s_f32_task1")?
+    let p_moe_f32_iq3s_2 = metal_pipe_new(ctx, lib, "q_moe_iq3s_f32_task2")?
+    let p_moe_f32_iq3s_4 = metal_pipe_new(ctx, lib, "q_moe_iq3s_f32_task4")?
+    let p_moe_f32_iq3s_8 = metal_pipe_new(ctx, lib, "q_moe_iq3s_f32_task8")?
+    let p_moe_f32_iq4xs_1 = metal_pipe_new(ctx, lib, "q_moe_iq4xs_f32_task1")?
+    let p_moe_f32_iq4xs_2 = metal_pipe_new(ctx, lib, "q_moe_iq4xs_f32_task2")?
+    let p_moe_f32_iq4xs_4 = metal_pipe_new(ctx, lib, "q_moe_iq4xs_f32_task4")?
+    let p_moe_f32_iq4xs_8 = metal_pipe_new(ctx, lib, "q_moe_iq4xs_f32_task8")?
+    let p_moe_f32_q6k_1 = metal_pipe_new(ctx, lib, "q_moe_q6k_f32_task1")?
+    let p_moe_f32_q6k_2 = metal_pipe_new(ctx, lib, "q_moe_q6k_f32_task2")?
+    let p_moe_f32_q6k_4 = metal_pipe_new(ctx, lib, "q_moe_q6k_f32_task4")?
+    let p_moe_f32_q6k_8 = metal_pipe_new(ctx, lib, "q_moe_q6k_f32_task8")?
 
     let tok_embd = q_tensor(tensors, "token_embd.weight")?
     let out_w = q_tensor(tensors, "output.weight")?
@@ -995,6 +1052,13 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
         p_q3k, p_q4k, p_mtp_concat_b, p_mtp_concat_one, p_copy, p_bf16, p_combine_b, p_finish_b,
         p_attn_q_b, p_attn_k_b, p_attn_v_b, p_attn_b,
         p_attn_qk_t, p_attn_sm, p_attn_pv, p_attn_gate, p_attn_flash,
+        p_q4_b2, p_q4_b4, p_q4_b8,
+        p_half_f32_b1, p_half_f32_b2, p_half_f32_b4, p_half_f32_b8,
+        p_conv_seq, p_gdn_step_seq,
+        p_attn_q_seq, p_attn_k_seq, p_attn_v_seq, p_attn_seq,
+        p_moe_f32_iq3s_1, p_moe_f32_iq3s_2, p_moe_f32_iq3s_4, p_moe_f32_iq3s_8,
+        p_moe_f32_iq4xs_1, p_moe_f32_iq4xs_2, p_moe_f32_iq4xs_4, p_moe_f32_iq4xs_8,
+        p_moe_f32_q6k_1, p_moe_f32_q6k_2, p_moe_f32_q6k_4, p_moe_f32_q6k_8,
         pre_x, pre_xn, pre_xn_h, pre_proj, pre_z, pre_conv, pre_qn, pre_kn,
         pre_alpha, pre_beta, pre_beta_sig, pre_gate, pre_core, pre_gdn_out, pre_gdn_h,
         pre_out_proj, pre_post_norm, pre_pn_h, pre_kin, pre_vin, pre_qout, pre_gate_out,
@@ -1017,6 +1081,10 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
         cache_gconv: MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 },
         cache_h: MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 },
         cache_logits: MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 },
+        bkv_b: 0u64, bkv_k: Vec.new(), bkv_v: Vec.new(),
+        bgstate: MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 },
+        bgconv: MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 },
+        bpositions: metal_buf_new(ctx, 8u64 * 4u64)?,
         max_ctx,
         profile: false, prof: Map.new(),
         dump_dir: "", dump_pos: 0u64, dump_layer: 0u64,
@@ -1224,6 +1292,31 @@ pub fn q_free(mut e: QEngine) needs { MetalSys } {
     metal_pipe_free(e.p_attn_pv)
     metal_pipe_free(e.p_attn_gate)
     metal_pipe_free(e.p_attn_flash)
+    metal_pipe_free(e.p_q4_b2)
+    metal_pipe_free(e.p_q4_b4)
+    metal_pipe_free(e.p_q4_b8)
+    metal_pipe_free(e.p_half_f32_b1)
+    metal_pipe_free(e.p_half_f32_b2)
+    metal_pipe_free(e.p_half_f32_b4)
+    metal_pipe_free(e.p_half_f32_b8)
+    metal_pipe_free(e.p_conv_seq)
+    metal_pipe_free(e.p_gdn_step_seq)
+    metal_pipe_free(e.p_attn_q_seq)
+    metal_pipe_free(e.p_attn_k_seq)
+    metal_pipe_free(e.p_attn_v_seq)
+    metal_pipe_free(e.p_attn_seq)
+    metal_pipe_free(e.p_moe_f32_iq3s_1)
+    metal_pipe_free(e.p_moe_f32_iq3s_2)
+    metal_pipe_free(e.p_moe_f32_iq3s_4)
+    metal_pipe_free(e.p_moe_f32_iq3s_8)
+    metal_pipe_free(e.p_moe_f32_iq4xs_1)
+    metal_pipe_free(e.p_moe_f32_iq4xs_2)
+    metal_pipe_free(e.p_moe_f32_iq4xs_4)
+    metal_pipe_free(e.p_moe_f32_iq4xs_8)
+    metal_pipe_free(e.p_moe_f32_q6k_1)
+    metal_pipe_free(e.p_moe_f32_q6k_2)
+    metal_pipe_free(e.p_moe_f32_q6k_4)
+    metal_pipe_free(e.p_moe_f32_q6k_8)
     metal_buf_free(e.pre_x)
     metal_buf_free(e.pre_xn)
     metal_buf_free(e.pre_xn_h)
@@ -1343,6 +1436,11 @@ pub fn q_free(mut e: QEngine) needs { MetalSys } {
     if e.cache_gconv.h != 0u64 { metal_buf_free(e.cache_gconv) }
     if e.cache_h.h != 0u64 { metal_buf_free(e.cache_h) }
     if e.cache_logits.h != 0u64 { metal_buf_free(e.cache_logits) }
+    for b in e.bkv_k { if b.h != 0u64 { metal_buf_free(b) } }
+    for b in e.bkv_v { if b.h != 0u64 { metal_buf_free(b) } }
+    if e.bgstate.h != 0u64 { metal_buf_free(e.bgstate) }
+    if e.bgconv.h != 0u64 { metal_buf_free(e.bgconv) }
+    metal_buf_free(e.bpositions)
     metal_lib_free(e.lib)
     metal_buf_free(e.wbuf)
     metal_unmap_file(e.wbuf.ptr, e.mapped)
@@ -2392,6 +2490,31 @@ priv fn q_pipe_name(e: QEngine, pipe: u64) -> str {
     if pipe == e.p_attn_pv { return "attn_pv" }
     if pipe == e.p_attn_gate { return "attn_gate" }
     if pipe == e.p_attn_flash { return "attn_flash" }
+    if pipe == e.p_q4_b2 { return "q4_b2" }
+    if pipe == e.p_q4_b4 { return "q4_b4" }
+    if pipe == e.p_q4_b8 { return "q4_b8" }
+    if pipe == e.p_half_f32_b1 { return "half_b1" }
+    if pipe == e.p_half_f32_b2 { return "half_b2" }
+    if pipe == e.p_half_f32_b4 { return "half_b4" }
+    if pipe == e.p_half_f32_b8 { return "half_b8" }
+    if pipe == e.p_conv_seq { return "conv_seq" }
+    if pipe == e.p_gdn_step_seq { return "gdn_step_seq" }
+    if pipe == e.p_attn_q_seq { return "attn_q_seq" }
+    if pipe == e.p_attn_k_seq { return "attn_k_seq" }
+    if pipe == e.p_attn_v_seq { return "attn_v_seq" }
+    if pipe == e.p_attn_seq { return "attn_seq" }
+    if pipe == e.p_moe_f32_iq3s_1 { return "moe_iq3s_1" }
+    if pipe == e.p_moe_f32_iq3s_2 { return "moe_iq3s_2" }
+    if pipe == e.p_moe_f32_iq3s_4 { return "moe_iq3s_4" }
+    if pipe == e.p_moe_f32_iq3s_8 { return "moe_iq3s_8" }
+    if pipe == e.p_moe_f32_iq4xs_1 { return "moe_iq4xs_1" }
+    if pipe == e.p_moe_f32_iq4xs_2 { return "moe_iq4xs_2" }
+    if pipe == e.p_moe_f32_iq4xs_4 { return "moe_iq4xs_4" }
+    if pipe == e.p_moe_f32_iq4xs_8 { return "moe_iq4xs_8" }
+    if pipe == e.p_moe_f32_q6k_1 { return "moe_q6k_1" }
+    if pipe == e.p_moe_f32_q6k_2 { return "moe_q6k_2" }
+    if pipe == e.p_moe_f32_q6k_4 { return "moe_q6k_4" }
+    if pipe == e.p_moe_f32_q6k_8 { return "moe_q6k_8" }
     "unknown"
 }
 
@@ -2457,6 +2580,712 @@ priv fn q_sync(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed, E
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
     if rc != 0i32 { fail EngineFail { at: 52_030u64 } }
+}
+
+
+priv fn q_batch_zero_states(mut e: QEngine) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    if e.bgstate.h != 0u64 {
+        let n1 = e.bgstate.len / 4u64
+        let gx1 = if n1 <= 1048576u64 { (n1 + 255u64) / 256u64 } else { 4096u64 }
+        let p1 = q_params([n1.to_u32(), (gx1 * 256u64).to_u32()])
+        q_dispatch(mut e, e.p_zero, [e.bgstate.h], [0u64], gx1.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p1[..])?
+    }
+    if e.bgconv.h != 0u64 {
+        let n2 = e.bgconv.len / 4u64
+        let gx2 = if n2 <= 1048576u64 { (n2 + 255u64) / 256u64 } else { 4096u64 }
+        let p2 = q_params([n2.to_u32(), (gx2 * 256u64).to_u32()])
+        q_dispatch(mut e, e.p_zero, [e.bgconv.h], [0u64], gx2.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, p2[..])?
+    }
+}
+
+priv fn q_batch_ensure(mut e: QEngine, B: u64) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    if e.bkv_b >= B && e.bkv_k.len() == e.cfg.n_layer && e.bgstate.h != 0u64 { return () }
+    for b in e.bkv_k { if b.h != 0u64 { metal_buf_free(b) } }
+    for b in e.bkv_v { if b.h != 0u64 { metal_buf_free(b) } }
+    e.bkv_k.clear()
+    e.bkv_v.clear()
+    e.bkv_b = 0u64
+    if e.bgstate.h != 0u64 { metal_buf_free(e.bgstate); e.bgstate = MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 } }
+    if e.bgconv.h != 0u64 { metal_buf_free(e.bgconv); e.bgconv = MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 } }
+    let il: u64 = 0
+    while il < e.cfg.n_layer {
+        let L = e.layers[il]
+        if L.is_recr {
+            e.bkv_k.push(metal_buf_new(e.ctx, 16u64)?)
+            e.bkv_v.push(metal_buf_new(e.ctx, 16u64)?)
+        } else {
+            let bytes = B * e.cfg.n_head_kv * e.max_ctx * e.cfg.head_dim * 2u64
+            e.bkv_k.push(metal_buf_new(e.ctx, bytes)?)
+            e.bkv_v.push(metal_buf_new(e.ctx, bytes)?)
+        }
+        il += 1u64
+    }
+    e.bgstate = metal_buf_new(e.ctx, B * e.gstate.len)?
+    e.bgconv = metal_buf_new(e.ctx, B * e.gconv.len)?
+    q_batch_zero_states(mut e)?
+    e.bkv_b = B
+}
+
+priv fn q_dense_q4_batch(
+    mut e: QEngine,
+    wq4: u64, wq8: u64, is_q4: bool,
+    x: MetalBuf, y: MetalBuf,
+    m: u64, k: u64, B: u64,
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    if is_q4 {
+        let rs = (k / 32u64) * 18u64
+        if B == 1u64 {
+            let p = q_params([m.to_u32(), k.to_u32(), rs.to_u32(), 0u32, 1u32, 0u32])
+            q_dispatch(mut e, e.p_q4, [e.dense_q4.h, x.h, y.h, e.dummy_ids.h], [wq4, 0u64, 0u64, 0u64], ((m + 15u64) / 16u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, p[..])?
+        } else {
+            let p = q_params([m.to_u32(), B.to_u32(), k.to_u32(), rs.to_u32()])
+            let pipe = if B <= 2u64 { e.p_q4_b2 } else if B <= 4u64 { e.p_q4_b4 } else { e.p_q4_b8 }
+            q_dispatch(mut e, pipe, [e.dense_q4.h, x.h, y.h], [wq4, 0u64, 0u64], ((m + 7u64) / 8u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, p[..])?
+        }
+    } else {
+        let rs = (k / 32u64) * 34u64
+        let p = q_params([m.to_u32(), k.to_u32(), rs.to_u32(), 0u32, 1u32, 0u32])
+        let b: u64 = 0
+        while b < B {
+            q_dispatch(mut e, e.p_q8, [e.wbuf.h, x.h, y.h, e.dummy_ids.h], [wq8, b * k * 4u64, b * m * 4u64, 0u64], ((m + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, p[..])?
+            b += 1u64
+        }
+    }
+}
+
+priv fn q_half_f32_pipe(e: QEngine, B: u64) -> u64 {
+    if B <= 1u64 { return e.p_half_f32_b1 }
+    if B <= 2u64 { return e.p_half_f32_b2 }
+    if B <= 4u64 { return e.p_half_f32_b4 }
+    e.p_half_f32_b8
+}
+
+priv fn q_moe_f32_task_pipe(e: QEngine, q: u64, B: u64) -> u64 {
+    let n = if B <= 1u64 { 1u64 } else if B <= 2u64 { 2u64 } else if B <= 4u64 { 4u64 } else { 8u64 }
+    if q == 21u64 {
+        if n == 1u64 { return e.p_moe_f32_iq3s_1 }
+        if n == 2u64 { return e.p_moe_f32_iq3s_2 }
+        if n == 4u64 { return e.p_moe_f32_iq3s_4 }
+        return e.p_moe_f32_iq3s_8
+    }
+    if q == 23u64 {
+        if n == 1u64 { return e.p_moe_f32_iq4xs_1 }
+        if n == 2u64 { return e.p_moe_f32_iq4xs_2 }
+        if n == 4u64 { return e.p_moe_f32_iq4xs_4 }
+        return e.p_moe_f32_iq4xs_8
+    }
+    if n == 1u64 { return e.p_moe_f32_q6k_1 }
+    if n == 2u64 { return e.p_moe_f32_q6k_2 }
+    if n == 4u64 { return e.p_moe_f32_q6k_4 }
+    e.p_moe_f32_q6k_8
+}
+
+priv fn q_moe_f32_task_b(
+    mut e: QEngine,
+    pipe: u64, w: u64,
+    x: MetalBuf, y: MetalBuf,
+    m: u64, k: u64,
+    row_stride: u64, expert_bytes: u64,
+    n_slots: u64, x_stride: u64,
+    task_grid: u64, slot_x: u64,
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let p = q_params([m.to_u32(), k.to_u32(), row_stride.to_u32(), expert_bytes.to_u32(), n_slots.to_u32(), x_stride.to_u32(), task_grid.to_u32(), slot_x.to_u32()])
+    let gx = ((m + 3u64) / 4u64).to_u32()
+    q_dispatch(mut e, pipe,
+        [e.wbuf.h, x.h, y.h, e.pre_task_expert.h, e.pre_task_start.h, e.pre_task_count.h, e.pre_sorted_q.h, e.pre_task_n.h],
+        [w, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        gx, task_grid.to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
+}
+
+priv fn q_dense_batch_b(
+    mut e: QEngine,
+    wq4: u64, wq8: u64, is_q4: bool,
+    xf32: MetalBuf, xh: MetalBuf, y: MetalBuf,
+    m: u64, k: u64, B: u64,
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let _ = xh
+    q_dense_q4_batch(mut e, wq4, wq8, is_q4, xf32, y, m, k, B)?
+}
+
+priv fn q_moe_t8_b(
+    mut e: QEngine,
+    pipe: u64, w: u64,
+    x: MetalBuf, y: MetalBuf,
+    m: u64, k: u64,
+    row_stride: u64, expert_bytes: u64,
+    total_slots: u64, out_half: u64,
+) -> () needs { MetalSys } fails { std.Malformed, EngineFail } {
+    let p = q_params([m.to_u32(), k.to_u32(), row_stride.to_u32(), expert_bytes.to_u32(), total_slots.to_u32(), 0u32, out_half.to_u32(), 0u32])
+    q_dispatch(mut e, pipe,
+        [e.wbuf.h, x.h, y.h, e.pre_task_expert.h, e.pre_task_start.h, e.pre_task_count.h, e.pre_task_n.h],
+        [w, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        ((m + 63u64) / 64u64).to_u32(), total_slots.to_u32(), 1u32, 128u32, 1u32, 1u32, p[..])?
+}
+
+/// Batched decode: one token per sequence (B <= 8), each sequence with its own
+/// GDN/conv state, KV cache and position. Dense projections and MoE tasks reuse
+/// weights across the B activations while keeping B=1 f32 activation order.
+/// Requires an active command buffer. If `want_logits`, writes `logits_all`
+/// [B, n_vocab] f32 and optionally `argmax_out` [B] u32.
+pub fn q_decode_batch(
+    mut e: QEngine,
+    tokens: [u32], positions: [u64], n_tokens: u64,
+    logits_all: MetalBuf, argmax_out: MetalBuf,
+    want_logits: bool, want_argmax: bool,
+) -> () needs { MetalSys, std.Unsafe } fails { std.Malformed, EngineFail } {
+    if n_tokens == 0u64 || n_tokens > 8u64 || tokens.len() < n_tokens || positions.len() < n_tokens {
+        fail std.Malformed { at: 52_470u64 }
+    }
+    let B = n_tokens
+    let cfg = e.cfg
+    let n_embd = cfg.n_embd
+    let n_slots = cfg.n_expert_used
+    let n_ff_exp = cfg.n_ff_exp
+    let n_ssm = cfg.ssm_k_heads * cfg.ssm_state * 2u64 + cfg.ssm_inner
+    let qk_dim = cfg.ssm_k_heads * cfg.ssm_state
+    let v_heads = cfg.ssm_v_heads
+    let hd_v = cfg.ssm_inner / v_heads
+    let qrows = cfg.n_head * cfg.head_dim
+    let krows = cfg.n_head_kv * cfg.head_dim
+    let total_slots = B * n_slots
+    let she = cfg.n_ff_shexp
+    q_batch_ensure(mut e, B)?
+    let i: u64 = 0
+    while i < B {
+        if positions[i] >= e.max_ctx { fail std.Malformed { at: 52_471u64 } }
+        metal_write_u32(e.pre_ids, i * 4u64, tokens[i])
+        metal_write_u32(e.bpositions, i * 4u64, positions[i].to_u32())
+        i += 1u64
+    }
+    let ep = q_params([B.to_u32(), n_embd.to_u32(), e.tok_embd_rs.to_u32(), 0u32])
+    q_dispatch(mut e, e.p_embed_b, [e.wbuf.h, e.pre_ids.h, e.pre_x.h], [e.tok_embd, 0u64, 0u64], ((B * n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ep[..])?
+
+    let il: u64 = 0
+    while il < cfg.n_layer {
+        let L = e.layers[il]
+        let nhp = q_params([n_embd.to_u32(), cfg.eps.to_bits(), 0u32])
+        q_dispatch(mut e, e.p_norm_h, [e.pre_x.h, e.wbuf.h, e.pre_xn.h, e.pre_xn_h.h], [0u64, L.attn_norm, 0u64, 0u64], B.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, nhp[..])?
+
+        if L.is_recr {
+            q_dense_batch_b(mut e, L.d_wqkv, L.wqkv, cfg.q4_mask & 1u64 != 0u64, e.pre_xn, e.pre_xn_h, e.pre_proj, n_ssm, n_embd, B)?
+            q_dense_batch_b(mut e, L.d_wgate, L.wgate, cfg.q4_mask & 2u64 != 0u64, e.pre_xn, e.pre_xn_h, e.pre_z, cfg.ssm_inner, n_embd, B)?
+            let conv_stride = e.gconv.len / 4u64
+            let cp = q_params([n_ssm.to_u32(), conv_stride.to_u32(), (B * n_ssm).to_u32(), 0u32])
+            q_dispatch(mut e, e.p_conv_seq, [e.pre_proj.h, e.bgconv.h, e.wbuf.h, e.pre_conv.h], [0u64, L.gconv_off, L.conv_w, 0u64], ((B * n_ssm + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, cp[..])?
+            q_gemm_f32_b(mut e, L.walpha, e.pre_xn, e.pre_alpha, v_heads, n_embd, B)?
+            q_gemm_f32_b(mut e, L.wbeta, e.pre_xn, e.pre_beta, v_heads, n_embd, B)?
+            let l2p = q_params([cfg.ssm_k_heads.to_u32(), cfg.ssm_state.to_u32(), cfg.eps.to_bits(), B.to_u32(), n_ssm.to_u32(), qk_dim.to_u32()])
+            q_dispatch(mut e, e.p_l2_b, [e.pre_conv.h, e.pre_qn.h, e.pre_kn.h], [0u64, 0u64, 0u64], cfg.ssm_k_heads.to_u32(), B.to_u32(), 1u32, 128u32, 1u32, 1u32, l2p[..])?
+            let ggp = q_params([v_heads.to_u32(), B.to_u32(), 0u32, 0u32])
+            q_dispatch(mut e, e.p_gdn_gate_b, [e.pre_alpha.h, e.pre_beta.h, e.wbuf.h, e.wbuf.h, e.pre_beta_sig.h, e.pre_gate.h],
+                [0u64, 0u64, L.ssm_a, L.ssm_dt, 0u64, 0u64], ((B * v_heads + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ggp[..])?
+            let v_off = (qk_dim * 2u64) * 4u64
+            let gs_stride = e.gstate.len / 2u64
+            let gsp = q_params([v_heads.to_u32(), cfg.ssm_k_heads.to_u32(), cfg.ssm_state.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.ssm_state.to_f32())), qk_dim.to_u32(), gs_stride.to_u32(), n_ssm.to_u32(), cfg.ssm_inner.to_u32()])
+            q_dispatch(mut e, e.p_gdn_step_seq, [e.pre_qn.h, e.pre_kn.h, e.pre_conv.h, e.pre_beta_sig.h, e.pre_gate.h, e.bgstate.h, e.pre_core.h],
+                [0u64, 0u64, v_off, 0u64, 0u64, L.gstate_off, 0u64], v_heads.to_u32(), B.to_u32(), 1u32, 128u32, 1u32, 1u32, gsp[..])?
+            let ngp = q_params([v_heads.to_u32(), hd_v.to_u32(), cfg.eps.to_bits(), B.to_u32(), 1u32, 0u32, 0u32, 0u32])
+            q_dispatch(mut e, e.p_gdn_norm_b, [e.pre_core.h, e.pre_z.h, e.wbuf.h, e.pre_gdn_out.h, e.pre_gdn_h.h],
+                [0u64, 0u64, L.ssm_norm, 0u64, 0u64], v_heads.to_u32(), B.to_u32(), 1u32, 128u32, 1u32, 1u32, ngp[..])?
+            q_dense_batch_b(mut e, L.d_ssm_out, L.ssm_out, cfg.q4_mask & 4u64 != 0u64, e.pre_gdn_out, e.pre_gdn_h, e.pre_out_proj, n_embd, cfg.ssm_inner, B)?
+        } else {
+            q_dense_batch_b(mut e, L.d_wq, L.wq, cfg.q4_mask & 8u64 != 0u64, e.pre_xn, e.pre_xn_h, e.pre_proj, qrows * 2u64, n_embd, B)?
+            q_dense_batch_b(mut e, L.d_wk, L.wk, cfg.q4_mask & 8u64 != 0u64, e.pre_xn, e.pre_xn_h, e.pre_kin, krows, n_embd, B)?
+            q_dense_batch_b(mut e, L.d_wv, L.wv, cfg.q4_mask & 8u64 != 0u64, e.pre_xn, e.pre_xn_h, e.pre_vin, krows, n_embd, B)?
+            let seq_stride = cfg.n_head_kv * e.max_ctx * cfg.head_dim
+            let aqp = q_params([cfg.n_head.to_u32(), cfg.head_dim.to_u32(), cfg.n_rot.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(cfg.rope_base.to_f32()), cfg.eps.to_bits(), (cfg.head_dim * 2u64).to_u32(), cfg.n_head_kv.to_u32(), seq_stride.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_attn_q_seq, [e.pre_proj.h, e.wbuf.h, e.pre_qout.h, e.pre_gate_out.h, e.bpositions.h],
+                [0u64, L.q_norm, 0u64, 0u64, 0u64], cfg.n_head.to_u32(), B.to_u32(), 1u32, 256u32, 1u32, 1u32, aqp[..])?
+            q_dispatch(mut e, e.p_attn_k_seq, [e.pre_kin.h, e.wbuf.h, e.bkv_k[il].h, e.bpositions.h],
+                [0u64, L.k_norm, 0u64, 0u64], cfg.n_head_kv.to_u32(), B.to_u32(), 1u32, 256u32, 1u32, 1u32, aqp[..])?
+            q_dispatch(mut e, e.p_attn_v_seq, [e.pre_vin.h, e.bkv_v[il].h, e.bpositions.h],
+                [0u64, 0u64, 0u64], cfg.n_head_kv.to_u32(), B.to_u32(), 1u32, 256u32, 1u32, 1u32, aqp[..])?
+            let atp = q_params([cfg.n_head.to_u32(), cfg.n_head_kv.to_u32(), cfg.head_dim.to_u32(), e.max_ctx.to_u32(), std.f32.to_bits(1.0f32 / std.f32.sqrt(cfg.head_dim.to_f32())), 0u32, seq_stride.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_attn_seq, [e.pre_qout.h, e.pre_gate_out.h, e.bkv_k[il].h, e.bkv_v[il].h, e.pre_attn_out.h, e.bpositions.h],
+                [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], cfg.n_head.to_u32(), B.to_u32(), 1u32, 32u32, 1u32, 1u32, atp[..])?
+            q_dense_batch_b(mut e, L.d_wo, L.wo, cfg.q4_mask & 8u64 != 0u64, e.pre_attn_out, e.pre_attn_h, e.pre_out_proj, n_embd, qrows, B)?
+        }
+        let nap = q_params([n_embd.to_u32(), cfg.eps.to_bits(), 0u32])
+        q_dispatch(mut e, e.p_norm_add_h, [e.pre_x.h, e.pre_out_proj.h, e.wbuf.h, e.pre_post_norm.h, e.pre_pn_h.h],
+            [0u64, 0u64, L.post_norm, 0u64, 0u64], B.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, nap[..])?
+
+        let rhp = q_params([cfg.n_expert.to_u32(), B.to_u32(), n_embd.to_u32(), (n_embd * 2u64).to_u32(), 0u32, n_embd.to_u32(), 0u32, 0u32])
+        q_dispatch(mut e, q_half_f32_pipe(e, B), [e.router_h.h, e.pre_post_norm.h, e.pre_router_logits.h],
+            [L.router_h_off, 0u64, 0u64], ((cfg.n_expert + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, rhp[..])?
+        let rsp = q_params([cfg.n_expert.to_u32(), n_slots.to_u32(), 0u32, 0u32])
+        q_dispatch(mut e, e.p_router_sel_b, [e.pre_router_logits.h, e.pre_router_ids.h, e.pre_router_wts.h],
+            [0u64, 0u64, 0u64], B.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, rsp[..])?
+
+        let zp = q_params([256u32, 256u32])
+        q_dispatch(mut e, e.p_zero, [e.pre_hist.h], [0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, zp[..])?
+        let mtp = q_params([8u32, 0u32, 0u32, 0u32, n_slots.to_u32(), 0u32, 0u32, total_slots.to_u32()])
+        q_dispatch(mut e, e.p_hist, [e.pre_router_ids.h, e.pre_hist.h], [0u64, 0u64], ((total_slots + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mtp[..])?
+        q_dispatch(mut e, e.p_build_tasks, [e.pre_hist.h, e.pre_cursor.h, e.pre_task_expert.h, e.pre_task_start.h, e.pre_task_count.h, e.pre_task_n.h],
+            [0u64, 0u64, 0u64, 0u64, 0u64, 0u64], 1u32, 1u32, 1u32, 256u32, 1u32, 1u32, mtp[..])?
+        q_dispatch(mut e, e.p_scatter, [e.pre_router_ids.h, e.pre_cursor.h, e.pre_sorted_q.h, e.pre_q_pos.h],
+            [0u64, 0u64, 0u64, 0u64], ((total_slots + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mtp[..])?
+        let swtot = total_slots * n_ff_exp
+        let swp = q_params([swtot.to_u32(), 0u32])
+        if B >= 2u64 {
+            let gp = q_params([n_embd.to_u32(), n_slots.to_u32(), total_slots.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_gather_x, [e.pre_pn_h.h, e.pre_sorted_q.h, e.pre_gather_h.h],
+                [0u64, 0u64, 0u64], ((total_slots * (n_embd / 4u64) + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, gp[..])?
+            q_moe_t8_b(mut e, q_moe_t_pipe(e, L.gate_q, 8u64), L.gate_exps, e.pre_gather_h, e.pre_gate_buf, n_ff_exp, n_embd, L.gate_rs, L.gate_eb, total_slots, 0u64)?
+            q_moe_t8_b(mut e, q_moe_t_pipe(e, L.up_q, 8u64), L.up_exps, e.pre_gather_h, e.pre_up_buf, n_ff_exp, n_embd, L.up_rs, L.up_eb, total_slots, 0u64)?
+            q_dispatch(mut e, e.p_swiglu_h, [e.pre_gate_buf.h, e.pre_up_buf.h, e.pre_act_h.h], [0u64, 0u64, 0u64],
+                ((swtot + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp[..])?
+            q_moe_t8_b(mut e, q_moe_t_pipe(e, L.down_q, 8u64), L.down_exps, e.pre_act_h, e.pre_moe_part, n_embd, n_ff_exp, L.down_rs, L.down_eb, total_slots, 1u64)?
+            let mcp = q_params([n_embd.to_u32(), n_slots.to_u32(), B.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_combine_b, [e.pre_moe_part.h, e.pre_router_wts.h, e.pre_q_pos.h, e.pre_moe_out.h],
+                [0u64, 0u64, 0u64, 0u64], ((B * (n_embd / 4u64) + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, mcp[..])?
+        } else {
+            let gate_pipe = q_moe_f32_task_pipe(e, L.gate_q, B)
+            let up_pipe = q_moe_f32_task_pipe(e, L.up_q, B)
+            let down_pipe = q_moe_f32_task_pipe(e, L.down_q, B)
+            q_moe_f32_task_b(mut e, gate_pipe, L.gate_exps, e.pre_post_norm, e.pre_gate_buf, n_ff_exp, n_embd, L.gate_rs, L.gate_eb, n_slots, n_embd, total_slots, 0u64)?
+            q_moe_f32_task_b(mut e, up_pipe, L.up_exps, e.pre_post_norm, e.pre_up_buf, n_ff_exp, n_embd, L.up_rs, L.up_eb, n_slots, n_embd, total_slots, 0u64)?
+            q_dispatch(mut e, e.p_swiglu, [e.pre_gate_buf.h, e.pre_up_buf.h, e.pre_act_buf.h], [0u64, 0u64, 0u64],
+                ((swtot + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp[..])?
+            q_moe_f32_task_b(mut e, down_pipe, L.down_exps, e.pre_act_buf, e.pre_moe_part, n_embd, n_ff_exp, L.down_rs, L.down_eb, n_slots, n_ff_exp, total_slots, 1u64)?
+            let ctp = q_params([n_embd.to_u32(), n_slots.to_u32(), B.to_u32(), 0u32])
+            q_dispatch(mut e, e.p_combine_tokens, [e.pre_moe_part.h, e.pre_router_wts.h, e.pre_moe_out.h], [0u64, 0u64, 0u64],
+                ((B * n_embd + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, ctp[..])?
+        }
+
+        let q4s = cfg.q4_mask & 16u64 != 0u64
+        q_dense_batch_b(mut e, L.d_shexp_gate, L.shexp_gate, q4s, e.pre_post_norm, e.pre_pn_h, e.pre_shexp1, she, n_embd, B)?
+        q_dense_batch_b(mut e, L.d_shexp_up, L.shexp_up, q4s, e.pre_post_norm, e.pre_pn_h, e.pre_shexp2, she, n_embd, B)?
+        let she_tot = B * she
+        let swp2 = q_params([she_tot.to_u32(), 0u32])
+        q_dispatch(mut e, e.p_swiglu, [e.pre_shexp1.h, e.pre_shexp2.h, e.pre_shexp1.h], [0u64, 0u64, 0u64],
+            ((she_tot + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, swp2[..])?
+        q_dense_batch_b(mut e, L.d_shexp_down, L.shexp_down, q4s, e.pre_shexp1, e.pre_shexp_h, e.pre_shexp_down, n_embd, she, B)?
+        let fp = q_params([n_embd.to_u32(), B.to_u32(), 0u32, 0u32])
+        q_dispatch(mut e, e.p_finish_b, [e.wbuf.h, e.pre_post_norm.h, e.pre_moe_out.h, e.pre_shexp_down.h, e.pre_x.h],
+            [L.shexp_gate_w, 0u64, 0u64, 0u64, 0u64], B.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, fp[..])?
+        il += 1u64
+    }
+
+    let nhf = q_params([n_embd.to_u32(), cfg.eps.to_bits(), 0u32])
+    q_dispatch(mut e, e.p_norm_h, [e.pre_x.h, e.wbuf.h, e.pre_xn.h, e.pre_xn_h.h], [0u64, e.output_norm, 0u64, 0u64], B.to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, nhf[..])?
+    if want_logits {
+        if cfg.head_q4 {
+            let rs = e.head_q4_rs
+            if B == 1u64 {
+                let hp = q_params([cfg.n_vocab.to_u32(), n_embd.to_u32(), rs.to_u32(), 0u32, 1u32, 0u32])
+                q_dispatch(mut e, e.p_q4, [e.head_q4.h, e.pre_xn.h, logits_all.h, e.dummy_ids.h], [0u64, 0u64, 0u64, 0u64],
+                    ((cfg.n_vocab + 15u64) / 16u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+            } else {
+                let hp = q_params([cfg.n_vocab.to_u32(), B.to_u32(), n_embd.to_u32(), rs.to_u32()])
+                let pipe = if B <= 2u64 { e.p_q4_b2 } else if B <= 4u64 { e.p_q4_b4 } else { e.p_q4_b8 }
+                q_dispatch(mut e, pipe, [e.head_q4.h, e.pre_xn.h, logits_all.h], [0u64, 0u64, 0u64],
+                    ((cfg.n_vocab + 7u64) / 8u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+            }
+        } else {
+            let b: u64 = 0
+            while b < B {
+                let hp = q_params([cfg.n_vocab.to_u32(), n_embd.to_u32(), e.head_q8_rs.to_u32(), 0u32, 1u32, 0u32])
+                q_dispatch(mut e, e.p_q8, [e.head_q8.h, e.pre_xn.h, logits_all.h, e.dummy_ids.h], [0u64, b * n_embd * 4u64, b * cfg.n_vocab * 4u64, 0u64],
+                    ((cfg.n_vocab + 3u64) / 4u64).to_u32(), 1u32, 1u32, 128u32, 1u32, 1u32, hp[..])?
+                b += 1u64
+            }
+        }
+        if want_argmax {
+            let n = cfg.n_vocab
+            let ap = q_params([n.to_u32(), 256u32, 0u32, 0u32])
+            let row: u64 = 0
+            while row < B {
+                q_dispatch(mut e, e.p_argmax_partial, [logits_all.h, e.am_vals.h, e.am_idxs.h], [row * n * 4u64, 0u64, 0u64],
+                    256u32, 1u32, 1u32, 256u32, 1u32, 1u32, ap[..])?
+                q_dispatch(mut e, e.p_argmax_final, [e.am_vals.h, e.am_idxs.h, argmax_out.h], [0u64, 0u64, row * 4u64],
+                    1u32, 1u32, 1u32, 32u32, 1u32, 1u32, ap[..])?
+                row += 1u64
+            }
+        }
+    }
+}
+
+priv fn q_bdecode_time(mut e: QEngine, B: u64, token: u32, reps: u64, logits_all: MetalBuf, argmax_out: MetalBuf) -> (f64, f64) needs { MetalSys, std.Unsafe, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
+    let tokens: Vec<u32> = Vec.new()
+    let positions: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < B {
+        tokens.push(token)
+        positions.push(0u64)
+        i += 1u64
+    }
+    let w: u64 = 0
+    while w < 8u64 {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        if B == 1u64 {
+            q_forward(mut e, token, w)?
+        } else {
+            i = 0u64
+            while i < B { positions[i] = w; i += 1u64 }
+            q_decode_batch(mut e, tokens[..], positions[..], B, logits_all, argmax_out, true, false)?
+        }
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rcw != 0i32 { fail EngineFail { at: 52_480u64 } }
+        w += 1u64
+    }
+    let t0 = std.sys.Clock.now()
+    let gpu_ns: u64 = 0
+    let r: u64 = 0
+    while r < reps {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        if B == 1u64 {
+            q_forward(mut e, token, 8u64 + r)?
+        } else {
+            i = 0u64
+            while i < B { positions[i] = 8u64 + r; i += 1u64 }
+            q_decode_batch(mut e, tokens[..], positions[..], B, logits_all, argmax_out, true, false)?
+        }
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rc != 0i32 { fail EngineFail { at: 52_481u64 } }
+        gpu_ns += (MetalSys.vm_cmd_gpu_ms(e.ctx.h) * 1.0e6).to_u64()
+        r += 1u64
+    }
+    let t1 = std.sys.Clock.now()
+    let ms = (t1 - t0).to_f64() / 1.0e6 / reps.to_f64()
+    let gpu_ms = gpu_ns.to_f64() / 1.0e6 / reps.to_f64()
+    (ms, gpu_ms)
+}
+
+/// Benchmark batched decode aggregate throughput at B = 1, 2, 4, 8 with the
+/// same token per sequence (best case: dense and collided MoE weights shared).
+pub fn qwen_batch_decode_bench(model_path: str, ids_path: str, reps: u64, shader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
+    let ids = q_read_ids(ids_path)?
+    let token = if ids.len() > 0u64 { ids[0] } else { 2u32 }
+    let need = 16u64 + reps
+    let ctx = if need <= 512u64 { 512u64 } else { ((need + 31u64) / 32u64) * 32u64 }
+    let e = q_load(model_path, shader_path, ctx)?
+    let logits_all = metal_buf_new(e.ctx, 8u64 * e.cfg.n_vocab * 4u64)?
+    let argmax_out = metal_buf_new(e.ctx, 8u64 * 4u64)?
+    let out = "batched decode bench token="
+    out.push_u64(token.to_u64())
+    out.push(" reps=")
+    out.push_u64(reps)
+    out.push(" (same token per sequence: dense + collided MoE weights shared)\n")
+    let (ms1, gpu1) = q_bdecode_time(mut e, 1u64, token, reps, logits_all, argmax_out)?
+    let tps1 = 1000.0 / ms1
+    let line1 = "B=1 ms_per_step="
+    std.text.push_f64(mut line1, ms1, 3u8)
+    line1.push(" ms_per_token=")
+    std.text.push_f64(mut line1, ms1, 3u8)
+    line1.push(" gpu_ms_per_step=")
+    std.text.push_f64(mut line1, gpu1, 3u8)
+    line1.push(" host_ms_per_step=")
+    std.text.push_f64(mut line1, ms1 - gpu1, 3u8)
+    line1.push(" tps=")
+    std.text.push_f64(mut line1, tps1, 2u8)
+    line1.push(" speedup=1.00\n")
+    out.push(line1)
+    let B: u64 = 2u64
+    while B <= 8u64 {
+        let (ms, gpu) = q_bdecode_time(mut e, B, token, reps, logits_all, argmax_out)?
+        let tps = B.to_f64() * 1000.0 / ms
+        let line = "B="
+        line.push_u64(B)
+        line.push(" ms_per_step=")
+        std.text.push_f64(mut line, ms, 3u8)
+        line.push(" ms_per_token=")
+        std.text.push_f64(mut line, ms / B.to_f64(), 3u8)
+        line.push(" gpu_ms_per_step=")
+        std.text.push_f64(mut line, gpu, 3u8)
+        line.push(" host_ms_per_step=")
+        std.text.push_f64(mut line, ms - gpu, 3u8)
+        line.push(" tps=")
+        std.text.push_f64(mut line, tps, 2u8)
+        line.push(" speedup=")
+        std.text.push_f64(mut line, tps / tps1, 2u8)
+        line.push("\n")
+        out.push(line)
+        B *= 2u64
+    }
+    metal_buf_free(logits_all)
+    metal_buf_free(argmax_out)
+    q_free(mut e)
+    out
+}
+
+/// Verify batched decode logits/greedy parity vs B=1 decode for B = 1, 2, 4, 8.
+pub fn qwen_batch_decode_check(model_path: str, ids_path: str, shader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
+    let ids = q_read_ids(ids_path)?
+    let N = if ids.len() > 64u64 { 64u64 } else { ids.len() }
+    if N == 0u64 { fail std.Malformed { at: 52_490u64 } }
+    let e = q_load(model_path, shader_path, 512u64)?
+    let vocab = e.cfg.n_vocab
+    let steps: u64 = 4u64
+    let base_logits: Vec<MetalBuf> = Vec.new()
+    let s: u64 = 0
+    while s < steps {
+        base_logits.push(metal_buf_new(e.ctx, vocab * 4u64)?)
+        s += 1u64
+    }
+    let base_tok: Vec<u32> = Vec.new()
+    let p: u64 = 0
+    while p < N {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_forward(mut e, ids[p], p)?
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rc != 0i32 { fail EngineFail { at: 52_491u64 } }
+        p += 1u64
+    }
+    let cur: u32 = 2u32
+    let st: u64 = 0
+    while st < steps {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        if st > 0u64 {
+            q_forward(mut e, cur, N + st - 1u64)?
+        }
+        q_argmax(mut e)?
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rc != 0i32 { fail EngineFail { at: 52_492u64 } }
+        let tok = metal_read_u32(e.am_out, 0u64)
+        base_tok.push(tok)
+        MetalSys.vm_copy_bytes(base_logits[st].ptr, e.logits.ptr, e.logits.len)
+        cur = tok
+        st += 1u64
+    }
+    let logits_all = metal_buf_new(e.ctx, 8u64 * vocab * 4u64)?
+    let argmax_out = metal_buf_new(e.ctx, 8u64 * 4u64)?
+    let out = "batched decode check N="
+    out.push_u64(N)
+    out.push(" steps=")
+    out.push_u64(steps)
+    out.push("\n")
+    let B: u64 = 1u64
+    while B <= 8u64 {
+        let tokens: Vec<u32> = Vec.new()
+        let positions: Vec<u64> = Vec.new()
+        let i: u64 = 0
+        while i < B {
+            tokens.push(2u32)
+            positions.push(0u64)
+            i += 1u64
+        }
+        // fresh batch state
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_batch_ensure(mut e, B)?
+        q_batch_zero_states(mut e)?
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rcz = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rcz != 0i32 { fail EngineFail { at: 52_493u64 } }
+        let p2: u64 = 0
+        while p2 < N {
+            i = 0u64
+            while i < B {
+                tokens[i] = ids[p2]
+                positions[i] = p2
+                i += 1u64
+            }
+            let last = p2 + 1u64 == N
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            q_decode_batch(mut e, tokens[..], positions[..], B, logits_all, argmax_out, last, last)?
+            let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+            let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+            if rc != 0i32 { fail EngineFail { at: 52_494u64 } }
+            p2 += 1u64
+        }
+        let worst: f64 = 0.0
+        let greedy_ok = true
+        let st2: u64 = 0
+        while st2 < steps {
+            if st2 > 0u64 {
+                i = 0u64
+                while i < B {
+                    tokens[i] = base_tok[st2 - 1u64]
+                    positions[i] = N + st2 - 1u64
+                    i += 1u64
+                }
+                MetalSys.vm_cmd_begin(e.ctx.h)
+                q_decode_batch(mut e, tokens[..], positions[..], B, logits_all, argmax_out, true, true)?
+                let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+                let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+                if rc != 0i32 { fail EngineFail { at: 52_495u64 } }
+            }
+            let want = base_tok[st2]
+            let row: u64 = 0
+            while row < B {
+                let got = metal_read_u32(argmax_out, row * 4u64)
+                if got != want { greedy_ok = false }
+                let v: u64 = 0
+                while v < vocab {
+                    let d = metal_read_f32(logits_all, (row * vocab + v) * 4u64).to_f64() - metal_read_f32(base_logits[st2], v * 4u64).to_f64()
+                    let ad = if d < 0.0 { 0.0 - d } else { d }
+                    if ad > worst { worst = ad }
+                    v += 1u64
+                }
+                row += 1u64
+            }
+            st2 += 1u64
+        }
+        let line = "B="
+        line.push_u64(B)
+        line.push(" maxdiff=")
+        std.text.push_f64(mut line, worst, 9u8)
+        line.push(" greedy=")
+        if greedy_ok { line.push("ok") } else { line.push("FAIL") }
+        line.push("\n")
+        out.push(line)
+        B *= 2u64
+    }
+    // Mixed B=2: different tokens, positions, and lengths (seq1 starts with a
+    // K-token prefix copied from the single-sequence reference state/KV).
+    let K: u64 = 5u64
+    let ids2: Vec<u32> = Vec.new()
+    let ip: u64 = 0
+    while ip < K + N {
+        ids2.push(ids[((ip * 3u64 + 1u64) % N)])
+        ip += 1u64
+    }
+    let base2_logits: Vec<MetalBuf> = Vec.new()
+    let s2: u64 = 0
+    while s2 < steps {
+        base2_logits.push(metal_buf_new(e.ctx, vocab * 4u64)?)
+        s2 += 1u64
+    }
+    let base2_tok: Vec<u32> = Vec.new()
+    // Fresh batch state B=2 (slot 0 zero, slot 1 filled below)
+    MetalSys.vm_cmd_begin(e.ctx.h)
+    q_batch_ensure(mut e, 2u64)?
+    q_batch_zero_states(mut e)?
+    let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+    let rcz2 = MetalSys.vm_cmd_wait(e.ctx.h)
+    if rcz2 != 0i32 { fail EngineFail { at: 52_496u64 } }
+    q_reset(mut e)?
+    // seq1 reference prefix K tokens
+    ip = 0u64
+    while ip < K {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_forward(mut e, ids2[ip], ip)?
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rc != 0i32 { fail EngineFail { at: 52_497u64 } }
+        ip += 1u64
+    }
+    // copy reference GDN/conv state and KV into batch slot 1
+    MetalSys.vm_copy_bytes(e.bgstate.ptr + e.gstate.len, e.gstate.ptr, e.gstate.len)
+    MetalSys.vm_copy_bytes(e.bgconv.ptr + e.gconv.len, e.gconv.ptr, e.gconv.len)
+    let c_il: u64 = 0
+    while c_il < e.cfg.n_layer {
+        let Lc = e.layers[c_il]
+        if !Lc.is_recr {
+            let hd = e.cfg.head_dim
+            let maxc = e.max_ctx
+            let kvh = e.cfg.n_head_kv
+            let seq_stride = kvh * maxc * hd * 2u64
+            let h: u64 = 0
+            while h < kvh {
+                let src = e.kv_k[c_il].ptr + h * maxc * hd * 2u64
+                let dst = e.bkv_k[c_il].ptr + seq_stride + h * maxc * hd * 2u64
+                MetalSys.vm_copy_bytes(dst, src, K * hd * 2u64)
+                let srcv = e.kv_v[c_il].ptr + h * maxc * hd * 2u64
+                let dstv = e.bkv_v[c_il].ptr + seq_stride + h * maxc * hd * 2u64
+                MetalSys.vm_copy_bytes(dstv, srcv, K * hd * 2u64)
+                h += 1u64
+            }
+        }
+        c_il += 1u64
+    }
+    // continue seq1 reference through K+N tokens, then greedy steps
+    ip = K
+    while ip < K + N {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_forward(mut e, ids2[ip], ip)?
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rc != 0i32 { fail EngineFail { at: 52_498u64 } }
+        ip += 1u64
+    }
+    let cur2: u32 = 2u32
+    let st3: u64 = 0
+    while st3 < steps {
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        if st3 > 0u64 { q_forward(mut e, cur2, K + N + st3 - 1u64)? }
+        q_argmax(mut e)?
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rc != 0i32 { fail EngineFail { at: 52_499u64 } }
+        let tok2 = metal_read_u32(e.am_out, 0u64)
+        base2_tok.push(tok2)
+        MetalSys.vm_copy_bytes(base2_logits[st3].ptr, e.logits.ptr, e.logits.len)
+        cur2 = tok2
+        st3 += 1u64
+    }
+    // batched run: seq0 ids[0..N), seq1 ids2[K..K+N) at offset K
+    let mtoks: Vec<u32> = Vec.new()
+    let mpos: Vec<u64> = Vec.new()
+    mtoks.push(0u32)
+    mtoks.push(0u32)
+    mpos.push(0u64)
+    mpos.push(0u64)
+    let mp: u64 = 0
+    while mp < N {
+        mtoks[0] = ids[mp]
+        mtoks[1] = ids2[K + mp]
+        mpos[0] = mp
+        mpos[1] = K + mp
+        let last = mp + 1u64 == N
+        MetalSys.vm_cmd_begin(e.ctx.h)
+        q_decode_batch(mut e, mtoks[..], mpos[..], 2u64, logits_all, argmax_out, last, last)?
+        let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+        let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+        if rc != 0i32 { fail EngineFail { at: 52_500u64 } }
+        mp += 1u64
+    }
+    let worst0: f64 = 0.0
+    let worst1: f64 = 0.0
+    let mixed_ok = true
+    let st4: u64 = 0
+    while st4 < steps {
+        if st4 > 0u64 {
+            mtoks[0] = base_tok[st4 - 1u64]
+            mtoks[1] = base2_tok[st4 - 1u64]
+            mpos[0] = N + st4 - 1u64
+            mpos[1] = K + N + st4 - 1u64
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            q_decode_batch(mut e, mtoks[..], mpos[..], 2u64, logits_all, argmax_out, true, true)?
+            let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+            let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+            if rc != 0i32 { fail EngineFail { at: 52_501u64 } }
+        }
+        if metal_read_u32(argmax_out, 0u64) != base_tok[st4] { mixed_ok = false }
+        if metal_read_u32(argmax_out, 4u64) != base2_tok[st4] { mixed_ok = false }
+        let v: u64 = 0
+        while v < vocab {
+            let d0 = metal_read_f32(logits_all, v * 4u64).to_f64() - metal_read_f32(base_logits[st4], v * 4u64).to_f64()
+            let a0 = if d0 < 0.0 { 0.0 - d0 } else { d0 }
+            if a0 > worst0 { worst0 = a0 }
+            let d1 = metal_read_f32(logits_all, (vocab + v) * 4u64).to_f64() - metal_read_f32(base2_logits[st4], v * 4u64).to_f64()
+            let a1 = if d1 < 0.0 { 0.0 - d1 } else { d1 }
+            if a1 > worst1 { worst1 = a1 }
+            v += 1u64
+        }
+        st4 += 1u64
+    }
+    let mline = "mixed B=2 len0="
+    mline.push_u64(N)
+    mline.push(" len1=")
+    mline.push_u64(K + N)
+    mline.push(" maxdiff0=")
+    std.text.push_f64(mut mline, worst0, 9u8)
+    mline.push(" maxdiff1=")
+    std.text.push_f64(mut mline, worst1, 9u8)
+    mline.push(" greedy=")
+    if mixed_ok { mline.push("ok") } else { mline.push("FAIL") }
+    mline.push("\n")
+    out.push(mline)
+    for b in base2_logits { metal_buf_free(b) }
+    metal_buf_free(logits_all)
+    metal_buf_free(argmax_out)
+    for b in base_logits { metal_buf_free(b) }
+    q_free(mut e)
+    out
 }
 
 pub fn qwen_logits(model_path: str, ids_path: str, out_path: str, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {

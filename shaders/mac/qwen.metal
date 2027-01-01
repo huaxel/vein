@@ -3983,3 +3983,736 @@ kernel void q_gemv_q6k_r4(
         if (lane == 0u && row0 + r < p.M) Y[(size_t)slot * p.M + row0 + r] = v;
     }
 }
+
+// ===================== batched decode (independent sequences) ================
+
+struct QBatchGemvParams { uint M; uint N; uint K; uint row_stride; };
+
+// Batched Q4_0 dense GEMV over NB f32 activations, reusing each repacked
+// weight block across tokens. Accumulation order mirrors q_gemv_q4 per token.
+template <uint NB>
+inline void q_gemv_q4_f32_batch_impl(
+    const device uchar* W,
+    const device float* X,
+    device float* Y,
+    constant QBatchGemvParams& p,
+    uint row0,
+    uint lane)
+{
+    const uint nblocks = p.K >> 5u;
+    const device uchar* wbase = W + (size_t)row0 * p.row_stride;
+    float acc[2][NB];
+    #pragma unroll
+    for (uint r = 0; r < 2u; ++r) {
+        #pragma unroll
+        for (uint n = 0; n < NB; ++n) acc[r][n] = 0.0f;
+    }
+    for (uint b = lane; b < nblocks; b += 32u) {
+        uint4 q4[2];
+        float sc[2];
+        #pragma unroll
+        for (uint r = 0; r < 2u; ++r) {
+            if (row0 + r < p.M) {
+                const device uchar* wrow = wbase + (size_t)r * p.row_stride;
+                q4[r] = *(const device uint4*)(wrow + (size_t)b * 16u);
+                sc[r] = float(*(const device half*)(wrow + (size_t)nblocks * 16u + (size_t)b * 2u));
+            } else {
+                q4[r] = uint4(0u, 0u, 0u, 0u);
+                sc[r] = 0.0f;
+            }
+        }
+        float qdot[2][NB];
+        float xsum[NB];
+        #pragma unroll
+        for (uint r = 0; r < 2u; ++r) {
+            #pragma unroll
+            for (uint n = 0; n < NB; ++n) qdot[r][n] = 0.0f;
+        }
+        #pragma unroll
+        for (uint n = 0; n < NB; ++n) xsum[n] = 0.0f;
+        #pragma unroll
+        for (uint k = 0; k < 4u; ++k) {
+            float wv[2][8];
+            #pragma unroll
+            for (uint r = 0; r < 2u; ++r) {
+                const uint word = (k == 0u) ? q4[r].x : (k == 1u) ? q4[r].y : (k == 2u) ? q4[r].z : q4[r].w;
+                #pragma unroll
+                for (uint j = 0; j < 8u; ++j) wv[r][j] = float((word >> (4u * j)) & 15u);
+            }
+            #pragma unroll
+            for (uint n = 0; n < NB; ++n) {
+                if (n < p.N) {
+                    const device float* xb = X + (size_t)n * p.K + ((size_t)b << 5);
+                    const float4 xlo = *(const device float4*)(xb + k * 4u);
+                    const float4 xhi = *(const device float4*)(xb + 16u + k * 4u);
+                    const float x8[8] = {xlo.x, xhi.x, xlo.y, xhi.y, xlo.z, xhi.z, xlo.w, xhi.w};
+                    #pragma unroll
+                    for (uint j = 0; j < 8u; ++j) xsum[n] += x8[j];
+                    #pragma unroll
+                    for (uint r = 0; r < 2u; ++r) {
+                        float qd = 0.0f;
+                        #pragma unroll
+                        for (uint j = 0; j < 8u; ++j) qd += wv[r][j] * x8[j];
+                        qdot[r][n] += qd;
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < 2u; ++r) {
+            #pragma unroll
+            for (uint n = 0; n < NB; ++n) {
+                if (n < p.N) acc[r][n] += sc[r] * (qdot[r][n] - 8.0f * xsum[n]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < 2u; ++r) {
+        #pragma unroll
+        for (uint n = 0; n < NB; ++n) {
+            if (n < p.N) {
+                const float v = simd_sum(acc[r][n]);
+                if (lane == 0u && row0 + r < p.M) Y[(size_t)n * p.M + row0 + r] = v;
+            }
+        }
+    }
+}
+
+kernel void q_gemv_q4_f32_batch2(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]], constant QBatchGemvParams& p [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tg.x * 4u + sg) * 2u;
+    if (row0 < p.M) q_gemv_q4_f32_batch_impl<2>(W, X, Y, p, row0, lane);
+}
+kernel void q_gemv_q4_f32_batch4(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]], constant QBatchGemvParams& p [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tg.x * 4u + sg) * 2u;
+    if (row0 < p.M) q_gemv_q4_f32_batch_impl<4>(W, X, Y, p, row0, lane);
+}
+kernel void q_gemv_q4_f32_batch8(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]], constant QBatchGemvParams& p [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tg.x * 4u + sg) * 2u;
+    if (row0 < p.M) q_gemv_q4_f32_batch_impl<8>(W, X, Y, p, row0, lane);
+}
+
+struct QBatchHalfParams { uint M; uint N; uint K; uint row_stride; uint expert_bytes; uint x_stride; uint pad0; uint pad1; };
+
+// Batched half-weight f32-activation GEMV for the router (compile-time NB).
+template <uint NB>
+inline void q_gemv_half_f32_batch_impl(
+    const device uchar* W,
+    const device float* X,
+    device float* Y,
+    constant QBatchHalfParams& p,
+    uint row,
+    uint lane)
+{
+    const uint k4 = p.K >> 2;
+    const device half* wrow = (const device half*)(W + (size_t)row * p.row_stride);
+    const device half4* w4 = (const device half4*)wrow;
+    float acc[NB];
+    #pragma unroll
+    for (uint n = 0; n < NB; ++n) acc[n] = 0.0f;
+    for (uint t = lane; t < k4; t += 32u) {
+        const half4 a = w4[t];
+        const float fa = float(a.x), fb = float(a.y), fc = float(a.z), fd = float(a.w);
+        #pragma unroll
+        for (uint n = 0; n < NB; ++n) {
+            if (n < p.N) {
+                const device float4* x4 = (const device float4*)(X + (size_t)n * p.x_stride);
+                const float4 b = x4[t];
+                acc[n] += fa * b.x + fb * b.y + fc * b.z + fd * b.w;
+            }
+        }
+    }
+    #pragma unroll
+    for (uint n = 0; n < NB; ++n) {
+        if (n < p.N) {
+            const float v = simd_sum(acc[n]);
+            if (lane == 0u) Y[(size_t)n * p.M + row] = v;
+        }
+    }
+}
+kernel void q_gemv_half_f32_batch1(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]], constant QBatchHalfParams& p [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tg.x * 4u + sg;
+    if (row < p.M) q_gemv_half_f32_batch_impl<1>(W, X, Y, p, row, lane);
+}
+kernel void q_gemv_half_f32_batch2(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]], constant QBatchHalfParams& p [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tg.x * 4u + sg;
+    if (row < p.M) q_gemv_half_f32_batch_impl<2>(W, X, Y, p, row, lane);
+}
+kernel void q_gemv_half_f32_batch4(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]], constant QBatchHalfParams& p [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tg.x * 4u + sg;
+    if (row < p.M) q_gemv_half_f32_batch_impl<4>(W, X, Y, p, row, lane);
+}
+kernel void q_gemv_half_f32_batch8(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]], constant QBatchHalfParams& p [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tg.x * 4u + sg;
+    if (row < p.M) q_gemv_half_f32_batch_impl<8>(W, X, Y, p, row, lane);
+}
+
+struct QConvSeqParams { uint n; uint seq_stride; uint total; uint pad; };
+
+// Independent per-sequence conv1d step (state [B][3][n] at layer offset).
+kernel void q_conv_silu_seq(
+    device const float* proj [[buffer(0)]],
+    device float* state [[buffer(1)]],
+    device const float* w [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant QConvSeqParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.total) return;
+    const uint n = p.n;
+    const uint b = gid / n;
+    const uint c = gid - b * n;
+    device float* st = state + (size_t)b * p.seq_stride;
+    const float h0 = st[c];
+    const float h1 = st[n + c];
+    const float h2 = st[2u * n + c];
+    const float x = proj[(size_t)b * n + c];
+    const device float* wc = w + (size_t)c * 4u;
+    float s = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * x;
+    s = s / (1.0f + exp(-s));
+    out[(size_t)b * n + c] = s;
+    st[c] = h1;
+    st[n + c] = h2;
+    st[2u * n + c] = x;
+}
+
+struct QGdnStepSeqParams {
+    uint n_v_heads;
+    uint n_k_heads;
+    uint head_dim;
+    float scale;
+    uint qk_dim;
+    uint state_stride;
+    uint v_stride;
+    uint out_stride;
+};
+
+// Independent per-sequence GDN delta-rule step; mirrors q_gdn_step math order.
+kernel void q_gdn_step_seq(
+    device const float* qn [[buffer(0)]],
+    device const float* kn [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* beta [[buffer(3)]],
+    device const float* gate [[buffer(4)]],
+    device half* state [[buffer(5)]],
+    device float* out [[buffer(6)]],
+    constant QGdnStepSeqParams& p [[buffer(7)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint h = tg.x;
+    const uint b = tg.y;
+    const uint hd = p.head_dim;
+    const uint kh = h % p.n_k_heads;
+    const uint j = tid;
+    const float bg = beta[(size_t)b * p.n_v_heads + h];
+    const float d = exp(gate[(size_t)b * p.n_v_heads + h]);
+    const device float* kr = kn + (size_t)b * p.qk_dim + (size_t)kh * hd;
+    const device float* qr = qn + (size_t)b * p.qk_dim + (size_t)kh * hd;
+    const device float* vr = v + (size_t)b * p.v_stride + (size_t)h * hd;
+    device half* st = state + (size_t)b * p.state_stride + (size_t)h * hd * hd;
+    float row[128];
+    float dot = 0.0f;
+    for (uint i = 0; i < hd; ++i) {
+        const float s = float(st[(size_t)i * hd + j]) * d;
+        row[i] = s;
+        dot += s * kr[i];
+    }
+    const float delta = (vr[j] - dot) * bg;
+    float osum = 0.0f;
+    for (uint i = 0; i < hd; ++i) {
+        const float nv = row[i] + kr[i] * delta;
+        st[(size_t)i * hd + j] = half(nv);
+        osum += nv * qr[i];
+    }
+    out[(size_t)b * p.out_stride + (size_t)h * hd + j] = osum * p.scale;
+}
+
+struct QAttnSeqParams {
+    uint n_heads;
+    uint hd;
+    uint n_rot;
+    uint max_ctx;
+    float freq_base;
+    float eps;
+    uint in_stride;
+    uint n_head_kv;
+    uint seq_stride;
+    uint pad;
+};
+
+kernel void q_attn_q_prep_seq(
+    device const float* qg_all [[buffer(0)]],
+    device const float* wq [[buffer(1)]],
+    device float* qout_all [[buffer(2)]],
+    device float* gate_all [[buffer(3)]],
+    device const uint* positions [[buffer(4)]],
+    constant QAttnSeqParams& p [[buffer(5)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint h = tg.x;
+    const uint seq = tg.y;
+    const uint hd = p.hd;
+    const uint pos = positions[seq];
+    const uint qdim = p.n_heads * hd;
+    const device float* in = qg_all + (size_t)seq * (p.n_heads * p.in_stride) + (size_t)h * p.in_stride;
+    device float* out = qout_all + ((size_t)seq * p.n_heads + h) * hd;
+    device float* gate = gate_all + ((size_t)seq * p.n_heads + h) * hd;
+    float ss = 0.0f;
+    for (uint i = tid; i < hd; i += 256u) ss += in[i] * in[i];
+    ss = simd_sum(ss);
+    threadgroup float red[8];
+    if (lane == 0u) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? red[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0u) red[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = rsqrt(red[0] / float(hd) + p.eps);
+    for (uint i = tid; i < hd; i += 256u) {
+        out[i] = in[i] * inv * wq[i];
+        const float gv = in[hd + i];
+        gate[i] = 1.0f / (1.0f + exp(-gv));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < p.n_rot / 2u) {
+        const uint i = tid;
+        const float theta = float(pos) * powr(p.freq_base, -2.0f * float(i) / float(p.n_rot));
+        const float c = cos(theta);
+        const float s = sin(theta);
+        const float x0 = out[i];
+        const float x1 = out[i + p.n_rot / 2u];
+        out[i] = x0 * c - x1 * s;
+        out[i + p.n_rot / 2u] = x0 * s + x1 * c;
+    }
+}
+
+kernel void q_attn_k_store_seq(
+    device const float* kin_all [[buffer(0)]],
+    device const float* wk [[buffer(1)]],
+    device half* kcache [[buffer(2)]],
+    device const uint* positions [[buffer(3)]],
+    constant QAttnSeqParams& p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint h = tg.x;
+    const uint seq = tg.y;
+    const uint hd = p.hd;
+    const uint pos = positions[seq];
+    const device float* in = kin_all + (size_t)seq * (p.n_head_kv * hd) + (size_t)h * hd;
+    float ss = 0.0f;
+    for (uint i = tid; i < hd; i += 256u) ss += in[i] * in[i];
+    ss = simd_sum(ss);
+    threadgroup float red[8];
+    if (lane == 0u) red[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (lane < 8u) ? red[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0u) red[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = rsqrt(red[0] / float(hd) + p.eps);
+    threadgroup float tmp[256];
+    for (uint i = tid; i < hd; i += 256u) tmp[i] = in[i] * inv * wk[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < p.n_rot / 2u) {
+        const uint i = tid;
+        const float theta = float(pos) * powr(p.freq_base, -2.0f * float(i) / float(p.n_rot));
+        const float c = cos(theta);
+        const float s = sin(theta);
+        const float x0 = tmp[i];
+        const float x1 = tmp[i + p.n_rot / 2u];
+        tmp[i] = x0 * c - x1 * s;
+        tmp[i + p.n_rot / 2u] = x0 * s + x1 * c;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device half* out = kcache + (size_t)seq * p.seq_stride + ((size_t)h * p.max_ctx + pos) * hd;
+    for (uint i = tid; i < hd; i += 256u) out[i] = half(tmp[i]);
+}
+
+kernel void q_attn_v_store_seq(
+    device const float* vin_all [[buffer(0)]],
+    device half* vcache [[buffer(1)]],
+    device const uint* positions [[buffer(2)]],
+    constant QAttnSeqParams& p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint h = tg.x;
+    const uint seq = tg.y;
+    const uint hd = p.hd;
+    const uint pos = positions[seq];
+    if (h >= p.n_head_kv || tid >= hd) return;
+    vcache[(size_t)seq * p.seq_stride + ((size_t)h * p.max_ctx + pos) * hd + tid] =
+        half(vin_all[((size_t)seq * p.n_head_kv + h) * hd + tid]);
+}
+
+struct QAttnSeqRunParams {
+    uint n_heads;
+    uint n_head_kv;
+    uint hd;
+    uint max_ctx;
+    float scale;
+    uint pad0;
+    uint seq_stride;
+    uint pad1;
+};
+
+kernel void q_attn_seq(
+    device const float* q [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device const half* kcache [[buffer(2)]],
+    device const half* vcache [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    device const uint* positions [[buffer(5)]],
+    constant QAttnSeqRunParams& p [[buffer(6)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint h = tg.x;
+    const uint seq = tg.y;
+    const uint hd = p.hd;
+    const uint pos = positions[seq];
+    const uint kvh = h / (p.n_heads / p.n_head_kv);
+    const uint dbase = lane * 8u;
+    const device float* qr = q + ((size_t)seq * p.n_heads + h) * hd;
+    const device float* gr = gate + ((size_t)seq * p.n_heads + h) * hd;
+    const device half* kr = kcache + (size_t)seq * p.seq_stride + ((size_t)kvh * p.max_ctx) * hd;
+    const device half* vr = vcache + (size_t)seq * p.seq_stride + ((size_t)kvh * p.max_ctx) * hd;
+    float qreg[8];
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) qreg[i] = qr[dbase + i];
+    float acc[8];
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) acc[i] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (uint j = 0; j <= pos; ++j) {
+        const device half* kj = kr + (size_t)j * hd + dbase;
+        const float4 k0 = float4(*(const device half4*)kj);
+        const float4 k1 = float4(*(const device half4*)(kj + 4));
+        float dot = qreg[0] * k0.x + qreg[1] * k0.y + qreg[2] * k0.z + qreg[3] * k0.w
+                  + qreg[4] * k1.x + qreg[5] * k1.y + qreg[6] * k1.z + qreg[7] * k1.w;
+        dot = simd_sum(dot) * p.scale;
+        if (dot > m) {
+            const float a = exp(m - dot);
+            l = l * a + 1.0f;
+            #pragma unroll
+            for (uint i = 0; i < 8u; ++i) acc[i] *= a;
+            m = dot;
+            const device half* vj = vr + (size_t)j * hd + dbase;
+            const float4 v0 = float4(*(const device half4*)vj);
+            const float4 v1 = float4(*(const device half4*)(vj + 4));
+            acc[0] += v0.x; acc[1] += v0.y; acc[2] += v0.z; acc[3] += v0.w;
+            acc[4] += v1.x; acc[5] += v1.y; acc[6] += v1.z; acc[7] += v1.w;
+        } else {
+            const float w = exp(dot - m);
+            l += w;
+            const device half* vj = vr + (size_t)j * hd + dbase;
+            const float4 v0 = float4(*(const device half4*)vj);
+            const float4 v1 = float4(*(const device half4*)(vj + 4));
+            acc[0] += w * v0.x; acc[1] += w * v0.y; acc[2] += w * v0.z; acc[3] += w * v0.w;
+            acc[4] += w * v1.x; acc[5] += w * v1.y; acc[6] += w * v1.z; acc[7] += w * v1.w;
+        }
+    }
+    const float inv = 1.0f / l;
+    device float* orow = out + ((size_t)seq * p.n_heads + h) * hd + dbase;
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) orow[i] = acc[i] * inv * gr[dbase + i];
+}
+
+// ---- float-activation grouped MoE tasks over B <= 8 tokens ----------------
+
+struct QMoeF32TaskParams {
+    uint M;
+    uint K;
+    uint row_stride;
+    uint expert_bytes;
+    uint n_slots;
+    uint x_stride;
+    uint task_grid;
+    uint slot_x;
+};
+
+inline uint q_task_xidx(uint qv, uint n_slots, uint slot_x) {
+    return slot_x != 0u ? qv : (qv / n_slots);
+}
+
+template <uint NB>
+inline void q_moe_iq3s_f32_impl(
+    const device uchar* W,
+    const device float* X,
+    device float* Y,
+    device const uint* task_expert,
+    device const uint* task_start,
+    device const uint* task_count,
+    device const uint* sorted_q,
+    device const uint* task_n,
+    constant QMoeF32TaskParams& p,
+    uint3 tg,
+    uint lane,
+    uint sg)
+{
+    const uint row = tg.x * 4u + sg;
+    if (row >= p.M) return;
+    const uint nb = p.K >> 8u;
+    const uint b = lane >> 2u;
+    const uint sub = lane & 3u;
+    for (uint task = tg.y; task < task_n[0]; task += p.task_grid) {
+        const uint e = task_expert[task];
+        const uint start = task_start[task];
+        const uint cnt = task_count[task];
+        uint qv[NB];
+        float acc[NB];
+        #pragma unroll
+        for (uint ti = 0; ti < NB; ++ti) {
+            qv[ti] = (ti < cnt) ? sorted_q[start + ti] : 0u;
+            acc[ti] = 0.0f;
+        }
+        if (b < nb) {
+            const device uchar* wrow = W + (size_t)e * p.expert_bytes + (size_t)row * p.row_stride;
+            const device uchar* block = wrow + (size_t)b * 110u;
+            const float d = float(*(const device half*)block);
+            const device uchar* qhb = block + 66u;
+            const device uchar* signs = block + 74u;
+            const device uchar* scales = block + 106u;
+            for (uint pid = 0; pid < 4u; ++pid) {
+                const uint scbyte = scales[pid];
+                #pragma unroll
+                for (uint halfid = 0; halfid < 2u; ++halfid) {
+                    const float db = d * (1.0f + 2.0f * float(halfid ? (scbyte >> 4) : (scbyte & 0xFu)));
+                    const uint qbase = 2u + pid * 16u + halfid * 8u;
+                    const uint sbase = pid * 8u + halfid * 4u + sub;
+                    const uint qhbyte = qhb[pid * 2u + halfid];
+                    const uint l = sub;
+                    const uint qidx1 = uint(block[qbase + 2u * l]) | ((qhbyte << (8u - 2u * l)) & 256u);
+                    const uint qidx2 = uint(block[qbase + 2u * l + 1u]) | ((qhbyte << (7u - 2u * l)) & 256u);
+                    const uint g1 = iq3s_grid[qidx1];
+                    const uint g2 = iq3s_grid[qidx2];
+                    const uint sb = signs[sbase];
+                    float wv[8];
+                    #pragma unroll
+                    for (uint j = 0; j < 4u; ++j) {
+                        wv[j] = float((g1 >> (8u * j)) & 0xFFu) * ((sb & (1u << j)) ? -1.0f : 1.0f);
+                        wv[4u + j] = float((g2 >> (8u * j)) & 0xFFu) * ((sb & (16u << j)) ? -1.0f : 1.0f);
+                    }
+                    const uint xoff = b * 256u + (pid * 2u + halfid) * 32u + sub * 8u;
+                    #pragma unroll
+                    for (uint ti = 0; ti < NB; ++ti) {
+                        if (ti < cnt) {
+                            const uint xi = q_task_xidx(qv[ti], p.n_slots, p.slot_x);
+                            const device float* xp = X + (size_t)xi * p.x_stride + xoff;
+                            float dot = 0.0f;
+                            #pragma unroll
+                            for (uint j = 0; j < 4u; ++j) dot += wv[j] * xp[j] + wv[4u + j] * xp[4u + j];
+                            acc[ti] += db * dot;
+                        }
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint ti = 0; ti < NB; ++ti) {
+            if (ti < cnt) {
+                const float v = simd_sum(acc[ti]);
+                if (lane == 0u) Y[(size_t)qv[ti] * p.M + row] = v;
+            }
+        }
+    }
+}
+
+template <uint NB>
+inline void q_moe_iq4xs_f32_impl(
+    const device uchar* W,
+    const device float* X,
+    device float* Y,
+    device const uint* task_expert,
+    device const uint* task_start,
+    device const uint* task_count,
+    device const uint* sorted_q,
+    device const uint* task_n,
+    constant QMoeF32TaskParams& p,
+    uint3 tg,
+    uint lane,
+    uint sg)
+{
+    const uint row = tg.x * 4u + sg;
+    if (row >= p.M) return;
+    const uint nb = p.K >> 8u;
+    for (uint task = tg.y; task < task_n[0]; task += p.task_grid) {
+        const uint e = task_expert[task];
+        const uint start = task_start[task];
+        const uint cnt = task_count[task];
+        uint qv[NB];
+        float acc[NB];
+        #pragma unroll
+        for (uint ti = 0; ti < NB; ++ti) {
+            qv[ti] = (ti < cnt) ? sorted_q[start + ti] : 0u;
+            acc[ti] = 0.0f;
+        }
+        const device uchar* wrow = W + (size_t)e * p.expert_bytes + (size_t)row * p.row_stride;
+        if (nb == 2u) {
+            const uint b = lane >> 4u;
+            const uint sub = lane & 15u;
+            const uint ib = sub >> 1u;
+            const uint jj = (sub & 1u) * 8u;
+            const device uchar* hdr = wrow + nb * 128u + b * 8u;
+            const device uchar* qs = wrow + b * 128u;
+            const float d = float(*(const device half*)hdr);
+            const uint sh = uint(*(const device ushort*)(hdr + 2u));
+            const uint2 q8 = *(const device uint2*)(qs + sub * 8u);
+            const uint scbyte = uint(hdr[4u + (ib >> 1u)]);
+            const uint ls = ((scbyte >> (4u * (ib & 1u))) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+            const float dl = d * (float(ls) - 32.0f);
+            float w0[8];
+            float w1[8];
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j) {
+                const uint word = (j < 4u) ? q8.x : q8.y;
+                const uint qb = (word >> ((j & 3u) * 8u)) & 0xFFu;
+                w0[j] = kvalues_iq4nl[qb & 0xFu];
+                w1[j] = kvalues_iq4nl[qb >> 4];
+            }
+            #pragma unroll
+            for (uint ti = 0; ti < NB; ++ti) {
+                if (ti < cnt) {
+                    const uint xi = q_task_xidx(qv[ti], p.n_slots, p.slot_x);
+                    const device float* xp = X + (size_t)xi * p.x_stride + (size_t)b * 256u + ib * 32u + jj;
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (uint j = 0; j < 8u; ++j) dot += w0[j] * xp[j] + w1[j] * xp[16u + j];
+                    acc[ti] += dl * dot;
+                }
+            }
+        } else {
+            const uint b = lane >> 2u;
+            const uint sub = lane & 3u;
+            if (b < nb) {
+                const device uchar* hdr = wrow + nb * 128u + b * 8u;
+                const device uchar* qs = wrow + b * 128u;
+                const float d = float(*(const device half*)hdr);
+                const uint sh = uint(*(const device ushort*)(hdr + 2u));
+                for (uint k = 0; k < 32u; ++k) {
+                    const uint idx = sub + k * 4u;
+                    const uint ib = idx >> 4;
+                    const uint jj = idx & 15u;
+                    const uchar qb = qs[idx];
+                    const uint scbyte = uint(hdr[4u + (ib >> 1u)]);
+                    const uint ls = ((scbyte >> (4u * (ib & 1u))) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+                    const float dl = d * (float(ls) - 32.0f);
+                    const float w0 = kvalues_iq4nl[qb & 0xFu];
+                    const float w1 = kvalues_iq4nl[qb >> 4];
+                    #pragma unroll
+                    for (uint ti = 0; ti < NB; ++ti) {
+                        if (ti < cnt) {
+                            const uint xi = q_task_xidx(qv[ti], p.n_slots, p.slot_x);
+                            const device float* xp = X + (size_t)xi * p.x_stride + (size_t)b * 256u + ib * 32u + jj;
+                            acc[ti] += dl * (w0 * xp[0] + w1 * xp[16]);
+                        }
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint ti = 0; ti < NB; ++ti) {
+            if (ti < cnt) {
+                const float v = simd_sum(acc[ti]);
+                if (lane == 0u) Y[(size_t)qv[ti] * p.M + row] = v;
+            }
+        }
+    }
+}
+
+template <uint NB>
+inline void q_moe_q6k_f32_impl(
+    const device uchar* W,
+    const device float* X,
+    device float* Y,
+    device const uint* task_expert,
+    device const uint* task_start,
+    device const uint* task_count,
+    device const uint* sorted_q,
+    device const uint* task_n,
+    constant QMoeF32TaskParams& p,
+    uint3 tg,
+    uint lane,
+    uint sg)
+{
+    const uint row = tg.x * 4u + sg;
+    if (row >= p.M) return;
+    const uint nb = p.K >> 8u;
+    const uint lpb = 32u / nb;
+    const uint b = lane / lpb;
+    const uint sub = lane - b * lpb;
+    if (b >= nb) return;
+    const uint q = sub & 3u;
+    const uint g = sub >> 2u;
+    const uint ng = lpb >> 2u;
+    const uint lpc = 32u / ng;
+    const uint lstart = g * lpc;
+    const uint nibble = q >> 1u;
+    const uint qlo = q & 1u;
+    for (uint task = tg.y; task < task_n[0]; task += p.task_grid) {
+        const uint e = task_expert[task];
+        const uint start = task_start[task];
+        const uint cnt = task_count[task];
+        uint qv[NB];
+        float acc[NB];
+        #pragma unroll
+        for (uint ti = 0; ti < NB; ++ti) {
+            qv[ti] = (ti < cnt) ? sorted_q[start + ti] : 0u;
+            acc[ti] = 0.0f;
+        }
+        const device uchar* block = W + (size_t)e * p.expert_bytes + (size_t)row * p.row_stride + (size_t)b * 210u;
+        const float d = float(*(const device half*)(block + 208u));
+        #pragma unroll
+        for (uint hp = 0; hp < 2u; ++hp) {
+            const uint qlbase = hp * 64u;
+            const uint qhbase = 128u + hp * 32u;
+            const uint scbase = 192u + hp * 8u;
+            for (uint li = 0; li < lpc; ++li) {
+                const uint l = lstart + li;
+                const uint qlb = block[qlbase + l + qlo * 32u];
+                const uint low = nibble ? (qlb >> 4) : (qlb & 0xFu);
+                const uint qhb = block[qhbase + l];
+                const uint high = (qhb >> (2u * q)) & 3u;
+                const int qvi = int(low | (high << 4)) - 32;
+                const int8_t sc = (int8_t)block[scbase + (l >> 4) + 2u * q];
+                const float wv = d * float(sc) * float(qvi);
+                const uint xoff = b * 256u + hp * 128u + q * 32u + l;
+                #pragma unroll
+                for (uint ti = 0; ti < NB; ++ti) {
+                    if (ti < cnt) {
+                        const uint xi = q_task_xidx(qv[ti], p.n_slots, p.slot_x);
+                        acc[ti] += wv * X[(size_t)xi * p.x_stride + xoff];
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint ti = 0; ti < NB; ++ti) {
+            if (ti < cnt) {
+                const float v = simd_sum(acc[ti]);
+                if (lane == 0u) Y[(size_t)qv[ti] * p.M + row] = v;
+            }
+        }
+    }
+}
+
+#define Q_MOE_F32_KERNELS(NAME, IMPL) \
+kernel void NAME##1(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]], device const uint* task_expert [[buffer(3)]], device const uint* task_start [[buffer(4)]], device const uint* task_count [[buffer(5)]], device const uint* sorted_q [[buffer(6)]], device const uint* task_n [[buffer(7)]], constant QMoeF32TaskParams& p [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { IMPL<1>(W, X, Y, task_expert, task_start, task_count, sorted_q, task_n, p, tg, lane, sg); } \
+kernel void NAME##2(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]], device const uint* task_expert [[buffer(3)]], device const uint* task_start [[buffer(4)]], device const uint* task_count [[buffer(5)]], device const uint* sorted_q [[buffer(6)]], device const uint* task_n [[buffer(7)]], constant QMoeF32TaskParams& p [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { IMPL<2>(W, X, Y, task_expert, task_start, task_count, sorted_q, task_n, p, tg, lane, sg); } \
+kernel void NAME##4(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]], device const uint* task_expert [[buffer(3)]], device const uint* task_start [[buffer(4)]], device const uint* task_count [[buffer(5)]], device const uint* sorted_q [[buffer(6)]], device const uint* task_n [[buffer(7)]], constant QMoeF32TaskParams& p [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { IMPL<4>(W, X, Y, task_expert, task_start, task_count, sorted_q, task_n, p, tg, lane, sg); } \
+kernel void NAME##8(device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]], device const uint* task_expert [[buffer(3)]], device const uint* task_start [[buffer(4)]], device const uint* task_count [[buffer(5)]], device const uint* sorted_q [[buffer(6)]], device const uint* task_n [[buffer(7)]], constant QMoeF32TaskParams& p [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { IMPL<8>(W, X, Y, task_expert, task_start, task_count, sorted_q, task_n, p, tg, lane, sg); }
+
+Q_MOE_F32_KERNELS(q_moe_iq3s_f32_task, q_moe_iq3s_f32_impl)
+Q_MOE_F32_KERNELS(q_moe_iq4xs_f32_task, q_moe_iq4xs_f32_impl)
+Q_MOE_F32_KERNELS(q_moe_q6k_f32_task, q_moe_q6k_f32_impl)
