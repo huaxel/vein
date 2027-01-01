@@ -1,0 +1,17 @@
+namespace f32gemm;
+
+/// GENERATED FILE - do not edit. tools/vein_tune.py specialize rewrites this
+/// from blood_gpu/tuning/f32gemm.space.json; tools/vein_tune.py lint f32gemm
+/// fails if it drifts from the schema's default configuration.
+///
+/// Tier 1 (monomorphized before AMDGPU instruction selection / SPIR-V emission):
+/// - tile_m: output rows per workgroup (one thread per output element)
+pub const TILE_M: i32 = 16
+/// - tile_n: output columns per workgroup; also the k-step staged into shared memory
+pub const TILE_N: i32 = 16
+pub const THREADS: i32 = 256
+pub const LOG2_TILE_N: i32 = 4
+
+/// Tier 2 (branch-pruning specialization constant; folded per config on ROCm, pipeline constant on Metal/Vulkan):
+/// - assume_multiple: drop bounds predication; only valid when the caller guarantees the shape invariants
+pub const ASSUME_MULTIPLE: bool = false

@@ -1,36 +1,53 @@
 namespace f32gemm;
 
+/// Row-major f32 GEMM (y[m,n] = sum_k a[m,k] * w[n,k]) over TILE_M x TILE_N output tiles.
+///
+/// Every tuning knob is a `const` in `knobs.blood`, which
+/// `tools/vein_tune.py` regenerates from `blood_gpu/tuning/f32gemm.space.json`.
+/// This file owns the *structure* only: it must not hardcode a tile size, a
+/// launch bound or a shared-memory extent (checked by `vein-tune lint f32gemm`).
+/// Every feasible tile pair accumulates k in ascending order, so variants agree bit
+/// for bit. Each thread stages one element of A and one of W per k-step: A needs
+/// TILE_M rows and W needs TILE_N rows, so a tile with TILE_M < TILE_N would leave W
+/// rows unstaged (the space rejects it). `assume_multiple` only drops predication
+/// that the caller guarantees is unnecessary.
 @overflow(wrap)
 @kernel("k_f32gemm_kernel")
 pub fn k_f32gemm(a: u64, w: u64, y: u64, m: i32, n: i32, k: i32) {
-    std.gpu.launch_bounds(256, 1)
+    std.gpu.launch_bounds(THREADS, 1)
     let t = std.gpu.tid()
-    let tr = t >> 4
-    let tc = t & 15
-    let row = std.gpu.bid_y().to_i32() * 16 + tr
-    let col = std.gpu.bid_x().to_i32() * 16 + tc
+    let tr = t >> LOG2_TILE_N
+    let tc = t & (TILE_N - 1)
+    let row = std.gpu.bid_y().to_i32() * TILE_M + tr
+    let col = std.gpu.bid_x().to_i32() * TILE_N + tc
     let acc = 0.0f32
     let kt = 0i32
     while kt < k {
-        let wrow = std.gpu.bid_x().to_i32() * 16 + tr
-        let alk: f32 = if row < m && kt + tc < k { std.gpu.ld_f32(a, (row * k + kt + tc).to_u64()) } else { 0.0f32 }
-        let wlk: f32 = if wrow < n && kt + tc < k { std.gpu.ld_f32(w, (wrow * k + kt + tc).to_u64()) } else { 0.0f32 }
+        let wrow = std.gpu.bid_x().to_i32() * TILE_N + tr
+        let ok_a = if ASSUME_MULTIPLE { true } else { row < m && kt + tc < k }
+        // Rows past TILE_N are not part of this W tile and can lie past the end of w.
+        let in_w = TILE_M == TILE_N || tr < TILE_N
+        let ok_b = if ASSUME_MULTIPLE { in_w } else { in_w && wrow < n && kt + tc < k }
+        let alk: f32 = if ok_a { std.gpu.ld_f32(a, (row * k + kt + tc).to_u64()) } else { 0.0f32 }
+        let wlk: f32 = if ok_b { std.gpu.ld_f32(w, (wrow * k + kt + tc).to_u64()) } else { 0.0f32 }
         std.gpu.smem_st_f32(t, alk)
-        std.gpu.smem_st_f32(256 + t, wlk)
+        std.gpu.smem_st_f32(THREADS + t, wlk)
         std.gpu.sync()
-        if row < m && col < n {
+        let ok_c = if ASSUME_MULTIPLE { true } else { row < m && col < n }
+        if ok_c {
             let kk = 0i32
-            while kk < 16 {
-                let av = std.gpu.smem_ld_f32(tr * 16 + kk)
-                let bv = std.gpu.smem_ld_f32(256 + tc * 16 + kk)
+            while kk < TILE_N {
+                let av = std.gpu.smem_ld_f32(tr * TILE_N + kk)
+                let bv = std.gpu.smem_ld_f32(THREADS + tc * TILE_N + kk)
                 acc = acc + av * bv
                 kk += 1
             }
         }
         std.gpu.sync()
-        kt += 16
+        kt += TILE_N
     }
-    if row < m && col < n {
+    let ok_y = if ASSUME_MULTIPLE { true } else { row < m && col < n }
+    if ok_y {
         std.gpu.st_f32(y, (row * n + col).to_u64(), acc)
     }
 }

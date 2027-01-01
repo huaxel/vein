@@ -497,6 +497,33 @@ adversarial fuzzing + delta-shrinking for Blood's ownership/effect checker and
 VM/LLVM/GPU backends) are tracked in
 [`docs/research-experiments.md`](docs/research-experiments.md).
 
+### 18. Tuning-space contract (kernel / auto-tuner boundary)
+
+Design, measured results and limits in
+[docs/tuning-space.md](docs/tuning-space.md).
+
+- **Landed 2027-01-01:** `blood_gpu/tuning/<kernel>.space.json` declares knobs with
+  tiers, domains, derived quantities, feasibility predicates, launch formulas,
+  a resource gate and shape invariants; `tools/vein_tune.py` emits the manifest,
+  validates configurations, regenerates `knobs.blood` per specialization, sweeps
+  every feasible config through `blood_gpu/check_spills` and the schema gate,
+  caches artifacts by content hash, and lints kernel structure for pinned
+  tuning values. `f32gemm` is parameterized end to end (codegen-identical at its
+  default config); 4 of 18 configurations are feasible, bounded by std.gpu's
+  4096 B `smem` window and by `tile_m >= tile_n`.
+- **Open — wider tiles:** stage through the 16 KiB `smem16` window so 32x32 and
+  64x16 become feasible; this changes the baseline kernel's codegen.
+- **Open — numeric gate and timing:** the sweep reports static resources only. Run
+  the variants on a device and compare them with a CPU reference.
+- **Open — production adoption:** port the tier-1 tile set to a weight-bearing
+  kernel (`bf16gemm_wmma`, `f16gemm_wmma`, `w8a8gemm_wmma`) with a numeric gate on
+  gfx1151 before any tuning claim; those kernels need WMMA fragment shaping per
+  tile, not just index arithmetic.
+- **Open — Metal and SPIR-V tiers:** Blood has no Metal/AIR backend, so Metal
+  needs generated MSL with `[[function_constant]]` declarations; the SPIR-V path
+  re-specializes per config today and has no `OpSpecConstant` plumbing. The
+  validator is Python-only; a wasm/FFI predicate module is a later step.
+
 ## Already addressed in the cleanup batches
 
 - Strix multi-slot server request reads: accepted sockets are nonblocking and

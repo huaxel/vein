@@ -1,0 +1,1251 @@
+#!/usr/bin/env python3
+"""The tuning-space contract between a Blood GPU kernel and a classical auto-tuner.
+
+blood_gpu/tuning/<kernel>.space.json declares each knob, the tier it binds at,
+its discrete domain, the feasibility predicates over knobs and target caps, the
+launch-geometry formulas and the resource gate. This tool is the only writer of
+kernel knob *values*: 'specialize' regenerates blood_gpu/pure/<kernel>/knobs.blood
+from the schema, 'sweep' compiles the feasible configurations, gates them on the
+AMDGPU resource metadata that blood_gpu/check_spills already parses, and reports
+which knob values the constraints and the hardware actually bound.
+
+Verbs:
+  manifest    emit the tuning-space manifest the tuner consumes
+  feasible    list the feasible configurations for a target
+  validate    check one configuration against the schema predicates
+  specialize  write a configuration's knobs into a package copy (or in place)
+  sweep       specialize + compile + resource-gate every feasible configuration
+  lint        fail on hardcoded knob values or a stale knobs file
+
+Exit codes: 0 ok, 1 the requested check failed, 2 usage/schema error, 3 the
+target toolchain is unavailable (nothing was built).
+
+The tool never invents tuning values: a sweep reports measured *static*
+resources only, because passing metadata does not prove a kernel computes the
+right answer.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import itertools
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+TOOL_VERSION = 1
+ROOT = Path(__file__).resolve().parent.parent
+SPACE_DIR = ROOT / "blood_gpu" / "tuning"
+
+
+class SpaceError(Exception):
+    """A tuning space or configuration that cannot be evaluated."""
+
+
+class ToolchainError(Exception):
+    """The compiler/LLVM toolchain for a target is not available."""
+
+
+# --------------------------------------------------------------------------
+# Safe predicate evaluation
+# --------------------------------------------------------------------------
+
+def _log2(value: int) -> int:
+    if value <= 0 or (value & (value - 1)) != 0:
+        raise SpaceError("log2(%r) is undefined for a non-positive or non-power-of-two value" % (value,))
+    return value.bit_length() - 1
+
+
+def _ceil_div(a: int, b: int) -> int:
+    if b == 0:
+        raise SpaceError("ceil_div by zero")
+    return -((-a) // b)
+
+
+_ALLOWED_CALLS = {
+    "log2": _log2,
+    "ceil_div": _ceil_div,
+    "min": min,
+    "max": max,
+    "abs": abs,
+}
+
+_CMP_OPS = {
+    ast.Eq: lambda a, b: a == b,
+    ast.NotEq: lambda a, b: a != b,
+    ast.Lt: lambda a, b: a < b,
+    ast.LtE: lambda a, b: a <= b,
+    ast.Gt: lambda a, b: a > b,
+    ast.GtE: lambda a, b: a >= b,
+}
+
+_BIN_OPS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a // b,
+    ast.FloorDiv: lambda a, b: a // b,
+    ast.Mod: lambda a, b: a % b,
+    ast.BitAnd: lambda a, b: a & b,
+    ast.BitOr: lambda a, b: a | b,
+    ast.BitXor: lambda a, b: a ^ b,
+    ast.LShift: lambda a, b: a << b,
+    ast.RShift: lambda a, b: a >> b,
+}
+
+
+def _eval_node(node: ast.AST, env: Mapping[str, Any]) -> Any:
+    if isinstance(node, ast.Expression):
+        return _eval_node(node.body, env)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (bool, int)):
+            return node.value
+        raise SpaceError("only int and bool constants are allowed, got %r" % (node.value,))
+    if isinstance(node, ast.Name):
+        try:
+            return env[node.id]
+        except KeyError:
+            raise SpaceError("unknown name %r" % (node.id,))
+    if isinstance(node, ast.Attribute):
+        # Exactly one level, only onto a mapping bound by name: how predicates
+        # read target caps (target.max_threads_per_group) without opening up
+        # attribute access on arbitrary objects.
+        if not isinstance(node.value, ast.Name):
+            raise SpaceError("only one level of attribute access is allowed in predicates")
+        base = env.get(node.value.id)
+        if not isinstance(base, dict):
+            raise SpaceError("attribute access on a value that is not a mapping")
+        if node.attr not in base:
+            raise SpaceError("unknown field %r" % (node.attr,))
+        return base[node.attr]
+    if isinstance(node, ast.Subscript):
+        raise SpaceError("subscripting is not allowed in predicates")
+    if isinstance(node, ast.BoolOp):
+        values = [_eval_node(v, env) for v in node.values]
+        if isinstance(node.op, ast.And):
+            return all(bool(v) for v in values)
+        return any(bool(v) for v in values)
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_node(node.operand, env)
+        if isinstance(node.op, ast.Not):
+            return not bool(operand)
+        if isinstance(node.op, ast.USub):
+            return -operand
+        if isinstance(node.op, ast.Invert):
+            return ~operand
+        raise SpaceError("unsupported unary operator")
+    if isinstance(node, ast.BinOp):
+        op = _BIN_OPS.get(type(node.op))
+        if op is None:
+            raise SpaceError("unsupported binary operator %r" % (type(node.op).__name__,))
+        return op(_eval_node(node.left, env), _eval_node(node.right, env))
+    if isinstance(node, ast.Compare):
+        left = _eval_node(node.left, env)
+        for op_node, comparator in zip(node.ops, node.comparators):
+            op = _CMP_OPS.get(type(op_node))
+            if op is None:
+                raise SpaceError("unsupported comparison operator %r" % (type(op_node).__name__,))
+            right = _eval_node(comparator, env)
+            if not op(left, right):
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.IfExp):
+        return _eval_node(node.body, env) if _eval_node(node.test, env) else _eval_node(node.orelse, env)
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name):
+            raise SpaceError("only named predicate helpers may be called")
+        fn = _ALLOWED_CALLS.get(node.func.id)
+        if fn is None:
+            raise SpaceError("unknown predicate helper %r" % (node.func.id,))
+        if node.keywords:
+            raise SpaceError("keyword arguments are not allowed in predicates")
+        return fn(*[_eval_node(arg, env) for arg in node.args])
+    raise SpaceError("unsupported expression node %r" % (type(node).__name__,))
+
+
+def evaluate(expr: str, env: Mapping[str, Any]) -> Any:
+    """Evaluate a schema predicate.
+
+    Reachable: ints, bools, names, arithmetic, comparisons, boolean operators and
+    a fixed helper set. No attribute access, subscripts, comprehensions or
+    arbitrary calls, so a schema file cannot execute code."""
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError as exc:
+        raise SpaceError("cannot parse %r: %s" % (expr, exc))
+    return _eval_node(tree, env)
+
+
+# --------------------------------------------------------------------------
+# Schema
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Knob:
+    name: str
+    blood: str
+    tier: int
+    type: str
+    domain: Tuple[Any, ...]
+    doc: str = ""
+
+
+@dataclass(frozen=True)
+class Derived:
+    name: str
+    expr: str
+    type: str
+    blood: Optional[str] = None
+    tier: int = 1
+
+
+@dataclass(frozen=True)
+class Space:
+    kernel: str
+    package: str
+    entry: str
+    symbol: str
+    namespace: str
+    knobs_file: str
+    default: Mapping[str, Any]
+    targets: Mapping[str, Mapping[str, Any]]
+    knobs: Tuple[Knob, ...]
+    derived: Tuple[Derived, ...]
+    constraints: Tuple[Mapping[str, str], ...]
+    limits: Mapping[str, Any]
+    resource_gate: Mapping[str, Any]
+    launch: Mapping[str, Any]
+    invariants: Mapping[str, Sequence[str]]
+    lint: Mapping[str, Any]
+    tier_docs: Mapping[str, str]
+    raw: Mapping[str, Any]
+    path: Path
+    root: Path
+
+    @property
+    def package_dir(self) -> Path:
+        return self.root / self.package
+
+    def source_files(self) -> List[Path]:
+        """Package sources that hold kernel *structure* (the knobs file excluded)."""
+        return sorted(p for p in self.package_dir.glob("*.blood") if p.name != self.knobs_file)
+
+    def all_knob_names(self) -> List[str]:
+        return [k.name for k in self.knobs]
+
+    def target(self, name: str) -> Mapping[str, Any]:
+        try:
+            return self.targets[name]
+        except KeyError:
+            raise SpaceError(
+                "unknown target %r (known: %s)" % (name, ", ".join(sorted(self.targets)))
+            )
+
+    def env(self, config: Mapping[str, Any], target_name: str) -> Dict[str, Any]:
+        target = self.target(target_name)
+        env: Dict[str, Any] = {}
+        for knob in self.knobs:
+            if knob.name not in config:
+                raise SpaceError("configuration is missing knob %r" % (knob.name,))
+            value = config[knob.name]
+            self._check_domain(knob, value)
+            env[knob.name] = value
+        env["target"] = dict(target)
+        env["limit"] = dict(self.limits)
+        for d in self.derived:
+            try:
+                value = evaluate(d.expr, env)
+            except SpaceError as exc:
+                raise SpaceError("derived %r (%s): %s" % (d.name, d.expr, exc))
+            if d.type == "int" and (isinstance(value, bool) or not isinstance(value, int)):
+                raise SpaceError("derived %r is not an int: %r" % (d.name, value))
+            env[d.name] = value
+        return env
+
+    def _check_domain(self, knob: Knob, value: Any) -> None:
+        if knob.type == "bool":
+            if not isinstance(value, bool):
+                raise SpaceError("knob %r expects a bool, got %r" % (knob.name, value))
+        elif knob.type == "int":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise SpaceError("knob %r expects an int, got %r" % (knob.name, value))
+        else:
+            raise SpaceError("knob %r has unsupported type %r" % (knob.name, knob.type))
+        if value not in knob.domain:
+            raise SpaceError(
+                "knob %r value %r is outside its domain %r"
+                % (knob.name, value, list(knob.domain))
+            )
+
+    def violations(self, config: Mapping[str, Any], target_name: str) -> List[Dict[str, str]]:
+        """Every predicate this configuration breaks, with its schema id."""
+        out: List[Dict[str, str]] = []
+        try:
+            env = self.env(config, target_name)
+        except SpaceError as exc:
+            return [{"constraint": "<domain>", "message": str(exc)}]
+        for c in self.constraints:
+            try:
+                ok = bool(evaluate(c["expr"], env))
+            except SpaceError as exc:
+                out.append({"constraint": c["id"],
+                            "message": "%s (cannot evaluate: %s)" % (c["msg"], exc)})
+                continue
+            if not ok:
+                out.append({"constraint": c["id"], "message": c["msg"]})
+        return out
+
+    def feasible(self, target_name: str) -> List[Dict[str, Any]]:
+        names = self.all_knob_names()
+        out: List[Dict[str, Any]] = []
+        for combo in itertools.product(*[k.domain for k in self.knobs]):
+            config = dict(zip(names, combo))
+            if not self.violations(config, target_name):
+                out.append(config)
+        return out
+
+    def launch_for(self, config: Mapping[str, Any], target_name: str) -> Dict[str, Any]:
+        env = self.env(config, target_name)
+
+        def render(value: Any) -> Any:
+            if isinstance(value, int):
+                return value
+            if isinstance(value, str):
+                try:
+                    return evaluate(value, env)
+                except SpaceError:
+                    # Runtime names (m, n, k) stay symbolic, but every tile the
+                    # schema already fixed is substituted so the emitted geometry
+                    # never implies a hardcoded 16.
+                    text = value
+                    for name in sorted(env, key=len, reverse=True):
+                        bound = env[name]
+                        if isinstance(bound, int) and not isinstance(bound, bool):
+                            text = re.sub(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])"
+                                          % re.escape(name), str(bound), text)
+                    return text
+            return value
+
+        return {
+            "kind": self.launch.get("kind", "dispatch"),
+            "local": [render(self.launch["local"].get(axis, 1)) for axis in ("x", "y", "z")],
+            "grid": [render(self.launch["grid"].get(axis, 1)) for axis in ("x", "y", "z")],
+        }
+
+
+def load_space(kernel: str, root: Path = ROOT) -> Space:
+    path = root / "blood_gpu" / "tuning" / ("%s.space.json" % kernel)
+    if not path.is_file():
+        raise SpaceError("no tuning space at %s" % path)
+    raw = json.loads(path.read_text())
+    if raw.get("kernel") != kernel:
+        raise SpaceError("%s declares kernel %r, not %r" % (path, raw.get("kernel"), kernel))
+    knobs = tuple(
+        Knob(name=k["name"], blood=k["blood"], tier=int(k["tier"]), type=k["type"],
+             domain=tuple(k["domain"]), doc=k.get("doc", ""))
+        for k in raw["knobs"]
+    )
+    derived = tuple(
+        Derived(name=d["name"], expr=d["expr"], type=d.get("type", "int"),
+                blood=d.get("blood"), tier=int(d.get("tier", 1)))
+        for d in raw.get("derived", [])
+    )
+    space = Space(
+        kernel=kernel,
+        package=raw["package"],
+        entry=raw["entry"],
+        symbol=raw["symbol"],
+        namespace=raw["namespace"],
+        knobs_file=raw["knobs_file"],
+        default=raw["default"],
+        targets=raw["targets"],
+        knobs=knobs,
+        derived=derived,
+        constraints=tuple(raw["constraints"]),
+        limits=raw.get("limits", {}),
+        resource_gate=raw.get("resource_gate", {}),
+        launch=raw.get("launch", {}),
+        invariants=raw.get("invariants", {}),
+        lint=raw.get("lint", {}),
+        tier_docs=raw.get("tier_docs", {}),
+        raw=raw,
+        path=path,
+        root=root,
+    )
+    # A schema whose default is malformed is a schema bug: fail at load rather
+    # than halfway through a sweep.
+    space.env(space.default, sorted(space.targets)[0])
+    return space
+
+
+# --------------------------------------------------------------------------
+# Knob emission
+# --------------------------------------------------------------------------
+
+def _blood_literal(kind: str, value: Any) -> str:
+    if kind == "bool":
+        return "true" if value else "false"
+    if kind == "int":
+        return str(int(value))
+    raise SpaceError("cannot emit a %r knob value" % (kind,))
+
+
+def _blood_type(kind: str) -> str:
+    return "bool" if kind == "bool" else "i32"
+
+
+def knobs_blood(space: Space, config: Mapping[str, Any]) -> str:
+    """The generated knobs.blood for one configuration.
+
+    Values only: the kernel structure references these names, so re-specializing
+    a configuration rewrites this file and nothing else."""
+    env = space.env(config, sorted(space.targets)[0])
+    lines = ["namespace %s;" % space.namespace, ""]
+    lines.append("/// GENERATED FILE - do not edit. tools/vein_tune.py specialize rewrites this")
+    lines.append("/// from blood_gpu/tuning/%s.space.json; tools/vein_tune.py lint %s"
+                 % (space.kernel, space.kernel))
+    lines.append("/// fails if it drifts from the schema's default configuration.")
+    lines.append("///")
+    tiers = sorted({k.tier for k in space.knobs} | {d.tier for d in space.derived if d.blood})
+    for tier in tiers:
+        doc = space.tier_docs.get(str(tier))
+        lines.append("/// %s" % doc if doc else "/// Tier %d:" % tier)
+        for knob in space.knobs:
+            if knob.tier != tier:
+                continue
+            if knob.doc:
+                lines.append("/// - %s: %s" % (knob.name, knob.doc))
+            lines.append("pub const %s: %s = %s" % (
+                knob.blood, _blood_type(knob.type), _blood_literal(knob.type, config[knob.name])))
+        for d in space.derived:
+            if d.tier != tier or not d.blood:
+                continue
+            lines.append("pub const %s: %s = %s" % (
+                d.blood, _blood_type(d.type), _blood_literal(d.type, env[d.name])))
+        lines.append("")
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def specialize(space: Space, config: Mapping[str, Any], out_dir: Path) -> Path:
+    """Copy the package to out_dir and write the configuration's knobs."""
+    pkg = out_dir / space.kernel
+    if pkg.exists():
+        shutil.rmtree(pkg)
+    pkg.mkdir(parents=True)
+    for src in sorted(space.package_dir.glob("*.blood")):
+        if src.name == space.knobs_file:
+            continue
+        shutil.copy2(src, pkg / src.name)
+    (pkg / space.knobs_file).write_text(knobs_blood(space, config))
+    return pkg
+
+
+# --------------------------------------------------------------------------
+# Toolchain discovery
+# --------------------------------------------------------------------------
+
+def _which(name: str) -> Optional[str]:
+    return shutil.which(name)
+
+
+def _run(cmd: Sequence[str], *, cwd: Optional[Path] = None, env: Optional[Mapping[str, str]] = None,
+         timeout: int = 600) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        list(cmd), cwd=str(cwd) if cwd else None, env=dict(env) if env else None,
+        capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def _nix_out(*attrs: str) -> List[str]:
+    nix = _which("nix")
+    if not nix:
+        return []
+    try:
+        res = _run([nix, "build", "--no-link", "--print-out-paths", *attrs], timeout=900)
+    except (subprocess.SubprocessError, OSError):
+        return []
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip().startswith("/nix/store")]
+
+
+def _clang_has_amdgcn(clang: str) -> bool:
+    try:
+        res = _run([clang, "--print-targets"], timeout=120)
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return res.returncode == 0 and "amdgcn" in res.stdout
+
+
+@dataclass
+class Toolchain:
+    blood: str
+    target: str
+    triple: str
+    cpu: Optional[str]
+    clang: Optional[str] = None
+    lld_dir: Optional[str] = None
+    llvm_bin: Optional[str] = None
+    spirv_bin: Optional[str] = None
+
+    @property
+    def readobj(self) -> str:
+        if self.llvm_bin:
+            cand = Path(self.llvm_bin) / "llvm-readobj"
+            if cand.is_file():
+                return str(cand)
+        found = _which("llvm-readobj")
+        if found:
+            return found
+        raise ToolchainError("llvm-readobj not found (set VEIN_TUNE_READOBJ)")
+
+    @property
+    def spirv_val(self) -> Optional[str]:
+        if self.spirv_bin:
+            cand = Path(self.spirv_bin) / "spirv-val"
+            if cand.is_file():
+                return str(cand)
+        return _which("spirv-val")
+
+    def signature(self) -> str:
+        version = ""
+        try:
+            version = (_run([self.blood, "--version"], timeout=120).stdout or "").strip()
+        except (subprocess.SubprocessError, OSError):
+            pass
+        return json.dumps(
+            [self.target, self.triple, self.cpu, self.clang, self.llvm_bin, version, TOOL_VERSION],
+            sort_keys=True)
+
+    def compile_env(self) -> Dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_")}
+        path_parts: List[str] = []
+        if self.triple.startswith("amdgcn"):
+            if not self.clang:
+                raise ToolchainError("no clang with the amdgcn target (set VEIN_TUNE_CLANG)")
+            env["BLOOD_CC"] = self.clang
+            if self.lld_dir:
+                path_parts.append(self.lld_dir)
+        else:
+            if self.clang:
+                path_parts.append(str(Path(self.clang).parent))
+            if self.llvm_bin:
+                path_parts.append(self.llvm_bin)
+            if self.spirv_bin:
+                path_parts.append(self.spirv_bin)
+        path_parts.append(str(Path(self.blood).parent))
+        path_parts.append(os.environ.get("PATH", ""))
+        env["PATH"] = os.pathsep.join(p for p in path_parts if p)
+        return env
+
+
+def find_blood() -> str:
+    for cand in (os.environ.get("VEIN_TUNE_BLOOD"), os.environ.get("BLOOD_PURE")):
+        if cand and Path(cand).is_file():
+            return cand
+    for cand in (Path.home() / ".blood" / "bin" / "blood-pr",
+                 Path.home() / ".blood" / "bin" / "blood"):
+        if cand.is_file():
+            return str(cand)
+    found = _which("blood")
+    if found:
+        return found
+    raise ToolchainError("no Blood compiler found (set BLOOD_PURE or VEIN_TUNE_BLOOD)")
+
+
+def discover_toolchain(space: Space, target_name: str) -> Toolchain:
+    target = space.target(target_name)
+    tc = Toolchain(blood=find_blood(), target=target_name, triple=target["triple"],
+                   cpu=target.get("cpu"))
+    if tc.triple.startswith("amdgcn"):
+        clang = next((c for c in (os.environ.get("VEIN_TUNE_CLANG"), _which("clang"),
+                                  "/opt/rocm/llvm/bin/clang")
+                      if c and _clang_has_amdgcn(c)), None)
+        if clang is None:
+            for out in _nix_out("nixpkgs#llvmPackages_22.clang^out",
+                                "nixpkgs#llvmPackages_22.llvm^out",
+                                "nixpkgs#llvmPackages_22.lld^out"):
+                bin_dir = Path(out) / "bin"
+                cand = bin_dir / "clang"
+                if clang is None and cand.is_file() and _clang_has_amdgcn(str(cand)):
+                    clang = str(cand)
+                if (bin_dir / "llvm-readobj").is_file():
+                    tc.llvm_bin = str(bin_dir)
+                if (bin_dir / "ld.lld").is_file():
+                    tc.lld_dir = str(bin_dir)
+        if clang is None:
+            raise ToolchainError(
+                "no clang with the amdgcn target for %s (set VEIN_TUNE_CLANG, or install "
+                "LLVM 22 / ROCm clang)" % target_name)
+        tc.clang = clang
+        if not tc.lld_dir:
+            ld = _which("ld.lld") or os.environ.get("VEIN_TUNE_LLD_DIR")
+            if ld:
+                tc.lld_dir = str(Path(ld).parent if Path(ld).is_file() else ld)
+        if not tc.lld_dir:
+            raise ToolchainError("ld.lld not found (set VEIN_TUNE_LLD_DIR)")
+        if not tc.llvm_bin:
+            ro = os.environ.get("VEIN_TUNE_READOBJ") or _which("llvm-readobj")
+            if ro:
+                tc.llvm_bin = str(Path(ro).parent)
+    else:
+        for out in _nix_out("nixpkgs#llvmPackages_22.llvm^out",
+                            "nixpkgs#llvmPackages_22.clang^out",
+                            "nixpkgs#spirv-tools^out"):
+            bin_dir = Path(out) / "bin"
+            if (bin_dir / "llvm-readobj").is_file():
+                tc.llvm_bin = str(bin_dir)
+            if (bin_dir / "clang").is_file() and not tc.clang:
+                tc.clang = str(bin_dir / "clang")
+            if (bin_dir / "spirv-val").is_file():
+                tc.spirv_bin = str(bin_dir)
+        if not tc.clang:
+            tc.clang = _which("clang")
+        if not tc.llvm_bin:
+            ro = os.environ.get("VEIN_TUNE_READOBJ") or _which("llvm-readobj")
+            if ro:
+                tc.llvm_bin = str(Path(ro).parent)
+    if not tc.llvm_bin:
+        raise ToolchainError("llvm-readobj not found (set VEIN_TUNE_READOBJ)")
+    return tc
+
+
+# --------------------------------------------------------------------------
+# Compile + resource gate
+# --------------------------------------------------------------------------
+
+_GATE_RE = re.compile(
+    r"^spill-gate: (?P<base>.+?)::(?P<kernel>[^ ]+) vgpr=(?P<vgpr>[0-9]+) sgpr=(?P<sgpr>[0-9]+) "
+    r"lds=(?P<lds>[0-9]+)B priv=(?P<priv>[0-9]+)B spill=[(]v:(?P<vspill>[0-9]+),s:(?P<sspill>[0-9]+)[)] "
+    r"(?P<status>[^ ]+)$"
+)
+
+_INT_RE = re.compile(r"(?<![A-Za-z0-9_.])[0-9]+(?![A-Za-z0-9_.])")
+
+
+def cache_root() -> Path:
+    explicit = os.environ.get("VEIN_TUNE_CACHE")
+    if explicit:
+        return Path(explicit)
+    return Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "vein-tuning"
+
+
+def cache_key(space: Space, config: Mapping[str, Any], toolchain: Toolchain) -> str:
+    digest = hashlib.sha256()
+    digest.update(space.path.read_bytes())
+    for src in space.source_files():
+        digest.update(src.name.encode())
+        digest.update(src.read_bytes())
+    digest.update(json.dumps(config, sort_keys=True).encode())
+    digest.update(toolchain.signature().encode())
+    return digest.hexdigest()[:32]
+
+
+def gate_binary(root: Path, cache: Path, blood: str) -> Path:
+    out = cache / "_tool" / "check_spills"
+    if out.is_file():
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pkg = root / "blood_gpu" / "check_spills"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_")}
+    env["PATH"] = os.pathsep.join([str(Path(blood).parent), os.environ.get("PATH", "")])
+    tmp = out.with_suffix(".tmp")
+    res = _run([blood, "build", "app.main", "-o", str(tmp)], cwd=pkg, env=env, timeout=900)
+    if res.returncode != 0 or not tmp.is_file():
+        raise ToolchainError("cannot build the resource gate: %s"
+                             % ((res.stderr or res.stdout or "").strip().splitlines()[-1:] or ""))
+    tmp.rename(out)
+    return out
+
+
+@dataclass
+class BuildOutcome:
+    config: Dict[str, Any]
+    status: str  # ok | rejected | compile_error | unbuilt
+    reason: str = ""
+    resources: Optional[Dict[str, int]] = None
+    artifact: Optional[str] = None
+    cache_key: str = ""
+    cached: bool = False
+    launch: Optional[Dict[str, Any]] = None
+
+
+def build_config(space: Space, config: Mapping[str, Any], target_name: str,
+                 toolchain: Toolchain, cache: Path) -> BuildOutcome:
+    config = dict(config)
+    key = cache_key(space, config, toolchain)
+    launch = space.launch_for(config, target_name)
+    art_dir = cache / "artifacts" / key
+    suffix = ".spv" if toolchain.triple.startswith("spirv") else ".hsaco"
+    artifact = art_dir / (space.kernel + suffix)
+    resources_file = art_dir / "resources.json"
+
+    if artifact.is_file() and resources_file.is_file():
+        data = json.loads(resources_file.read_text())
+        return BuildOutcome(config, data.get("status", "compile_error"), data.get("reason", ""),
+                            data.get("resources"), str(artifact) if data.get("status") == "ok" else None,
+                            key, True, data.get("launch", launch))
+
+    pkg = specialize(space, config, cache / "src" / key)
+    art_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [toolchain.blood, "build", "--target", toolchain.triple]
+    if toolchain.cpu:
+        cmd += ["--cpu", toolchain.cpu]
+    cmd += ["--release", space.entry, "-o", str(artifact)]
+    try:
+        res = _run(cmd, cwd=pkg, env=toolchain.compile_env(), timeout=900)
+    except (subprocess.SubprocessError, OSError) as exc:
+        return BuildOutcome(config, "compile_error", "blood build failed to run: %s" % exc,
+                            None, None, key, False, launch)
+    if res.returncode != 0 or not artifact.is_file():
+        tail = (res.stderr or res.stdout or "").strip().splitlines()[-3:]
+        return BuildOutcome(config, "compile_error", " | ".join(tail)[:400], None, None, key,
+                            False, launch)
+
+    status, reason, resources = "ok", "", None
+    if toolchain.triple.startswith("spirv"):
+        validator = toolchain.spirv_val
+        if validator is None:
+            reason = "spirv-val unavailable: the module was not validated"
+        else:
+            vres = _run([validator, "--target-env", "vulkan1.3", str(artifact)], timeout=300)
+            if vres.returncode != 0:
+                status = "rejected"
+                reason = "spirv-val: %s" % " | ".join(
+                    (vres.stderr or vres.stdout or "").strip().splitlines()[-2:])
+    else:
+        gate = gate_binary(space.root, cache, toolchain.blood)
+        gres = _run([str(gate), toolchain.readobj, str(artifact)], timeout=300)
+        parsed = None
+        for line in gres.stderr.splitlines():
+            m = _GATE_RE.match(line.strip())
+            if m and m.group("kernel") == space.symbol:
+                parsed = m
+                break
+        if parsed is None:
+            status = "compile_error"
+            reason = "resource gate produced no metadata for %s" % space.symbol
+        else:
+            resources = {
+                "vgpr": int(parsed.group("vgpr")),
+                "sgpr": int(parsed.group("sgpr")),
+                "lds_bytes": int(parsed.group("lds")),
+                "private_bytes": int(parsed.group("priv")),
+                "vgpr_spill": int(parsed.group("vspill")),
+                "sgpr_spill": int(parsed.group("sspill")),
+            }
+            problems: List[str] = []
+            gate_cfg = space.resource_gate
+            if resources["vgpr_spill"] > int(gate_cfg.get("vgpr_spill_max", 0)):
+                problems.append("vgpr_spill=%d" % resources["vgpr_spill"])
+            if resources["sgpr_spill"] > int(gate_cfg.get("sgpr_spill_max", 0)):
+                problems.append("sgpr_spill=%d" % resources["sgpr_spill"])
+            if resources["private_bytes"] > int(gate_cfg.get("private_bytes_max", 0)):
+                problems.append("private=%dB" % resources["private_bytes"])
+            if "vgpr_max" in gate_cfg and resources["vgpr"] > int(gate_cfg["vgpr_max"]):
+                problems.append("vgpr=%d>%d" % (resources["vgpr"], int(gate_cfg["vgpr_max"])))
+            if "lds_max" in gate_cfg:
+                lds_cap = evaluate(str(gate_cfg["lds_max"]), space.env(config, target_name))
+                if resources["lds_bytes"] > int(lds_cap):
+                    problems.append("lds=%dB>%dB" % (resources["lds_bytes"], int(lds_cap)))
+            if problems:
+                status, reason = "rejected", ", ".join(problems)
+    resources_file.write_text(json.dumps({
+        "status": status, "reason": reason, "resources": resources, "config": config,
+        "target": target_name, "launch": launch,
+    }, sort_keys=True, indent=2) + "\n")
+    return BuildOutcome(config, status, reason, resources,
+                        str(artifact) if status == "ok" else None, key, False, launch)
+
+
+# --------------------------------------------------------------------------
+# Sweep + report
+# --------------------------------------------------------------------------
+
+def apply_vgpr_cap(outcomes: Sequence[BuildOutcome], vgpr_max: int) -> None:
+    """Tighten the accepted VGPR ceiling for this sweep only.
+
+    Applied to the measured metadata rather than baked into the cached gate
+    result, so a cache entry stays valid across different caps."""
+    for o in outcomes:
+        if o.status == "ok" and o.resources and o.resources["vgpr"] > vgpr_max:
+            o.status = "rejected"
+            o.reason = "vgpr=%d>%d (sweep --vgpr-max)" % (o.resources["vgpr"], vgpr_max)
+
+
+def _resource_sensitivity(space: Space, outcomes: Sequence[BuildOutcome]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    measured = [o for o in outcomes if o.resources]
+    for knob in space.knobs:
+        rows = []
+        for value in knob.domain:
+            subset = [o for o in measured if o.config[knob.name] == value]
+            if not subset:
+                rows.append({"value": value, "measured": 0})
+                continue
+            vgprs = [o.resources["vgpr"] for o in subset]
+            lds = [o.resources["lds_bytes"] for o in subset]
+            rows.append({"value": value, "measured": len(subset), "vgpr_min": min(vgprs),
+                         "vgpr_max": max(vgprs), "lds_min": min(lds), "lds_max": max(lds)})
+        out[knob.name] = rows
+    return out
+
+
+def _boundary_saturation(space: Space, target_name: str) -> List[Dict[str, Any]]:
+    feasible = space.feasible(target_name)
+    names = space.all_knob_names()
+    rows: List[Dict[str, Any]] = []
+    for knob in space.knobs:
+        others = [k for k in space.knobs if k.name != knob.name]
+        values = []
+        for value in knob.domain:
+            subset = [c for c in feasible if c[knob.name] == value]
+            entry: Dict[str, Any] = {"value": value, "feasible_configs": len(subset)}
+            if not subset:
+                ids: List[str] = []
+                for combo in itertools.product(*[k.domain for k in others]):
+                    config = dict(zip([k.name for k in others], combo))
+                    config[knob.name] = value
+                    for v in space.violations(config, target_name):
+                        if v["constraint"] not in ids:
+                            ids.append(v["constraint"])
+                entry["blocked_by"] = ids
+            values.append(entry)
+        feasible_values = [v["value"] for v in values if v["feasible_configs"] > 0]
+        rows.append({
+            "knob": knob.name,
+            "tier": knob.tier,
+            "domain": list(knob.domain),
+            "max_feasible": max(feasible_values) if feasible_values else None,
+            "values": values,
+        })
+    del names
+    return rows
+
+
+def sweep(space: Space, target_name: str, *, jobs: int = 4, cache: Optional[Path] = None,
+          build: bool = True, out_dir: Optional[Path] = None, limit: Optional[int] = None,
+          vgpr_max: Optional[int] = None) -> Dict[str, Any]:
+    cache = cache or cache_root()
+    cache.mkdir(parents=True, exist_ok=True)
+    configs = space.feasible(target_name)
+    if limit is not None:
+        configs = configs[:limit]
+    toolchain: Optional[Toolchain] = None
+    skip_reason = ""
+    if build:
+        try:
+            toolchain = discover_toolchain(space, target_name)
+        except ToolchainError as exc:
+            skip_reason = str(exc)
+            build = False
+
+    outcomes: List[BuildOutcome] = []
+    if build and toolchain:
+        with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+            futures = [pool.submit(build_config, space, c, target_name, toolchain, cache)
+                       for c in configs]
+            for fut in futures:
+                outcomes.append(fut.result())
+    else:
+        for c in configs:
+            outcomes.append(BuildOutcome(dict(c), "unbuilt",
+                                         skip_reason or "compilation disabled", None, None, "",
+                                         False, space.launch_for(c, target_name)))
+
+    if vgpr_max is not None:
+        apply_vgpr_cap(outcomes, vgpr_max)
+
+    if out_dir:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for o in outcomes:
+            if not o.artifact:
+                continue
+            src = Path(o.artifact)
+            stamp = "_".join("%s%s" % (k, o.config[k]) for k in space.all_knob_names())
+            dest = out_dir / ("%s_%s%s" % (space.kernel, stamp, src.suffix))
+            shutil.copy2(src, dest)
+            o.artifact = str(dest)
+
+    ok = [o for o in outcomes if o.status == "ok"]
+    ordered = sorted(ok, key=lambda o: ((o.resources or {}).get("vgpr", 0),
+                                        (o.resources or {}).get("lds_bytes", 0)))
+    return {
+        "kernel": space.kernel,
+        "symbol": space.symbol,
+        "target": target_name,
+        "target_caps": {k: v for k, v in space.target(target_name).items()
+                        if k not in ("triple", "cpu")},
+        "generated_by": "tools/vein_tune.py",
+        "tool_version": TOOL_VERSION,
+        "space_hash": hashlib.sha256(space.path.read_bytes()).hexdigest()[:32],
+        "toolchain": None if toolchain is None else {
+            "blood": toolchain.blood,
+            "clang": toolchain.clang,
+            "triple": toolchain.triple,
+            "cpu": toolchain.cpu,
+        },
+        "skipped": skip_reason or None,
+        "config_count": len(outcomes),
+        "ok_count": len(ok),
+        "rejected_count": len([o for o in outcomes if o.status == "rejected"]),
+        "error_count": len([o for o in outcomes if o.status == "compile_error"]),
+        "configs": [{
+            "config": o.config,
+            "status": o.status,
+            "reason": o.reason,
+            "resources": o.resources,
+            "artifact": o.artifact,
+            "cache_key": o.cache_key,
+            "cached": o.cached,
+            "launch": o.launch,
+        } for o in outcomes],
+        # Static resources are a ceiling, not a ranking: without the device the
+        # report cannot say which candidate is fastest.
+        "candidates_by_resource_pressure": [o.config for o in ordered],
+        "requires_microbenchmark": True,
+        "boundary_saturation": _boundary_saturation(space, target_name),
+        "resource_sensitivity": _resource_sensitivity(space, outcomes),
+        "timing": None,
+        "numeric_gate": {
+            "state": "unverified",
+            "why": "resource metadata does not prove the kernel computes the right answer",
+            "how": device_gate_command(space),
+        },
+    }
+
+
+def device_gate_command(space: Space) -> str:
+    """The command a device host must run before a tuned binary is promoted."""
+    return "run the kernel's numeric gate on the target device (just kernels-verify)"
+
+
+# --------------------------------------------------------------------------
+# Lint
+# --------------------------------------------------------------------------
+
+def strip_comments_and_strings(text: str) -> str:
+    out: List[str] = []
+    for line in text.splitlines():
+        kept: List[str] = []
+        in_str = False
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if in_str:
+                if ch == chr(92):
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_str = False
+                i += 1
+                continue
+            if ch == '"':
+                in_str = True
+                i += 1
+                continue
+            if ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+                break
+            kept.append(ch)
+            i += 1
+        out.append("".join(kept))
+    return "\n".join(out)
+
+
+def tuner_owned_literals(space: Space, target_name: str) -> Dict[int, List[str]]:
+    """Integer values the tuner owns, with every reason, for lint messages.
+
+    Coincidence with one of these is the common way a tuning value gets pinned in
+    kernel structure (a mask of tile_n - 1, a launch bound of threads), so the
+    finding names it instead of printing a bare number."""
+    owned: Dict[int, List[str]] = {}
+
+    def add(value: Any, reason: str) -> None:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return
+        reasons = owned.setdefault(value, [])
+        if reason not in reasons:
+            reasons.append(reason)
+
+    for knob in space.knobs:
+        for value in knob.domain:
+            add(value, "the domain of %s" % knob.name)
+            # tile_n - 1 and friends are the same value in disguise.
+            add(value - 1, "an offset of %s" % knob.name)
+    for config in space.feasible(target_name):
+        env = space.env(config, target_name)
+        for d in space.derived:
+            value = env.get(d.name)
+            add(value, "the derived %s" % d.name)
+            add(value - 1, "an offset of %s" % d.name)
+    return owned
+
+
+def allowed_literals(space: Space) -> set:
+    """Structural constants a kernel may still spell out (indices, strides of 1)."""
+    return {int(v) for v in space.lint.get("allow_literals", [0, 1])}
+
+
+def lint(space: Space, target_name: Optional[str] = None) -> List[str]:
+    target_name = target_name or sorted(space.targets)[0]
+    findings: List[str] = []
+    owned = tuner_owned_literals(space, target_name)
+    allow = allowed_literals(space)
+    files = space.lint.get("files") or [p.name for p in space.source_files()]
+    for name in files:
+        path = space.package_dir / name
+        if not path.is_file():
+            findings.append("%s: lint target is missing" % path)
+            continue
+        for lineno, line in enumerate(strip_comments_and_strings(path.read_text()).splitlines(), 1):
+            for match in _INT_RE.finditer(line):
+                value = int(match.group(0))
+                if value in allow:
+                    continue
+                reasons = owned.get(value) or []
+                hint = " or ".join(reasons[:2]) if reasons else ""
+                findings.append(
+                    "%s:%d: literal %d is not an allowed structural constant%s; reference the "
+                    "knob const instead" % (path, lineno, value,
+                                            " (it is %s)" % hint if hint else ""))
+    expected = knobs_blood(space, space.default)
+    knobs_path = space.package_dir / space.knobs_file
+    if not knobs_path.is_file():
+        findings.append("%s: missing generated knobs file" % knobs_path)
+    elif knobs_path.read_text() != expected:
+        findings.append("%s: drifts from the schema's default configuration; regenerate with "
+                        "python3 tools/vein_tune.py specialize %s --in-place"
+                        % (knobs_path, space.kernel))
+    for knob in space.knobs:
+        referenced = any(knob.blood in (space.package_dir / name).read_text()
+                         for name in files if (space.package_dir / name).is_file())
+        if not referenced:
+            findings.append("knob %r (%s) is declared but never used by the kernel"
+                            % (knob.name, knob.blood))
+    return findings
+
+
+# --------------------------------------------------------------------------
+# Manifest / validation
+# --------------------------------------------------------------------------
+
+def _combination_count(space: Space) -> int:
+    total = 1
+    for knob in space.knobs:
+        total *= len(knob.domain)
+    return total
+
+
+def manifest(space: Space, target_name: str) -> Dict[str, Any]:
+    target = space.target(target_name)
+    feasible = space.feasible(target_name)
+    tiered: Dict[str, Dict[str, List[Any]]] = {}
+    for knob in space.knobs:
+        tiered.setdefault("tier%d" % knob.tier, {})[knob.name] = list(knob.domain)
+    default_env = space.env(space.default, target_name)
+    return {
+        "kernel": space.kernel,
+        "symbol": space.symbol,
+        "target": target_name,
+        "target_caps": {k: v for k, v in target.items() if k not in ("triple", "cpu")},
+        "triple": target["triple"],
+        "knobs": tiered,
+        "derived": [{"name": d.name, "expr": d.expr, "type": d.type,
+                     "default_value": default_env.get(d.name)} for d in space.derived],
+        "constraints": [{"id": c["id"], "expr": c["expr"], "message": c["msg"]}
+                        for c in space.constraints],
+        "limits": dict(space.limits),
+        "resource_gate": dict(space.resource_gate),
+        "launch": dict(space.launch),
+        "invariants": {k: list(v) for k, v in space.invariants.items()},
+        "default": dict(space.default),
+        "feasible_count": len(feasible),
+        "combinations": _combination_count(space),
+        "rejected_count": max(0, _combination_count(space) - len(feasible)),
+        "space_hash": hashlib.sha256(space.path.read_bytes()).hexdigest()[:32],
+        "validator": {
+            "kind": "python",
+            "module": "tools/vein_tune.py",
+            "entry": "validate",
+            "space_hash": hashlib.sha256(space.path.read_bytes()).hexdigest()[:32],
+        },
+        "generated_by": "tools/vein_tune.py",
+        "tool_version": TOOL_VERSION,
+    }
+
+
+def validate(space: Space, config: Mapping[str, Any], target_name: str) -> Tuple[bool, List[str]]:
+    violations = space.violations(config, target_name)
+    return (not violations), ["%s: %s" % (v["constraint"], v["message"]) for v in violations]
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def _parse_config(text: str) -> Dict[str, Any]:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SpaceError("cannot parse --config JSON: %s" % exc)
+    if not isinstance(data, dict):
+        raise SpaceError("--config must be a JSON object of knob values")
+    return data
+
+
+def _print_table(report: Dict[str, Any]) -> None:
+    print("%s -> %s: %d configs, %d ok, %d rejected, %d errors" % (
+        report["kernel"], report["target"], report["config_count"], report["ok_count"],
+        report["rejected_count"], report["error_count"]))
+    if report.get("skipped"):
+        print("skipped build: %s" % report["skipped"])
+    for row in report["configs"]:
+        cfg = " ".join("%s=%s" % (k, v) for k, v in row["config"].items())
+        res = row["resources"]
+        metrics = "" if not res else (
+            " vgpr=%d sgpr=%d lds=%dB priv=%dB spill=(v:%d,s:%d)"
+            % (res["vgpr"], res["sgpr"], res["lds_bytes"], res["private_bytes"],
+               res["vgpr_spill"], res["sgpr_spill"]))
+        extra = " (%s)" % row["reason"] if row["reason"] and row["status"] != "ok" else ""
+        print("  %-46s %-13s%s%s%s" % (cfg, row["status"], metrics, extra,
+                                       " [cached]" if row["cached"] else ""))
+    for row in report["boundary_saturation"]:
+        for v in row["values"]:
+            if v["feasible_configs"] == 0:
+                print("  saturated: %s=%s blocked by %s"
+                      % (row["knob"], v["value"], ", ".join(v.get("blocked_by", [])) or "?"))
+    print("timing: not measured (needs the target device); numeric gate: %s"
+          % report["numeric_gate"]["how"])
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="vein-tune", description="Tuning-space contract for Blood GPU kernels",
+        epilog="space files live in blood_gpu/tuning/<kernel>.space.json")
+    parser.add_argument("--root", default=str(ROOT), help="repository root")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    sub = parser.add_subparsers(dest="verb", required=True)
+
+    for verb in ("manifest", "feasible", "lint"):
+        p = sub.add_parser(verb)
+        p.add_argument("kernel")
+        p.add_argument("--target", default=None)
+
+    p = sub.add_parser("validate")
+    p.add_argument("kernel")
+    p.add_argument("--target", default=None)
+    p.add_argument("--config", required=True, help="JSON object of knob values")
+
+    p = sub.add_parser("specialize")
+    p.add_argument("kernel")
+    p.add_argument("--config", default=None, help="JSON object; defaults to the schema default")
+    p.add_argument("--out", default=None, help="write a package copy here")
+    p.add_argument("--in-place", action="store_true", help="rewrite the repository knobs file")
+
+    p = sub.add_parser("sweep")
+    p.add_argument("kernel")
+    p.add_argument("--target", default=None)
+    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--cache", default=None)
+    p.add_argument("--out", default=None, help="copy accepted artifacts here")
+    p.add_argument("--no-build", action="store_true", help="enumerate and report without compiling")
+    p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--vgpr-max", type=int, default=None,
+                   help="tighten the schema's vgpr_max for this sweep")
+
+    args = parser.parse_args(argv)
+    root = Path(args.root).resolve()
+    try:
+        space = load_space(args.kernel, root)
+        target = getattr(args, "target", None) or sorted(space.targets)[0]
+
+        if args.verb == "manifest":
+            print(json.dumps(manifest(space, target), indent=2))
+            return 0
+
+        if args.verb == "feasible":
+            configs = space.feasible(target)
+            if args.json:
+                print(json.dumps(configs, indent=2))
+                return 0
+            print("%d feasible of %d combinations for %s"
+                  % (len(configs), _combination_count(space), target))
+            for c in configs:
+                print("  " + " ".join("%s=%s" % (k, v) for k, v in c.items()))
+                print("    launch %s" % json.dumps(space.launch_for(c, target)))
+            return 0
+
+        if args.verb == "validate":
+            ok, messages = validate(space, _parse_config(args.config), target)
+            if args.json:
+                print(json.dumps({"ok": ok, "violations": messages}, indent=2))
+            else:
+                print("feasible" if ok else "infeasible")
+                for m in messages:
+                    print("  " + m)
+            return 0 if ok else 1
+
+        if args.verb == "specialize":
+            config = _parse_config(args.config) if args.config else dict(space.default)
+            ok, messages = validate(space, config, target)
+            if not ok:
+                for m in messages:
+                    print("infeasible: %s" % m, file=sys.stderr)
+                return 1
+            if args.in_place:
+                path = space.package_dir / space.knobs_file
+                path.write_text(knobs_blood(space, config))
+                print("wrote %s" % path)
+                return 0
+            pkg = specialize(space, config, Path(args.out) if args.out else Path.cwd())
+            print("wrote %s" % (pkg / space.knobs_file))
+            return 0
+
+        if args.verb == "sweep":
+            report = sweep(space, target, jobs=args.jobs,
+                           cache=Path(args.cache) if args.cache else None,
+                           build=not args.no_build,
+                           out_dir=Path(args.out) if args.out else None,
+                           limit=args.limit, vgpr_max=args.vgpr_max)
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                _print_table(report)
+            if report.get("skipped") and not args.no_build:
+                return 3
+            if report["error_count"] or report["rejected_count"]:
+                return 1
+            return 0
+
+        if args.verb == "lint":
+            findings = lint(space, target)
+            if args.json:
+                print(json.dumps({"ok": not findings, "findings": findings}, indent=2))
+            else:
+                for f in findings:
+                    print(f)
+                if not findings:
+                    print("lint ok: %s" % space.kernel)
+            return 0 if not findings else 1
+    except SpaceError as exc:
+        print("vein-tune: %s" % exc, file=sys.stderr)
+        return 2
+    except ToolchainError as exc:
+        print("vein-tune: %s" % exc, file=sys.stderr)
+        return 3
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

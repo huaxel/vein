@@ -18,6 +18,7 @@ check:
       hub/vein-gdn-rocm/tests/*.py hub/vein-gdn-rocm/benchmarks/*.py \
       hub/vein-gdn-rocm/torch-ext/vein_gdn_rocm/*.py
     python3 -m unittest discover -s tools -p 'test_*.py'
+    for space in blood_gpu/tuning/*.space.json; do python3 tools/vein_tune.py lint "$(basename "$space" .space.json)"; done
     bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh blood_gpu/toolchain.sh shaders/build.sh
     git diff --check
 
@@ -129,5 +130,19 @@ check-metal:
 	"$out/metal-check" shaders/mac && \
 	xcrun -sdk macosx metal -fno-fast-math -c shaders/mac/muse.metal -o "$out/muse.air"
 
+# Manifest a classical auto-tuner consumes: tiers, domains, derived geometry, predicates.
+space-manifest kernel target="rocm:gfx1151":
+    python3 tools/vein_tune.py manifest {{kernel}} --target {{target}}
+
+space-feasible kernel target="rocm:gfx1151":
+    python3 tools/vein_tune.py feasible {{kernel}} --target {{target}}
+
+# Specialize, compile and resource-gate every feasible config (cache: ~/.cache/vein-tuning).
+space-sweep kernel *args:
+    python3 tools/vein_tune.py sweep {{kernel}} {{args}}
+
+# Reject hardcoded tuning values in kernel structure and a stale knobs file.
+space-lint kernel="f32gemm":
+    python3 tools/vein_tune.py lint {{kernel}}
 
 ci: check test test-native kernels shaders check-metal check-cpp

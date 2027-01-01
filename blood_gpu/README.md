@@ -2,9 +2,10 @@
 
 `blood_gpu/pure/<kernel>/` holds every production kernel from
 `kernels.manifest` as a self-contained Blood package (`app.blood` +
-`package.blood`) using `@kernel`, `std.gpu`, `std.simd` and WMMA/wave
-primitives. No Python IR rewrites, hand-written shims or C++ tile bodies are
-involved; the compiler emits gfx1151 HSACO and Vulkan SPIR-V directly.
+`package.blood`, plus a generated `knobs.blood` where the kernel has a tuning
+space) using `@kernel`, `std.gpu`, `std.simd` and WMMA/wave primitives. No
+Python IR rewrites, hand-written shims or C++ tile bodies are involved; the
+compiler emits gfx1151 HSACO and Vulkan SPIR-V directly.
 
 Requires a Blood compiler with the GPU targets (`--target amdgcn-amd-amdhsa`,
 `--target spirv-vulkan`), e.g. `~/.blood/bin/blood` (`blood-pr`), or set
@@ -46,6 +47,26 @@ Both build scripts require exactly one output-directory argument and validate
 their compiler/tool paths before doing work; `verify_pure.sh` preflights the
 required `.hsaco` files so a partial build fails immediately instead of midway
 through the HIP host tests.
+
+## Tuning spaces (`knobs.blood`, `tools/vein_tune.py`)
+
+A kernel package may carry a generated `knobs.blood` holding its tuning values as
+`const`s, with the values owned by `blood_gpu/tuning/<kernel>.space.json`
+(knob domains, derived geometry, feasibility predicates, resource gate, shape
+invariants). `app.blood` then names every tuning quantity instead of
+hardcoding it:
+
+```sh
+just space-manifest f32gemm      # manifest: tiers, domains, derived geometry, predicates
+just space-feasible f32gemm      # feasible configs + derived launch geometry
+just space-sweep f32gemm         # specialize, compile, resource-gate every config
+just space-lint f32gemm          # reject hardcoded tile/launch/smem values
+```
+
+`specialize` rewrites only `knobs.blood`, so the structure file is never
+touched by the tuner. See [docs/tuning-space.md](../docs/tuning-space.md) for the
+tier model, what a sweep proves (measured VGPR/LDS from `check_spills`) and what
+it does not (correctness and timing).
 
 # Legacy shim pipeline (historical)
 

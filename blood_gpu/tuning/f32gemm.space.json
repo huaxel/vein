@@ -1,0 +1,161 @@
+{
+  "kernel": "f32gemm",
+  "package": "blood_gpu/pure/f32gemm",
+  "entry": "f32gemm.main",
+  "symbol": "k_f32gemm_kernel",
+  "namespace": "f32gemm",
+  "knobs_file": "knobs.blood",
+  "default": {
+    "tile_m": 16,
+    "tile_n": 16,
+    "assume_multiple": false
+  },
+  "tier_docs": {
+    "1": "Tier 1 (monomorphized before AMDGPU instruction selection / SPIR-V emission):",
+    "2": "Tier 2 (branch-pruning specialization constant; folded per config on ROCm, pipeline constant on Metal/Vulkan):",
+    "3": "Tier 3 (dispatch-time; changing it never recompiles):"
+  },
+  "targets": {
+    "rocm:gfx1151": {
+      "triple": "amdgcn-amd-amdhsa",
+      "cpu": "gfx1151",
+      "wave_size": 32,
+      "max_threads_per_group": 1024,
+      "max_shared_bytes": 65536
+    },
+    "vulkan:spirv": {
+      "triple": "spirv-vulkan",
+      "wave_size": 64,
+      "max_threads_per_group": 1024,
+      "max_shared_bytes": 16384
+    }
+  },
+  "limits": {
+    "smem_scratch_bytes": 4096,
+    "note": "std.gpu's smem_* window is __blood_gpu_smem, [1024 x i32] on both targets (read from --emit ir). The 12288 B group segment in the HSACO metadata is this window plus an 8192 B trap-slot table, so it is not a staging budget."
+  },
+  "knobs": [
+    {
+      "name": "tile_m",
+      "blood": "TILE_M",
+      "tier": 1,
+      "type": "int",
+      "domain": [
+        16,
+        32,
+        64
+      ],
+      "doc": "output rows per workgroup (one thread per output element)"
+    },
+    {
+      "name": "tile_n",
+      "blood": "TILE_N",
+      "tier": 1,
+      "type": "int",
+      "domain": [
+        16,
+        32,
+        64
+      ],
+      "doc": "output columns per workgroup; also the k-step staged into shared memory"
+    },
+    {
+      "name": "assume_multiple",
+      "blood": "ASSUME_MULTIPLE",
+      "tier": 2,
+      "type": "bool",
+      "domain": [
+        false,
+        true
+      ],
+      "doc": "drop bounds predication; only valid when the caller guarantees the shape invariants"
+    }
+  ],
+  "derived": [
+    {
+      "name": "threads",
+      "blood": "THREADS",
+      "tier": 1,
+      "type": "int",
+      "expr": "tile_m * tile_n"
+    },
+    {
+      "name": "log2_tile_n",
+      "blood": "LOG2_TILE_N",
+      "tier": 1,
+      "type": "int",
+      "expr": "log2(tile_n)"
+    },
+    {
+      "name": "lds_bytes",
+      "tier": 1,
+      "type": "int",
+      "expr": "2 * threads * 4"
+    }
+  ],
+  "constraints": [
+    {
+      "id": "tile_n_pow2",
+      "expr": "(tile_n & (tile_n - 1)) == 0",
+      "msg": "tile_n must be a power of two: the lane row index is a shift and the column index a mask"
+    },
+    {
+      "id": "w_tile_staged",
+      "expr": "tile_m >= tile_n",
+      "msg": "each thread stages one W element, so tile_m < tile_n leaves W rows tile_m..tile_n unstaged"
+    },
+    {
+      "id": "threads_in_group",
+      "expr": "threads <= target.max_threads_per_group",
+      "msg": "one thread per output element exceeds the per-workgroup thread cap"
+    },
+    {
+      "id": "warp_multiple",
+      "expr": "(threads % target.wave_size) == 0",
+      "msg": "the workgroup must be a whole number of waves"
+    },
+    {
+      "id": "lds_fits",
+      "expr": "lds_bytes <= limit.smem_scratch_bytes",
+      "msg": "A and W staging (one f32 each per thread) exceeds std.gpu's 4096 B smem window, so the tile would index past the array"
+    }
+  ],
+  "resource_gate": {
+    "vgpr_max": 256,
+    "vgpr_spill_max": 0,
+    "sgpr_spill_max": 0,
+    "private_bytes_max": 0,
+    "lds_max": "target.max_shared_bytes"
+  },
+  "launch": {
+    "kind": "dispatch",
+    "local": {
+      "x": "threads",
+      "y": 1,
+      "z": 1
+    },
+    "grid": {
+      "x": "ceil_div(n, tile_n)",
+      "y": "ceil_div(m, tile_m)",
+      "z": 1
+    },
+    "note": "grid dims combine the runtime problem size with the chosen tier-1 tiles, so the tuner emits them with each config instead of the host hardcoding 16"
+  },
+  "invariants": {
+    "assume_multiple": [
+      "m % tile_m == 0",
+      "n % tile_n == 0",
+      "k % tile_n == 0"
+    ]
+  },
+  "lint": {
+    "files": [
+      "app.blood"
+    ],
+    "allow_literals": [
+      0,
+      1
+    ],
+    "note": "kernel structure may spell out only these integers; every other literal must be a knob const (0 and 1 are indices/strides)"
+  }
+}
