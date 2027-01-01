@@ -1,0 +1,18 @@
+{
+  "holdout": [
+    [
+      64,
+      64,
+      509
+    ],
+    [
+      3,
+      1024,
+      257
+    ]
+  ],
+  "jitter_shapes": true,
+  "keys": {
+    "verify_key": "example-key-replace-before-use"
+  }
+}

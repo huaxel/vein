@@ -166,11 +166,12 @@ class CpuArm : public BenchArm {
   std::vector<Slot> ring_;
 };
 
-// The runner must already be prepared. Timings are GPU-side, so host scheduling
-// does not enter the sample.
-class MetalArm : public BenchArm {
+// The runner must already be prepared. Device timings are GPU-side, so host
+// scheduling does not enter the sample; a backend that batches launches for
+// timer resolution reports the mean per launch here.
+class DeviceArm : public BenchArm {
  public:
-  MetalArm(MetalRunner &runner, const Contract &c) : runner_(runner), c_(c) {}
+  DeviceArm(DeviceRunner &runner, const Contract &c) : runner_(runner), c_(c) {}
 
   bool setup(const ShapeData &d, std::string &err) override {
     d_ = &d;
@@ -205,7 +206,7 @@ class MetalArm : public BenchArm {
   }
 
  private:
-  MetalRunner &runner_;
+  DeviceRunner &runner_;
   const Contract &c_;
   const ShapeData *d_ = nullptr;
 };
@@ -266,8 +267,8 @@ std::unique_ptr<BenchArm> cpu_arm(Candidate &cand, const Contract &c) {
   return std::unique_ptr<BenchArm>(new CpuArm(cand, c));
 }
 
-std::unique_ptr<BenchArm> metal_arm(MetalRunner &runner, const Contract &c) {
-  return std::unique_ptr<BenchArm>(new MetalArm(runner, c));
+std::unique_ptr<BenchArm> device_arm(DeviceRunner &runner, const Contract &c) {
+  return std::unique_ptr<BenchArm>(new DeviceArm(runner, c));
 }
 
 bool benchmark_one(BenchArm &arm, const Contract &c, const std::vector<int> &dims,
@@ -383,7 +384,7 @@ PairVerdict judge_pair(const std::vector<ShapeTiming> &shapes) {
   v.speedup_low = std::exp(low);
   v.noise_pct = 100.0 * (std::exp(noise) - 1.0);
   v.worst_shape_speedup = std::exp(worst);
-  v.win = low > noise && !regressed;
+  v.win = low > std::max(noise, std::log1p(kMinWinPct / 100.0)) && !regressed;
   return v;
 }
 

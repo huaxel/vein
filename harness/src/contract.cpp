@@ -40,6 +40,10 @@ bool dims_from_json(const vjson::Value &v, std::vector<int> &out,
 
 }  // namespace
 
+bool is_device_backend(const std::string &backend) {
+  return backend == "metal" || backend == "rocm";
+}
+
 bool op_supported(const std::string &op) {
   return op == "transpose" || op == "exp" || op == "rmsnorm" || op == "gemm";
 }
@@ -172,6 +176,7 @@ bool load_contract(const std::string &path, Contract &c, std::string &err) {
     c.threads_per_group = int(launch->num_or("threads_per_group", c.threads_per_group));
     c.elements_per_thread =
         int(launch->num_or("elements_per_thread", c.elements_per_thread));
+    c.arch = launch->str_or("arch", c.arch);
   }
   if (c.compile_flags.empty()) c.compile_flags.push_back("-O3");
   if (c.forbid_flags.empty()) {

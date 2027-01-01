@@ -5,9 +5,11 @@
 
 #include "candidate.h"
 #include "contract.h"
-#include "metal_backend.h"
+#include "device_runner.h"
 
 namespace vharness {
+
+constexpr double kMinWinPct = 0.5;  // smallest speedup that counts as a win
 
 struct BenchConfig {
   int warmup = 6;
@@ -50,7 +52,8 @@ class BenchArm {
 };
 
 std::unique_ptr<BenchArm> cpu_arm(Candidate &cand, const Contract &c);
-std::unique_ptr<BenchArm> metal_arm(MetalRunner &runner, const Contract &c);
+// A GPU backend (Metal or ROCm) timed through its device clock.
+std::unique_ptr<BenchArm> device_arm(DeviceRunner &runner, const Contract &c);
 
 // Absolute timing of one kernel on one shape.
 bool benchmark_one(BenchArm &arm, const Contract &c, const std::vector<int> &dims,
@@ -59,6 +62,8 @@ bool benchmark_one(BenchArm &arm, const Contract &c, const std::vector<int> &dim
 // One shape of a paired comparison. Each session gives one log speedup over the
 // baseline and one log ratio between two copies of the baseline, taken in the
 // same rounds, which shows how large a difference noise alone produces.
+// A win must also reach kMinWinPct: on a quiet machine five self-comparisons can
+// agree within a few hundredths of a percent and understate the noise.
 struct ShapeTiming {
   std::vector<int> dims;
   BenchStats stats;  // candidate times; cov_pct is the quietest session's spread

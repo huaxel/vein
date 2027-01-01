@@ -5,6 +5,7 @@
 
 #include "candidate.h"
 #include "contract.h"
+#include "device_runner.h"
 #include "json.h"
 #include "static_gate.h"
 
@@ -25,8 +26,11 @@ struct VerifyOptions {
   // debugging the harness itself, never for evaluating untrusted code.
   bool isolate = true;
   int child_timeout_ms = 60000;
-  // Non-empty for device backends: the verifier compiles and launches it itself.
-  std::string metal_source;
+  // Non-empty for device backends: the verifier compiles and launches the
+  // candidate itself, so no candidate-authored code runs on the host.
+  std::string device_source;
+  // Watchdog for a device dispatch that never finishes.
+  int device_timeout_ms = 20000;
 };
 
 struct VerifyOutcome {

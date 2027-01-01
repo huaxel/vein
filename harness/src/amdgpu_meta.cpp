@@ -22,6 +22,31 @@ uint64_t rd64(const unsigned char *p) {
   return uint64_t(rd32(p)) | (uint64_t(rd32(p + 4)) << 32);
 }
 
+// msgpack integers and lengths are big-endian, unlike the ELF records above, so
+// the two readers stay separate.
+uint16_t be16(const unsigned char *p) {
+  return uint16_t((uint16_t(p[0]) << 8) | uint16_t(p[1]));
+}
+uint32_t be32(const unsigned char *p) {
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) |
+         uint32_t(p[3]);
+}
+uint64_t be64(const unsigned char *p) {
+  return (uint64_t(be32(p)) << 32) | uint64_t(be32(p + 4));
+}
+float be_float(const unsigned char *p) {
+  const uint32_t b = __builtin_bswap32(be32(p));
+  float f = 0.0f;
+  std::memcpy(&f, &b, 4);
+  return f;
+}
+double be_double(const unsigned char *p) {
+  const uint64_t b = __builtin_bswap64(be64(p));
+  double d = 0.0;
+  std::memcpy(&d, &b, 8);
+  return d;
+}
+
 struct Reader {
   const unsigned char *p;
   size_t n;
@@ -47,24 +72,20 @@ struct Reader {
       case 0xc6: return str_n(out, 4);
       case 0xca: {
         if (!has(4)) return false;
-        uint32_t b = rd32(p + i); i += 4;
-        float f; std::memcpy(&f, &b, 4);
-        out = vjson::Value::number(double(f)); return true;
+        out = vjson::Value::number(double(be_float(p + i))); i += 4; return true;
       }
       case 0xcb: {
         if (!has(8)) return false;
-        uint64_t b = rd64(p + i); i += 8;
-        double d; std::memcpy(&d, &b, 8);
-        out = vjson::Value::number(d); return true;
+        out = vjson::Value::number(be_double(p + i)); i += 8; return true;
       }
       case 0xcc: { if (!has(1)) return false; out = vjson::Value::number(double(p[i++])); return true; }
-      case 0xcd: { if (!has(2)) return false; out = vjson::Value::number(double(rd16(p + i))); i += 2; return true; }
-      case 0xce: { if (!has(4)) return false; out = vjson::Value::number(double(rd32(p + i))); i += 4; return true; }
-      case 0xcf: { if (!has(8)) return false; out = vjson::Value::number(double(rd64(p + i))); i += 8; return true; }
+      case 0xcd: { if (!has(2)) return false; out = vjson::Value::number(double(be16(p + i))); i += 2; return true; }
+      case 0xce: { if (!has(4)) return false; out = vjson::Value::number(double(be32(p + i))); i += 4; return true; }
+      case 0xcf: { if (!has(8)) return false; out = vjson::Value::number(double(be64(p + i))); i += 8; return true; }
       case 0xd0: { if (!has(1)) return false; out = vjson::Value::number(double(int8_t(p[i++]))); return true; }
-      case 0xd1: { if (!has(2)) return false; out = vjson::Value::number(double(int16_t(rd16(p + i)))); i += 2; return true; }
-      case 0xd2: { if (!has(4)) return false; out = vjson::Value::number(double(int32_t(rd32(p + i)))); i += 4; return true; }
-      case 0xd3: { if (!has(8)) return false; out = vjson::Value::number(double(int64_t(rd64(p + i)))); i += 8; return true; }
+      case 0xd1: { if (!has(2)) return false; out = vjson::Value::number(double(int16_t(be16(p + i)))); i += 2; return true; }
+      case 0xd2: { if (!has(4)) return false; out = vjson::Value::number(double(int32_t(be32(p + i)))); i += 4; return true; }
+      case 0xd3: { if (!has(8)) return false; out = vjson::Value::number(double(int64_t(be64(p + i)))); i += 8; return true; }
       case 0xd9: return str_n(out, 1);
       case 0xda: return str_n(out, 2);
       case 0xdb: return str_n(out, 4);
@@ -80,8 +101,8 @@ struct Reader {
     if (!has(size_t(len_bytes))) return false;
     uint64_t len = 0;
     if (len_bytes == 1) len = p[i];
-    else if (len_bytes == 2) len = rd16(p + i);
-    else len = rd32(p + i);
+    else if (len_bytes == 2) len = be16(p + i);
+    else len = be32(p + i);
     i += size_t(len_bytes);
     if (!has(size_t(len))) return false;
     out = vjson::Value::string(std::string(reinterpret_cast<const char *>(p + i), size_t(len)));
@@ -108,7 +129,7 @@ struct Reader {
 
   bool array_n(vjson::Value &out, int len_bytes, int depth) {
     if (!has(size_t(len_bytes))) return false;
-    uint64_t count = (len_bytes == 2) ? rd16(p + i) : rd32(p + i);
+    uint64_t count = (len_bytes == 2) ? be16(p + i) : be32(p + i);
     i += size_t(len_bytes);
     return array_(out, size_t(count), depth);
   }
@@ -128,7 +149,7 @@ struct Reader {
 
   bool map_n(vjson::Value &out, int len_bytes, int depth) {
     if (!has(size_t(len_bytes))) return false;
-    uint64_t count = (len_bytes == 2) ? rd16(p + i) : rd32(p + i);
+    uint64_t count = (len_bytes == 2) ? be16(p + i) : be32(p + i);
     i += size_t(len_bytes);
     return map_(out, size_t(count), depth);
   }
@@ -141,6 +162,16 @@ long as_long(const vjson::Value &v, const char *key) {
 }
 
 }  // namespace
+
+bool symbol_matches_entry(const std::string &symbol, const std::string &entry) {
+  if (symbol == entry) return true;
+  if (entry.empty()) return false;
+  const size_t pos = symbol.find("_Z");
+  if (pos == std::string::npos) return false;
+  // The length prefix is what makes the match unambiguous: _Z13k_timer_probe.
+  const std::string pattern = "_Z" + std::to_string(entry.size()) + entry;
+  return symbol.compare(pos, pattern.size(), pattern) == 0;
+}
 
 bool parse_hsaco_metadata(const std::string &path,
                           std::vector<KernelResources> &out, std::string &err) {
@@ -211,6 +242,17 @@ bool parse_hsaco_metadata(const std::string &path,
     r.vgpr_spills = as_long(k, ".vgpr_spill_count");
     r.sgpr_spills = as_long(k, ".sgpr_spill_count");
     r.kind = as_long(k, ".kind");
+    if (const vjson::Value *args = k.get(".args")) {
+      for (const auto &e : args->arr) {
+        KernelArg arg;
+        arg.name = e.str_or(".name", "");
+        arg.value_kind = e.str_or(".value_kind", "");
+        arg.address_space = e.str_or(".address_space", "");
+        arg.size = as_long(e, ".size");
+        arg.offset = as_long(e, ".offset");
+        r.args.push_back(arg);
+      }
+    }
     out.push_back(r);
   }
   if (out.empty()) { err = path + ": amdhsa.kernels is empty"; return false; }
