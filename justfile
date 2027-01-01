@@ -159,6 +159,27 @@ kernels-verify-remote host="fram":
     rsync -a --exclude=.git ./ "{{host}}:vein/"
     ssh "{{host}}" 'cd vein && export PATH="$HOME/.blood/bin:$PATH" && blood_gpu/build_pure.sh "$HOME/vein-kernels" >/dev/null && blood_gpu/verify_pure.sh "$HOME/vein-kernels"'
 
+# Run shaders/routed_q4k.comp on a remote GPU against synthetic expert tensors:
+# realistic weights (must pass) and the boundary corpus whose scales overflow
+# the kernel's f16 staging (must report non-finite outputs).
+routed-probe-remote host="fram":
+    out=$(mktemp -d -t vein-routed.XXXXXX) \
+    && trap 'rm -rf "$out"' EXIT \
+    && python3 tools/synth_routed_gguf.py --out "$out/real.gguf" --corpus realistic >/dev/null \
+    && python3 tools/synth_routed_gguf.py --out "$out/fuzz.gguf" --corpus fuzz >/dev/null \
+    && rsync -a --exclude=.git ./ "{{host}}:vein/" \
+    && scp -q "$out/real.gguf" "{{host}}:/tmp/vein-real.gguf" \
+    && scp -q "$out/fuzz.gguf" "{{host}}:/tmp/vein-fuzz.gguf" \
+    && ssh "{{host}}" 'cd vein && export PATH=$HOME/.blood/bin:$PATH; \
+      cc=$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang; \
+      lib=$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib; \
+      icd=$(nix build --no-link --print-out-paths "nixpkgs#mesa^out")/share/vulkan/icd.d/radeon_icd.x86_64.json; \
+      BLOOD_CC=$cc LIBRARY_PATH=$lib blood build --release -o $HOME/vein-radv/vein >/dev/null; \
+      echo "== realistic (f16-safe scales)"; \
+      VK_ICD_FILENAMES=$icd $HOME/vein-radv/vein routed-probe /tmp/vein-real.gguf blk.0.ffn_gate_exps.weight 64 2 2 1 64 | grep check:; \
+      echo "== boundary corpus (scales 1008x f16 max)"; \
+      VK_ICD_FILENAMES=$icd $HOME/vein-radv/vein routed-probe /tmp/vein-fuzz.gguf blk.0.ffn_gate_exps.weight 64 2 2 1 64 2>/dev/null | grep check: || true'
+
 # Run the cooperative (Vulkan SPIR-V) kernels on a remote GPU through RADV,
 # i.e. the Vulkan lowering on hardware rather than on lavapipe.
 kernels-verify-vulkan-remote host="fram":

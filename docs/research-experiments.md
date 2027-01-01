@@ -260,6 +260,21 @@ kernels that exist only in the AMDGCN lowering, so the dequant itself has no
 SPIR-V form to compare, and the check is a tolerance comparison over the shapes
 that script lists.
 
+**Eighth stage (the derived gate, on a real kernel):** link 5 derived
+`routed_ok`'s constant from a precision model but never ran the kernel it grades
+here. `tools/synth_routed_gguf.py` writes a GGUF with one synthetic 3-D Q4_K
+expert tensor, so `just routed-probe-remote` can run `shaders/routed_q4k.comp`
+on gfx1151 without a model download. At K=2048 the kernel spends 2.2% of the
+derived budget (worst |err|/Σ|wx| = 4.25e-5 against 1.95e-3), 512/512 samples.
+The domain edge showed up in the same run: with the largest finite binary16 in
+the scale field, dequantised weights reach 6.6e7, 1008x the f16 maximum, the
+`shared float16_t` staging overflows and 458 of 512 outputs are NaN. That is
+outside the derivation's premise (f16 rounding, not f16 range) and real scales
+sit near 1e-3, so it is a boundary rather than a regression. It also exposed a
+reporting bug, now fixed: NaN never exceeds a running maximum, so the failing run
+printed a reassuring 7.55e-5 beside FAIL. `routed_probe.blood` now counts
+non-finite sampled outputs.
+
 **Kill (if revisited):** a format whose scale/accumulation path cannot be
 expressed exactly in the scaled integer domain (e.g. row-dot accumulation,
 which is tolerance-gated instead).

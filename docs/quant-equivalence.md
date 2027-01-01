@@ -308,6 +308,36 @@ checked on hardware rather than on lavapipe. Those kernels do not carry the
 dequant, though: the dequant lives in the `wmma` kernels, and LLVM SPIR-V has no
 cooperative-matrix support, so there is no SPIR-V form of the dequant to compare.
 
+### The derived gate, measured on a real kernel
+
+Link 5 derived `routed_ok`'s constant from a precision model. `just
+routed-probe-remote` runs the kernel it grades, `shaders/routed_q4k.comp`, on
+gfx1151 against a synthetic expert tensor written by
+`tools/synth_routed_gguf.py`, so the derivation can be compared with hardware:
+
+| Corpus | Sampled outputs | worst `|err|/Σ|wx|` | gate |
+|---|---:|---:|---:|
+| realistic weights (`d ≈ 2**-10`) | 512/512 pass | 4.25e-5 | 1.95e-3 |
+| boundary quant bytes, f16-safe scales | 512/512 pass | 4.60e-5 | 1.95e-3 |
+| boundary corpus, `d` = largest finite f16 | 54/512 | — | — |
+
+At K=2048 the kernel spends 2.2% of the budget the derivation allows. That is
+the first hardware measurement of that constant.
+
+**Where the gate stops.** The third row is the domain edge. Link 5's derivation
+covers f16 *rounding* of the staged weights, not f16 *range*. The boundary corpus
+puts the largest finite binary16 in the scale field, so dequantised weights reach
+**6.6e7, 1008× the f16 maximum**, and the kernel's `shared float16_t` staging
+overflows: 458 of 512 sampled outputs are not finite. Real GGUF scales sit near
+1e-3, so this is out of domain rather than a regression, but it is now measured
+rather than assumed.
+
+It also exposed a reporting weakness, now fixed. The report's
+`max |err|/sum|wx|` never reflected those failures because NaN never exceeds a
+running maximum: the failing run printed a reassuring 7.55e-5 next to `FAIL`.
+`routed_probe.blood` counts non-finite sampled outputs and prints the count, so
+458 NaNs can no longer hide behind a small ratio.
+
 **What this does not establish.** The quant check is a tolerance comparison over
 the shapes `verify_pure.sh` lists and the blocks the fixed xorshift corpus
 draws, not a proof about every shape or every block. Metal is a separate lane
@@ -325,6 +355,8 @@ just quant-equiv      # 69/69 lemmas, 7/7 proof controls
                       # fuzz: 153,600 values, 4/4 boundary controls
                       # gpu oracle: 2 shapes, 49,152 weights equal the model
 just kernels-verify-remote   # gfx1151: 74 checks PASS, 0 FAIL
+just kernels-verify-vulkan-remote  # gfx1151 RADV: 12 checks PASS, 0 FAIL
+just routed-probe-remote     # routed kernel: 512/512 pass at 4.25e-5 of mag
 ```
 
 ### Evidence from the cross-check
@@ -349,6 +381,10 @@ than trusted on its own.
   targets. It is a tolerance check on the shapes that script lists, it covers
   the `wmma` kernels only (they have no SPIR-V form), and it says nothing about
   Metal, which has its own lane.
+- The routed probe measures one width (K=2048, 8 blocks) and two corpora. It
+  shows the derived gate has 45x of headroom in practice and that the kernel
+  overflows f16 for weights beyond about 1e5, not that other widths behave the
+  same.
 - The -O3 lane reports at chunk granularity (1024 elements) because release
   builds print nothing; re-run without `--release` to localise a failure.
 - Link 2 samples the block space (9 fixed blocks per format, more with
@@ -394,6 +430,7 @@ python3 tools/quant_fuzz.py --z3 "$Z3_BIN" --self-test --ggml   # boundary-dense
 python3 tools/quant_fuzz.py --z3 "$Z3_BIN" --blocks 32 --epochs 3 \
   --seed 0xbeef --self-test   # 76,800 values on a second seed, controls still caught
 python3 tools/quant_gpu_ref.py --z3 "$Z3_BIN" --self-test --fingerprint  # whole shapes
+just routed-probe-remote          # the routed shader on gfx1151, both corpora
 
 # plumbing-only unit tests; the solver/oracle comparisons need Z3_BIN set
 Z3_BIN="$Z3_BIN" python3 -m unittest discover -s tools -p 'test_quant*.py'
