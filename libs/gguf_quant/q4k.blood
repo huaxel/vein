@@ -127,6 +127,19 @@ pub fn q4k_row_dot_abs(weights: [u8], row_at: u64, x_bits: [u16], x_at: u64, k_d
 /// GPU result check: the kernel rounds each dequantized weight to f16
 /// (relative error <= 2^-11) and accumulates in f32, so |gpu - ref| must stay
 /// within a small multiple of sum |w x| * 2^-11.
+///
+/// Both sides of that budget are derived in tools/quant_dot.py and written up in
+/// docs/quant-equivalence.md:
+///
+/// * the kernel: 4/2048 = 2^-9 is exactly four times the f16 rounding floor, and
+///   the spare three quarters cover the n-1 f32 additions plus the f32 store,
+///   so this gate holds for up to 24,540 terms (2x headroom at 8,192, the widest
+///   width vein runs at). It assumes an f32 accumulator: a kernel that
+///   accumulates in f16 is outside it.
+/// * the reference: every product is exact, so only its n-1 additions round,
+///   bounding |ref - exact| by gamma_(n-1) * mag with gamma_k = k * 2^-53. That
+///   is 1.5e-11 of this gate at n=256 and 2.3e-10 at n=4096, so the gate is
+///   dominated by kernel rounding and not by reference noise.
 pub fn routed_ok(gpu: f64, reference: f64, mag: f64) -> bool {
     let err = if gpu > reference { gpu - reference } else { reference - gpu }
     err <= 4.0 * mag / 2048.0 + 1.0e-6
