@@ -1,9 +1,11 @@
 import dataclasses
 import json
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import vein_tune as vt
 
@@ -351,7 +353,7 @@ class SweepReportTests(unittest.TestCase):
         self.assertIsNone(report["timing"])
         self.assertTrue(report["requires_microbenchmark"])
         self.assertEqual(report["numeric_gate"]["state"], "unverified")
-        self.assertIn("numeric gate", report["numeric_gate"]["how"])
+        self.assertIn("space-verify f32gemm", report["numeric_gate"]["how"])
 
     def test_boundary_saturation_names_the_blocking_predicate(self):
         space = space_for()
@@ -373,6 +375,62 @@ class SweepReportTests(unittest.TestCase):
         vt.apply_vgpr_cap(outcomes, 40)
         self.assertEqual([o.status for o in outcomes], ["ok", "rejected", "rejected"])
         self.assertIn("vgpr=87>40", outcomes[1].reason)
+
+
+class VerifyTests(unittest.TestCase):
+    def setUp(self):
+        self.space = space_for()
+
+    def test_cases_respect_invariants_and_derive_the_grid(self):
+        def cases(tile_m, assume):
+            config = {"tile_m": tile_m, "tile_n": 16, "assume_multiple": assume}
+            return [(tuple(s.values()), g)
+                    for s, g in vt.verify_cases(self.space, config, "vulkan:spirv")]
+        self.assertIn(((33, 17, 50), [2, 2]), cases(32, False))
+        self.assertIn(((96, 80, 128), [5, 3]), cases(32, False))
+        self.assertEqual([s for s, _ in cases(32, True)],
+                         [(32, 16, 16), (64, 64, 64), (96, 80, 128)])
+
+    def test_every_feasible_config_has_a_case(self):
+        for config in self.space.feasible("vulkan:spirv"):
+            self.assertTrue(vt.verify_cases(self.space, config, "vulkan:spirv"), config)
+
+    def run_rocm(self, runner_body, **kw):
+        """verify() on gfx1151 with the compiler and the GPU replaced by a script."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        runner = d / "runner"
+        runner.write_text("#!/bin/sh\necho \"$@\" >> %s/calls\n%s\n" % (d, runner_body))
+        runner.chmod(0o755)
+        configs = [{"config": c, "status": "ok", "reason": "", "artifact": "v%d" % i}
+                   for i, c in enumerate(self.space.feasible("rocm:gfx1151"))]
+        with mock.patch.object(vt, "rocm_env", return_value=dict(os.environ)), \
+                mock.patch.object(vt, "sweep", return_value={"skipped": "", "configs": configs}), \
+                mock.patch.object(vt, "build_runner", return_value=runner):
+            report = vt.verify(self.space, "rocm:gfx1151", cache=d, **kw)
+        return report, (d / "calls").read_text().splitlines()
+
+    def test_rocm_passes_threads_and_fails_closed(self):
+        # Rejects the short grid (64x64 at 3 columns), accepts everything else.
+        report, calls = self.run_rocm('[ "$2 $5" = "64 3" ] && exit 1; exit 0', bench=True)
+        self.assertTrue(report["ok"])
+        self.assertIn("v0 33 17 50 2 3 256", calls)
+        self.assertIn("v2 33 17 50 2 2 512", calls)
+        self.assertIn("--bench 48 64 64 64 v0 4 4 256 v1 4 4 256 v2 4 2 512 v3 4 2 512", calls)
+        # A runner that accepts everything fails the negative control.
+        report, calls = self.run_rocm("exit 0", bench=True)
+        self.assertFalse(report["ok"])
+        self.assertFalse(any("--bench" in c for c in calls), "timed an unverified variant")
+        self.assertFalse(self.run_rocm("exit 1")[0]["ok"])
+
+    def test_no_amd_gpu_is_unavailable_not_a_pass(self):
+        with mock.patch.object(vt.Path, "exists", return_value=False):
+            with self.assertRaises(vt.ToolchainError):
+                vt.verify(self.space, "rocm:gfx1151")
+
+    def test_vulkan_timing_is_refused(self):
+        with self.assertRaises(vt.SpaceError):
+            vt.verify(self.space, "vulkan:spirv", bench=True)
 
 
 class ToolingTests(unittest.TestCase):

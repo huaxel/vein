@@ -60,13 +60,14 @@ hardcoding it:
 just space-manifest f32gemm      # manifest: tiers, domains, derived geometry, predicates
 just space-feasible f32gemm      # feasible configs + derived launch geometry
 just space-sweep f32gemm         # specialize, compile, resource-gate every config
+just space-verify f32gemm        # run every feasible variant on a device, bit for bit
 just space-lint f32gemm          # reject hardcoded tile/launch/smem values
 ```
 
 `specialize` rewrites only `knobs.blood`, so the structure file is never
 touched by the tuner. See [docs/tuning-space.md](../docs/tuning-space.md) for the
 tier model, what a sweep proves (measured VGPR/LDS from `check_spills`) and what
-it does not (correctness and timing).
+it does not (correctness, which `space-verify` checks per target, and timing).
 
 # Legacy shim pipeline (historical)
 

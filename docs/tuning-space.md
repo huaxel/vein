@@ -46,6 +46,7 @@ hardcodes 16 is a host that disagrees with the manifest.
 just space-manifest f32gemm     # JSON manifest for the tuner
 just space-feasible f32gemm     # feasible configurations + launch geometry
 just space-sweep f32gemm        # specialize, compile, resource-gate every config
+just space-verify f32gemm       # run every feasible variant on a device, bit for bit
 just space-lint f32gemm         # reject hardcoded tuning values
 python3 tools/vein_tune.py validate f32gemm --config '{"tile_m":32,"tile_n":32,"assume_multiple":true}'
 ```
@@ -68,6 +69,32 @@ rejects infeasible points before it invokes any compiler.
    resources (`resource_sensitivity`).
 4. It says `timing: null` and `numeric_gate: unverified`. Passing metadata does not
    make a kernel correct or fast.
+
+## The numeric gate
+
+`just space-verify f32gemm` builds the SPIR-V variant of every feasible
+configuration, runs it through `tools/spv_f32gemm_gate.c` on a Vulkan device with
+the grid derived from the `launch` block, and compares each output bit for bit
+with the ascending-k CPU sum. Outputs are pre-filled with a NaN pattern and
+followed by a guard band, so unwritten elements and writes past `y` fail too. It
+also dispatches one grid a column short and requires that run to fail. On macOS
+the device is Mesa's KosmicKrisp driver from Nix; elsewhere the Vulkan loader
+chooses, or set `VK_DRIVER_FILES`. Exit 3 means no device, not a pass.
+
+On a gfx1151 host, run the HSACO variants with:
+
+```sh
+just space-verify f32gemm --target rocm:gfx1151 --bench
+```
+
+That applies the same comparison through `blood_gpu/native/f32gemm_variants.cpp`.
+`--bench` then times the variants interleaved, with the order rotated each round,
+and prints each one's paired speedup over the default config. The `A/A` row times
+the default against itself: a speedup inside its spread is noise. Variants are
+only timed once every configuration has passed.
+
+Limits: each target needs its own run, and the gfx1151 run has not been done yet;
+neither runner can see an out-of-bounds *read* whose value is unused.
 
 Compiled artifacts are cached under `~/.cache/vein-tuning/<sha256>` keyed by the
 space file, the kernel sources, the configuration, the target triple/CPU and the
@@ -99,7 +126,9 @@ saturated: tile_m=64, tile_n=32, tile_n=64
 - **Doubling `tile_m` costs no registers**, and **`assume_multiple` raises VGPR
   33 -> 48**. Whether either is faster needs a benchmark.
 
-The window is what keeps this space small: larger tiles
+Run on an Apple M5, those three shapes fail the bit comparison with their
+constraints removed, and the 4 feasible configurations pass every shape in the
+schema's `verify` block. The window is what keeps this space small: larger tiles
 need a structural change, such as staging through the 16 KiB `smem16` window.
 
 ## What the lint enforces
@@ -129,11 +158,13 @@ introduced without touching the baseline kernel's codegen.
 3. `python3 tools/vein_tune.py specialize <kernel> --in-place` writes the default
    `knobs.blood`.
 4. `just space-sweep <kernel>` and read `boundary_saturation`.
+5. Add a `verify` block (runner, shapes) and run `just space-verify <kernel>`. A
+   constraint missing from the schema shows up here, not in the sweep.
 
 ## Not done, deliberately
 
 - **Timing.** Static resources are a ceiling, not a ranking. Ranking needs the
-  target device, so the sweep reports `timing: null`.
+  `--bench` run on a gfx1151 host, so the sweep reports `timing: null`.
 - **Metal.** Blood has no Metal/AIR backend: Metal kernels in this repo are MSL
   compiled separately (`shaders/mac`, `just check-metal`). A Metal target row
   would need an MSL emitter or `[[function_constant]]` declarations generated

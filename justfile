@@ -141,6 +141,12 @@ space-feasible kernel target="rocm:gfx1151":
 space-sweep kernel *args:
     python3 tools/vein_tune.py sweep {{kernel}} {{args}}
 
+# Run every feasible SPIR-V variant on a Vulkan device and compare bit for bit with
+# the CPU (macOS: Mesa KosmicKrisp from Nix; elsewhere set VK_DRIVER_FILES to choose).
+# On a gfx1151 host: just space-verify f32gemm --target rocm:gfx1151 --bench
+space-verify kernel="f32gemm" *args:
+    python3 tools/vein_tune.py verify {{kernel}} {{args}}
+
 # Reject hardcoded tuning values in kernel structure and a stale knobs file.
 space-lint kernel="f32gemm":
     python3 tools/vein_tune.py lint {{kernel}}

@@ -157,5 +157,66 @@
       1
     ],
     "note": "kernel structure may spell out only these integers; every other literal must be a knob const (0 and 1 are indices/strides)"
+  },
+  "verify": {
+    "runners": {
+      "spirv": "tools/spv_f32gemm_gate.c",
+      "amdgcn": "blood_gpu/native/f32gemm_variants.cpp"
+    },
+    "shape_args": [
+      "m",
+      "n",
+      "k"
+    ],
+    "shapes": [
+      {
+        "m": 32,
+        "n": 16,
+        "k": 16
+      },
+      {
+        "m": 64,
+        "n": 64,
+        "k": 64
+      },
+      {
+        "m": 96,
+        "n": 80,
+        "k": 128
+      },
+      {
+        "m": 33,
+        "n": 17,
+        "k": 50
+      },
+      {
+        "m": 1,
+        "n": 1,
+        "k": 1
+      },
+      {
+        "m": 31,
+        "n": 97,
+        "k": 15
+      }
+    ],
+    "note": "a shape is skipped for a config whose invariants it breaks",
+    "bench_shapes": [
+      {
+        "m": 64,
+        "n": 64,
+        "k": 64
+      },
+      {
+        "m": 256,
+        "n": 256,
+        "k": 256
+      },
+      {
+        "m": 1024,
+        "n": 256,
+        "k": 512
+      }
+    ]
   }
 }

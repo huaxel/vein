@@ -510,11 +510,15 @@ Design, measured results and limits in
   caches artifacts by content hash, and lints kernel structure for pinned
   tuning values. `f32gemm` is parameterized end to end (codegen-identical at its
   default config); 4 of 18 configurations are feasible, bounded by std.gpu's
-  4096 B `smem` window and by `tile_m >= tile_n`.
+  4096 B `smem` window and by `tile_m >= tile_n`. `just space-verify` runs each
+  feasible SPIR-V variant on a Vulkan device and compares bit for bit (passes on
+  an Apple M5 through KosmicKrisp). `just check` runs the lint and the unit tests
+  but not `space-verify`, which needs a device.
 - **Open — wider tiles:** stage through the 16 KiB `smem16` window so 32x32 and
   64x16 become feasible; this changes the baseline kernel's codegen.
-- **Open — numeric gate and timing:** the sweep reports static resources only. Run
-  the variants on a device and compare them with a CPU reference.
+- **Open — HSACO numeric gate and timing:** the runner exists but has not been run on
+  a gfx1151 host: `just space-verify f32gemm --target rocm:gfx1151 --bench`. Then
+  have `vein-verify` refuse promotion of a tuned variant without it.
 - **Open — production adoption:** port the tier-1 tile set to a weight-bearing
   kernel (`bf16gemm_wmma`, `f16gemm_wmma`, `w8a8gemm_wmma`) with a numeric gate on
   gfx1151 before any tuning claim; those kernels need WMMA fragment shaping per

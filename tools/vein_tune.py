@@ -15,14 +15,16 @@ Verbs:
   validate    check one configuration against the schema predicates
   specialize  write a configuration's knobs into a package copy (or in place)
   sweep       specialize + compile + resource-gate every feasible configuration
+  verify      run every feasible variant on a device, bit for bit (--bench also times it)
   lint        fail on hardcoded knob values or a stale knobs file
 
 Exit codes: 0 ok, 1 the requested check failed, 2 usage/schema error, 3 the
-target toolchain is unavailable (nothing was built).
+target toolchain or device is unavailable (nothing was checked).
 
 The tool never invents tuning values: a sweep reports measured *static*
 resources only, because passing metadata does not prove a kernel computes the
-right answer.
+right answer. 'verify' is the numeric gate; each target needs its own run, since
+the SPIR-V build passing says nothing about the HSACO build.
 """
 
 from __future__ import annotations
@@ -927,7 +929,164 @@ def sweep(space: Space, target_name: str, *, jobs: int = 4, cache: Optional[Path
 
 def device_gate_command(space: Space) -> str:
     """The command a device host must run before a tuned binary is promoted."""
+    if space.raw.get("verify"):
+        return "just space-verify %s" % space.kernel
     return "run the kernel's numeric gate on the target device (just kernels-verify)"
+
+
+# --------------------------------------------------------------------------
+# Numeric gate on a device
+# --------------------------------------------------------------------------
+
+def verify_cases(space: Space, config: Mapping[str, Any], target_name: str,
+                 shapes: Optional[Sequence[Mapping[str, int]]] = None) -> List[Tuple[Dict[str, int], List[int]]]:
+    """(shape, grid) pairs to run: the schema's shapes whose invariants hold."""
+    env = space.env(config, target_name)
+    cases: List[Tuple[Dict[str, int], List[int]]] = []
+    for shape in space.raw["verify"]["shapes"] if shapes is None else shapes:
+        scope = dict(env, **shape)
+        needed = [e for knob, exprs in space.invariants.items() if config.get(knob)
+                  for e in exprs]
+        if not all(evaluate(e, scope) for e in needed):
+            continue
+        grid = [evaluate(str(space.launch["grid"].get(axis, 1)), scope) for axis in ("x", "y")]
+        cases.append((dict(shape), grid))
+    return cases
+
+
+def rocm_env() -> Dict[str, str]:
+    """HIP environment for the runner; mirrors blood_gpu/verify_pure.sh."""
+    if not Path("/dev/kfd").exists():
+        raise ToolchainError("no AMD GPU on this host (/dev/kfd is missing)")
+    env = dict(os.environ)
+    clr = _nix_out("nixpkgs#rocmPackages.clr^out")
+    runtime = _nix_out("nixpkgs#rocmPackages.rocm-runtime^out")
+    devlibs = _nix_out("nixpkgs#rocmPackages.rocm-device-libs^out")
+    if clr and runtime and devlibs:
+        env.update(HIP_PATH=clr[0], ROCM_PATH=clr[0],
+                   HIP_DEVICE_LIB_PATH=devlibs[0] + "/amdgcn/bitcode")
+        env["PATH"] = clr[0] + "/bin" + os.pathsep + env.get("PATH", "")
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            p for p in (clr[0] + "/lib", runtime[0] + "/lib", env.get("LD_LIBRARY_PATH")) if p)
+    if not shutil.which("hipcc", path=env.get("PATH")):
+        raise ToolchainError("hipcc not found (need Nix rocmPackages or ROCm on PATH)")
+    return env
+
+
+def runner_arch(space: Space, target_name: str) -> str:
+    arch = space.target(target_name)["triple"].split("-")[0]
+    if arch not in space.raw["verify"]["runners"]:
+        raise SpaceError("%s declares no device runner for %s" % (space.path, target_name))
+    return arch
+
+
+def build_runner(space: Space, cache: Path, arch: str, env: Mapping[str, str]) -> Path:
+    source = space.root / space.raw["verify"]["runners"][arch]
+    if arch == "amdgcn":
+        hipcc = str(shutil.which("hipcc", path=env.get("PATH")))
+        return _compile_runner(source, [hipcc, "-O2", "-ffp-contract=off", str(source)], cache, env)
+    flags: List[str] = []
+    for out in _nix_out("nixpkgs#vulkan-headers^out", "nixpkgs#vulkan-loader^out"):
+        if (Path(out) / "include").is_dir():
+            flags.append("-I%s/include" % out)
+        if (Path(out) / "lib").is_dir():
+            flags += ["-L%s/lib" % out, "-Wl,-rpath,%s/lib" % out]
+    cc = os.environ.get("CC") or _which("cc")
+    if not cc:
+        raise ToolchainError("no C compiler for the Vulkan runner (set CC)")
+    return _compile_runner(
+        source, [cc, "-O2", "-ffp-contract=off", str(source), *flags, "-lvulkan"], cache, env)
+
+
+def _compile_runner(source: Path, cmd: Sequence[str], cache: Path, env: Mapping[str, str]) -> Path:
+    key = hashlib.sha256(source.read_bytes() + json.dumps(cmd).encode()).hexdigest()[:32]
+    binary = cache / "runner" / key
+    if not binary.is_file():
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        tmp = binary.with_suffix(".%d" % os.getpid())
+        res = _run([*cmd, "-o", str(tmp)], env=env)
+        if res.returncode != 0:
+            raise ToolchainError("cannot build %s: %s" % (source.name, res.stderr.strip()[-400:]))
+        tmp.replace(binary)
+    return binary
+
+
+def vulkan_env() -> Dict[str, str]:
+    """Honor the caller's driver; macOS has none by default, so use Mesa's there."""
+    env = dict(os.environ)
+    if sys.platform == "darwin" and not (env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES")):
+        for out in _nix_out("nixpkgs#mesa^out"):
+            for icd in sorted(Path(out).glob("share/vulkan/icd.d/kosmickrisp*.json")):
+                env["VK_DRIVER_FILES"] = str(icd)
+    return env
+
+
+def verify(space: Space, target_name: str, *, jobs: int = 4, cache: Optional[Path] = None,
+           bench: bool = False, rounds: int = 48) -> Dict[str, Any]:
+    if not space.raw.get("verify"):
+        raise SpaceError("%s declares no verify block" % space.path)
+    arch = runner_arch(space, target_name)
+    if bench and arch != "amdgcn":
+        raise SpaceError("only the gfx1151 runner measures time")
+    env = rocm_env() if arch == "amdgcn" else vulkan_env()
+    cache = cache or cache_root()
+    report = sweep(space, target_name, jobs=jobs, cache=cache)
+    if report["skipped"]:
+        raise ToolchainError(report["skipped"])
+    runner = build_runner(space, cache, arch, env)
+    args = space.raw["verify"]["shape_args"]
+
+    def launch_args(config: Mapping[str, Any], grid: Sequence[int]) -> List[str]:
+        # HIP takes the workgroup size at launch; SPIR-V carries it in the module.
+        local = space.launch_for(config, target_name)["local"][:1] if arch == "amdgcn" else []
+        return [str(v) for v in [*grid, *local]]
+
+    def call(argv: Sequence[str]) -> Tuple[int, str]:
+        res = _run([str(runner), *argv], env=env, timeout=900)
+        if res.returncode in (2, 3):
+            raise ToolchainError("device runner: %s" % (res.stderr.strip() or res.returncode))
+        return res.returncode, (res.stdout.strip() or res.stderr.strip())
+
+    def run(artifact: str, config: Mapping[str, Any], shape: Mapping[str, int],
+            grid: Sequence[int]) -> Tuple[int, str]:
+        return call([artifact, *[str(shape[a]) for a in args], *launch_args(config, grid)])
+
+    rows: List[Dict[str, Any]] = []
+    control: Optional[bool] = None
+    for row in report["configs"]:
+        config = row["config"]
+        if row["status"] != "ok":
+            rows.append({"config": config, "ok": False, "runs": [row["reason"]]})
+            continue
+        ok, runs = True, []
+        cases = verify_cases(space, config, target_name)
+        for shape, grid in cases:
+            rc, line = run(row["artifact"], config, shape, grid)
+            ok = ok and rc == 0
+            runs.append(line)
+            # Negative control: a grid one column short must be caught.
+            if control is None and rc == 0 and grid[0] > 1:
+                control = run(row["artifact"], config, shape, [grid[0] - 1, grid[1]])[0] == 1
+        rows.append({"config": config, "ok": ok and bool(cases), "runs": runs})
+    ok = bool(rows) and all(r["ok"] for r in rows) and bool(control)
+    timings: List[Dict[str, Any]] = []
+    if bench and ok:
+        # The schema default goes first: the runner treats it as the baseline.
+        entries = sorted(((r["config"], r["artifact"]) for r in report["configs"]),
+                         key=lambda e: e[0] != dict(space.default))
+        for shape in space.raw["verify"]["bench_shapes"]:
+            variants: List[str] = []
+            for config, artifact in entries:
+                grid = dict((tuple(s.items()), g) for s, g in verify_cases(
+                    space, config, target_name, [shape])).get(tuple(shape.items()))
+                if grid is None:
+                    raise SpaceError("bench shape %r breaks an invariant of %r" % (shape, config))
+                variants += [artifact, *launch_args(config, grid)]
+            rc, text = call(["--bench", str(rounds), *[str(shape[a]) for a in args], *variants])
+            ok = ok and rc == 0
+            timings.append({"shape": shape, "order": [c for c, _ in entries], "output": text})
+    return {"kernel": space.kernel, "target": target_name, "configs": rows,
+            "control_caught": bool(control), "timings": timings, "ok": ok}
 
 
 # --------------------------------------------------------------------------
@@ -1163,6 +1322,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--vgpr-max", type=int, default=None,
                    help="tighten the schema's vgpr_max for this sweep")
 
+    p = sub.add_parser("verify")
+    p.add_argument("kernel")
+    p.add_argument("--target", default=None, help="default: the first SPIR-V target")
+    p.add_argument("--bench", action="store_true", help="gfx1151 only: also time the variants")
+    p.add_argument("--rounds", type=int, default=48)
+    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--cache", default=None)
+
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
     try:
@@ -1226,6 +1393,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if report["error_count"] or report["rejected_count"]:
                 return 1
             return 0
+
+        if args.verb == "verify":
+            if args.target is None:
+                target = next((t for t in sorted(space.targets)
+                               if space.target(t)["triple"].startswith("spirv")), target)
+            report = verify(space, target, jobs=args.jobs, bench=args.bench, rounds=args.rounds,
+                            cache=Path(args.cache) if args.cache else None)
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                for row in report["configs"]:
+                    print("%s %s" % ("PASS" if row["ok"] else "FAIL", " ".join(
+                        "%s=%s" % kv for kv in row["config"].items())))
+                    for line in row["runs"]:
+                        print("    " + line)
+                print("negative control (short grid): %s"
+                      % ("caught" if report["control_caught"] else "NOT CAUGHT"))
+                for t in report["timings"]:
+                    for i, config in enumerate(t["order"]):
+                        print("variant %d: %s" % (i, config))
+                    print(t["output"])
+            return 0 if report["ok"] else 1
 
         if args.verb == "lint":
             findings = lint(space, target)
