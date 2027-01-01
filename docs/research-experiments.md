@@ -25,7 +25,7 @@ and what to run next.
 
 | ID | Experiment | Scope | Effort | Impact | Depends on | Status |
 |---|---|---|---:|---|---|---|
-| R01 | Automated kernel search campaign (`gfx1151`) | `tools/hillclimb/`, `harness/`, `blood_gpu/` | L | G3: does search beat hand-tuning? | private sealed contract, ROCm launch and an oracle for the op in `vein-verify` | BLOCKED on those |
+| R01 | Automated kernel search campaign (`gfx1151`) | `tools/hillclimb/`, `harness/`, `blood_gpu/` | L | G3: does search beat hand-tuning? | ROCm launch and an oracle for the op in `vein-verify` | BLOCKED on those |
 | R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; four false refusals found, no unsoundness or miscompilation; first GPU slice: model-verified integer kernels 284/284 ops and 200/200 kernels on lavapipe, 50/50 on gfx1151, no compiler bug; next: services, maps, floats on the GPU side) |
 | R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0) plus the row-dot reference budget | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/quant_fuzz.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; local only | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls, boundary-dense corpus over 153,600 values with 4/4 reach controls; `just quant-equiv`; one encoder bug found and fixed) |
 
@@ -62,7 +62,8 @@ before choosing. See [`hcmix-profile.md`](hcmix-profile.md).
 **Not a target:** fusing MoE gate/up into down. RF-05 in
 [`roofline.md`](roofline.md) bounds its traffic saving at 0.03% of `pp4096`.
 
-**Needs first:** a sealed contract kept outside the repo, ROCm launch in `vein-verify`, and an oracle for this op. Order
+**Needs first:** ROCm launch in `vein-verify`, an oracle for this op, and a place to run
+where a bad kernel can do no harm. Order
 and reasons are in [`research.md`](research.md#g3-automated-kernel-search). Fix
 the budget and win margin before the first proposal.
 
