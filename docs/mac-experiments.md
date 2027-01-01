@@ -255,6 +255,7 @@ The same runner is available as `just bench-ab <args>`.
 | E46b | Cyclic-reuse MoE expert slab cache prototype | `tools/moe_slab_bench.m`, `shaders/mac/moe_slab_proto.metal` | M | >RAM MoE | E46 | DONE prototype kept: on synthetic skewed traces at 256 MiB, hit rate 35% vs 0% for LRU, 35% fewer streamed bytes. Uniform routing gains only 4%. Needs real vein routing traces before integration. |
 | E62 | Extend model-free Metal parity harness to online-softmax attention kernels | `tools/metal_check.m`, `justfile` | S | regression safety | E34 | DONE kept: synthetic CPU-reference suites for `q_attn_flash`, `g4_attn_flash`/`flash512`, `attn_qk_tensor`/64/128, `q_attn_qk_tensor` covering causal, sliding-window, GQA, `base_pos > 0`, padded tiles, plus a negative control. Max abs err <= 1.71e-04; injected mask/gate bugs caught; check-metal ~1.6 s. |
 | E64 | Gemma-4 GQA-grouped decode attention for long context | `gemma4.blood`, `shaders/mac/gemma4.metal` | M | long-context decode | E12 | DONE kept: `attention_decode_gqa2_256` / `gqa2_512` (templated `attn_decode_gqa_impl<G,HD,TILE,NT>`) process 2 query heads sharing one KV head per threadgroup, loading each K/V tile once (halves KV traffic) with 512 threads and bitwise parity. Paired ABBA T~4096: 26.06 -> 24.20 ms/token (-7.48% paired, +8.08% tps); T<=512 -0.62% (no regression); logits maxdiff 0.0 (N=32/64/256/257/512), chat and spec-chat identical. Odd/non-2 GQA groups keep original kernel. |
+| E65 | Fused gate/up + GELU for the small MoE tiles (Gemma-4 prefill) | `gemma4.blood`, `shaders/mac/gemma4.metal`, `tools/metal_check.m` | M | Gemma-4 prefill | E29 | DONE no keep (measured, never committed): `moe_gu_gelu_grouped_tensor16` fused an expert's gate and up halves for the 1..16-token tiles and wrote the half activation the down GEMM reads, and `moe_gelu_32tiles` applied GELU only to the wider tiles instead of every (token, slot) pair. Logits stayed bit-identical to the unfused chain at 128, 512 and 2048 tokens over the full 34 layers, but it is not a win: per-pipe Metal device time (`vein gemma4 prefill-profile`, 6 runs per arm, ABBA, host load 3-5, full 34 layers) puts the 1..16-token path at 65.3 ms unfused (gate/up 62.8 + `moe_gelu_mul_batch` 2.6) against 72.7 ms fused at 128 tokens, and at 68.6 ms (54.7 + 13.4) against 63.3 ms (54.5 + 8.9) at 512. Normalised by unchanged pipes in the same run, the deltas are +1.2..+1.7% at 128 tokens and -1.2..+1.4% at 512, so the sign flips and every delta sits inside the 3-4% run-to-run spread. The ceiling is small by construction: the whole GELU dispatch is 13.4 ms of a 744 ms profiled pass (1.8%) and the fused kernel realises about 4.5 ms of it (0.6%), and the same GELU work is 2.6 ms at 128 tokens. A wall-clock A/B of the same two binaries read -17% at 512 tokens; that was drift, since an unchanged kernel varied 148-257 ms between runs. Fusing also avoided materialising the f32 gate/up block and the f32 activation, which is what the ~4.5 ms above buys. The kernel and its model-free `check_moe_fused` parity check exist only in the experiment's working tree. |
 
 ---
 
@@ -973,6 +974,12 @@ swap with exact parity, or >RAM MoE slab hit rate beats OS `mmap` page cache.
 - Qwen GQA 16/2 LUT KV decode (E44) was 0.87–0.99× FP16 at T>=8K (ALU-bound
   with R=8); prototype stays in tools/kv_lut_bench.m for Gemma-4-style hd=256
   R=2 promotion.
+- Gemma prefill MoE gate/up+GELU fusion (E65) is not a win: +1.2..+1.7% at 128
+  tokens and -1.2..+1.4% at 512, normalised by unchanged pipes in the same run
+  and inside the 3-4% spread. Its ceiling is structural, since the whole GELU
+  dispatch is 1.8% of a 512-token pass, so do not re-add a fused variant
+  without a larger ceiling. A wall-clock A/B of the same binaries read -17% and
+  was drift.
 
 ## Launch template for a worktree session
 
