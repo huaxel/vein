@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,8 @@ struct BenchConfig {
   long long ring_min_bytes = 8LL << 20;
   int max_slots = 16;
   int min_slots = 2;
+  int sessions = 5;             // independent repeats of a paired comparison
+  double max_spread_pct = 2.0;  // noisier sessions are discarded and retried
 };
 
 struct BenchStats {
@@ -30,23 +33,54 @@ struct BenchStats {
   // True when every ring slot's timed output matched the oracle afterwards,
   // which is what makes output caching or a shape-hardcoded shortcut visible.
   bool slots_verified = false;
-  int slots_checked = 0;
+  // The timed kernel computed a wrong result: a correctness failure, not noise.
+  bool wrong_output = false;
   std::string err;
 };
 
-bool benchmark_candidate(Candidate &cand, const Contract &c,
-                         const std::vector<int> &dims, const BenchConfig &cfg,
-                         BenchStats &out);
+struct ShapeData;
 
-// Device path: the runner must already be prepared and configured with at least
-// cfg.max_slots buffer sets. Timings are GPU-side, so host scheduling does not
-// enter the sample.
-bool benchmark_metal(MetalRunner &runner, const Contract &c,
-                     const std::vector<int> &dims, const BenchConfig &cfg,
-                     BenchStats &out);
+// One kernel that can be timed: a CPU plugin or a GPU pipeline.
+class BenchArm {
+ public:
+  virtual ~BenchArm() = default;
+  virtual bool setup(const ShapeData &d, std::string &err) = 0;
+  virtual bool run(int slot, double &ns, double &wall_ns, std::string &err) = 0;
+  virtual bool output(int slot, std::vector<float> &out, std::string &err) = 0;
+};
 
-// Number of ring slots this contract's operands need to reach the bust target.
-int bench_slot_count(const Contract &c, const std::vector<int> &dims,
-                     const BenchConfig &cfg, long long &payload_bytes);
+std::unique_ptr<BenchArm> cpu_arm(Candidate &cand, const Contract &c);
+std::unique_ptr<BenchArm> metal_arm(MetalRunner &runner, const Contract &c);
+
+// Absolute timing of one kernel on one shape.
+bool benchmark_one(BenchArm &arm, const Contract &c, const std::vector<int> &dims,
+                   const BenchConfig &cfg, BenchStats &out);
+
+// One shape of a paired comparison. Each session gives one log speedup over the
+// baseline and one log ratio between two copies of the baseline, taken in the
+// same rounds, which shows how large a difference noise alone produces.
+struct ShapeTiming {
+  std::vector<int> dims;
+  BenchStats stats;  // candidate times; cov_pct is the quietest session's spread
+  std::vector<double> speedup_log;
+  std::vector<double> self_log;
+  bool measured = false;
+};
+
+// `base` and `control` run the same baseline kernel. False means a kernel failed;
+// a comparison that is only too noisy returns true with `measured` false.
+bool benchmark_shape(BenchArm &cand, BenchArm &base, BenchArm &control,
+                     const Contract &c, const std::vector<int> &dims,
+                     const BenchConfig &cfg, ShapeTiming &out);
+
+struct PairVerdict {
+  double speedup = 0;      // geomean over shapes, median over sessions
+  double speedup_low = 0;  // geomean over shapes in the worst session
+  double noise_pct = 0;    // largest baseline-vs-itself difference in a session
+  double worst_shape_speedup = 0;
+  bool win = false;  // worst session beats the noise and no shape is slower
+};
+
+PairVerdict judge_pair(const std::vector<ShapeTiming> &shapes);
 
 }  // namespace vharness

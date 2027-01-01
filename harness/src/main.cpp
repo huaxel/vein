@@ -3,6 +3,7 @@
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -181,9 +182,7 @@ int emit(const vjson::Value &rep, const Args &args, int code) {
   return code;
 }
 
-void attach_timing(vjson::Value &rep, const BenchStats &s,
-                   double baseline_median_ns, bool have_baseline,
-                   const char *clock = "thread_cpu_time") {
+vjson::Value timing_json(const BenchStats &s, const char *clock) {
   vjson::Value t = vjson::Value::object();
   t.set("median_us", vjson::Value::number(s.median_ns / 1000.0));
   t.set("p95_us", vjson::Value::number(s.p95_ns / 1000.0));
@@ -195,11 +194,7 @@ void attach_timing(vjson::Value &rep, const BenchStats &s,
   t.set("slots_verified", vjson::Value::boolean(s.slots_verified));
   t.set("clock", vjson::Value::string(clock));
   t.set("wall_median_us", vjson::Value::number(s.wall_median_ns / 1000.0));
-  if (have_baseline && s.median_ns > 0) {
-    t.set("speedup_vs_baseline",
-          vjson::Value::number(baseline_median_ns / s.median_ns));
-  }
-  rep.set("timing", t);
+  return t;
 }
 
 int cmd_metal_probe(const Args &args) {
@@ -219,19 +214,14 @@ int cmd_metal_probe(const Args &args) {
 struct Measured {
   BenchStats stats;
   bool measured = false;
-  bool harness_error = false;
 };
 
-Measured measure_best(Candidate *plugin, MetalRunner *metal, Contract &c,
-                      const BenchConfig &cfg) {
+Measured measure_best(BenchArm &arm, const Contract &c, const BenchConfig &cfg) {
   Measured out;
   for (int attempt = 0; attempt < 5; ++attempt) {
     BenchStats trial;
-    const bool ok = metal ? benchmark_metal(*metal, c, c.tuning_shapes.front(), cfg, trial)
-                          : benchmark_candidate(*plugin, c, c.tuning_shapes.front(), cfg, trial);
-    if (!ok) {
+    if (!benchmark_one(arm, c, c.tuning_shapes.front(), cfg, trial)) {
       out.stats = trial;
-      out.harness_error = attempt == 0;
       break;
     }
     if (attempt == 0 || trial.cov_pct < out.stats.cov_pct) out.stats = trial;
@@ -258,6 +248,77 @@ bool prepare_metal(MetalRunner &runner, const std::string &source,
   }
   return runner.configure(slots, (long long)a * 4, (long long)b * 4,
                           (long long)o * 4, err);
+}
+
+// Time the candidate against two copies of the baseline on every tuning shape,
+// then on the sealed shapes. Fills `t` and returns why the comparison could not
+// be made, or an empty string. Sealed results are reduced to one win/no-win bit
+// and a fixed message, so no sealed dimension or time leaves the verifier.
+std::string time_against_baseline(const Args &args, const Contract &c,
+                                  BenchArm &cand,
+                                  const std::vector<std::vector<int>> &sealed_shapes,
+                                  const BenchConfig &cfg, const char *clock,
+                                  vjson::Value &t, std::string &wrong_class) {
+  t = vjson::Value::object();
+  t.set("clock", vjson::Value::string(clock));
+  Candidate plugin;
+  MetalRunner runner[2];
+  std::unique_ptr<BenchArm> base, control;
+  std::string err;
+  if (c.backend == "metal") {
+    std::string src;
+    if (!read_text(args.get("baseline-source"), src)) return "cannot read baseline source";
+    for (MetalRunner &r : runner) {
+      if (!prepare_metal(r, src, c, cfg.max_slots, err)) {
+        return "baseline pipeline failed: " + err;
+      }
+    }
+    base = metal_arm(runner[0], c);
+    control = metal_arm(runner[1], c);
+  } else {
+    Contract bc = c;
+    bc.artifact = args.get("baseline-artifact");
+    if (!plugin.load(bc, err)) return "cannot load baseline artifact: " + err;
+    base = cpu_arm(plugin, c);
+    control = cpu_arm(plugin, c);
+  }
+
+  std::vector<ShapeTiming> tuning;
+  for (const auto &dims : c.tuning_shapes) {
+    ShapeTiming s;
+    const bool ran = benchmark_shape(cand, *base, *control, c, dims, cfg, s);
+    if (tuning.empty()) t = timing_json(s.stats, clock);
+    if (s.stats.wrong_output) wrong_class = "numeric";
+    if (!ran) return s.stats.err;
+    if (!s.measured) {
+      t.set("cov_pct", vjson::Value::number(s.stats.cov_pct));
+      return "too noisy to compare on shape " + shape_str(dims);
+    }
+    tuning.push_back(s);
+  }
+  std::vector<ShapeTiming> sealed;
+  for (const auto &dims : sealed_shapes) {
+    ShapeTiming s;
+    if (!benchmark_shape(cand, *base, *control, c, dims, cfg, s) || !s.measured) {
+      if (s.stats.wrong_output) {
+        wrong_class = "holdout";
+        return "sealed holdout shape failed";
+      }
+      return "could not compare on the sealed shapes";
+    }
+    sealed.push_back(s);
+  }
+
+  const PairVerdict v = judge_pair(tuning);
+  const bool sealed_win = sealed.empty() || judge_pair(sealed).win;
+  t.set("speedup_vs_baseline", vjson::Value::number(v.speedup));
+  t.set("speedup_low", vjson::Value::number(v.speedup_low));
+  t.set("noise_pct", vjson::Value::number(v.noise_pct));
+  t.set("worst_shape_speedup", vjson::Value::number(v.worst_shape_speedup));
+  t.set("win", vjson::Value::boolean(v.win && sealed_win));
+  t.set("holdout_win", sealed.empty() ? vjson::Value::null()
+                                      : vjson::Value::boolean(sealed_win));
+  return "";
 }
 
 int cmd_static(const Args &args, const std::string &include_dir) {
@@ -384,7 +445,7 @@ int cmd_bench(const Args &args) {
     }
     MetalRunner runner;
     if (!prepare_metal(runner, src, c, cfg.max_slots, merr) ||
-        !benchmark_metal(runner, c, dims, cfg, stats)) {
+        !benchmark_one(*metal_arm(runner, c), c, dims, cfg, stats)) {
       std::fprintf(stderr, "vein-verify bench: %s\n",
                    merr.empty() ? stats.err.c_str() : merr.c_str());
       return kExitGateFail;
@@ -396,7 +457,7 @@ int cmd_bench(const Args &args) {
       std::fprintf(stderr, "vein-verify bench: %s\n", err.c_str());
       return kExitGateFail;
     }
-    if (!benchmark_candidate(cand, c, dims, cfg, stats)) {
+    if (!benchmark_one(*cpu_arm(cand, c), c, dims, cfg, stats)) {
       std::fprintf(stderr, "vein-verify bench: %s\n", stats.err.c_str());
       return kExitGateFail;
     }
@@ -404,7 +465,7 @@ int cmd_bench(const Args &args) {
   vjson::Value rep = vjson::Value::object();
   rep.set("kernel", vjson::Value::string(c.kernel));
   rep.set("shape", vjson::Value::string(shape_str(dims)));
-  attach_timing(rep, stats, 0.0, false, clock);
+  rep.set("timing", timing_json(stats, clock));
   return emit(rep, args, kExitPass);
 }
 
@@ -563,78 +624,42 @@ int cmd_verify(const Args &args, const std::string &include_dir,
         return emit(outcome.report, args, kExitGateFail);
       }
     }
-    Measured cand_measure =
-        measure_best(metal_backend ? nullptr : &cand, metal_backend ? &device : nullptr, c, cfg);
-    BenchStats stats = cand_measure.stats;
+    const auto cand_arm = metal_backend ? metal_arm(device, c) : cpu_arm(cand, c);
+    vjson::Value t;
+    std::string problem, wrong_class;
+    if (args.has("baseline-source") || args.has("baseline-artifact")) {
+      problem = time_against_baseline(args, c, *cand_arm, sealed.holdout_shapes, cfg,
+                                      clock, t, wrong_class);
+    } else {
+      const Measured m = measure_best(*cand_arm, c, cfg);
+      t = timing_json(m.stats, clock);
+      if (m.stats.wrong_output) wrong_class = "numeric";
+      if (!m.measured) {
+        problem = m.stats.err.empty() ? "CoV above 2% after retries" : m.stats.err;
+      }
+    }
     // Correctness already passed; only the measurement is unusable. Say both so
     // the agent does not start "fixing" a numerically correct kernel.
-    auto noisy = [&](const std::string &detail) {
+    if (!wrong_class.empty()) {
+      // Wrong output under repeated calls, after the one-off checks passed.
+      outcome.report.set("status", vjson::Value::string(
+          wrong_class == "holdout" ? "FAIL_HOLDOUT" : "FAIL_CORRECTNESS"));
+      vjson::Value f = vjson::Value::object();
+      f.set("class", vjson::Value::string(wrong_class));
+      f.set("test", vjson::Value::string("timed_output"));
+      f.set("detail", vjson::Value::string(problem));
+      outcome.report.set("failure", f);
+      outcome.report.set("timing", vjson::Value::null());
+      return emit(outcome.report, args, kExitGateFail);
+    }
+    if (!problem.empty()) {
       outcome.report.set("status", vjson::Value::string("FAIL_NOISY"));
       outcome.report.set("correctness", vjson::Value::string("PASS"));
-      vjson::Value t = vjson::Value::object();
       t.set("status", vjson::Value::string("NOISY"));
-      t.set("cov_pct", vjson::Value::number(stats.cov_pct));
-      t.set("clock", vjson::Value::string(clock));
-      if (cand_measure.measured) {
-        // The candidate measured; the pair did not, so its own numbers are still
-        // worth reporting without a speedup attached to them.
-        t.set("median_us", vjson::Value::number(stats.median_ns / 1000.0));
-        t.set("wall_median_us",
-              vjson::Value::number(stats.wall_median_ns / 1000.0));
-      }
-      t.set("detail", vjson::Value::string(detail));
-      outcome.report.set("timing", t);
-      outcome.ok = false;
+      t.set("detail", vjson::Value::string(problem));
       code = kExitGateFail;
-      outcome.status = "FAIL_NOISY";
-    };
-    if (cand_measure.measured) {
-      double base_median = 0.0;
-      bool have_base = false;
-      std::string base_noise;
-      if (metal_backend && args.has("baseline-source")) {
-        std::string bsrc;
-        if (!read_text(args.get("baseline-source"), bsrc)) {
-          base_noise = "cannot read baseline source " + args.get("baseline-source");
-        } else {
-          MetalRunner base;
-          std::string merr;
-          if (!prepare_metal(base, bsrc, c, cfg.max_slots, merr)) {
-            base_noise = "baseline pipeline failed: " + merr;
-          } else {
-            Measured bs = measure_best(nullptr, &base, c, cfg);
-            if (bs.measured) {
-              base_median = bs.stats.median_ns;
-              have_base = true;
-            } else {
-              base_noise = "baseline CoV above 2% after retries";
-            }
-          }
-        }
-      } else if (!metal_backend && args.has("baseline-artifact")) {
-        Contract bc = c;
-        bc.artifact = args.get("baseline-artifact");
-        Candidate base;
-        if (!base.load(bc, err)) {
-          base_noise = "cannot load baseline artifact: " + err;
-        } else {
-          Measured bs = measure_best(&base, nullptr, bc, cfg);
-          if (bs.measured) {
-            base_median = bs.stats.median_ns;
-            have_base = true;
-          } else {
-            base_noise = "baseline CoV above 2% after retries";
-          }
-        }
-      }
-      if (base_noise.empty()) {
-        attach_timing(outcome.report, stats, base_median, have_base, clock);
-      } else {
-        noisy(base_noise);
-      }
-    } else {
-      noisy(stats.err.empty() ? "CoV above 2% after retries" : stats.err);
     }
+    outcome.report.set("timing", t);
   }
 
   (void)argv0;

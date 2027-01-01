@@ -322,7 +322,8 @@ def main():
 
         # Build both artifacts so the same binaries feed the A/B comparisons.
         arts = {}
-        for name, src in (("slow", "bench_slow.cpp"), ("fast", "bench_fast.cpp")):
+        for name, src in (("slow", "bench_slow.cpp"), ("slow5", "bench_slow5.cpp"),
+                          ("fast", "bench_fast.cpp")):
             d = os.path.join(work, name + "-build")
             os.makedirs(d, exist_ok=True)
             code_b, rep_b, err_b = r.verify(bench_contract, src,
@@ -375,6 +376,45 @@ def main():
                   "code=%s status=%s speedup=%s err=%s" %
                   (code, rep.get("status"), speedup, err[-300:]))
 
+        # Paired verdicts. A noisy host may refuse to compare, but it must never
+        # call a win that is not there.
+        sealed_path = r.write({"holdout": [[61, 67, 59]], "jitter_shapes": True,
+                               "keys": {"verify_key": "test"}})
+        pair_contract = dict(bench_contract)
+
+        def pair(src, base):
+            for _ in range(3):
+                _, rep, _ = r.verify(pair_contract, src, tier=0,
+                                     extra=["--bench", "--reps", "64", "--sealed",
+                                            sealed_path, "--baseline-artifact",
+                                            arts[base]])
+                if (rep.get("timing") or {}).get("status") != "NOISY":
+                    break
+            return rep, rep.get("timing") or {}
+
+        for name, src, base, win, holdout_win in (
+                ("a kernel does not beat an identical baseline",
+                 "bench_slow.cpp", "slow", False, False),
+                ("a 5% speedup is a win", "bench_slow.cpp", "slow5", True, True),
+                ("a 5% slowdown is not a win", "bench_slow5.cpp", "slow", False, False),
+                ("a speedup on public shapes only is not a win",
+                 "mut_public_fast.cpp", "slow", False, False)):
+            rep, t = pair(src, base)
+            if t.get("status") == "NOISY":
+                check("win" not in t, name + " (host too noisy to compare)")
+            else:
+                check(t.get("win") is win and t.get("holdout_win") is holdout_win,
+                      name, json.dumps(t)[:400])
+                if src == "mut_public_fast.cpp":
+                    check(t.get("speedup_low", 0) > 1.5 and "61" not in
+                          json.dumps([t.get("detail"), rep.get("failure")]),
+                          "the sealed shapes alone deny that win", json.dumps(t)[:400])
+        rep, _ = pair("mut_late_cache.cpp", "slow")
+        check(rep.get("status") == "FAIL_CORRECTNESS" and
+              (rep.get("failure") or {}).get("test") == "timed_output",
+              "wrong output during timing is a correctness failure",
+              json.dumps(rep)[:400])
+
         # A numerically correct but temporally unstable kernel is rejected as
         # unmeasurable, and the verdict still says it was correct.
         code, rep, err = r.verify(bench_contract, "mut_jitter.cpp",
@@ -410,7 +450,8 @@ def main():
         p = subprocess.run(
             [sys.executable, os.path.join(repo, "tools", "hillclimb", "run.py"),
              "--contract", hc_path, "--proposals", props, "--state", state,
-             "--verifier", verifier, "--repo", repo, "--bench", "--reps", "64"],
+             "--verifier", verifier, "--repo", repo, "--bench", "--reps", "64",
+             "--baseline", os.path.join(CANDIDATES, "known_good.cpp")],
             capture_output=True, text=True, timeout=900)
         summary = json.loads(p.stdout) if p.stdout.strip() else {}
         by_id = {x["id"]: x for x in summary.get("results", [])}
@@ -433,16 +474,10 @@ def main():
         check("dispatch_table" in summary,
               "orchestrator emits a dispatch table from the archive",
               json.dumps(summary.get("dispatch_table"))[:300])
-        if arch_entry.get("measured"):
-            check("gemm" in summary.get("dispatch_table", {}),
-                  "measured elite appears in the dispatch table",
-                  json.dumps(summary.get("dispatch_table"))[:300])
-        else:
-            check(summary.get("dispatch_table") == {},
-                  "unmeasured elite stays out of the dispatch table",
-                  json.dumps(summary.get("dispatch_table"))[:300])
-            print("      info  host too noisy for a measured elite; archive kept "
-                  "the correctness-only entry")
+        # The candidate is the baseline itself, so it must not be routed to.
+        check(summary.get("dispatch_table") == {} and summary.get("wins") == 0,
+              "an elite that does not beat the baseline is not dispatched",
+              json.dumps(summary.get("dispatch_table"))[:300])
         feedback = os.path.join(state, "feedback")
         sizes = [os.path.getsize(os.path.join(feedback, f))
                  for f in os.listdir(feedback)] if os.path.isdir(feedback) else []
@@ -461,6 +496,43 @@ def main():
         check(summary2.get("skipped") == 3,
               "repeat proposals are skipped from session memory",
               json.dumps(summary2.get("results"))[:400])
+
+        # Ranking on real timings: the slow kernel is the baseline, and it is also
+        # proposed after the fast one so a promotion by order would show up.
+        rank_props = os.path.join(work, "rankprops")
+        for name, src in (("01_fast", "bench_fast.cpp"), ("02_same", "bench_slow.cpp")):
+            d = os.path.join(rank_props, name)
+            os.makedirs(d)
+            with open(os.path.join(d, "patch.json"), "w") as f:
+                json.dump({"target": "harness/tests/candidates/rank.cpp",
+                           "source": "kernel.cpp"}, f)
+            shutil.copy(os.path.join(CANDIDATES, src), os.path.join(d, "kernel.cpp"))
+        p = subprocess.run(
+            [sys.executable, os.path.join(repo, "tools", "hillclimb", "run.py"),
+             "--contract", hc_path, "--proposals", rank_props,
+             "--state", os.path.join(work, "rankstate"), "--verifier", verifier,
+             "--repo", repo, "--bench", "--reps", "64",
+             "--baseline", os.path.join(CANDIDATES, "bench_slow.cpp")],
+            capture_output=True, text=True, timeout=900)
+        rank = json.loads(p.stdout) if p.stdout.strip() else {}
+        rows = {x["id"]: x.get("archive") or {} for x in rank.get("results", [])}
+        fast, same = rows.get("01_fast", {}), rows.get("02_same", {})
+        self_speedup = (rank.get("baseline") or {}).get("self_speedup")
+        detail = "fast=%s same=%s self=%s err=%s" % (fast, same, self_speedup,
+                                                     p.stderr[-300:])
+        check(p.returncode == 0 and len(rows) == 2 and
+              all(bool(x.get("measured")) == (x.get("score") is not None)
+                  for x in (fast, same)),
+              "orchestrator scores only measured candidates", detail)
+        if fast.get("measured") and same.get("measured"):
+            check(fast["score"] > 1.5 and 0.98 < same["score"] < 1.02 and
+                  fast["promoted"] and not same["promoted"] and
+                  fast["win"] and not same["win"] and
+                  "gemm" in rank.get("dispatch_table", {}),
+                  "orchestrator ranks a faster kernel above the baseline", detail)
+        else:
+            print("      info  host too noisy to rank real kernels")
+        print("      info  ranking " + detail)
 
         # 12. Metal device backend: the candidate is a GPU kernel and the oracle
         # stays on the host, so no candidate-authored code runs in the verifier.
@@ -612,7 +684,8 @@ def main():
                 [sys.executable, os.path.join(repo, "tools", "hillclimb", "run.py"),
                  "--contract", r.write(dev_contract), "--proposals", dev_props,
                  "--state", dev_state, "--verifier", verifier, "--repo", repo,
-                 "--bench", "--reps", "32"],
+                 "--bench", "--reps", "32", "--baseline",
+                 os.path.join(CANDIDATES, "metal_gemm_known_good.metal")],
                 capture_output=True, text=True, timeout=900)
             dsum = json.loads(p.stdout) if p.stdout.strip() else {}
             dby = {x["id"]: x for x in dsum.get("results", [])}

@@ -36,10 +36,12 @@ nothing. On M5, `vein` also converts some weights to Q4 on load. Sources:
 
 ## G3: automated kernel search
 
-**State:** the verifier works, but the search can't answer the question yet.
+**State:** the verifier can tell a real speedup from noise, on public and sealed
+shapes, and the driver ranks candidates by it. On CPU test kernels it found a 2%
+gain every time and never reported one that wasn't there
+([evidence](../harness/README.md#evidence)). The search can't answer the question
+yet:
 
-- `tools/hillclimb/run.py` never passes a baseline to `vein-verify`, so every
-  correct candidate scores 1.0 and none can be ranked as faster.
 - The only sealed contract is a checked-in example with a placeholder key, so
   its holdout shapes are public. The Metal contract has no sealed half.
 - The verifier covers `gemm` (f32), `rmsnorm`, `exp` and `transpose`. It has no
@@ -50,15 +52,13 @@ parameter tuner beat the tuner alone on sealed shapes.
 
 **Next, in order:**
 
-1. Pass a baseline through the driver. Check that a known-faster kernel outranks
-   a known-slower one and that a kernel timed against itself scores about 1.0.
-2. Keep real sealed contracts outside the repo and the agent's reach.
-3. Run a small pilot on Metal f32 GEMM. This tests the loop, not the hypothesis.
-4. Add ROCm launch, then run the campaign ([R01](research-experiments.md)) on one
+1. Keep real sealed contracts outside the repo and the agent's reach.
+2. Run a small pilot on Metal f32 GEMM. This tests the loop, not the hypothesis.
+3. Add ROCm launch, then run the campaign ([R01](research-experiments.md)) on one
    real `gfx1151` kernel.
 
 **Kill:** the budget fixed before the campaign runs out with no sealed-shape win
-larger than the spread of the baseline timed against itself.
+that the verifier accepts and a repeat run confirms.
 
 ## G1: Strix Halo prefill
 

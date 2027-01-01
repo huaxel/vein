@@ -531,10 +531,10 @@ notes and current limitations in [`harness/README.md`](harness/README.md).
   `.amdgpu.metadata` parser and register/LDS/occupancy gate, sealed holdout,
   compressed diagnostic) and `tools/hillclimb/` (worktree isolation,
   allowlist enforcement, MAP-Elites archive with dispatch table, session plus
-  per-target lesson memory, repeat-proposal dedupe; measured-only dispatch
+  per-target lesson memory, repeat-proposal dedupe; wins-only dispatch
   table). Gated by
-  `just harness-test` (70 cases: known-good kernels pass, each mutant fails the
-  gate meant for it) and 14 orchestrator unit tests.
+  `just harness-test` (known-good kernels pass, each mutant fails the
+  gate meant for it) and the orchestrator unit tests.
 - **Landed 2027-01-01 — Metal device backend:** `backend: "metal"` candidates are
   GPU kernels the verifier compiles (`newLibraryWithSource`) and launches itself,
   so no candidate-authored host code runs; the static gate reads the compiled

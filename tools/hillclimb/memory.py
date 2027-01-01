@@ -41,11 +41,19 @@ class Memory:
         with open(path, "a") as f:
             f.write(json.dumps(entry, sort_keys=True) + "\n")
 
-    def seen(self, patch_sha, contract_sha):
-        """Return a previous attempt for the same patch and contract, if any."""
+    def seen(self, patch_sha, contract_sha, baseline_sha=None):
+        """Return a previous attempt that already answers this one, if any.
+
+        With a baseline, a correct kernel only counts as answered once it was
+        measured against that baseline, so noisy timings are retried.
+        """
         for a in self._attempts:
-            if a.get("patch_sha256") == patch_sha and a.get("contract_sha256") == contract_sha:
-                return a
+            if a.get("patch_sha256") != patch_sha or a.get("contract_sha256") != contract_sha:
+                continue
+            if baseline_sha and a.get("correct") and not (
+                    a.get("measured") and a.get("baseline_sha256") == baseline_sha):
+                continue
+            return a
         return None
 
     def record_attempt(self, entry):

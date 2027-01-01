@@ -465,7 +465,7 @@ Stage 1 is implemented, gated, and runnable today on a host with no GPU:
 | 2 numerics | FP64 oracle, bitwise/ULP/Higham classes using the *contracted* precision, benign + cancellation + dynamic-range + non-finite + unaligned + edge-shape generators, qNaN payload poisoning, 4 KiB `0xA5` guard bands, input hashing, 3-run bitwise determinism, 200 ms shrinking | fp16 GEMM accumulator, bf16 RMSNorm accumulator, skipped edge tile, out-of-bounds write, NaN flush, saturating `exp`, output caching, and per-call reduction flip each fail their gate; a legitimate reassociation passes; on device, a skipped edge tile, an out-of-bounds write, and input corruption are caught by the device-side poison, sentinel tail, and input read-back |
 | 3 timing | rotating per-slot ring with distinct values, warmup, thread-CPU-time samples on the CPU backend and `GPUStartTime/GPUEndTime` on Metal, 10-90 percentile CoV, p95, retry-until-stable, post-timing slot verification | CoV under 2% on a loaded host, every ring slot re-checked, a faster kernel separated from a slower one, a deliberately jittery kernel rejected as unmeasurable while still reported numerically correct, and a device timestamp that agrees with the wall clock and scales with 8x the flops |
 | 4 profiling | not implemented; verdict reports `telemetry_degraded: true` with null counters | — |
-| 5 archive + memory | holdout gate inside the verifier, MAP-Elites cells keyed by target/op/regime, hash-pinned dispatch table restricted to measured elites, session JSONL, per-target lessons, repeat dedupe | overfit kernel fails only the sealed holdout with no dimension leakage; orchestrator promotes the verified candidate, keeps unmeasured candidates out of the dispatch table, rejects mutants, refuses outside paths, skips repeats |
+| 5 archive + memory | holdout gate inside the verifier, MAP-Elites cells keyed by target/op/regime, hash-pinned dispatch table restricted to elites that beat the baseline, session JSONL, per-target lessons, repeat dedupe | overfit kernel fails only the sealed holdout with no dimension leakage; orchestrator promotes the verified candidate, keeps unmeasured candidates out of the dispatch table, rejects mutants, refuses outside paths, skips repeats |
 
 Operational notes that changed from the design above:
 
@@ -481,7 +481,11 @@ Operational notes that changed from the design above:
   is unchanged, and the verdict now separates the two facts: `status:
   FAIL_NOISY` with `correctness: PASS` and `timing.status: NOISY`. The
   orchestrator archives a correct-but-unmeasured candidate but keeps it out of
-  the dispatch table, which only carries measured elites.
+  the dispatch table, which only carries elites that beat the baseline.
+- **Paired verdict.** A comparison interleaves the candidate with two copies of the
+  baseline and repeats over five sessions. The second copy measures the noise, and
+  a win must exceed it on every tuning and sealed shape set. The 2% threshold
+  applies to the spread of the ratio, so drift that hits all three arms cancels.
 - **Benchmark case selection.** Small shapes (0.2-0.3 ms per iteration) survive
   a contended host; a 2.7 ms iteration gets preempted and trips the CoV gate
   legitimately. The self-tests therefore time 64x64x64 and assert the gated A/B
@@ -536,11 +540,12 @@ Operational notes that changed from the design above:
 Run it:
 
 ```sh
-just harness-test                     # build + 70 gate self-tests
-python3 -m unittest tools.test_hillclimb   # 14 orchestrator unit tests
+just harness-test                     # build + gate self-tests
+python3 -m unittest tools.test_hillclimb   # orchestrator unit tests
 just hillclimb --contract harness/contracts/gemm_f32.public.json \
   --sealed harness/contracts/gemm_f32.sealed.json \
-  --proposals P --state S --bench
+  --proposals P --state S \
+  --bench --baseline harness/tests/candidates/known_good.cpp
 ```
 
 Next, in order: the ROCm adapter behind the same seam (Metal landed
