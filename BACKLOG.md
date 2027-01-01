@@ -497,6 +497,64 @@ adversarial fuzzing + delta-shrinking for Blood's ownership/effect checker and
 VM/LLVM/GPU backends) are tracked in
 [`docs/research-experiments.md`](docs/research-experiments.md).
 
+### 17. Verification harness and autonomous hill-climb
+
+Design in [`docs/hillclimb-harness.md`](docs/hillclimb-harness.md); operator
+notes and current limitations in [`harness/README.md`](harness/README.md).
+
+- **Landed 2026-01-01:** native `vein-verify` (contract loader, FP64 oracle with
+  Higham bounds, six adversarial input classes, poisoned payloads plus 4 KiB
+  guard bands, tiered verification with counterexample shrinking, cache-cold
+  ring benchmark with post-timing slot checks, compile-flag/source gate, AMDGPU
+  `.amdgpu.metadata` parser and register/LDS/occupancy gate, sealed holdout,
+  compressed diagnostic) and `tools/hillclimb/` (worktree isolation,
+  allowlist enforcement, MAP-Elites archive with dispatch table, session plus
+  per-target lesson memory, repeat-proposal dedupe; measured-only dispatch
+  table). Gated by
+  `just harness-test` (70 cases: known-good kernels pass, each mutant fails the
+  gate meant for it) and 14 orchestrator unit tests.
+- **Landed 2027-01-01 — Metal device backend:** `backend: "metal"` candidates are
+  GPU kernels the verifier compiles (`newLibraryWithSource`) and launches itself,
+  so no candidate-authored host code runs; the static gate reads the compiled
+  `MTLComputePipelineState` (threads limit, threadgroup memory), timing uses
+  `GPUStartTime/GPUEndTime`, and every dispatch is audited by poisoning the
+  output plus a 4 KiB sentinel tail on the device and reading back the output
+  and both input arenas (`unwritten_output`, `guard_band`,
+  `input_corruption`). Two hardware facts are now contract-visible: the M5
+  flushes denormals, so `subnormal_policy: flush_to_zero` is required (a strict
+  contract is a `FAIL_HARNESS` mismatch, not a kernel bug), and `fast_math`
+  changes a naive 512^3 GEMM from 3375 us to 1979 us, so it stays pinned.
+  Device mutants in the matrix: fp16 accumulator, skipped edge tile,
+  out-of-bounds write, input corruption, and the same loop end to end through
+  `tools/hillclimb/run.py` (promoted kernel, rejected device mutants). Also fixed here: device samples were
+  reported in the wrong unit (1000x too fast); the matrix now checks the GPU
+  clock against the wall clock and against 8x more flops.
+- **Open — ROCm backend adapter:** `rocprofv3 --kernel-trace` timing and the
+  ELF metadata gate already parsed, but ROCm candidates still go through the
+  CPU-plugin path and no device timing is claimed for them.
+- **Open — profiler pass:** `ProfileReport` normalization, roofline
+  classification, and the gfx1151 `--pmc`/`--att` guardrails (graph capture
+  off, watchdog, control-counter sanity, degraded-field semantics instead of
+  0.0). Today both backends report `telemetry_degraded: true` with null
+  counters.
+- **Open — inner tuner wiring:** `tools/vein_tune.py` already owns knob values
+  and static resource gating; the inner loop is `vein_tune.py specialize` ->
+  `vein-verify verify` -> archive. Needs a contract field naming the tuning
+  space plus an end-to-end run on gfx1151.
+- **Landed — hostile-code isolation for the CPU plugin (2026-01-01):**
+  candidate code now runs in a supervised worker process (one fork per
+  verification run) over shared arenas allocated before the fork; the oracle,
+  comparison, and verdict stay in the parent. Segfault, infinite loop, and early
+  exit arrive as `crash`/`timeout` failures with the child status instead of
+  killing the run. The worker is persistent across cases on purpose —
+  fork-per-call erased static state and made a shape-keyed result cache and a
+  call-count-dependent reduction order pass. Still open: timed passes run
+  in-process (a hostile candidate can distort its own timing, not correctness),
+  and the worker shares the parent's permissions rather than being an OS
+  sandbox.
+- **Open — dispatch consumption:** archive entries emit a hash-pinned
+  shape-regime table; `vein` does not yet route calls through it.
+
 ### 18. Tuning-space contract (kernel / auto-tuner boundary)
 
 Design, measured results and limits in

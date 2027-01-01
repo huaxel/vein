@@ -44,7 +44,8 @@ and kill criteria stay in `ai-inference-bench`. Open work is tracked in
 | `improvement_tests.blood` | Additional root VM regression tests for argument helpers, prefill passes, and related edges |
 | `plans/` | Implementation plans and status (`plans/README.md`, `plans/006-100-improvements.md`) |
 | `hub/` | Draft Hugging Face Kernel Hub source repos (`vein-gdn-rocm/`, `vein-q4-gemv/`) with README/CARD files |
-| `tools/` | Python helpers and unit tests (including the standalone `quant_oracle.py` ggml reference), llama.cpp reference/dump C++ tools |
+| `harness/` | Trusted verification harness (`vein-verify`): FP64 oracle, ULP/Higham gates, adversarial generators, poisoned buffers, cache-cold timing, AMDGPU metadata resource gate, sealed holdout; see [`harness/README.md`](harness/README.md) and [`docs/hillclimb-harness.md`](docs/hillclimb-harness.md) |
+| `tools/` | Python helpers and unit tests (including the standalone `quant_oracle.py` ggml reference), llama.cpp reference/dump C++ tools, and `tools/hillclimb/` (worktree-isolated proposal driver, MAP-Elites archive, dual memory) |
 | `controls/` | Gufo Rust sampler control bench (`gufo-sampler-bench`) |
 | `docs/roofline.md`, `docs/mac.md`, `docs/server-api.md`, `docs/cli.md`, `docs/nanoattention-muse-glimmer.md`, `docs/backend-benchmark.md`, `BACKLOG.md`, `VISION.md`, `upstream/` | First-principles roofline analysis and task inventory across all workloads/models, macOS engine notes/measurements, server endpoint matrix and loopback/CORS policy, CLI reference, M5 comparison with nanoattention/Splash, compiler backend benchmark, open engineering items, vision, upstream Blood issue/PR drafts |
 
