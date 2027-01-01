@@ -26,6 +26,7 @@ measured evidence.
 |---|---|---|---:|---|---|---|
 | R01 | Protected-driver fused multi-op subgraph hill-climbing (`gfx1151` first, Metal second) | `blood_gpu/`, `gufo_host/`, `tools/bench_ab.py`, `shaders/mac/` | L | 1.5× north-star prefill / UMA fusion | `fram` online (`gfx1151`), `tools/nll_gate.py` | QUEUED |
 | R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; four false refusals found, no unsoundness or miscompilation; next: services, maps, `break`/`continue`) |
+| R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0) plus the row-dot reference budget | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; local only | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls; `just quant-equiv`; one encoder bug found and fixed) |
 
 ---
 
@@ -156,6 +157,85 @@ python3 tools/blood_fuzz.py --blood-bin DIR/blood --families typed --count 1500 
   --batch-size 10 --seed 800000 --timeout 300 --out-dir OUT
 ```
 
+### R03 — Machine-checked equivalence for GGUF block-dequant math
+
+**Source:** the reframed version of the skipped clean-room proposal: prove the
+quantized-inference kernels `vein` already ships instead of rewriting legacy C.
+
+**Goal:** machine-check, for all block bytes and element indices, that the
+Q4_K/Q5_K/Q6_K/Q8_0 dequant formulas in `libs/gguf_quant` equal an independent
+ggml layout spec, including identical rejection of non-finite scales, and that
+the f64 expression tree never rounds (all scaled intermediates below `2**53`).
+
+**Method:** `tools/quant_equiv.py` emits quantifier-free bit-vector queries
+(55-bit values scaled by `2**24`) to the external z3 binary. The proof is
+compositional: 32 f16 exponent lemmas, 8 packed-scale unpack lemmas, 8+8+8+1
+code-extraction lemmas, 4 exactness-bound lemmas, and an exhaustive
+800-position index-table check. `--self-test` mutates one production rule per
+control and requires a sat counterexample.
+
+**Result:** 69/69 lemmas unsat, 7/7 controls sat, in ~13 s wall (z3 5.5.0).
+
+**Second stage (model fidelity):** a proof about a hand-written encoder shows
+nothing if the encoder drifted from the code. `tools/quant_crosscheck.py` runs
+the shipped `libs/gguf_quant` functions natively, in **both build modes** — the
+-O0 lane prints and is compared per value, the -O3 lane asserts the same
+expected values because Blood strips `dbg` from release builds — and compares
+them with the model on the same input, in the scaled-integer domain: all 63,488
+finite binary16 patterns plus 9 blocks x 256 elements per K-quant format and
+9 x 32 for Q8_0, 77,088 values per lane. Its first run failed: normal binary16
+scales decoded to half the correct value because the IEEE hidden bit was added
+inside 10-bit arithmetic, so the
+`f16` lemma had been vacuously true for every normal exponent. The encoder was
+fixed, the old form became a mutation control, and `f16_hidden` is now caught.
+An independent unit-test leg also compares the model with `tools/quant_oracle.py`.
+
+**Third stage (spec anchor):** links 1 and 2 both compare against a layout spec
+read out of the ggml definitions; if that reading were wrong the proof would
+still pass. `tools/ggml_dequant.c` links `libggml-base` from the installed
+llama.cpp and calls `dequantize_row_q4_K/Q5_K/Q6_K/Q8_0` and
+`ggml_fp16_to_fp32` on the same corpus. f16 matches bit-exactly; the dequant
+lanes assert a derived float32 bound (`4 * 2**-24 * (|T2| + |T3|)`) rather than
+a flat tolerance, with the worst observed error at 0.24 of the bound.
+
+**Fourth stage (row-dot budget):** the value production gates GPU kernels with
+is the row dot, which rounds in binary64. `tools/quant_dot.py` shows every
+product is exact (R03's `2**53` bound), so only the n-1 additions round, and
+compares the shipped reference against exact `Fraction` arithmetic:
+`|fl(sum) - sum| <= gamma_(n-1) * sum|p|`. All six cases (32 to 4096 terms)
+are inside budget at 5.6e-04 to 4.3e-03 of it, and the budget is at most
+2.3e-10 of the `routed_ok` gate — so that gate measures the kernel, not the
+reference. A perturbation control of four budgets is caught in every case, and
+the release lane re-asserts the same budget in the optimized build.
+
+**Fifth stage (is the constant itself right?):** bounding the reference says
+nothing about whether `4*mag/2048` suits the kernel. `tools/quant_dot.py` now
+also derives it from the gated kernel's precision model — f16 weight rounding
+(2**-11) plus f32 accumulation (gamma_(n-1), 2**-24) plus the f32 store — so the
+constant is exactly four times the f16 rounding floor. Across the eight widths
+vein runs at (256 to 8192) the kernel needs 5.0e-04 to 9.8e-04 of `mag` against
+the 2**-9 gate, i.e. 3.88x to 2.00x headroom, and the gate stays valid up to
+24,540 terms. The same derivation marks the boundary: the Metal down kernels
+take a `half` destination cooperative tensor, so they accumulate in f16 and the
+bound is already vacuous at K=5632 — those are graded by real-weight Metal
+parity, not by `routed_ok`. The premise is read out of
+`shaders/routed_q4k.comp` (f32 output, f16 staging, f32 accumulator), so the
+check fails if the kernel's precision model changes.
+Details and limits in [`quant-equivalence.md`](quant-equivalence.md).
+
+**Kill (if revisited):** a format whose scale/accumulation path cannot be
+expressed exactly in the scaled integer domain (e.g. row-dot accumulation,
+which is tolerance-gated instead).
+
+**Status (2027-01-01):** DONE. Chain: shipped code ≡ model (executed), model ≡
+layout spec (proved), spec ≡ upstream ggml (anchored), row dot inside a derived
+budget (exact arithmetic). GPU lowering is out of scope and stays with R02.
+`just check` runs the plumbing tests only; `just quant-equiv` runs every stage
+with controls and needs z3, plus `libggml-base` for the anchor (skipped
+automatically when absent).
+
+---
+
 ## Deferred / skipped (do not queue without a concrete target)
 
 - **Clean-room verified re-implementation of legacy C libraries (2026-12-31):**
@@ -163,4 +243,5 @@ python3 tools/blood_fuzz.py --blood-bin DIR/blood --families typed --count 1500 
   model checking rarely scales to real codecs/parsers/FP math without falling
   back to differential fuzzing, and low synergy with `vein`/Blood (core
   GGUF/BPE/quant primitives already live in `vein/libs/`). Revisit only if a
-  specific C dependency in `vein` needs a clean-room Blood port.
+  specific C dependency in `vein` needs a clean-room Blood port. The narrow
+  quant-math reframe is R03 above.

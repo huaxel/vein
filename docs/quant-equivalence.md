@@ -1,0 +1,273 @@
+# R03 — Machine-checked equivalence for GGUF block-dequant math
+
+**Status:** done (2027-01-01). Proof in `tools/quant_equiv.py`; model-versus-code
+and model-versus-upstream cross-checks in `tools/quant_crosscheck.py`.
+**Gate:** `just quant-equiv` (all stages, with mutation controls).
+
+This is the narrow, verifiable version of the skipped clean-room idea: prove and
+anchor bit-exactness of the quantized-inference decode math that `vein` already
+implements, rather than rewriting a legacy C library.
+
+## The claim and the four links
+
+A quant decode is only as trustworthy as the whole chain, so the work is split
+into four links, each checked by a different method against a different
+artifact:
+
+| Link | Method | Evidence |
+|---|---|---|
+| shipped Blood code ≡ model | execute `libs/gguf_quant` at -O0 and -O3, compare values | cross-check, 154,176 values |
+| model ≡ ggml layout spec | SMT proof over all block bytes and indices | 69/69 lemmas |
+| spec ≡ upstream ggml | call `dequantize_row_*` from libggml-base | anchor, 77,088 values |
+| row dot ≡ exact arithmetic | sum products with Fractions, bound the rounding | 6 cases, within budget |
+| `routed_ok` constant ⊇ kernel error | derive the constant from the shader's precision model | 8 widths, ≥2× headroom |
+
+## Link 1: what is proved
+
+`libs/gguf_quant` decodes Q4_K, Q5_K, Q6_K and Q8_0 blocks in f64. Every finite
+binary16 scale is an exact dyadic rational; multiplying by `2**24` turns every
+decoded value into an integer. The proof stays in quantifier-free bit-vector
+arithmetic and is compositional:
+
+| Lemma | Queries | Covers |
+|---|---:|---|
+| `f16` | 32 | every exponent (0–31) × all 2048 sign/mantissa patterns; production decode equals direct IEEE formula; non-finite patterns rejected identically |
+| `unpack` | 8 | packed Q4_K/Q5_K 6-bit scale/min unpack (branchy production vs bit-field gather table) |
+| `q4k_q` / `q5k_q` | 16 | nibble + Q5_K fifth-bit extraction per sub-block |
+| `q6k` | 8 | Q6_K nibble/2-bit high field and signed scale per half/group |
+| `q8_code` | 1 | signed int8 code sign handling |
+| `bounds_q4k/q5k/q6k/q8` | 4 | every intermediate stays below `2**53`, so the binary64 operations in the Blood source are exact (no rounding) |
+| `check_indices` | 800 positions | element-index arithmetic and byte bounds against ggml loop-layout tables |
+
+Run result: **69/69 lemmas proved (unsat), 7/7 mutation controls caught (sat)**.
+The controls mutate one production rule each (f16 subnormal shift, f16 hidden
+bit, Q4_K scale unpack shift, Q4_K nibble choice, Q5_K high-bit index, Q6_K
+high-field shift, Q8_0 sign extension) and the solver returns a concrete
+counterexample for each. The hidden-bit control exists because the cross-check
+below caught that bug in an earlier revision of the encoder.
+
+## Link 2: model versus shipped code
+
+A proof about a hand-written encoder is only as good as that encoder's fidelity
+to the code that ships. `tools/quant_crosscheck.py` runs the real
+`libs/gguf_quant` functions and compares every value with the model on the same
+concrete input, in the same scaled-integer domain:
+
+| Lane | Inputs | Values |
+|---|---|---:|
+| `f16` | all 65536 binary16 patterns (63488 finite) | 63,488 |
+| `q4k` | 9 fixed blocks × 256 elements | 2,304 |
+| `q5k` | 9 fixed blocks × 256 elements | 2,304 |
+| `q6k` | 9 fixed blocks × 256 elements | 2,304 |
+| `q8_0` | 9 fixed blocks × 32 elements | 288 |
+
+Both build modes are checked, because the claim is about the binary that
+ships. The **-O0 lane** (`--dev`) prints every value and is compared
+element by element; the **-O3 lane** (`--release`) cannot print — Blood strips
+`dbg` from release builds and says so — so it asserts the same expected
+values, one test per 1024-element chunk. A divergence between the two lanes is
+therefore either an assertion failure or a dev-lane mismatch, never a silent
+pass.
+
+The Blood side is a generated test in a temporary package under `libs/` that
+calls the shipped functions through the native engine; the model side is the
+same expression tree the proof uses, evaluated by `z3` on constant inputs. The
+fixed blocks cover zeros, maximum finite scales, a negative maximum scale,
+1.0/0.25, −0.5/0.5, subnormal scales, signed scale bytes, a block whose two
+terms differ in exponent (so float32 must round) and the packed scale/min
+extremes. `--sweep N` appends N deterministic pseudo-random blocks per format.
+
+The gate runs with `--sweep 8`, which adds 8 blocks per format: 4,352 elements
+per K-quant lane, 544 for Q8_0, and **77,088 values per side** (154,176 total).
+
+Result: **all values agree**, and five mutations of the model (f16 subnormal,
+Q4_K nibble, Q5_K high bit, Q6_K high shift, Q8_0 sign) are each caught.
+
+## Link 3: the spec versus upstream ggml
+
+Links 1 and 2 both use an "independent layout spec" that was read out of the
+ggml block definitions. If that reading were wrong, the proof would still hold —
+it compares production against the spec, not against ggml itself. Link 3 removes
+that assumption by calling the reference implementation directly.
+
+`tools/ggml_dequant.c` declares the block layouts as opaque bytes, links
+`libggml-base` (from the installed llama.cpp), and calls
+`dequantize_row_q4_K`, `dequantize_row_q5_K`, `dequantize_row_q6_K`,
+`dequantize_row_q8_0` and `ggml_fp16_to_fp32` on the same corpus:
+
+- **f16:** all 63,488 finite patterns match bit-exactly.
+- **dequant lanes:** ggml produces float32, not float64, so equality is not the
+  expectation. Each product and the final subtract round to nearest, so with
+  `eps = 2**-24` and exact scaled terms `T` the accumulated error is bounded by
+  `eps * (2|T2| + |T3| + |T2 - T3|) <= 4 * eps * (|T2| + |T3|)`. The lane
+  asserts that per-element bound instead of a flat tolerance. With `--sweep 8`
+  the worst observed error is **0.24 of the bound** (Q4_K/Q5_K); Q6_K and Q8_0
+  happen to stay exact in float32 on this corpus. A control perturbs one value
+  by `2**-18` relative and the bound catches it.
+
+## Link 4: the row dot has a certified budget
+
+The dequant lanes pin single weights. The value production actually compares
+against GPU kernels is the *row dot*, `q4k_row_dot_abs` and friends, which
+sums those products in binary64 and therefore rounds. That path used to be
+described only as "tolerance-gated"; `tools/quant_dot.py` replaces the hand
+wave with a derivation and an exact check:
+
+- every product is exact — R03's bounds lemma keeps each scaled term below
+  `2**53`, and a weight times a finite binary16 activation needs at most 39
+  significand bits, so no product rounds;
+- the only rounding is the n-1 additions, so recursive summation gives
+  `|fl(sum) - sum| <= gamma_(n-1) * sum|p|` with
+  `gamma_k = k*eps/(1-k*eps)` and `eps = 2**-53` (Higham, Thm 3.1);
+- the exact sum comes from a `Fraction` over the modelled values, so the
+  reference is compared against exact arithmetic rather than against another
+  float implementation.
+
+| Case | Terms | Error / budget | Budget / `routed_ok` gate |
+|---|---:|---:|---:|
+| q8_0 | 32 | 0.00e+00 | 1.8e-12 |
+| q4k | 256 | 2.8e-03 | 1.5e-11 |
+| q4k | 1,024 | 1.8e-03 | 5.8e-11 |
+| q5k | 1,024 | 4.3e-03 | 5.8e-11 |
+| q6k | 1,024 | 4.0e-03 | 5.8e-11 |
+| q4k | 4,096 | 5.6e-04 | 2.3e-10 |
+
+Every case lands far inside its budget (the bound is worst-case; real signs
+cancel), and the last column is the answer to "how much of the kernel tolerance
+does the reference consume": at a 4096-element K dimension, at most
+**2.3e-10** of the `4*mag/2048` gate. The gate is therefore dominated by the
+kernel's f16 weight rounding and f32 accumulation, which is what makes it a
+meaningful kernel test. The invariant is recorded next to the constant in
+`libs/gguf_quant/q4k.blood`.
+
+### The other half: is the constant big enough?
+
+Bounding the reference says nothing about whether `4*mag/2048` is the right
+size for the kernel. `shaders/routed_q4k.comp` — the kernel
+`run_routed_probe` actually gates — dequantizes each weight in f32, stages it
+as `float16_t`, multiplies f16 by f16, and accumulates in
+`coopmat<float, ... gl_MatrixUseAccumulator>`. Relative to `mag = sum|w x|`
+that leaves three error sources:
+
+| Source | Bound |
+|---|---|
+| weight rounded to f16 | `2**-11` (round-to-nearest) |
+| n-1 f32 additions | `gamma_(n-1)` with `u = 2**-24` |
+| f32 store of the result | `2**-24 * \|sum\| <= 2**-24 * mag` |
+
+So the constant is not arbitrary: `4/2048 = 2**-9` is exactly **four times the
+f16 rounding floor**, and the spare three quarters pay for f32 accumulation.
+
+| K dimension | Kernel needs | Headroom |
+|---:|---:|---:|
+| 256 | 5.04e-04 | 3.88× |
+| 1,024 | 5.49e-04 | 3.56× |
+| 2,048 | 6.10e-04 | 3.20× |
+| 2,816 (Gemma-4 `n_embd`) | 6.56e-04 | 2.98× |
+| 4,096 (Qwen4 `n_embd`) | 7.32e-04 | 2.67× |
+| 5,120 (Qwen4 FFN) | 7.94e-04 | 2.46× |
+| 5,632 (Gemma-4 FFN) | 8.24e-04 | 2.37× |
+| 8,192 | 9.77e-04 | 2.00× |
+
+The largest width the gate covers is **24,540 terms**, so every width here has
+at least 2× margin and the gate is tight enough to be a real test.
+
+The derivation also pins down where the gate stops applying, which matters
+because vein has kernels on the other side of that line. The **Metal down
+kernels** (`moe_down_grouped_tensor16` / `moe_down_grouped_tensor`) take their
+destination cooperative tensor as `half`, so they accumulate in f16. At
+K = 5,632 the first-order bound `gamma_(n-1)` with `u = 2**-11` already
+satisfies `(n-1)*u >= 1`, i.e. it is vacuous: worst-case error is of order
+`mag` itself, three orders of magnitude past this gate. Those kernels are
+therefore graded by the synthetic real-weight Metal parity test
+(`tol = 0.02 + 0.01*\|ref\|` per element) and by end-to-end logits parity, not
+by `routed_ok`; applying `routed_ok` to them would be unsound. The tool
+asserts that boundary (an f16 accumulator is uncovered at every gated width) so
+the distinction cannot quietly disappear.
+
+Because the derivation depends on the shader's precision model, and not on a
+comment, `quant_dot.py` also reads `shaders/routed_q4k.comp` and fails if it
+loses the f32 output buffer, the f16 weight staging, or the f32 accumulator, or
+if an f16 accumulator appears in the gated kernel. Controls replace the
+accumulator with `float16_t` and require the premise check to notice.
+
+The generated test prints each result as `hi*2**32 + lo` because the
+`2**24`-scaled value overflows i64 above roughly 1e14; splitting it recovers
+the binary64 result exactly. A control shifts one printed sum by four times its
+budget and the check catches it in every case.
+
+## Result
+
+```
+just quant-equiv      # 69/69 lemmas, 7/7 proof controls
+                      # 231,264 values: 77,088 at -O0, 77,088 at -O3,
+                      #                  77,088 upstream ggml
+                      # 7/7 cross-check controls (incl. a one-unit release assert)
+                      # 6 row dots inside budget (both lanes), 7/7 controls
+                      # gate: 8 widths covered with >=2x headroom, 3/3 controls
+```
+
+### Evidence from the cross-check
+
+The first run of link 2 failed: every normal binary16 scale decoded to exactly
+half the correct value, and all four formats inherited the factor of two. The
+cause was in the *proof encoder*, not in Blood: the IEEE hidden bit was added as
+`(bvadd (_ bv1024 10) m)`, which wraps in 10-bit arithmetic, so every normal
+exponent modeled as 0 and the `f16` lemma degenerated to `0 = 0` while still
+reporting success. Fixing the add to run in the widened type made the proof
+meaningful, and the old encoding is now a mutation control (`f16_hidden`) that
+the lemma catches. This is why the model is executed against real code rather
+than trusted on its own.
+
+## Limits
+
+- The proof covers the **source**; link 2 samples that source through the native
+  engine at both -O0 and -O3, which is a real check on optimization but not a
+  proof about every backend. Nothing here establishes that the GPU lowerings
+  (AMDGCN/SPIR-V) agree; that remains R02's differential lane.
+- The -O3 lane reports at chunk granularity (1024 elements) because release
+  builds print nothing; re-run without `--release` to localise a failure.
+- Link 2 samples the block space (9 fixed blocks per format, more with
+  `--sweep`), so it is evidence of fidelity, not a proof of it. Element indexing
+  is fully exercised (all 256 `k` per block); the packed scale bytes are only
+  those of the corpus.
+- Link 3 pins ggml to float32 precision by construction. Agreement there cannot
+  distinguish two implementations that both round the same way; it anchors the
+  layout and the arithmetic, not every bit of the f64 result.
+- Link 3 follows whatever `libggml-base` is installed; record its version with
+  any claim. The run reported here used `libggml-base.1.3.0` from the
+  `llama-cpp-1.2.0` Nix package, which is the baseline copy on this host.
+- The row dot is bounded, not bit-exact: link 4 certifies how far the reference
+  can drift from exact arithmetic, and shows that drift is negligible against
+  the kernel gate, but a reordered summation would need its own budget.
+- The gate derivation assumes the accuracy model the gated shader has: f16
+  weight rounding with an f32 accumulator. It is not a statement about kernels
+  built differently — the Metal down kernels accumulate in f16 and are therefore
+  outside it, graded by real-weight parity instead. Any new kernel must be
+  matched to the model before `routed_ok` is used on it.
+- The derivation is worst-case and per-element; it says the gate cannot be
+  exceeded by rounding alone, not that a given kernel's observed error is that
+  large (in practice it is far smaller, and the probe reports the worst case it
+  saw).
+- Quant **encoders** are not covered (dequant and the dot are the parity paths).
+
+## Run
+
+```sh
+just quant-equiv                    # proof + both cross-checks, with controls
+
+# or by hand (z3 is external; on Nix: nix build --print-out-paths nixpkgs#z3)
+Z3_BIN=$(nix build --no-link --print-out-paths nixpkgs#z3)/bin/z3
+python3 tools/quant_equiv.py --z3 "$Z3_BIN" --self-test
+python3 tools/quant_crosscheck.py --z3 "$Z3_BIN" --self-test --sweep 8 --ggml
+python3 tools/quant_crosscheck.py --z3 "$Z3_BIN" --sweep 64     # wider corpus
+
+# plumbing-only unit tests; the solver/oracle comparisons need Z3_BIN set
+Z3_BIN="$Z3_BIN" python3 -m unittest discover -s tools -p 'test_quant*.py'
+```
+
+`--ggml` needs a `libggml-base` that exports the dequant entry points; pass
+`--ggml-lib PATH` or set `GGML_BASE_LIB` if it is not in the Nix profile.
+Without `Z3_BIN` (or `z3` on PATH) the unit tests skip the solver run and only
+check the index tables, query generation and output parsing. `just check` stays
+GPU-free and toolchain-light: it runs those unit tests but not `quant-equiv`.
