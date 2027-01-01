@@ -668,9 +668,13 @@ state ~43 MB).
   completion requests through one poll loop and advances all active sequences
   with `g4_decode_batch` (per-sequence KV slots, prefill then copy into slot,
   one token per slot per tick). Non-streaming and SSE, greedy and sampled are
-  supported; static endpoints still respond while requests are active. With
-  identical 64-token chat prompts, aggregate throughput is 38.8 t/s at B=1,
-  63.0 t/s at B=2, and 67.8 t/s at B=4 (including HTTP and prefill overhead).
+  supported; static endpoints still respond while requests are active.
+  **Known problems:** the original 63-68 t/s figures used identical prompts.
+  With different prompts on a noisy host, 2 to 8 concurrent requests ran at
+  33-38 t/s in total, against 25-38 t/s when served one at a time, and mean
+  completion time was generally 45-70% longer in matched runs. `/v1/messages`
+  returns 503 while a batch is running; before E16 it waited its turn. Time to
+  first token was not measured.
 - **Qwen batched decode (E13b)**: `q_decode_batch` runs B=2..8 sequences with
   separate GDN, conv and KV state. It is not wired to the server yet. With the
   same token in every row, which is the best case for expert sharing, one noisy
