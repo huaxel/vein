@@ -85,9 +85,16 @@ class _Handler(http_server.BaseHTTPRequestHandler):
         if prefill_ms:
             with fake.device:
                 time.sleep(prefill_ms / 1000.0)
-        for count in frame_tokens:
-            with fake.device:
-                time.sleep(frame_ms / 1000.0)
+        if kind == 'stream_error':
+            self.wfile.write(b'data: {"error":{"message":"out of memory",'
+                             b'"type":"invalid_request_error"}}\n\n'
+                             b'data: [DONE]\n\n')
+            return
+        per_pass = behaviour.get('frames_per_pass', 1)
+        for at, count in enumerate(frame_tokens):
+            if at % per_pass == 0:
+                with fake.device:
+                    time.sleep(frame_ms / 1000.0)
             self.wfile.write(frame('x' * count))
             self.wfile.flush()
             fake.first_frame.set()
@@ -175,7 +182,7 @@ def config(**overrides):
     cfg = {
         'concurrency': 1, 'requests': 1, 'duration': 0, 'seed': 7,
         'salt': 'test-salt', 'cache_prompt': False, 'temperature': 0.0,
-        'timeout': 30.0, 'warmup': 0, 'stall_ms': 50.0,
+        'timeout': 30.0, 'warmup': 0, 'stall_ms': 50.0, 'step_merge_ms': 5.0,
         'plan': {'short_words': (8, 9), 'long_words': (20, 21),
                  'short_out': (4, 5), 'long_out': (8, 9), 'long_share': 0.5},
     }
@@ -245,7 +252,36 @@ class PrefillStallTests(unittest.TestCase):
         self.assertGreaterEqual(stalls['other']['max'], 150.0)
 
 
+class SpeculativePassTests(unittest.TestCase):
+    def test_step_gaps_are_not_diluted_by_frames_of_one_pass(self):
+        """A speculative pass sends one frame per accepted token at once."""
+        with FakeServer([{'frames': 40, 'frames_per_pass': 8,
+                          'frame_ms': 40.0}]) as fake:
+            summary, _ = bench.run('127.0.0.1', fake.port, config())
+        self.assertLess(summary['itl_ms']['p50'], 5.0)
+        self.assertEqual(summary['step_ms']['n'], 4)
+        self.assertGreaterEqual(summary['step_ms']['p50'], 35.0)
+        gaps = summary['gaps']['gaps_ms']
+        self.assertEqual(gaps['overlap_prefill']['n'] + gaps['other']['n'], 4)
+        self.assertGreaterEqual(summary['tpot_ms']['p50'], 3.5)
+
+    def test_step_gaps_measure_pass_start_to_pass_start(self):
+        self.assertEqual(bench.step_starts([0.0, 0.001, 0.002, 0.050, 0.051],
+                                           2.0), [0.0, 0.050])
+        # A chain of close frames must not merge separate passes.
+        self.assertEqual(bench.step_starts([0.0, 0.0015, 0.003], 2.0),
+                         [0.0, 0.003])
+
+
 class FailureAccountingTests(unittest.TestCase):
+    def test_error_frame_before_done_is_not_a_success(self):
+        """Once headers are sent the server reports failures in the stream."""
+        with FakeServer([{'kind': 'stream_error'}]) as fake:
+            summary, records = bench.run('127.0.0.1', fake.port, config())
+        self.assertEqual(summary['statuses']['ok'], 0)
+        self.assertEqual(summary['statuses']['stream_error'], 1)
+        self.assertIn('out of memory', records[0]['error'])
+
     def test_http_error_truncation_and_success_are_all_counted(self):
         behaviours = [
             {'kind': 'http_error', 'status': 503},

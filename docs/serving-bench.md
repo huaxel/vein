@@ -17,22 +17,31 @@ what the HTTP stream exposes.
 | `agg_tps` | all completion tokens of the run divided by wall time from the first send to the last request end, so the drain tail is included. |
 | `tail_s` | time from the last send to the last request end: how long the server keeps working after arrivals stop. |
 | `ttft_ms` | per request, send to first non-empty delta; n, p50, p95, max. |
-| `itl_ms` | per request, spacing between consecutive non-empty deltas; n, p50, p95, max. |
-| `gaps_ms.overlap_prefill` | inter-delta gaps whose interval overlaps another request's client-side prefill window (its send to its first delta). |
-| `gaps_ms.other` | every other inter-delta gap. |
+| `step_ms` | per request, time between decode passes: deltas within `--step-merge-ms` (default 5) of a pass's first delta count as that pass. Read this for stalls. |
+| `steady_step_ms` | `step_ms` restricted to gaps inside the steady window. This is the p95 to quote for latency under continuous arrivals. |
+| `tpot_ms` | per request, (last delta - first delta) / (usage tokens - 1): mean time per output token. |
+| `itl_ms` | raw spacing between consecutive deltas. With speculation it is mostly near zero; see below. |
+| `gaps_ms.overlap_prefill` | `step_ms` gaps whose interval overlaps another request's client-side prefill window (its send to its first delta). |
+| `gaps_ms.other` | every other `step_ms` gap. |
+| `prefill_windows_covered_s` | time during which at least one request was waiting for its first delta. |
 | `stalls_ms.*` | the same two buckets restricted to gaps of at least `--stall-ms` (default 50 ms). |
 | `prefill_cache_hits` | requests whose final frame reported `timings.cache_n` > 0, i.e. a reused prefix instead of a prefill. |
 | `prefill_short_requests` | requests whose `timings.prompt_n` was below their `usage.prompt_tokens`. |
 
 Token counts come from the final streaming frame's `usage.completion_tokens`
-when the server reports it; one SSE delta is not one token, especially under
-speculation. Without usage the tool counts non-empty deltas, marks the request
+when the server reports it; deltas and tokens do not map one to one. Without usage the tool counts non-empty deltas, marks the request
 `tokens_source: chunks`, and reports the split in
 `requests_with_usage`/`requests_chunk_fallback`. Requests whose usage count
 differs from their delta count are counted in `token_count_mismatch_requests`.
 
+The server sends one frame per accepted token, all at the end of a speculative
+pass. Eight tokens from one 40 ms pass therefore give seven gaps near zero and
+one of 40 ms, which drags `itl_ms` percentiles down without anything getting
+faster. `step_ms` counts that pass once.
+
 Every request is in the totals: HTTP errors, mid-stream truncation (a stream
-that ends without [DONE] is `incomplete`), socket timeouts and disconnects
+that ends without [DONE] is `incomplete`), error frames sent after the headers
+(`stream_error`, even though [DONE] follows), socket timeouts and disconnects
 keep their partial deltas and are counted by status in `statuses` and in
 `tokens.from_incomplete_requests`.
 
@@ -59,8 +68,16 @@ The summary carries a `limits` field with the same caveats listed below.
 - A gap is not attributable to a cause. The client cannot separate an
   overlapping prefill from a scheduler stall, a recompile, a page-cache miss or
   its own slow read.
-- Inter-token latency is delta spacing. Under speculation a delta can carry
-  several tokens, so per-token spacing is not observable.
+- `timings.prompt_ms` does not tighten that window: its clock starts when the
+  request is admitted, so it also includes waiting for a prefill turn.
+- Long gaps are more likely to overlap any window by chance. When
+  `prefill_windows_covered_s` is close to `wall_s`, nearly every gap lands in
+  `overlap_prefill` and the split says little; compare with the
+  `--long-share 0` run instead.
+- `step_ms` assumes frames of one pass arrive within `--step-merge-ms` and
+  passes are further apart. In the gfx1151 runs below, at most 0.01% of gaps
+  fell between 1 and 10 ms, and any threshold in that range gave the same
+  percentiles.
 - Steady-window tokens are prorated per request (usage tokens divided by that
   request's delta count) because deltas are not tokens; `steady_tokens` and
   `windows.steady_s` are reported so the rate can be recomputed.
@@ -68,12 +85,10 @@ The summary carries a `limits` field with the same caveats listed below.
   fewer than C requests were ever in flight together; `windows.steady_s` says
   how much time the rate covers, so a 2 s window is not read like a 120 s one.
 
-This is enough to say how often a decode stream stalled while another request
-was waiting for its first token, and how large that share of the tail is. It is
-not enough to prove which server work caused a given stall. A server-side trace
-would be needed for that; it is deliberately not in this tool, because a
-client-side bound was sufficient for the backlog question and a trace would
-have touched the scheduler.
+This shows how often a decode stream stalled while another request was waiting
+for its first token, and how long those stalls were. It does not show which
+server work caused a given stall. That needs an opt-in server-side trace of
+prefill and decode ticks, which does not exist yet.
 
 ## Tests
 
@@ -82,8 +97,8 @@ need no GPU or model: they cover a multi-token chunk counted from usage, an
 injected 260 ms prefill stall that must land in `overlap_prefill`, a slowdown
 with no concurrent prefill that must not, HTTP errors, truncated streams and
 timeouts staying in the totals, a 300 ms initial prefill burst that the steady
-window must exclude (the old window definition measures 3.3x lower on that
-run), the non-ok warning and exit code, the steady-window boundary and tail
+window must exclude, speculative passes that must not dilute `step_ms`, error
+frames inside a stream, the non-ok warning and exit code, the steady-window boundary and tail
 arithmetic, and an HTTP/1.1 close-delimited stream read incrementally (a
 buffered body would collapse the inter-token spacing and fail the test).
 
@@ -91,54 +106,48 @@ buffered body would collapse the inter-token spacing and fail the test).
 
 ## Real run (GPU, after the GPU is free)
 
-Build the host binary outside any GPU lock, then start the 8-slot server on a
-free port and leave it running in its own shell:
+Run from the repository root in bash. The build needs the pinned Gufo checkout
+(`GUFO`) and `BLOOD_CC`, and no GPU:
 
-    cd gufo_host && ./build.sh
-    export SHARD1=/mnt/ai_models/models/gufo-qwen4-q4kxl/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
-    export SHARD2=/mnt/ai_models/models/gufo-qwen4-q4kxl/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
-    export DFLASH=/mnt/ai_models/models/gufo-qwen4-dflash2/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf
-    export VEIN_CLR=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.clr^out")/lib
+    export GUFO=/home/juan/projects/oss-repos/gufo
+    export BLOOD_CC=$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang
+    CLR=$(nix build --no-link --print-out-paths "nixpkgs#rocmPackages.clr^out")
+    OUT=$(mktemp -d -t vein-serving.XXXXXX)
+    gufo_host/build.sh "$OUT"
+
+Start the server and leave it running. It holds the GPU lock for the whole
+session, so stop it (ctrl+c) when the benchmarks are done:
+
+    M=/mnt/ai_models/models
+    Q=$M/gufo-qwen4-q4kxl/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL
     flock -x /tmp/vein-gpu.lock timeout 1800 \
-      env LD_LIBRARY_PATH="$PWD:$VEIN_CLR" \
-      ./blood-host serve "$SHARD1" "$SHARD2" 18480 qwen4 "$DFLASH" -
+      env LD_LIBRARY_PATH="$OUT:$CLR/lib" \
+      "$OUT/blood-host" serve "$Q-00001-of-00002.gguf" "$Q-00002-of-00002.gguf" \
+      18480 qwen4 "$M/gufo-qwen4-dflash2/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf" -
 
-The benchmark drives that server over loopback only, so it needs no GPU lock
-of its own. From the repository root, with the server listening on 18480:
+In a second shell, from the repository root, without the lock (the server
+already holds it):
 
-    # 120 s of mixed load at half the slot count, after warm kernels
-    python3 tools/serving_load_bench.py --port 18480 --concurrency 4 \
-      --warmup 4 --duration 120 --seed 7 \
-      --json serving-c4.json --records serving-c4-records.json
+    bench() { python3 tools/serving_load_bench.py --port 18480 --warmup 4 \
+      --duration 120 --seed 7 --json "$1.json" --records "$1-records.json" "${@:2}"; }
+    bench c4 --concurrency 4
+    bench c8 --concurrency 8                          # all 8 slots
+    bench c4-no-long --concurrency 4 --long-share 0   # baseline for stalls
+    bench c4-long-only --concurrency 4 --long-share 1 --long-out 16 32
+    bench c4-chunked --concurrency 4 --long-words 4500 6000
 
-    # same mix at the slot limit (8 slots; a ninth concurrent request is 503)
-    python3 tools/serving_load_bench.py --port 18480 --concurrency 8 \
-      --warmup 4 --duration 120 --seed 7 \
-      --json serving-c8.json --records serving-c8-records.json
+The last run sends prompts above 4,096 tokens, which take the chunked prefill
+path; the others stay on the packed path. Check `prompt_tokens` in the records
+file to confirm the lengths. Pass `-` in place of the DFlash2 path to measure
+without speculation. Prompts are random words, so speculative acceptance, and
+with it throughput, may differ from real text.
 
-    # decode-heavy control: no long prompts
-    python3 tools/serving_load_bench.py --port 18480 --concurrency 4 \
-      --warmup 4 --duration 120 --seed 7 --long-share 0 \
-      --json serving-c4-decode-heavy.json
+A nonzero exit means the figures are not comparable; the message says why. HTTP
+503 usually means something else was using a slot or `--concurrency` is above 8.
 
-    # prefill-heavy control: long prompts, short answers
-    python3 tools/serving_load_bench.py --port 18480 --concurrency 4 \
-      --warmup 4 --duration 120 --seed 7 --long-share 1 --long-out 16 32 \
-      --json serving-c4-prefill-heavy.json
-
-The JSON files are run artifacts, not tracked outputs.
-
-Read `steady_tps` for full occupancy, `agg_tps` for the whole run including
-the drain, `tail_s` for how long the last requests take, and compare
-`gaps_ms.overlap_prefill` with `gaps_ms.other` for what share of the
-inter-token tail other requests prefills explain. If `statuses` shows
-`http_error`, `--concurrency` exceeded the 8 slots: the tool exits 1 and says
-the figures are not comparable, so lower the concurrency and re-run.
-
-Repeat a run with the same `--seed` for the same prompt and answer sequence.
-Each prompt starts with a per-run salt (`--salt`) and requests set
-`cache_prompt: false`, so no run is warmed by a previous run prefix cache;
-pass the recorded `salt` to reproduce a sequence exactly.
+The same `--seed` gives the same sequence of prompts and lengths. Each prompt
+also starts with a per-run salt; pass the recorded `salt` as `--salt` to repeat
+the prompts exactly. How many requests fit in `--duration` still varies.
 
 ## Measured on gfx1151 (2027-01-01)
 
@@ -146,12 +155,16 @@ Qwen4-35B-A3B Q4_K_XL with DFlash2, `--warmup 2 --duration 120 --seed 7`,
 `halo-box` stopped, no failed requests. Short prompts average about 140 tokens
 and long ones about 1,750.
 
-| Run | `steady_tps` | TTFT p50 / p95 | p95 gap between deltas | `tail_s` |
-|---|---:|---:|---:|---:|
-| C=4, mixed | 156.7 | 1.49 / 2.70 s | 45 ms | 4.9 s |
-| C=4, mixed, repeat | 155.4 | 1.51 / 2.61 s | 43 ms | 4.2 s |
-| C=4, short prompts only | 158.4 | 1.00 / 1.36 s | 34 ms | 1.4 s |
-| C=8, mixed | 193.4 | 2.55 / 4.10 s | 64 ms | 6.5 s |
+| Run | `steady_tps` | TTFT p50 / p95 | `itl_ms` p50 / p95 | `step_ms` p50 / p95 | `tail_s` |
+|---|---:|---:|---:|---:|---:|
+| C=4, mixed | 156.7 | 1.49 / 2.70 s | 0.03 / 45 ms | 34 / 50 ms | 4.9 s |
+| C=4, mixed, repeat | 155.4 | 1.51 / 2.61 s | 0.04 / 43 ms | 33 / 50 ms | 4.2 s |
+| C=4, short prompts only | 158.4 | 1.00 / 1.36 s | 0.03 / 34 ms | 28 / 40 ms | 1.4 s |
+| C=8, mixed | 193.4 | 2.55 / 4.10 s | 0.04 / 64 ms | 51 / 73 ms | 6.5 s |
+
+`step_ms` was computed afterwards from the saved per-request delta times over
+the whole run, not only the steady window. Between 61% and 64% of raw gaps were
+under 1 ms, which is why `itl_ms` understates latency here.
 
 About half of all request time passes before the first token, even for short
 prompts. While decode is active, packed prefill advances one of 40 layers per
@@ -159,6 +172,12 @@ scheduler tick, and the median gap between decode bursts is 28 ms (short, C=4),
 33 ms (mixed, C=4) and 51 ms (C=8). Forty ticks predict 1.1, 1.3 and 2.0 s,
 close to the measured medians. That is an inference from client timing, not a
 server trace; advancing several layers per tick would test it. One short
-request in the short-only run waited 16.2 s and one at C=8 waited 8.9 s; the
-cause is unknown. The host ran with Blood `w8a8_hcdown` disabled by a kernel ABI
+request in the short-only run waited 16.2 s and one at C=8 waited 8.9 s. Each
+had 93 tokens and was the only prompt under 96 tokens in its run; 31 and 9
+later requests got their first token before it. The code explains this:
+prompts under 96 tokens cannot join a packed pass, and `m_admit_pending`
+returns as soon as it starts one, so they wait until no packable prompt is
+pending. Prompts above 4,096 tokens follow the same rule, so the chunked run
+above may show long waits too. No scheduler fix has been tested.
+The host ran with Blood `w8a8_hcdown` disabled by a kernel ABI
 mismatch.

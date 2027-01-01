@@ -298,21 +298,22 @@ is a proposal, not a measured claim; pick them by expected value and keep
   requests in flight and reports `steady_tps` (full-occupancy window only,
   opening once every one of the first C requests has a first token so the
   initial prefill burst is excluded), `agg_tps`, `tail_s`, TTFT and
-  inter-token p50/p95/max, counting completion tokens from the streamed
+  decode-pass gap p50/p95/max, counting completion tokens from the streamed
   `usage.completion_tokens` with a named delta-count fallback so failures
   and truncated streams stay in the totals; such a request makes the tool
   call the figures non-comparable and exit 1. It also splits decode gaps
   that overlap another request client-side prefill window from all other
-  gaps, which is the client-side half of the trace acceptance: no
-  server-side trace was added, because that bracket bounds how much of the
-  inter-token tail another pending prompt explains and the remaining cause
-  question needs a scheduler change this bench must not make. Fake-server
+  gaps. The opt-in server trace is still open: the client shows that a stall
+  coincided with a waiting prompt, not which work caused it. Fake-server
   tests (multi-token chunk, injected 260 ms prefill stall, excluded initial
   prefill burst, error and truncation accounting) run in `just check`;
   definitions, limits and the real-run commands are in
   [`docs/serving-bench.md`](docs/serving-bench.md). Open: test
   advancing several packed-prefill layers per tick, since about half of request
-  time passes before the first token.
+  time passes before the first token. Also open: prompts outside 96..4,096
+  tokens starve under load, because `m_admit_pending` starts another packed
+  pass whenever a packable prompt is pending (a 93-token prompt waited 16.2 s
+  while 31 later requests overtook it). A fix needs an age or turn limit.
 - **Smaller/format-specific:** `qwen3.blood` (MIT) removes redundant MLX 4-bit
   scale+bias metadata losslessly (5.6% fewer bytes read/token); useful only if
   vein adds its own packed formats where metadata is derivable, not for

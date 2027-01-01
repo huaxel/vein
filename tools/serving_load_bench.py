@@ -13,8 +13,9 @@ non-comparable: the tool says so on stderr and exits 1.
   serving_load_bench.py --port 8000 --concurrency 2 --duration 60 --json out.json
 
 Token counts come from the final streaming frame's usage.completion_tokens when
-the stream reports it (one SSE delta is not always one token, especially under
-speculation). Without it the tool counts non-empty deltas and says so
+the stream reports it, because deltas and tokens do not map one to one. A
+speculative pass sends one delta per accepted token at once, so step_ms (gaps
+between decode passes) is the stall metric, not itl_ms. Without usage the tool counts non-empty deltas and says so
 per request in tokens_source and in aggregate in requests_chunk_fallback.
 
 Only the client side is timed. Nothing here changes the server scheduler, and
@@ -34,6 +35,7 @@ import threading
 import time
 
 ENDPOINT = '/v1/completions'
+DEFAULT_STEP_MERGE_MS = 5.0
 WORDS = (
     'harbor', 'ledger', 'lantern', 'meadow', 'quartz', 'ripple', 'tundra',
     'velvet', 'willow', 'cobalt', 'dapple', 'ember', 'fathom', 'glacier',
@@ -49,7 +51,7 @@ DEFAULT_PLAN = {
     'long_out': (192, 384),
     'long_share': 0.25,
 }
-STATUSES = ('ok', 'incomplete', 'http_error', 'timeout', 'disconnect',
+STATUSES = ('ok', 'incomplete', 'stream_error', 'http_error', 'timeout', 'disconnect',
             'client_error')
 LIMITS = (
     'A gap is attributed to another request prefill only when the client-side '
@@ -66,7 +68,9 @@ LIMITS = (
     'Steady-window tokens are prorated per request as usage tokens divided by '
     'that request streamed deltas, because deltas are not tokens; the window '
     'and its inputs are reported so the number can be recomputed.',
-    'Inter-token latency is delta spacing, not per-token spacing; requests '
+    'itl_ms is raw delta spacing: a speculative pass sends its accepted tokens '
+    'together, so most of its gaps are near zero. step_ms merges deltas that '
+    'arrive within step_merge_ms and is the figure to read for stalls. Requests '
     'whose usage tokens differ from their delta count are counted in '
     'token_count_mismatch_requests.',
     'Prefill interference is only measured if the server really prefills: '
@@ -112,10 +116,11 @@ def plan_item(seed, index, cfg):
 # --- transport --------------------------------------------------------------
 
 def iter_sse(response, chunk_size=65536):
-    """Yield raw SSE event blocks from an HTTPResponse as they arrive."""
+    """Yield (arrival time, raw SSE block); blocks of one read share a time."""
     buf = b''
     while True:
         chunk = response.read1(chunk_size)
+        at_read = time.perf_counter()
         if not chunk:
             break
         buf += chunk.replace(b'\r\n', b'\n')
@@ -124,9 +129,9 @@ def iter_sse(response, chunk_size=65536):
             if at < 0:
                 break
             block, buf = buf[:at], buf[at + 2:]
-            yield block
+            yield at_read, block
     if buf.strip():
-        yield buf
+        yield at_read, buf
 
 
 def block_payload(block):
@@ -193,8 +198,7 @@ def stream_request(host, port, item, salt, timeout, cache_prompt, temperature):
             rec['error'] = (f"HTTP {response.status}: "
                             + detail.decode('utf-8', 'replace').strip())
             return rec
-        for block in iter_sse(response):
-            at = time.perf_counter()
+        for at, block in iter_sse(response):
             payload = block_payload(block)
             if payload == '[DONE]':
                 rec['saw_done'] = True
@@ -209,6 +213,11 @@ def stream_request(host, port, item, salt, timeout, cache_prompt, temperature):
             if not isinstance(obj, dict):
                 rec['malformed_frames'] += 1
                 continue
+            if obj.get('error') is not None:
+                # After the headers are sent, failures arrive as an error frame
+                # followed by a normal [DONE].
+                rec['error'] = 'stream error: ' + json.dumps(obj['error'])[:400]
+                continue
             usage = obj.get('usage')
             if isinstance(usage, dict):
                 rec['usage'] = usage
@@ -220,8 +229,12 @@ def stream_request(host, port, item, salt, timeout, cache_prompt, temperature):
                 rec['deltas'].append(at)
                 if rec['t_first'] is None:
                     rec['t_first'] = at
-        rec['status'] = 'ok' if rec['saw_done'] else 'incomplete'
-        if not rec['saw_done']:
+        if rec['error'] is not None:
+            rec['status'] = 'stream_error'
+        elif rec['saw_done']:
+            rec['status'] = 'ok'
+        else:
+            rec['status'] = 'incomplete'
             rec['error'] = 'stream ended without [DONE]'
     except TimeoutError as exc:
         rec['status'] = 'timeout'
@@ -298,12 +311,34 @@ def stats(values, digits=2):
     }
 
 
-def bracket_gaps(records, stall_ms):
-    """Split inter-delta gaps by whether another request was prefill-waiting.
+def step_starts(deltas, merge_ms):
+    """First delta time of each decode pass.
+
+    A delta joins the current pass when it arrives within merge_ms of the
+    pass's first delta, so close passes cannot chain into one.
+    """
+    starts = []
+    for at in deltas:
+        if not starts or (at - starts[-1]) * 1000.0 > merge_ms:
+            starts.append(at)
+    return starts
+
+
+def covered_s(windows):
+    """Total time covered by the union of (start, end) windows."""
+    total, reach = 0.0, float('-inf')
+    for start, end in sorted(windows):
+        total += max(end - max(start, reach), 0.0)
+        reach = max(reach, end)
+    return total
+
+
+def bracket_gaps(records, stall_ms, merge_ms=DEFAULT_STEP_MERGE_MS):
+    """Split gaps between decode passes by whether another request was prefill-waiting.
 
     A request's client-side prefill window is [send, first delta]; when the
     stream produced no delta the window ends at the request end and is counted
-    as imputed. Gaps are [delta i, delta i+1] inside one request, so a request
+    as imputed. Gaps are [pass i, pass i+1] inside one request, so a request
     never overlaps its own window, which ends at or before its first delta.
     """
     windows = []
@@ -322,10 +357,8 @@ def bracket_gaps(records, stall_ms):
     stalls = {'overlap_prefill': [], 'other': []}
     max_overlap = 0
     for rec in records:
-        deltas = rec['deltas']
-        for a, b in zip(deltas, deltas[1:]):
-            if b <= a:
-                continue
+        steps = step_starts(rec['deltas'], merge_ms)
+        for a, b in zip(steps, steps[1:]):
             covering = (bisect.bisect_left(starts, b)
                         - bisect.bisect_right(ends, a))
             key = 'overlap_prefill' if covering > 0 else 'other'
@@ -339,6 +372,7 @@ def bracket_gaps(records, stall_ms):
         'stall_ms': stall_ms,
         'prefill_windows': len(windows),
         'prefill_windows_imputed': imputed,
+        'prefill_windows_covered_s': round(covered_s(windows), 3),
         'max_overlapping_prefill_windows': max_overlap,
         'gaps_ms': {key: stats(value) for key, value in gaps.items()},
         'stalls_ms': {key: stats(value) for key, value in stalls.items()},
@@ -362,9 +396,9 @@ def steady_window_start(records, concurrency):
     """Moment the initial burst ended: every one of the first C requests
     had produced a first delta, or had settled without one.
 
-    The C requests claimed first are the initial burst. While any of them is
-    still prefilling, no slot is running a decoded token yet, so counting
-    their prefill time as steady rate biases the number low on short runs. A
+    The C requests claimed first are the initial burst. Until the last of them
+    has a first delta, fewer than C requests are decoding for a reason the
+    steady loop does not repeat, which biases the rate low on short runs. A
     request that ends without a delta (error, timeout, truncation) settles the
     burst at its end time. Returns None when the run never had C requests in
     flight, in which case there is no full-occupancy window.
@@ -410,6 +444,16 @@ def summarize(records, config):
     for rec in records:
         deltas = rec['deltas']
         itl.extend((b - a) * 1000.0 for a, b in zip(deltas, deltas[1:]))
+    steps, steady_steps, tpot = [], [], []
+    for rec in records:
+        starts = step_starts(rec['deltas'], config['step_merge_ms'])
+        for a, b in zip(starts, starts[1:]):
+            steps.append((b - a) * 1000.0)
+            if steady_start is not None and steady_start <= a and b <= last_send:
+                steady_steps.append((b - a) * 1000.0)
+        if rec['tokens_source'] == 'usage' and rec['tokens'] > 1 and starts:
+            tpot.append((rec['deltas'][-1] - rec['deltas'][0]) * 1000.0
+                        / (rec['tokens'] - 1))
     with_usage = [rec for rec in records if rec['tokens_source'] == 'usage']
     fallback = [rec for rec in records if rec['tokens_source'] == 'chunks']
     prompts = [rec['prompt_tokens'] for rec in records
@@ -460,7 +504,6 @@ def summarize(records, config):
             'burst_s': (
                 None if steady_start is None
                 else round(max(steady_start - run_start, 0.0), 3)),
-
             'last_send_offset_s': round(last_send - run_start, 3),
             'steady_definition': (
                 'from the last initial request first delta to the last send'),
@@ -477,7 +520,12 @@ def summarize(records, config):
         },
         'ttft_ms': stats(ttft),
         'itl_ms': stats(itl),
-        'gaps': bracket_gaps(records, config['stall_ms']),
+        'step_merge_ms': config['step_merge_ms'],
+        'step_ms': stats(steps),
+        'steady_step_ms': stats(steady_steps),
+        'tpot_ms': stats(tpot),
+        'gaps': bracket_gaps(records, config['stall_ms'],
+                             config['step_merge_ms']),
         'limits': list(LIMITS),
     }
 
@@ -616,6 +664,12 @@ def format_text(summary):
         f" p95 {fmt(summary['itl_ms']['p95'], '.1f')}"
         f" max {fmt(summary['itl_ms']['max'], '.1f')}",
     ]
+    for key, label in (('step_ms', 'step ms  '), ('steady_step_ms', 'steady step ms'),
+                       ('tpot_ms', 'TPOT ms  ')):
+        value = summary[key]
+        lines.append(f"  {label} n={value['n']} p50 {fmt(value['p50'], '.1f')}"
+                     f" p95 {fmt(value['p95'], '.1f')}"
+                     f" max {fmt(value['max'], '.1f')}")
     for key, label in (('overlap_prefill', 'gaps overlapping another prefill'),
                        ('other', 'gaps with no prefill overlap')):
         value = gaps['gaps_ms'][key]
@@ -630,7 +684,9 @@ def format_text(summary):
         f" ({stalls['overlap_prefill']['sum'] / 1000.0:.2f} s), other"
         f" {stalls['other']['n']} ({stalls['other']['sum'] / 1000.0:.2f} s)")
     lines.append(f"  prefill windows {gaps['prefill_windows']}"
-                 f" ({gaps['prefill_windows_imputed']} imputed), max overlapping"
+                 f" ({gaps['prefill_windows_imputed']} imputed) covering"
+                 f" {gaps['prefill_windows_covered_s']:.2f} s of"
+                 f" {windows['wall_s']:.2f} s, max overlapping"
                  f" {gaps['max_overlapping_prefill_windows']}")
     return '\n'.join(lines)
 
@@ -690,6 +746,10 @@ def main(argv=None):
                         help='sequential untimed requests before measuring')
     parser.add_argument('--stall-ms', type=float, default=50.0,
                         help='gap length that counts as a stall (default: 50)')
+    parser.add_argument('--step-merge-ms', type=float,
+                        default=DEFAULT_STEP_MERGE_MS,
+                        help='deltas this close belong to one decode pass;'
+                             ' keep it below the fastest pass (default: 5)')
     parser.add_argument('--long-share', type=float, default=None)
     parser.add_argument('--short-words', type=int, nargs=2, default=None,
                         metavar=('LO', 'HI'))
@@ -723,6 +783,7 @@ def main(argv=None):
         'timeout': args.timeout,
         'warmup': args.warmup,
         'stall_ms': args.stall_ms,
+        'step_merge_ms': args.step_merge_ms,
         'plan': plan,
     }
     try:

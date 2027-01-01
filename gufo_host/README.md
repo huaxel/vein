@@ -920,9 +920,9 @@ short and long prompts and answer lengths. It reports steady-window
 throughput (full occupancy only, opening once every one of the first C
 requests has a first token so the initial prefill burst is excluded),
 aggregate throughput including the drain, the drain tail, TTFT and
-inter-token percentiles, and it splits decode gaps that overlap another
+decode-pass gap percentiles, and it splits decode gaps that overlap another
 request client-side prefill window from all other gaps. Tokens come from
-the streamed `usage.completion_tokens` because one delta is not one token,
+the streamed `usage.completion_tokens` because deltas and tokens differ,
 with a delta-count fallback that is named in the output. Errors, truncated
 streams and timeouts stay in the totals, and any such request makes the
 tool say the figures are not comparable and exit 1, as does a run whose
