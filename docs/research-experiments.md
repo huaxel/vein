@@ -166,8 +166,8 @@ HIP, inside `flock /tmp/vein-gpu.lock`).
 - **Subset:** `i32`/`u32`/`i64`/`u64` add, subtract and multiply under
   `@overflow(wrap)`, bitwise and/or/xor/not, shifts whose amount the source
   masks with `& (width-1)`, signed comparisons on `i32`/`i64` and unsigned on
-  `u32`/`u64`, widening/truncating/bitcast casts, bounded `while` loops over a
-  local accumulator, `if`/`else` branches, and `std.gpu.ld_i32` reads at an
+  `u32`/`u64`, widening/truncating/bitcast casts, `while` loops of 1 to 8
+  trips and `if`/`else` branches, nested up to two deep, and `std.gpu.ld_i32` reads at an
   index the source masks with `& (words-1)`. Each work item writes only
   `out[gid]`. No floats (integer results are exact, so any disagreement is real
   rather than a rounding question), no division or remainder (`%` on negative
@@ -176,8 +176,8 @@ HIP, inside `flock /tmp/vein-gpu.lock`).
 - **Model:** a Python expression tree that both emits the Blood text and
   evaluates itself, so the expected output never comes from Blood. Its semantics
   are the ones Blood shows on the CPU with `@overflow(wrap)`: wrapping
-  add/sub/mul/neg, sign-extending `i32->i64` and `u32->u64` (verified:
-  `i32(-1).to_u64()` is all ones), truncating `i64->i32`/`u64->u32`, bitcast
+  add/sub/mul/neg, widening casts that extend by the source's signedness
+  (`i32(-1).to_u64()` is all ones), truncating `i64->i32`/`u64->u32`, bitcast
   same-width casts, arithmetic `>>` on signed types, and signed `<` on `i32`.
 - **ABI:** fixed and shared by both runners (`tools/spv_kernel_run.c`,
   `tools/hip_kernel_run.cpp`): `@kernel("name") pub fn f(a: u64, out: u64, n: i32)`
@@ -186,58 +186,62 @@ HIP, inside `flock /tmp/vein-gpu.lock`).
   starts as `0x7fc0dead`, so an unwritten slot and a write past the end are both
   visible. Kernels are batched eight per Blood package and dispatched one entry
   point at a time, so a batch costs one compile per lane.
-- **Controls (`--self-test`), both lanes:** a correct case passes; a single
-  perturbed expected word is caught as a mismatch at that slot; a kernel that
-  skips one work item's store is caught as unwritten; a kernel that stores at
-  `gid + n` is caught by the guard band. The shrinker is exercised on the
-  wrong-value control and keeps the failure.
+- **Live code:** loop bounds, conditions and most operands depend on loaded data,
+  and every top-level local is folded into the stored word. This matters: an
+  earlier generator passed 200/200 while the optimizer removed the loop from all
+  128 kernels that had one. A campaign now counts loops and branches in the
+  compiled SPIR-V or ISA, and one of 20 or more kernels fails if none survive.
+- **Controls (`--self-test`), both lanes:** a correct case passes; a perturbed
+  expected word, a skipped store and a store at `gid + n` are each caught. Seven
+  seeded miscompiles, applied to the compiled source but not to the model, must
+  each give a mismatch. The shrinker must then reduce one of them; it goes from
+  size 407 to a single store of one shifted load.
+- **Sensitivity (model only, 200 kernels from seed 900000):** how many kernels
+  containing the construct change output under each seeded miscompile. The
+  earlier generator scored 29/84, 11/73, 3/67, 0/114, 0/114 and 17/128 on the
+  first six.
+
+  | Seeded miscompile | Detected |
+  | --- | --- |
+  | signed `>>` lowered as logical | 76/129 |
+  | signed compare lowered as unsigned | 44/65 |
+  | `<=`/`>=` lowered as `<`/`>` | 33/74 |
+  | sign extension lowered as zero extension | 193/200 |
+  | 64-bit multiply done in 32 bits | 141/180 |
+  | loop runs one trip short | 156/168 |
+  | branch arms swapped | 148/155 |
 - **Semantics probe (`--ops`):** 284 single-operation kernels (every operator,
   cast, comparison and unary op at every type against 0, 1, the signed minimum
   and maximum, all ones and an alternating pattern) over a dense edge-case input.
-  284/284 agree with the model on lavapipe and 284/284 on `gfx1151`. Run it
-  before trusting a campaign: it is what caught the generator bug below.
-- **Campaign:** 200/200 kernels from seed 900000 agree with the model on
-  lavapipe (`spv verified 200/200`, 9.8 s) and 50/50 on `gfx1151`
-  (`hip verified 50/50`, 5.9 s); the same 50 kernels also agree on both lanes
-  together. No compiler bug found, so nothing was filed.
-- **Coverage, not silence:** every mode prints what each lane actually
-  compared (`spv verified 24/24`) and a run passes only if each lane that could
-  be set up compared every kernel. A kernel whose dispatch returns "no usable
-  device" is a skip, so a lane that hides its device mid-run cannot produce a
-  pass: `HIP_VISIBLE_DEVICES=-1 … --campaign 3 --lane hip` reports
-  `hip proved nothing (3 kernel(s) skipped)`, `result: fail`, exit 1. A lane
-  that could never be set up is named in the verdict instead
-  (`result: pass (spv proved nothing (no lavapipe ICD …); hip verified 2/2)`).
-  A partial skip inside a lane (`compared only 4/6`) is a failure too. Unit
-  tests drive all of this through a fake runner, and forcing the old
-  skip-counts-as-nothing logic makes 7 of them fail.
-- **Generator bug found and fixed:** the first lavapipe campaign reported 16 of
-  200 mismatches. They were all the model's fault, not the backend's: the
-  literal spelling of a signed minimum was rewritten (`-2147483648i32` to
-  `-2147483647i32`), so the emitted source computed a different value than the
-  model, and `-2147483647i32 & 31` is 1 where `-2147483648 & 31` is 0. Both
-  backends agreed with each other and disagreed with the model, and the CPU
-  agreed with them — which is what localised it. The fix spells the minimum as a
-  bitcast of the unsigned literal; a unit test now round-trips every spelling
-  back to its bit pattern and `--ops` uses the extremes. Re-running the 16 seeds
-  gives 16/16 pass. Reproducers from that run were deleted, not reported.
-- **GPU-free tests:** `tools/test_blood_fuzz_gpu.py` (27 tests, part of
-  `just check`) pins determinism, the model's semantics against an independent
-  reference, in-bounds reads for 120 seeds, exactly one store per kernel at
-  `out[gid]`, no division or remainder, bounded loops, the poison invariant, the
-  comparison's four outcomes, and that a missing toolchain is reported as skipped
-  rather than passed.
+  284/284 agree with the model on lavapipe and 284/284 on `gfx1151`.
+  64-bit results are folded to 32 bits, so their high halves are checked too.
+- **Campaign:** no mismatch. Lavapipe: 200 kernels from seed 900000 and 200 from
+  seed 1700000. `gfx1151`: 50 from seed 900000. Both lanes: 50 from seed 1800000.
+  Loops survive compilation in 149/200, 151/200, 33/50 and 40/50 (SPIR-V) or
+  39/50 (ISA) of them. No compiler bug found.
+- **Skips:** a run passes only if each lane that could be set up compared every
+  kernel. A dispatch that finds no device is a skip and fails the run; a lane
+  that could not be set up is named in the result as having proved nothing.
+- **Generator bug found and fixed:** the first lavapipe campaign had 16 mismatches
+  in 200. The generator wrote the signed minimum as `-2147483647i32`, so the
+  source and the model disagreed; the one traced in full (seed 900000) also gave
+  the device's answer on the CPU. All 16 seeds passed once it was fixed.
+- **GPU-free tests:** `tools/test_blood_fuzz_gpu.py`, part of `just check`, covers
+  the model, generator validity, a minimum detection rate per seeded miscompile,
+  the shrinker and the skip rules.
 - **Limits:** one kernel shape (a single input buffer, a single output slot per
   work item, one scalar), integers only, no atomics, no shared memory, no wave or
-  WMMA ops, no `break`/`continue`, and at most two loops of at most six
-  iterations. The model is checked against Blood's CPU behaviour only through the
-  probe's edge cases, so a semantics gap both backends share could hide. Runs
+  WMMA ops, and no `break`/`continue`. Seven seeded miscompiles do not
+  represent every backend bug, and the weakest two are boundary
+  compares and signed shifts. The
+  kernels do not run on the CPU lanes: `--ops` checks the model on the devices,
+  and only casts, shifts and wrapping were checked by hand on the CPU. Runs
   used `~/.blood/bin/blood` = `v0.0.28-gpu.1`; the pinned fork differs from
   upstream `dev`, so a clean result here is not evidence about upstream's
   AMDGCN/SPIR-V lowering. The SPIR-V lane runs on lavapipe (llvmpipe), not on
   RADV, so it says nothing about the Radeon driver's own compiler.
 - **Not run:** UBSan/ASan on GPU (Blood instruments only linked C), RADV or
-  hardware Vulkan, floats, and any campaign beyond the three above.
+  hardware Vulkan, floats, and any campaign beyond those above.
 
 ```sh
 # v0.0.28 is upstream's pinned seed compiler; run from the blood checkout.
