@@ -478,3 +478,63 @@ the baseline top-1 at all 126 and 190 scored positions; 2-bit lost 11 and 16.
   speed (no gain). The quality rejection of `RF-09` Q4_K `ssm_in+qkv`
   (+12.7% at `B = 1`) needs re-testing with many positions through the decode
   path.
+- `blood-host decode-nll SHARD1 SHARD2 TOKENS N K [STRIDE] [PREFIX]` is that
+  re-test: prefill `N`, teacher-force `K` known tokens one at a time through
+  the decode path, and write per-position NLL and top-1 for every position plus
+  a full-logits row every `STRIDE` (a row is ~1 MB, so only the KL positions
+  are dumped). Two runs pair offline with `tools/decode_nll.py pair`, which
+  reports the paired NLL change with a block-based standard error, a one-sided
+  upper bound against a **required** `--max-nll-delta`, and KL/top-1
+  agreement. That ceiling is a chosen tolerance, not a measured floor: the rows
+  above put 4-bit K/V at +0.026 NLL, so a loose ceiling such as 0.05 would pass
+  clear degradation, and the run script presets 0.01 as a judgement. Controls
+  and the speed A/B (run first, off/on/on/off) live in
+  `tools/rf09_decode_nll.sh`. No switch in this build is near-lossless
+  (`VEIN_Q4_*` is 4/6-bit weights, `VEIN_GDN_F16` moves the recurrent state
+  to f16, the 12-bit K/V grid above is not a runtime switch), so until one
+  exists the floor is the identical-run control.
+- Group bits, and what actually reaches Q4. `load_block` in
+  `gufo_host/host/model.blood` files them as 0 `ssm_in`, 1 `qkv`, 2
+  `mix_out`, 3 `sh_gate`/`sh_up`/`sh_down`, 4 `attn_down`/`attn_up`/
+  `ffn_down`/`ffn_up`, 5 the head's down/up; with `VEIN_Q4_GROUPS` unset,
+  `Q4GroupEnabled` in `shim.cpp` enables `group < 2`, so the default mask 3
+  is `ssm_in` + `qkv` only (`mix_out` is bit 2, mask 4). A converted weight
+  is used only by `gk_dense_q8_vec`, and only when
+  `w_gate == nullptr && n <= 8 && k % 256 == 0`, so:
+  - bits 0-2 are reached by every single-stream decode and verify pass —
+    `decode_layer`, `decode_layer_batch` and `decode_layer_batch_spec` all
+    project through `vec_pre` → `gk_dense_q8_vec`, which keeps the Q4_K path
+    only while a pass is at most 8 rows: true for decode (`n = 1`),
+    `dflash-gen` verify (`n = drafts + 1`), and uniform batching up to
+    `B = 8` (which is why `B = 8` still moved +1.3%), but not for a batched
+    speculative pass whose `b * w` rows exceed 8;
+  - bit 3 only through `sh_down`: the grouped `sh_gate`/`sh_up` call passes
+    `w_gate`, and the Q4 branch requires it null;
+  - bit 4 only on the layers that call `mixer` instead of `fused_mix` (layer
+    0 and the PLE layers), because `fused_mix`'s mixer down/up run inside
+    `HcMixQ8Fused` on Q8 weights;
+  - bit 5 in every head path, since `decode_head_rows` and both screened paths
+    share `head_prep`;
+  - never in the prefill or weight-heavy batch passes, which use
+    `gk_dense_f16`, `gk_dense_bf16` or the tiled `gk_dense_q8`; none of them
+    reads the Q4 map.
+
+### RF-09 re-test through the decode path (2027-01-01)
+
+`tools/rf09_decode_nll.sh`, Qwen4-35B-A3B Q4_K_XL on `gfx1151`, `N=1024`,
+8,000 teacher-forced positions of this repo's Markdown, Blood and Python (one
+document), `halo-box` stopped. NLL change is against Q8 with a standard error
+over blocks of 128 positions; the tolerance of 0.01 was chosen beforehand.
+
+| Variant | NLL change | Upper 95% bound | Top-1 unchanged | Mean KL (125 rows) |
+|---|---:|---:|---:|---:|
+| repeat run; switch on with no group converted | 0 (identical) | 0 | 100% | 0 |
+| mask 3 (`ssm_in` + `qkv`) | -0.0006 (se 0.0024) | +0.0034, pass | 95.9% | 0.020 |
+| mask 63 (all groups) | +0.0157 (se 0.0035) | +0.0215, fail | 94.0% | 0.042 |
+
+Speed over 512 tokens, off/on/on/off: plain decode 61.7 -> 69.8 t/s (+13%).
+DFlash 92.6, 84.5, 92.3, 87.1 t/s: no gain resolved, and accepted tokens per
+pass fell from 2.17 to 2.07 on this one prompt. Mask 3 is therefore a candidate
+for plain `B = 1` decode only. The default is still Q8. Other languages, needle
+questions, chat prompts and contexts past 9k tokens were not tested. The host
+ran with Blood `w8a8_hcdown` disabled by a kernel ABI mismatch.

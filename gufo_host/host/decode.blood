@@ -1143,6 +1143,209 @@ pub fn run_decode_check(path0: str, path1: str, tokens_path: str, n: u64) needs 
     std.sys.Stdio.write_out(o)?
 }
 
+/// One full-vocabulary logits row in host memory scored against `target`:
+/// `(nll, argmax id)`, where nll = logsumexp(row) - row[target].
+priv fn row_score(row: u64, target: u64) -> (f64, u64) needs { std.Unsafe, LibM, LibLog } fails { std.Malformed } {
+    if target >= VOCAB {
+        fail std.Malformed { at: 201u64 }
+    }
+    let r = std.ffi.Ptr<f32>.from_raw(row)
+    let best = r.read_at(0).to_f64()
+    let best_i: u64 = 0
+    let i: u64 = 1
+    while i < VOCAB {
+        let v = r.read_at(i).to_f64()
+        if v > best {
+            best = v
+            best_i = i
+        }
+        i += 1
+    }
+    let z = 0.0
+    i = 0
+    while i < VOCAB {
+        z = z + LibM.exp(r.read_at(i).to_f64() - best)
+        i += 1
+    }
+    (best + LibLog.log(z) - r.read_at(target).to_f64(), best_i)
+}
+
+/// Decode-path quality over many positions: prefill `n` tokens, then
+/// teacher-force the next `k` known tokens one at a time with the state
+/// carried, so every position runs the kernels real decode runs (one row, not
+/// a prefill row). Position `t` is scored against token `t + 1`, so the token
+/// file needs `n + k + 1` ids and `n + k + 1 <= CACHE`.
+///
+/// A full-vocabulary row is ~1 MB, so only what a comparison needs is written:
+/// `PREFIX.nll.txt` holds `pos nll target top1` for every position (an NLL
+/// needs just the target's logit and the logsumexp), every `stride`-th
+/// position also dumps its full row to `PREFIX.p<pos>.f32` for KL, and
+/// `PREFIX.manifest.json` names them with the switch environment. Two runs
+/// with the same `n, k, stride` pair offline per position.
+///
+/// The head here is `decode_head` (full vocabulary, no screen), so a scored
+/// row is the exact distribution and not the greedy shortcut real decode uses.
+pub fn run_decode_nll(path0: str, path1: str, tokens_path: str, n: u64, k: u64, stride: u64, prefix: str) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
+    if n < 96 || k == 0 || stride == 0 || n + k + 1 > CACHE {
+        fail std.Malformed { at: 202u64 }
+    }
+    let tokens = read_all(tokens_path, (n + k + 1) * 4)?
+    let mb = load_model_blocks(path0, path1)?
+    let cat = mb.cat
+    let ws = mb.ws
+    let sts = alloc_states(ws[..], 1u64, false)?
+    let h = load_head(cat)?
+    let src = spec_src(cat)?
+    defer free_spec_src(src)
+    let s = alloc_bufs(prefill_rows(n))?
+    let _ = prefill_all_src(s, ws[..], sts[..], src, tokens[..], n, 0)?
+    sync()?
+    for st0 in sts.view_of() {
+        if st0.state != 0 {
+            hip_ok(Dk.gdn_f16_init(st0.state), 91)?
+        }
+    }
+    let d = alloc_dec()?
+    let row = host_mem(VOCAB * 4)?
+    let body = ""
+    let dumped: Vec<u64> = Vec.new()
+    let sum_nll = 0.0
+    let worst = 0.0
+    let same: u64 = 0
+    let begin = std.sys.Clock.now()
+    let j: u64 = 0
+    while j < k {
+        let t = n + j
+        d.n = 1u64
+        d.start = t
+        spec_input(d, src, tokens[..], t)?
+        decode_all(d, ws[..], sts[..], h)?
+        sync()?
+        hip_ok(Hip.hipMemcpy(row, d.logits, VOCAB * 4, 2i32), 203)?
+        let target = std.bytes.load_u32_le(tokens, (t + 1) * 4).to_u64()
+        let (nll, top) = row_score(row, target)?
+        sum_nll = sum_nll + nll
+        if nll > worst {
+            worst = nll
+        }
+        if top == target {
+            same += 1
+        }
+        body.push_u64(t)
+        body.push(" ")
+        std.text.push_f64(mut body, nll, 12u8)
+        body.push(" ")
+        body.push_u64(target)
+        body.push(" ")
+        body.push_u64(top)
+        body.push("\n")
+        if j % stride == 0 {
+            let p = prefix.clone()
+            p.push(".p")
+            p.push_u64(t)
+            p.push(".f32")
+            let pb = std.bytes.of_str(p)
+            let hdr: [u8] = []
+            let ptrs: Vec<u64> = Vec.new()
+            let sizes: Vec<u64> = Vec.new()
+            ptrs.push(d.logits)
+            sizes.push(VOCAB * 4)
+            if Hip.write_device_segments(pb[..], hdr[..], ptrs[..], sizes[..]) != 0i32 {
+                fail std.Malformed { at: 204u64 }
+            }
+            dumped.push(t)
+        }
+        j += 1
+    }
+    let step_ms = (std.sys.Clock.now() - begin).to_f64() / k.to_f64() / 1000000.0
+    let nll_path = prefix.clone()
+    nll_path.push(".nll.txt")
+    std.sys.Fs.write(nll_path, std.bytes.of_str(body))?
+    let man = "{\n  \"command\": \"decode-nll\",\n  \"n\": "
+    man.push_u64(n)
+    man.push(",\n  \"k\": ")
+    man.push_u64(k)
+    man.push(",\n  \"stride\": ")
+    man.push_u64(stride)
+    man.push(",\n  \"vocab\": ")
+    man.push_u64(VOCAB)
+    man.push(",\n  \"nll_file\": \"")
+    man.push(nll_path)
+    man.push("\",\n  \"positions\": [")
+    j = 0
+    while j < k {
+        if j > 0 {
+            man.push(", ")
+        }
+        man.push_u64(n + j)
+        j += 1
+    }
+    man.push("],\n  \"targets\": [")
+    j = 0
+    while j < k {
+        if j > 0 {
+            man.push(", ")
+        }
+        man.push_u64(std.bytes.load_u32_le(tokens, (n + j + 1) * 4).to_u64())
+        j += 1
+    }
+    man.push("],\n  \"kl_positions\": [")
+    j = 0
+    while j < dumped.len() {
+        if j > 0 {
+            man.push(", ")
+        }
+        man.push_u64(dumped[j])
+        j += 1
+    }
+    man.push("],\n  \"kl_dumps\": [")
+    let pre = prefix.clone()
+    j = 0
+    while j < dumped.len() {
+        if j > 0 {
+            man.push(", ")
+        }
+        man.push("\"")
+        man.push(pre)
+        man.push(".p")
+        man.push_u64(dumped[j])
+        man.push(".f32\"")
+        j += 1
+    }
+    man.push("],\n  \"env\": {")
+    let keys = ["VEIN_Q4_DENSE", "VEIN_Q4_GROUPS", "VEIN_Q4_MODE", "VEIN_GDN_F16"]
+    j = 0
+    while j < 4 {
+        if j > 0 {
+            man.push(", ")
+        }
+        man.push("\"")
+        man.push(keys[j])
+        man.push("\": \"")
+        man.push(std.sys.Env.var(keys[j]) ?? "")
+        man.push("\"")
+        j += 1
+    }
+    man.push("}\n}\n")
+    let man_path = prefix.clone()
+    man_path.push(".manifest.json")
+    std.sys.Fs.write(man_path, std.bytes.of_str(man))?
+    let o = "decode-nll N=$n K=$k stride=$stride: "
+    o.push_u64(dumped.len())
+    o.push(" full rows dumped, mean nll ")
+    std.text.push_f64(mut o, sum_nll / k.to_f64(), 6u8)
+    o.push(" worst ")
+    std.text.push_f64(mut o, worst, 6u8)
+    o.push(" target top1 ")
+    o.push_u64(same)
+    o.push("/")
+    o.push_u64(k)
+    o.push(" ms/position ")
+    std.text.push_f64(mut o, step_ms, 3u8)
+    o.push("\n")
+    std.sys.Stdio.write_out(o)?
+}
+
 /// Greedy generation: prefill N prompt tokens, take the next token from the
 /// prefill's last row, then decode K tokens one at a time with carried state.
 /// Check: one prefill of the prompt plus the generated tokens must pick each
