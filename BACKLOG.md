@@ -310,9 +310,8 @@ is a proposal, not a measured claim; pick them by expected value and keep
   tests (multi-token chunk, injected 260 ms prefill stall, excluded initial
   prefill burst, error and truncation accounting) run in `just check`;
   definitions, limits and the real-run commands are in
-  [`docs/serving-bench.md`](docs/serving-bench.md). Open: test
-  advancing several packed-prefill layers per tick, since about half of request
-  time passes before the first token.
+  [`docs/serving-bench.md`](docs/serving-bench.md). The first-token
+  wait it exposed led to `VEIN_PACK_LAYERS` (default 4).
 - **Smaller/format-specific:** `qwen3.blood` (MIT) removes redundant MLX 4-bit
   scale+bias metadata losslessly (5.6% fewer bytes read/token); useful only if
   vein adds its own packed formats where metadata is derivable, not for

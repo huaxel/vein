@@ -154,11 +154,12 @@ and long ones about 1,750.
 | C=8, mixed | 193.4 | 2.55 / 4.10 s | 64 ms | 6.5 s |
 
 About half of all request time passes before the first token, even for short
-prompts. While decode is active, packed prefill advances one of 40 layers per
-scheduler tick, and the median gap between decode bursts is 28 ms (short, C=4),
+prompts. These runs used one packed-prefill layer per tick
+(`VEIN_PACK_LAYERS=1`) out of 40, and the median gap between decode bursts is 28 ms (short, C=4),
 33 ms (mixed, C=4) and 51 ms (C=8). Forty ticks predict 1.1, 1.3 and 2.0 s,
-close to the measured medians. That is an inference from client timing, not a
-server trace; advancing several layers per tick would test it. One short
+close to the measured medians. Raising the setting
+confirmed it: the wait falls as layers per tick rise, and the default is now 4
+(see [`server-api.md`](server-api.md#prefill-and-decode-interleaving-linux-rocm)). One short
 request in the short-only run waited 16.2 s and one at C=8 waited 8.9 s; the
 cause is unknown. The host ran with Blood `w8a8_hcdown` disabled by a kernel ABI
 mismatch.
