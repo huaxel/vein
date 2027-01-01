@@ -19,6 +19,7 @@ check:
       hub/vein-gdn-rocm/tests/*.py hub/vein-gdn-rocm/benchmarks/*.py \
       hub/vein-gdn-rocm/torch-ext/vein_gdn_rocm/*.py
     python3 -m unittest discover -s tools -p 'test_*.py'
+    if command -v ${CC:-cc} >/dev/null 2>&1; then ${CC:-cc} -fsyntax-only tools/ggml_dequant.c; fi
     for space in blood_gpu/tuning/*.space.json; do python3 tools/vein_tune.py lint "$(basename "$space" .space.json)"; done
     harness/build.sh
     python3 harness/tests/run_tests.py
@@ -63,6 +64,19 @@ golden-record *args:
 # Example: just golden-check --golden tests/golden/name.json --logits out.f32
 golden-check *args:
     python3 tools/golden_logits.py check {{args}}
+
+# R03: machine-checked GGUF quant equivalence. Proves the Q4_K/Q5_K/Q6_K/Q8_0
+# decode math equals an independent layout spec (SMT, z3), then cross-checks the
+# proved model against the shipped libs/gguf_quant code executed natively, and
+# against upstream ggml when libggml-base is installed (anchors the spec itself).
+# Needs z3 (nixpkgs#z3) and the Blood toolchain; set Z3_BIN to reuse one.
+# See docs/quant-equivalence.md.
+quant-equiv:
+    z3=${Z3_BIN:-$(nix build --no-link --print-out-paths "nixpkgs#z3")/bin/z3}; \
+    ggml=""; if ls ${GGML_BASE_LIB:-$HOME/.nix-profile/lib/libggml-base.dylib} >/dev/null 2>&1; then ggml="--ggml"; fi; \
+    Z3_BIN="$z3" python3 tools/quant_equiv.py --z3 "$z3" --self-test && \
+    Z3_BIN="$z3" python3 tools/quant_crosscheck.py --z3 "$z3" --self-test --sweep 8 $ggml && \
+    Z3_BIN="$z3" python3 tools/quant_dot.py --z3 "$z3" --self-test
 
 # GPU-free C++/HIP syntax check for standalone shims/kernels, plus the Gufo-
 # dependent host shims when a Gufo checkout is available.
