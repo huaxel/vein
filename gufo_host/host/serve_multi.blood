@@ -192,7 +192,7 @@ priv fn sr_err_body(msg: str) -> str {
     vein.api_core.sr_json_error_body(msg)
 }
 
-priv fn m_serve_webui(raw: i32, webui_path: str, rp: str, origin: str, rid: str, is_anthropic: bool) needs { std.sys.Fs, std.sys.Net } {
+priv fn m_serve_webui(raw: i32, webui_path: str, rp: str, origin: str, rid: str, is_anthropic: bool) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
     let root = try {
         std.sys.Fs.resolve(webui_path)?
     } catch {
@@ -229,13 +229,13 @@ priv fn m_serve_webui(raw: i32, webui_path: str, rp: str, origin: str, rid: str,
     let _ = std.os.into_raw(move fd)
 }
 
-priv fn m_close_raw(raw: i32) needs { std.sys.Net } {
+priv fn m_close_raw(raw: i32) needs { std.sys.Net, std.os.Libc } {
     std.sys.Net.close_quiet(std.os.from_raw(raw))
 }
 
 /// True when the client socket has reached EOF (non-blocking peek via recv;
 /// any pending read data is discarded so pipelining is not expected anyway).
-priv fn m_peer_closed(raw: i32) -> bool needs { std.sys.Net } {
+priv fn m_peer_closed(raw: i32) -> bool needs { std.sys.Net, std.os.Libc } {
     let fd = std.os.from_raw(raw)
     let nb = try {
         std.sys.Net.set_nonblocking(fd, true)?
@@ -279,7 +279,7 @@ priv fn m_send_final(
     prompt_ns: u64, decode_ns: u64, realtime: bool, stream: bool,
     alive: bool, sent_bytes: u64, in_think: bool, has_tools: bool, anthropic: bool,
     anth: vein.api_core.AnthStream, origin: str, request_id: str
-) needs { std.sys.Net } {
+) needs { std.sys.Net, std.os.Libc } {
     if raw < 0i32 {
         return ()
     }
@@ -661,7 +661,7 @@ priv fn m_free_slots_gpu(slots: Vec<MSlot>) needs { Hip, CMem, std.Unsafe } {
 }
 
 /// Close every connection still waiting for request bytes.
-priv fn m_close_conns(mut poller: std.sys.Poller, mut conns: Vec<SrConn>) needs { std.sys.Poll, std.sys.Net } {
+priv fn m_close_conns(mut poller: std.sys.Poller, mut conns: Vec<SrConn>) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     let i: u64 = 0u64
     while i < conns.len() {
         let c = conns[i]
@@ -679,7 +679,7 @@ priv fn m_close_conns(mut poller: std.sys.Poller, mut conns: Vec<SrConn>) needs 
 
 /// Reject queued (not yet prefilling) slots and any packed prefill when
 /// shutdown begins; active and prefilling work may still drain.
-priv fn m_shutdown_reject_pending(mut slots: Vec<MSlot>, mut pack: PackRun) needs { std.Unsafe, Hip, std.sys.Net } {
+priv fn m_shutdown_reject_pending(mut slots: Vec<MSlot>, mut pack: PackRun) needs { std.Unsafe, Hip, std.sys.Net, std.os.Libc } {
     if pack.feats != 0u64 {
         let _r = Hip.hipFree(pack.feats)
         pack.feats = 0u64
@@ -698,7 +698,7 @@ priv fn m_shutdown_reject_pending(mut slots: Vec<MSlot>, mut pack: PackRun) need
 /// final frames, pending/prefilling requests receive a 503 or SSE error.
 priv fn m_abort_all_slots(
     mut slots: Vec<MSlot>, model_id: str, mut pack: PackRun
-) needs { std.Unsafe, Hip, std.sys.Net, lbs.CAlloc, std.sys.Clock } {
+) needs { std.Unsafe, Hip, std.sys.Net, lbs.CAlloc, std.sys.Clock, std.os.Libc } {
     if pack.feats != 0u64 {
         let _r = Hip.hipFree(pack.feats)
         pack.feats = 0u64
@@ -729,7 +729,7 @@ priv fn m_snapshot_cache(mut slots: Vec<MSlot>, si: u64) {
 }
 
 /// Send the slot's final response, release its RNG, and deactivate it.
-priv fn m_finish_slot(mut slots: Vec<MSlot>, si: u64, model_id: str, decode_ns: u64) needs { std.sys.Net, lbs.CAlloc } {
+priv fn m_finish_slot(mut slots: Vec<MSlot>, si: u64, model_id: str, decode_ns: u64) needs { std.sys.Net, lbs.CAlloc, std.os.Libc } {
     m_send_final(slots[si].raw, slots[si].is_chat, slots[si].thinking_open, slots[si].out_bytes[..], slots[si].finish, slots[si].stop_seq.clone(), model_id, slots[si].n_prompt, slots[si].base, slots[si].produced, slots[si].prompt_ns, decode_ns, slots[si].realtime, slots[si].stream, slots[si].alive, slots[si].sent_bytes, slots[si].in_think, slots[si].has_tools, slots[si].anthropic, slots[si].anth, slots[si].origin, slots[si].request_id.clone())
     lbs.rng_free(slots[si].rng)
     slots[si].constraint = .None
@@ -1745,7 +1745,7 @@ priv fn m_sample_row(mut sw: lbs.Work, logits_host: u64, seq: [u8], rep: f32, pr
 }
 
 /// Append one decoded token to the slot and stream it when realtime mode is on.
-priv fn m_emit_token(tok: u64, si: u64, id: u32, think_end_id: u64, model_id: str, mut slots: Vec<MSlot>) needs { std.Unsafe, std.sys.Net } {
+priv fn m_emit_token(tok: u64, si: u64, id: u32, think_end_id: u64, model_id: str, mut slots: Vec<MSlot>) needs { std.Unsafe, std.sys.Net, std.os.Libc } {
     m_advance_constraint(si, id, think_end_id, mut slots)
     vein.api_core.push_u32(mut slots[si].seq, id)
     sr_append_piece(tok, id, think_end_id, slots[si].thinking_open, mut slots[si].out_bytes)
@@ -1778,7 +1778,7 @@ priv fn m_emit_token(tok: u64, si: u64, id: u32, think_end_id: u64, model_id: st
 
 /// Emit one token and apply EOS/stop-sequence termination. Returns true when
 /// the slot was stopped by EOS, a stop sequence, or a dead stream.
-priv fn m_emit_and_stop(tok: u64, si: u64, id: u32, eos: u64, think_end_id: u64, model_id: str, mut slots: Vec<MSlot>) -> bool needs { std.Unsafe, std.sys.Net } {
+priv fn m_emit_and_stop(tok: u64, si: u64, id: u32, eos: u64, think_end_id: u64, model_id: str, mut slots: Vec<MSlot>) -> bool needs { std.Unsafe, std.sys.Net, std.os.Libc } {
     let stop_old = slots[si].out_bytes.len()
     m_emit_token(tok, si, id, think_end_id, model_id, mut slots)
     let e = id.to_u64() == eos && !slots[si].ignore_eos
@@ -1820,7 +1820,7 @@ priv fn m_prompt_text(parsed: std.json.Value, is_chat: bool) -> (str, bool) fail
 /// Handle one parsed request; static endpoints are answered directly.
 priv fn m_serve_tokenize(
     req: vein.api_core.ServeRequest, raw: i32, tok: u64, rid: str, is_anthropic: bool
-) needs { std.sys.Net, lbt.CAlloc, std.Unsafe } {
+) needs { std.sys.Net, lbt.CAlloc, std.Unsafe, std.os.Libc } {
     let parsed = try {
         std.json.Value.parse_bytes(req.body[..])?
     } catch {
@@ -1886,7 +1886,7 @@ priv fn m_serve_tokenize(
 priv fn m_serve_common(
     req: vein.api_core.ServeRequest, raw: i32, tok: u64, model_id: str,
     chat_tmpl: str, webui_path: str, loaded: bool, slots: Vec<MSlot>
-) -> bool needs { std.sys.Net, lbt.CAlloc, std.Unsafe } {
+) -> bool needs { std.sys.Net, lbt.CAlloc, std.Unsafe, std.os.Libc } {
     let is_count = req.path == "/v1/messages/count_tokens"
     let is_anthropic = is_count || req.path == "/v1/messages"
     let rid = req.request_id.clone()
@@ -1975,7 +1975,7 @@ priv fn m_serve_common(
 priv fn m_handle_unloaded_request(
     req: vein.api_core.ServeRequest, raw: i32, tok: u64, model_id: str,
     chat_tmpl: str, webui_path: str
-) needs { std.sys.Net, std.sys.Fs, lbt.CAlloc, std.Unsafe } {
+) needs { std.sys.Net, std.sys.Fs, lbt.CAlloc, std.Unsafe, std.os.Libc } {
     let is_anthropic = req.path == "/v1/messages/count_tokens" || req.path == "/v1/messages"
     let rid = req.request_id.clone()
     let empty_slots: Vec<MSlot> = Vec.new()
@@ -2026,7 +2026,7 @@ priv fn m_handle_request(
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work, mut vcache: MVocabCsr, mut unload_requested: bool
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.os.Libc } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let is_count = req.path == "/v1/messages/count_tokens"
     let is_anthropic = is_count || req.path == "/v1/messages"
     let rid = req.request_id.clone()
@@ -2600,7 +2600,7 @@ priv fn m_handle_request(
 priv fn m_prefill_finalize(
     tok: u64, si: u64, eos: u64, think_end_id: u64, model_id: str, logits_host: u64,
     sts_all: [LState], mut slots: Vec<MSlot>, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>, mut sw: lbs.Work
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Fs, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Fs, lbs.CAlloc, lbs.LibM, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let ub = slots[si].seq.clone()
     if slots[si].cache_prompt {
         m_capture_prompt_state(si, sts_all, mut slots, logits_host)?
@@ -2652,7 +2652,7 @@ priv fn m_prefill_finalize(
     true
 }
 
-priv fn m_reject_pending(mut slots: Vec<MSlot>, si: u64, msg: str) needs { std.sys.Net } {
+priv fn m_reject_pending(mut slots: Vec<MSlot>, si: u64, msg: str) needs { std.sys.Net, std.os.Libc } {
     let raw = slots[si].raw
     if raw >= 0i32 {
         let _ = sr_http_raw_rid(raw, 503u64, "application/json", sr_err_for(slots[si].anthropic, 503u64, msg), slots[si].origin, slots[si].request_id.clone())
@@ -2735,7 +2735,7 @@ priv fn m_pack_step(
     mut slots: Vec<MSlot>, d2_slots: [u64],
     mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>,
     mut sw: lbs.Work, mut pack: PackRun
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let done = prefill_packed_step(pbuf, ws[..], pack.psts[..], src, pack.flat[..], pack.seq_offs[..], pack.lens[..], pack.group.len(), pack_pos_dev, pack_res_dev, pack.feats, mut pack.p)?
     if !done {
         return false
@@ -2795,7 +2795,7 @@ priv fn m_admit_pending(
     sts_all: Vec<LState>, src: SpecSrc, mut pbuf: Bufs, mut pbuf_rows: u64,
     mut slots: Vec<MSlot>, d2_slots: [u64], pack_pos_dev: u64,
     mut pack: PackRun, allow_pack: bool, min_group: u64
-) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError } {
+) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     if allow_pack {
         let si0: u64 = 0
         while si0 < MSLOTS {
@@ -2918,7 +2918,7 @@ priv fn m_step_unloaded_conns(
     listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<SrConn>,
     tok: u64, model_id: str, chat_tmpl: str, webui_path: str,
     mut pending_req: Option<vein.api_core.ServeRequest>, mut pending_raw: i32
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, std.Unsafe, Sock } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, std.Unsafe, Sock, std.os.Libc } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let accepting = true
     while accepting {
         let conn = try {
@@ -3029,7 +3029,7 @@ priv fn m_step_conns(
     src: SpecSrc, mut d: Dec, hq: u64, plogits_dev: u64, logits_host: u64,
     mut pbuf: Bufs, mut pbuf_rows: u64, mut slots: Vec<MSlot>, d2_slots: [u64],
     mut sw: lbs.Work, mut vcache: MVocabCsr, mut unload_requested: bool
-) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, Sock } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, Sock, std.os.Libc } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let did = false
     let accepting = true
     while accepting {
@@ -3139,7 +3139,7 @@ priv fn m_step_conns(
 
 /// Report a failed prefill to the client, close its socket, and return the
 /// slot to the free state.
-priv fn m_prefill_error(mut slots: Vec<MSlot>, si: u64, status: u64, msg: str) needs { std.Unsafe, Hip, std.sys.Net } {
+priv fn m_prefill_error(mut slots: Vec<MSlot>, si: u64, status: u64, msg: str) needs { std.Unsafe, Hip, std.sys.Net, std.os.Libc } {
     if slots[si].pf_feats != 0u64 {
         let _ = Hip.hipFree(slots[si].pf_feats)
         slots[si].pf_feats = 0u64
@@ -3176,7 +3176,7 @@ priv fn m_prefill_step(
     sts_all: Vec<LState>, h: Head, src: SpecSrc, mut d: Dec, hq: u64,
     plogits_dev: u64, logits_host: u64, mut pbuf: Bufs, mut pbuf_rows: u64,
     mut slots: Vec<MSlot>, mut pen_counts: Vec<u32>, mut pen_touched: Vec<u64>, mut sw: lbs.Work, start: u64
-) -> (u64, bool) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+) -> (u64, bool) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Net, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.os.Libc } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let si = MSLOTS
     let i: u64 = 0
     while i < MSLOTS {
@@ -3355,7 +3355,7 @@ priv fn m_prefill_step(
     (next_rr, true)
 }
 
-pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
+pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_path: str, webui_path: str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, Sock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.os.Libc } fails { std.Malformed, std.sys.IoError, lbt.OutOfMemory } {
     let prompt_cache_root = std.sys.Env.var("VEIN_PROMPT_CACHE_DIR") ?? ""
     let prompt_cache_dir = if prompt_cache_root.len() > 0u64 {
         let d = prompt_cache_root.clone()

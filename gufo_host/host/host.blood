@@ -911,7 +911,7 @@ priv fn run_batch(path: str, tokens: u64) needs { std.Unsafe, CMem, Hip, Gufo, G
     }
 }
 
-pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Mt, Graph, Sock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Mt, Graph, Sock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc } {
     try {
     if cli_help_requested(args[..]) {
         std.sys.Stdio.write_out(host_usage())?
@@ -1118,7 +1118,7 @@ namespace hostentry
 
 @export("gk_hostentry_main")
 pub fn main() -> u8 {
-    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, phase0.CMem, phase0.LibM, phase0.LibLog, phase0.Hip, phase0.Gufo, phase0.Layer, phase0.Model, phase0.Dk, phase0.D2, phase0.Mt, phase0.Graph, phase0.Sock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
+    provide { std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, phase0.CMem, phase0.LibM, phase0.LibLog, phase0.Hip, phase0.Gufo, phase0.Layer, phase0.Model, phase0.Dk, phase0.D2, phase0.Mt, phase0.Graph, phase0.Sock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } {
         let args = std.os.args()
         return phase0.host_cli(args)
     }

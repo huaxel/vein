@@ -20,7 +20,7 @@ test "improvement spec id_at reads little-endian token ids" {
 }
 
 /// Writes the inputs of tokens `seq[t0 .. t0 + d.n]` (u32 ids) for one pass.
-priv fn spec_input(d: Dec, src: SpecSrc, seq: [u8], t0: u64) needs { std.Unsafe, CMem, Hip, Dk, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+priv fn spec_input(d: Dec, src: SpecSrc, seq: [u8], t0: u64) needs { std.Unsafe, CMem, Hip, Dk, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     if d.start != t0 {
         fail std.Malformed { at: 131u64 }
     }
@@ -67,7 +67,7 @@ pub struct SpecSrc {
 }
 
 /// Releases the host staging and device buffers owned by a SpecSrc.
-pub fn free_spec_src(src: SpecSrc) needs { std.Unsafe, CMem, Hip, std.sys.Fs } {
+pub fn free_spec_src(src: SpecSrc) needs { std.Unsafe, CMem, Hip, std.sys.Fs, std.os.Libc } {
     close_ngram(src.ng)
     if src.hres != 0u64 {
         CMem.free(std.ffi.Ptr<u8>.from_raw(src.hres))
@@ -207,7 +207,7 @@ priv fn state_off(a: [LState], b: [LState]) -> u64 needs { std.Unsafe, CMem, Hip
 /// Passes of 1..16 rows against one-token decoding, bit for bit: logits of
 /// every row, state after the pass, and state after every rollback. Also the
 /// device time of each width. `n` prompt tokens, then the next 16 of the file.
-pub fn run_spec_check(path0: str, path1: str, tokens_path: str, n: u64, reps: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn run_spec_check(path0: str, path1: str, tokens_path: str, n: u64, reps: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     if n < 96 || n + SPEC_CHECK_ROWS > CACHE || reps == 0 {
         fail std.Malformed { at: 115u64 }
     }

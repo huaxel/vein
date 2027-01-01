@@ -97,7 +97,7 @@ priv fn load_dflash_head(cat: Catalog, dflash_path: str, toktab: u64, prefix: u6
 }
 
 /// Verify every session's generated tokens against teacher-forced prefill.
-priv fn verify_sessions(buf: Bufs, ws: [Blk], sts: [LState], cat: Catalog, h: Head, hq: u64, first_logits: u64, seqs: [Vec<u8>], lens: [u64], positions: [u64], b: u64, k: u64) -> (u64, u64, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+priv fn verify_sessions(buf: Bufs, ws: [Blk], sts: [LState], cat: Catalog, h: Head, hq: u64, first_logits: u64, seqs: [Vec<u8>], lens: [u64], positions: [u64], b: u64, k: u64) -> (u64, u64, str) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let total_agree: u64 = 0
     let total_check: u64 = 0
     let per_s = ""
@@ -181,7 +181,7 @@ priv fn batch_session_lens(n: u64, b: u64) -> Vec<u64> {
 priv fn stage_lookahead_session_hints(
     src: SpecSrc, seq: [u8], drafts: [u32], t0: u64, off: u64, w_s: u64,
     s: u64, r: u64, p0: u64
-) -> () needs { std.Unsafe, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+) -> () needs { std.Unsafe, CMem, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let hidp = std.ffi.MutPtr<u32>.from_raw(src.hres)
     let hpos = src.hres + r * 4 + 64
     let hpp = std.ffi.MutPtr<u32>.from_raw(hpos)
@@ -202,7 +202,7 @@ priv fn stage_lookahead_session_hints(
 /// Stage session `s`'s n-gram embedding rows for the same lookahead batch.
 priv fn stage_lookahead_session_rows(
     src: SpecSrc, seq: [u8], drafts: [u32], t0: u64, off: u64, w_s: u64
-) -> () needs { std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+) -> () needs { std.Unsafe, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let li: u64 = 0
     while li < w_s {
         let t = t0 + li
@@ -219,7 +219,7 @@ priv fn stage_lookahead_session_rows(
 priv fn stage_lookahead_hints(
     src: SpecSrc, d: Dec, seqs: [Vec<u8>], drafts: [Vec<u32>], positions: [u64],
     w_sess: [u64], offs: [u64], b: u64, r: u64, pos_dev: u64, p0: u64
-) -> () needs { std.Unsafe, Hip, Dk, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+) -> () needs { std.Unsafe, Hip, Dk, CMem, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let s: u64 = 0
     while s < b {
         stage_lookahead_session_hints(src, seqs[s][..], drafts[s][..], positions[s], offs[s], w_sess[s], s, r, p0)?
@@ -234,7 +234,7 @@ priv fn stage_lookahead_hints(
 priv fn stage_lookahead_rows(
     src: SpecSrc, d: Dec, seqs: [Vec<u8>], drafts: [Vec<u32>], positions: [u64],
     w_sess: [u64], offs: [u64], b: u64, r: u64
-) -> () needs { std.Unsafe, Hip, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+) -> () needs { std.Unsafe, Hip, CMem, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let s: u64 = 0
     while s < b {
         stage_lookahead_session_rows(src, seqs[s][..], drafts[s][..], positions[s], offs[s], w_sess[s])?
@@ -247,7 +247,7 @@ priv fn stage_lookahead_rows(
 priv fn stage_lookahead_batch(
     src: SpecSrc, d: Dec, seqs: [Vec<u8>], drafts: [Vec<u32>], positions: [u64],
     w_sess: [u64], offs: [u64], b: u64, r: u64, pos_dev: u64, p0: u64
-) -> () needs { std.Unsafe, Hip, Dk, CMem, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+) -> () needs { std.Unsafe, Hip, Dk, CMem, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     stage_lookahead_hints(src, d, seqs, drafts, positions, w_sess, offs, b, r, pos_dev, p0)?
     stage_lookahead_rows(src, d, seqs, drafts, positions, w_sess, offs, b, r)?
 }
@@ -515,7 +515,7 @@ priv fn batch_decode_step(
 /// Multi-stream batched greedy decode of `b` independent sessions (`1 <= b <= 8`),
 /// each prefilled to a distinct length `n - s * 16`, then decoded together for `k`
 /// steps. Verifies every session against teacher-forced prefill.
-pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k: u64, graph: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn run_batch_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k: u64, graph: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     if b == 0 || b > SEG || k == 0 || n < 96 + (b - 1) * 16 || n + k > CACHE || (graph != 0 && n + k > 2048) {
         fail std.Malformed { at: 140u64 }
     }
@@ -873,7 +873,7 @@ priv fn prefill_packed_start(s: Bufs, src: SpecSrc, flat_tokens: [u8], seq_offs:
 
 /// Run one packed prefill layer. Returns true after the last layer has also
 /// copied each prompt's final residual row to `last_res + s * HC * 4`.
-priv fn prefill_packed_step(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64, d2_feats: u64, mut p: PackedPrefill) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+priv fn prefill_packed_step(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64, d2_feats: u64, mut p: PackedPrefill) -> bool needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let total = p.total
     if p.il >= LAYERS {
         return true
@@ -922,7 +922,7 @@ priv fn prefill_packed_step(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, fla
 /// Packed prefill of `b` independent prompts laid out in `flat_tokens` at
 /// `seq_offs[s]` with lengths `lens[s]`, all fitting in one pass (`total <= MAX_TOKENS`).
 /// Writes each prompt's final residual row to `last_res + s * HC * 4`.
-priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64, d2_feats: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64, d2_feats: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let p = prefill_packed_start(s, src, flat_tokens, seq_offs, lens, b, pos_dev)?
     let done = false
     while !done {
@@ -932,7 +932,7 @@ priv fn prefill_packed_one(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat
 
 /// Packs `b` prompts (each `<= MAX_TOKENS`) into as few passes of `<= MAX_TOKENS`
 /// total tokens as possible, writing each prompt's final residual row to `last_res + s * HC * 4`.
-priv fn prefill_packed(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64, d2_feats: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+priv fn prefill_packed(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tokens: [u8], seq_offs: [u64], lens: [u64], b: u64, pos_dev: u64, last_res: u64, d2_feats: u64) needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let g0: u64 = 0
     while g0 < b {
         let g1 = g0
@@ -952,7 +952,7 @@ priv fn prefill_packed(s: Bufs, ws: [Blk], sts: [LState], src: SpecSrc, flat_tok
 
 /// Benchmarks and verifies packed prefill of `b` prompts of `n` tokens each
 /// against `b` separate `prefill_all` calls.
-pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u64, reps: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn run_packed_prefill(path0: str, path1: str, tokens_path: str, n: u64, b: u64, reps: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let total = n * b
     if b == 0 || b > SEG || n < 96 || n > MAX_TOKENS || total < 96 || reps == 0 {
         fail std.Malformed { at: 146u64 }
@@ -1301,7 +1301,7 @@ priv fn batch_report(
     timed_tokens: u64, passes: u64, total_accepted: u64, total_drafted: u64,
     verify_ns: u64, draft_ns: u64, wall_ns: u64,
     header: str, label: str, detail: str, tail: str
-) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let (total_agree, total_check, per_s) = verify_sessions(buf, ws[..], sts[..], cat, h, hq, first_logits, seqs[..], lens[..], positions[..], b, k)?
     let r = batch_rates(timed_tokens, passes, total_accepted, b, verify_ns, draft_ns, wall_ns)
     let o = header.clone()
@@ -1437,7 +1437,7 @@ test "choose_dflash_widths respects depth and ROWS budget" {
 
 /// Multi-stream speculative MTP decode: `b` independent sessions (`1 <= b <= 8`),
 /// each verifying `1 + depth` tokens per step inside one captured HIP graph.
-pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k: u64, depth: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn run_batch_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, b: u64, k: u64, depth: u64) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let w = depth + 1
     let r = b * w
     if b == 0 || b > SEG || depth == 0 || w > SEG || r > ROWS || k == 0 || n < 96 + (b - 1) * 16 || n + k + w > CACHE {
@@ -1863,7 +1863,7 @@ priv fn choose_dflash_widths(b: u64, depth: u64, confs: [f32], cal_seen: [f64], 
 /// per-session acceptance calibration. With `copy`, per-session prompt lookup
 /// copies repeating stretches (up to `depth` tokens) and skips DFlash2 drafting
 /// when all sessions are copying.
-pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, b: u64, k: u64, depth: u64, prefix: u64, fixed: u64, copy: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn run_batch_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, b: u64, k: u64, depth: u64, prefix: u64, fixed: u64, copy: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     let max_w = depth + 1
     let max_r = b * max_w
     if b == 0 || b > SEG || depth == 0 || depth > 7 || max_w > SEG || max_r > ROWS || k == 0 || n < 96 + (b - 1) * 16 || n + k + max_w > CACHE {

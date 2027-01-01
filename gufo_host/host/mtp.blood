@@ -343,7 +343,7 @@ priv fn mtp_draft(m: Dec, x: Mtp) -> (u32, f32) needs { std.Unsafe, CMem, Hip, G
 /// with `copy`, text that repeats an earlier stretch is copied from there (up
 /// to ROWS - 1 tokens) instead of drafted. Each computed draft is kept, and
 /// drafting stops once a proposal's probability falls below `conf` percent.
-pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, depth: u64, conf: u64, copy: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn run_spec_gen(path0: str, path1: str, tokens_path: str, n: u64, k: u64, depth: u64, conf: u64, copy: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, Mt, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     if n == 0 || n + k + ROWS > CACHE || depth == 0 || depth >= SEG || k == 0 {
         fail std.Malformed { at: 127u64 }
     }

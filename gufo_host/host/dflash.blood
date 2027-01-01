@@ -93,7 +93,7 @@ priv fn d2_width_at_rate(p: [f32], depth: u64, seen: [f64], hit: [f64], rate: f6
     best
 }
 
-pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, k: u64, depth: u64, copy: bool, trim: bool, prefix: u64, fixed_w: u64, policy_cal: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str, n: u64, k: u64, depth: u64, copy: bool, trim: bool, prefix: u64, fixed_w: u64, policy_cal: bool) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
     if n == 0 || n + k + ROWS > CACHE || depth == 0 || depth >= SEG || k == 0 {
         fail std.Malformed { at: 150u64 }
     }

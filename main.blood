@@ -290,7 +290,7 @@ priv fn muse_usage() -> str {
     u
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Poll } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.os.Libc } {
     try {
         let args = std.os.args()
     if cli_help_requested(args[..]) {

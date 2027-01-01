@@ -3333,14 +3333,14 @@ priv fn g4_slot_release(mut slots: Vec<G4BatchSlot>, si: u64) needs { lbs.CAlloc
     slots[si].out_bytes.clear()
 }
 
-priv fn g4_close_raw(raw: i32) needs { std.sys.Net } {
+priv fn g4_close_raw(raw: i32) needs { std.sys.Net, std.os.Libc } {
     if raw >= 0i32 {
         let fd = std.os.from_raw(raw)
         std.sys.Net.close_quiet(move fd)
     }
 }
 
-priv fn g4_set_nonblocking_raw(raw: i32, on: bool) -> bool needs { std.sys.Net } {
+priv fn g4_set_nonblocking_raw(raw: i32, on: bool) -> bool needs { std.sys.Net, std.os.Libc } {
     let fd = std.os.from_raw(raw)
     let ok = try {
         std.sys.Net.set_nonblocking(fd, on)?
@@ -3361,7 +3361,7 @@ priv fn g4_poll_dereg(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll
     }
 }
 
-priv fn g4_poll_dereg_close(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.sys.Net } {
+priv fn g4_poll_dereg_close(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     g4_poll_dereg(mut poller, raw)
     g4_close_raw(raw)
 }
@@ -3398,7 +3398,7 @@ priv fn g4_batch_prefill_slot(mut e: G4Engine, ids: [u32], n: u64, slot: u64) ne
     }
 }
 
-priv fn g4_conn_step(raw: i32, mut rx: std.bytes.Bytes) -> G4ConnStep needs { std.sys.Net } {
+priv fn g4_conn_step(raw: i32, mut rx: std.bytes.Bytes) -> G4ConnStep needs { std.sys.Net, std.os.Libc } {
     let scan0 = try {
         q_http_scan(rx.view_of())?
     } catch {
@@ -3444,7 +3444,7 @@ priv fn g4_conn_step(raw: i32, mut rx: std.bytes.Bytes) -> G4ConnStep needs { st
     G4ConnStep.More
 }
 
-priv fn g4_accept_conns(listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<G4Conn>) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn g4_accept_conns(listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<G4Conn>) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let accepting = true
     while accepting {
         let next: Option<std.os.Fd> = try {
@@ -3480,7 +3480,7 @@ priv fn g4_accept_conns(listener: std.os.Fd, mut poller: std.sys.Poller, mut con
     }
 }
 
-priv fn g4_read_conns(mut poller: std.sys.Poller, mut conns: Vec<G4Conn>, mut ready: Vec<G4ReadyReq>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn g4_read_conns(mut poller: std.sys.Poller, mut conns: Vec<G4Conn>, mut ready: Vec<G4ReadyReq>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let take = conns.len()
     let kept: Vec<G4Conn> = Vec.new()
     let i: u64 = 0u64
@@ -3657,7 +3657,7 @@ priv fn g4_batch_admit(
 priv fn g4_batch_step(
     mut e: G4Engine, st: u64, mut slots: Vec<G4BatchSlot>, mut work: lbs.Work,
     logits_all: MetalBuf, argmax_out: MetalBuf
-) -> () needs { MetalSys, std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+) -> () needs { MetalSys, std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.os.Libc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let b = 0u64
     let i: u64 = 0u64
     while i < G4_SERVE_SLOTS {
@@ -3862,7 +3862,7 @@ priv fn g4_serve_ready(
     raw: i32, req: HttpRequest, mut e: G4Engine, st: u64, chat_tmpl: str,
     mut slots: Vec<G4BatchSlot>, mut work: lbs.Work, logits_all: MetalBuf, argmax_out: MetalBuf,
     mut vcache: QVocabCsr
-) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } {
+) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.os.Libc } {
     let fd = std.os.from_raw(raw)
     let hs = HttpState {
         headers_sent: false,
@@ -3931,7 +3931,7 @@ priv fn g4_serve_ready(
 
 // ---- local OpenAI-compatible HTTP server -----------------------------------
 
-pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, draft_path: str, dshader_path: str, n_draft: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+pub fn gemma4_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64, draft_path: str, dshader_path: str, n_draft: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 40_100u64 } }
