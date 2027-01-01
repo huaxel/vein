@@ -14,6 +14,7 @@ pub fn host_usage() -> str {
     out.push("  layer SHARD TOKENS N REF REF2 [REPS=20]\n")
     out.push("  decode-gen SHARD1 SHARD2 TOKENS N K [GRAPH=0] [PREFETCH=1]\n")
     out.push("  decode-check SHARD1 SHARD2 TOKENS N\n")
+    out.push("  decode-nll SHARD1 SHARD2 TOKENS N K [STRIDE=16] [PREFIX=decode-nll]\n")
     out.push("  model MODE SHARD1 SHARD2 TOKENS N F32_REF DEC_REF [REPS=3] [STRIDE=64]\n")
     out.push("  spec-check SHARD1 SHARD2 TOKENS N [REPS=5]\n")
     out.push("  spec-gen SHARD1 SHARD2 TOKENS N K DEPTH [CONF=0] [COPY=1]\n")
@@ -949,6 +950,17 @@ pub fn host_cli(args: [str]) -> u8 needs { std.Unsafe, CMem, LibM, LibLog, Hip, 
         let count = arg_u64(args[..], 4, 1024u64)?
         if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "token file") { return 1u8 }
         run_decode_check(args[1].clone(), args[2].clone(), args[3].clone(), count)?
+        return 0u8
+    }
+    if args.len() >= 6 && args[0] == "decode-nll" {
+        // decode-nll SHARD1 SHARD2 TOKENS N K [STRIDE=16] [PREFIX=decode-nll]:
+        // teacher-forced decode-path NLL at K positions, full rows every stride
+        let count = arg_u64(args[..], 4, 1024u64)?
+        let steps = arg_u64(args[..], 5, 256u64)?
+        let stride = arg_u64(args[..], 6, 16u64)?
+        let prefix = arg_str(args[..], 7, "decode-nll")
+        if !host_file_ok(args[1].clone(), "model shard") || !host_file_ok(args[2].clone(), "model shard") || !host_file_ok(args[3].clone(), "token file") { return 1u8 }
+        run_decode_nll(args[1].clone(), args[2].clone(), args[3].clone(), count, steps, stride, prefix)?
         return 0u8
     }
     if args.len() >= 3 && args[0] == "serve" {

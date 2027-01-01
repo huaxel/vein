@@ -913,6 +913,26 @@ concurrent; wall time was 2.41 s cold vs 1.09 s sequential and 0.86 s
 concurrent. Run-to-run variance is still significant, so use the JSON fields
 as measurements, not a fixed claim.
 
+Sustained-load serving benchmark (client only):
+`tools/serving_load_bench.py` keeps C requests in flight against a running
+`serve` instance and issues a new one as each finishes, from a seeded mix of
+short and long prompts and answer lengths. It reports steady-window
+throughput (full occupancy only, opening once every one of the first C
+requests has a first token so the initial prefill burst is excluded),
+aggregate throughput including the drain, the drain tail, TTFT and
+decode-pass gap percentiles, and it splits decode gaps that overlap another
+request client-side prefill window from all other gaps. Tokens come from
+the streamed `usage.completion_tokens` because deltas and tokens differ,
+with a delta-count fallback that is named in the output. Errors, truncated
+streams and timeouts stay in the totals, and any such request makes the
+tool say the figures are not comparable and exit 1, as does a run whose
+`timings` report a reused prompt prefix (`cache_n > 0`) or fewer evaluated
+prompt tokens than sent. It needs no GPU and no model: the fake-server
+tests in `tools/test_serving_load_bench.py` run in `just check`.
+Definitions, the client-view limits, and the exact commands for the real
+GPU run are in
+[`docs/serving-bench.md`](../docs/serving-bench.md). Measured gfx1151 results are in the same file.
+
 Blood GPU MoE FFN prefill (2026-12-27): setting `VEIN_BLOOD_FFN_DIR=<dir>`
 (or placing the kernels in `kernels/` beside the binary) routes the MoE expert FFN (`gk_moe_gated` / `gk_moe_down`) through Blood-written
 gfx1151 WMMA `.hsaco` kernels instead of Gufo's `RoutedGatedF16Gemm` /

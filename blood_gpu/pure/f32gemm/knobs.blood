@@ -9,6 +9,8 @@ namespace f32gemm;
 pub const TILE_M: i32 = 16
 /// - tile_n: output columns per workgroup; also the k-step staged into shared memory
 pub const TILE_N: i32 = 16
+/// - w_pad: unused f32 slots after each staged W row; 0 makes the lanes of a wave collide on shared-memory banks
+pub const W_PAD: i32 = 1
 pub const THREADS: i32 = 256
 pub const LOG2_TILE_N: i32 = 4
 pub const WIDE_SMEM: bool = false

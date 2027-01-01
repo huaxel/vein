@@ -99,8 +99,8 @@ wrapper count keeps growing.
   or fixed-width capture where the cache can hit.
 - **Overlap prefill with active decode:** busy-server fresh prompts now use
   the layer-incremental packed path too when no chunked slot prefill is running
-  (`allow_pack = prefilling == 0`, minimum group 1 while `active > 0`), so one
-  packed layer advances per loop tick and active decode runs every tick; idle
+  (`allow_pack = prefilling == 0`, minimum group 1 while `active > 0`), so `VEIN_PACK_LAYERS` packed
+  layers (default 4) advance per loop tick and active decode runs every tick; idle
   servers still require a group of two. Added the live regression
   `test_busy_packed_prefill_overlaps_active_decode` (prefilled buffers warmed so
   the assertion measures overlap rather than `alloc_bufs`). Admission policy
@@ -294,6 +294,26 @@ is a proposal, not a measured claim; pick them by expected value and keep
   replenishment. Acceptance: a replenishing bench mode reports steady_tps,
   agg_tps, and tail_s on the Linux server, and the opt-in trace distinguishes
   prefill stalls from decode waves without changing output.
+  Client landed and run on gfx1151 (results in `docs/serving-bench.md`): `tools/serving_load_bench.py` keeps C
+  requests in flight and reports `steady_tps` (full-occupancy window only,
+  opening once every one of the first C requests has a first token so the
+  initial prefill burst is excluded), `agg_tps`, `tail_s`, TTFT and
+  decode-pass gap p50/p95/max, counting completion tokens from the streamed
+  `usage.completion_tokens` with a named delta-count fallback so failures
+  and truncated streams stay in the totals; such a request makes the tool
+  call the figures non-comparable and exit 1. It also splits decode gaps
+  that overlap another request client-side prefill window from all other
+  gaps. The opt-in server trace is still open: the client shows that a stall
+  coincided with a waiting prompt, not which work caused it. Fake-server
+  tests (multi-token chunk, injected 260 ms prefill stall, excluded initial
+  prefill burst, error and truncation accounting) run in `just check`;
+  definitions, limits and the real-run commands are in
+  [`docs/serving-bench.md`](docs/serving-bench.md). The first-token
+  wait it exposed led to `VEIN_PACK_LAYERS` (default 4). Open: prompts
+  outside 96..4,096 tokens starve under load, because `m_admit_pending` starts
+  another packed pass whenever a packable prompt is pending (a 93-token prompt
+  waited 16.2 s while 31 later requests overtook it). A fix needs an age or turn
+  limit.
 - **Smaller/format-specific:** `qwen3.blood` (MIT) removes redundant MLX 4-bit
   scale+bias metadata losslessly (5.6% fewer bytes read/token); useful only if
   vein adds its own packed formats where metadata is derivable, not for
@@ -406,7 +426,7 @@ above:
 - **`RF-11` (continuous prefill/decode chunk mixing — DONE 2026-12-30,
   already implemented):** `m_prefill_step` advances one chunk
   (`PREFILL_SLICE`) or short suffix (`<96`) per tick while active slots
-  decode; packed prefill advances one layer per tick; cached suffix bases and
+  decode; packed prefill advances `VEIN_PACK_LAYERS` layers (default 4) per tick; cached suffix bases and
   `>4,096` prompts use the chunked path. Rebuilt current host, live
   `test_busy_packed_prefill_overlaps_active_decode` PASS (33.6 s; health max
   latency <0.35 s during 9.5k-token prefill). Mixed-load replenishing bench
@@ -568,16 +588,24 @@ Design, measured results and limits in
   validates configurations, regenerates `knobs.blood` per specialization, sweeps
   every feasible config through `blood_gpu/check_spills` and the schema gate,
   caches artifacts by content hash, and lints kernel structure for pinned
-  tuning values. `f32gemm` is parameterized end to end (codegen-identical at its
-  default config); 8 of 18 configurations are feasible, bounded by `tile_m >=
+  tuning values. `f32gemm` is parameterized end to end; 16 of 36 configurations are
+  feasible, bounded by `tile_m >=
   tile_n` and the 1024-thread workgroup cap. `just space-verify` runs each
   feasible SPIR-V variant on a Vulkan device and compares bit for bit (passes on
-  an Apple M5 through KosmicKrisp). `just check` runs the lint and the unit tests
+  RADV and lavapipe). `just check` runs the lint and the unit tests
   but not `space-verify`, which needs a device. `vein blood-f32gemm` takes the
   variant's tiles as arguments.
-- **Open — HSACO numeric gate and timing:** the runner exists but has not been run on
-  a gfx1151 host: `just space-verify f32gemm --target rocm:gfx1151 --bench`. Then
-  have `vein-verify` refuse promotion of a tuned variant without it.
+- **HSACO numeric gate: passes on gfx1151** for all 16 feasible configurations.
+  Padding the staged W rows by one slot (`w_pad`, on by default) avoids a
+  shared-memory bank conflict and makes the default 3.4-3.8x faster at the two larger
+  bench shapes. `f32gemm` is a probe, so this does not change model speed.
+- **Open — recheck `f32gemm`:** repeat the bench on a quiet host (command in the doc),
+  and rerun `just space-verify f32gemm` on the M5, which has not run `w_pad`.
+- **Open — promotion check:** have `vein-verify` refuse a tuned variant that has not
+  passed `space-verify` on its target.
+- **Open — toolchain mix:** `vein_tune.py` can pair clang and `ld.lld` from different
+  LLVM versions when `clang` is on PATH, which changes VGPR counts. The cache key
+  separates them, but nothing rejects the mix.
 - **Open — production adoption:** port the tier-1 tile set to a weight-bearing
   kernel (`bf16gemm_wmma`, `f16gemm_wmma`, `w8a8gemm_wmma`) with a numeric gate on
   gfx1151 before any tuning claim; those kernels need WMMA fragment shaping per

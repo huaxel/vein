@@ -29,6 +29,10 @@ as the bar. Quality gates apply before any speed claim.
 | M5, Qwen3.6-35B-A3B decode | 57.2 t/s | llama.cpp: 42 t/s | 1.36x | oMLX (MLX 4-bit): 56.9 t/s |
 | M5, Gemma-4-26B-A4B decode | 51.6 t/s | llama.cpp: 41.6 t/s | 1.24x | oMLX (MLX 4-bit): 48.4 t/s |
 
+**The Gufo bar is out of date.** Gufo 0.45.0 measured 3,510 t/s at `pp1024` on
+2026-12-25; `vein` measured 2,847 t/s there on 2026-12-30, 19% lower. No `pp4096`
+figure for 0.45.0 is recorded, so the 1.01x above holds only against 0.44.0.
+
 The two sides of each row come from different sessions, so small differences mean
 nothing. On M5, `vein` also converts some weights to Q4 on load. Sources:
 [`roofline.md`](roofline.md), [`mac-experiments.md`](mac-experiments.md), and
@@ -64,7 +68,8 @@ that the verifier accepts and a repeat run confirms.
 
 **State:** unlikely. Faster dense and MoE kernels alone can't get there.
 
-1.5x Gufo means a 721 ms pass at `pp4096`. The traced pass takes 1,082 ms: 756 ms
+1.5x Gufo 0.44.0 means a 721 ms pass at `pp4096`. A faster current Gufo would make
+the target harder. The traced pass takes 1,082 ms: 756 ms
 in dense and MoE kernels (23.58 TFLOP, about 31 TF) and 326 ms in everything else.
 
 | Dense + MoE rate | Full pass, rest unchanged | vs Gufo | Cut needed in the rest for 1.5x |
@@ -80,11 +85,20 @@ covers `pp4096` only.
 **Already ruled out:** fusing MoE gate/up into down (RF-05, at most 0.03% of the
 pass from traffic) and switching dense shapes to existing Blood kernels (RF-06).
 
-**Next:** break down the 326 ms (mixers 145, GDN 75, attention 59, other 47) and
-give each part a best-case time. If a 55% cut isn't credible, record G1 as
-answered "no" for this stack and keep its kernels as G3 targets.
+**Best case:** with today's kernel layout the 326 ms can't go below about 221 ms, so
+1.5x needs dense and MoE to average 47.2 TF. Two untested layout changes could lower
+that to 43.5-45.0 TF. A realistic estimate is 1.27x. These figures are modelled, not
+measured; see [`prefill-floor.md`](prefill-floor.md).
 
-**Kill:** best-case times for every part still sum to more than 721 ms.
+**Next, in order:**
+
+1. Measure `vein` against a pinned current Gufo in one session, interleaved, at 1,024
+   and 4,096 tokens.
+2. Try GDN doing its own convolution (`gk_gdn_unconv`), worth up to 36 ms per pass.
+
+**Kill:** the best-case total is above 721 ms at the fastest average rate that dense
+and MoE kernels can be shown to reach. At 41 TF it is 796 ms today, or about 755 ms
+with both layout changes.
 
 ## G2: M5 decode gap
 
@@ -101,7 +115,7 @@ attention, GDN and gaps between dispatches. Then pick from the open items below.
 | Goal | Items |
 |---|---|
 | G3 | R01 |
-| G1 | Breakdown of the 326 ms |
+| G1 | Fresh Gufo comparison; GDN convolution change |
 | G2 | RF-14 (Qwen3.6 part), E41 |
 | Support | R02; R03 is done |
 | Parked | RF-13, RF-15, RF-16, RF-17 (same as E14), E26, E33, E35, E42 |
