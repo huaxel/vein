@@ -84,6 +84,14 @@ older than an hour are removed. A trailing
 FNV-1a checksum is verified before a snapshot is loaded; invalid files are
 removed so they cannot shadow valid snapshots.
 
+### Prefill and decode interleaving (Linux ROCm)
+
+While requests are decoding, a packed prefill of new prompts advances
+`VEIN_PACK_LAYERS` of the model's 40 layers per scheduler tick (default 1,
+clamped to 1..40; invalid values mean 1). Larger values shorten the wait for a
+new prompt's first token and lengthen the token gaps of requests already
+decoding.
+
 ### Shorter shared prefixes (Linux ROCm)
 
 For cache-enabled chat requests, the server also captures the recurrent state
