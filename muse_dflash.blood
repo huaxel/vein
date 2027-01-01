@@ -864,6 +864,334 @@ test "muse speculation pauses when slower and stays on when clearly faster" {
     assert u.mode == 2u64
 }
 
+// ---- streaming text filter ------------------------------------------------
+
+/// Incremental filter that turns raw Atem output into the assistant's
+/// user-facing text for SSE streaming. Reasoning (`to=self`) and commentary
+/// sections are dropped; a reply with no Atem markers at all is passed through
+/// as plain text once it is clearly not a marker. Fixed-size buffer so the
+/// value stays plain data with no allocation.
+pub struct MuseFilter {
+    pub state: u64,
+    pub len: u64,
+    pub buf: [u8; 512],
+}
+
+const MUSE_FILTER_CAP: u64 = 512u64;
+const MUSE_FILTER_PLAIN_AFTER: u64 = 64u64;
+const MUSE_FILTER_TAIL: u64 = 12u64;
+
+pub fn muse_filter_new() -> MuseFilter {
+    MuseFilter { state: 0u64, len: 0u64, buf: [0u8; 512] }
+}
+
+priv fn mf_append(mut f: MuseFilter, raw: [u8]) -> () {
+    let i: u64 = 0
+    while i < raw.len && f.len < MUSE_FILTER_CAP {
+        f.buf[f.len] = raw[i]
+        f.len += 1u64
+        i += 1u64
+    }
+}
+
+priv fn mf_drop(mut f: MuseFilter, n: u64) -> () {
+    let k = if n > f.len { f.len } else { n }
+    let i: u64 = k
+    while i < f.len {
+        f.buf[i - k] = f.buf[i]
+        i += 1u64
+    }
+    f.len -= k
+}
+
+priv fn mf_find(f: MuseFilter, pat: str) -> u64 {
+    let p: [u8] = pat
+    if p.len == 0u64 || f.len < p.len { return f.len }
+    let i: u64 = 0
+    while i + p.len <= f.len {
+        let ok = true
+        let k: u64 = 0
+        while k < p.len {
+            if f.buf[i + k] != p[k] { ok = false }
+            k += 1u64
+        }
+        if ok { return i }
+        i += 1u64
+    }
+    f.len
+}
+
+priv fn mf_has_to_self(f: MuseFilter, end: u64) -> bool {
+    let p: [u8] = "to=self"
+    if end < p.len { return false }
+    let i: u64 = 0
+    while i + p.len <= end {
+        let ok = true
+        let k: u64 = 0
+        while k < p.len {
+            if f.buf[i + k] != p[k] { ok = false }
+            k += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Earliest end-of-section marker: returns (pos, kind) with kind 1 for
+/// `<|start|>`, 2 for `<|eom|>`, 3 for `<|eot|>`, or (len, 0) when absent.
+priv fn mf_next_end(f: MuseFilter) -> (u64, u64) {
+    let ps = mf_find(f, "<|start|>")
+    let pe = mf_find(f, "<|eom|>")
+    let pt = mf_find(f, "<|eot|>")
+    let best = ps
+    let kind: u64 = if ps < f.len { 1u64 } else { 0u64 }
+    if pe < best { best = pe; kind = 2u64 }
+    if pt < best { best = pt; kind = 3u64 }
+    (best, kind)
+}
+
+priv fn mf_marker_len(kind: u64) -> u64 {
+    if kind == 1u64 { 9u64 } else { 7u64 }
+}
+
+/// Length of the longest valid UTF-8 prefix of the first `n` bytes.
+priv fn mf_valid_prefix(f: MuseFilter, n: u64) -> u64 {
+    let i = n
+    let cont: u64 = 0
+    while i > 0u64 && cont < 3u64 && (f.buf[i - 1u64] & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+        cont += 1u64
+    }
+    if i == 0u64 { return n }
+    let lead = f.buf[i - 1u64]
+    let need: u64 = if (lead & 0x80u8) == 0u8 { 1u64 } else if (lead & 0xE0u8) == 0xC0u8 { 2u64 } else if (lead & 0xF0u8) == 0xE0u8 { 3u64 } else if (lead & 0xF8u8) == 0xF0u8 { 4u64 } else { 1u64 }
+    if n - (i - 1u64) < need { i - 1u64 } else { n }
+}
+
+/// Feed raw bytes; returns the text that is now safe to show (may be empty).
+pub fn muse_filter_feed(mut f: MuseFilter, raw: [u8]) -> str {
+    mf_append(mut f, raw)
+    return muse_filter_pump(mut f)
+}
+
+/// Continue filtering whatever is already buffered; returns new visible text.
+pub fn muse_filter_pump(mut f: MuseFilter) -> str {
+    let out = ""
+    let looping = true
+    while looping {
+        if f.state == 3u64 {
+            mf_drop(mut f, f.len)
+            looping = false
+        } else if f.state == 0u64 {
+            let m = mf_find(f, "<|message|>")
+            if m < f.len {
+                let self_turn = mf_has_to_self(f, m)
+                mf_drop(mut f, m + 11u64)
+                f.state = if self_turn { 2u64 } else { 1u64 }
+            } else if mf_find(f, "<|start|>") == 0u64 && f.len >= 9u64 {
+                mf_drop(mut f, 9u64)
+            } else if f.len >= MUSE_FILTER_PLAIN_AFTER && mf_find(f, "<|") == f.len {
+                f.state = 4u64
+            } else if f.len >= MUSE_FILTER_CAP {
+                f.state = 4u64
+            } else {
+                looping = false
+            }
+        } else if f.state == 1u64 || f.state == 4u64 {
+            let (pos, kind) = mf_next_end(f)
+            if kind != 0u64 {
+                if pos > 0u64 {
+                    let vp = mf_valid_prefix(f, pos)
+                    if vp > 0u64 {
+                        out.push(std.text.from_utf8_lossy(f.buf[..vp]))
+                        mf_drop(mut f, vp)
+                    }
+                }
+                // Drop the visible part (if a partial UTF-8 tail stayed) and
+                // the marker itself.
+                let (pos2, kind2) = mf_next_end(f)
+                if kind2 != 0u64 {
+                    mf_drop(mut f, pos2 + mf_marker_len(kind2))
+                    f.state = if kind2 == 3u64 { 3u64 } else { 0u64 }
+                } else {
+                    looping = false
+                }
+            } else {
+                let keep = if f.len > MUSE_FILTER_TAIL { MUSE_FILTER_TAIL } else { f.len }
+                let body = f.len - keep
+                if body > 0u64 {
+                    let vp = mf_valid_prefix(f, body)
+                    if vp > 0u64 {
+                        out.push(std.text.from_utf8_lossy(f.buf[..vp]))
+                        mf_drop(mut f, vp)
+                    }
+                }
+                looping = false
+            }
+        } else {
+            // state 2: skip a reasoning or commentary section
+            let (pos, kind) = mf_next_end(f)
+            if kind != 0u64 {
+                mf_drop(mut f, pos + mf_marker_len(kind))
+                f.state = if kind == 3u64 { 3u64 } else { 0u64 }
+            } else {
+                let keep = if f.len > MUSE_FILTER_TAIL { MUSE_FILTER_TAIL } else { f.len }
+                if f.len > keep { mf_drop(mut f, f.len - keep) }
+                looping = false
+            }
+        }
+    }
+    out
+}
+
+/// End of generation: emit whatever visible text is still buffered.
+pub fn muse_filter_flush(mut f: MuseFilter) -> str {
+    let out = ""
+    if f.state != 2u64 && f.state != 3u64 && f.len > 0u64 {
+        let vp = mf_valid_prefix(f, f.len)
+        if vp > 0u64 {
+            out.push(std.text.from_utf8_lossy(f.buf[..vp]))
+        }
+    }
+    f.len = 0u64
+    f.state = 3u64
+    out
+}
+
+/// Optional SSE sink for a speculative run. With `on` false it does nothing,
+/// so CLI paths pay no streaming cost.
+pub struct MuseEmit {
+    pub on: bool,
+    pub chat: bool,
+    pub fd_raw: i32,
+    pub model: str,
+    pub st: u64,
+    pub filt: MuseFilter,
+}
+
+pub fn muse_emit_off() -> MuseEmit {
+    MuseEmit {
+        on: false, chat: false, fd_raw: 0i32, model: "", st: 0u64,
+        filt: muse_filter_new(),
+    }
+}
+
+/// Stream one generated token. Chat mode filters out reasoning sections;
+/// completion mode emits the raw detokenized text. On a write error the sink
+/// switches itself off and the caller can stop generating.
+pub fn muse_emit_token(mut em: MuseEmit, tok: u32, mut tmp: Vec<u8>) -> () needs { std.Unsafe, std.sys.Net, lbt.CAlloc } {
+    if !em.on { return () }
+    tmp.clear()
+    lbt.token_piece(em.st, tok, mut tmp, false)
+    let n = tmp.len()
+    if n == 0u64 { return () }
+    if em.chat {
+        let txt = muse_filter_feed(mut em.filt, tmp[..])
+        if txt.len() == 0u64 { return () }
+        let fd = std.os.from_raw(em.fd_raw)
+        let ok = try {
+            sse_emit_text(fd, em.model, txt)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = std.os.into_raw(move fd)
+        if !ok { em.on = false }
+    } else {
+        let bytes = tmp[..]
+        let body = n - utf8_tail_bytes(bytes)
+        if body > 0u64 {
+            let txt = std.text.from_utf8_lossy(bytes[..body])
+            let fd = std.os.from_raw(em.fd_raw)
+            let ok = try {
+                if txt.len() > 0u64 { sse_emit_completion_text(fd, em.model, txt)? }
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = std.os.into_raw(move fd)
+            if !ok { em.on = false; return () }
+            let i: u64 = body
+            while i < n {
+                tmp[i - body] = tmp[i]
+                i += 1u64
+            }
+            tmp.truncate(n - body)
+        }
+    }
+}
+
+/// Flush any buffered visible text at the end of generation.
+pub fn muse_emit_finish(mut em: MuseEmit) -> () needs { std.sys.Net } {
+    if !em.on { return () }
+    if em.chat {
+        let txt = muse_filter_flush(mut em.filt)
+        if txt.len() == 0u64 { return () }
+        let fd = std.os.from_raw(em.fd_raw)
+        let ok = try {
+            sse_emit_text(fd, em.model, txt)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = std.os.into_raw(move fd)
+        if !ok { em.on = false }
+    }
+}
+
+priv fn utf8_tail_bytes(b: [u8]) -> u64 {
+    let n = b.len
+    if n == 0u64 { return 0u64 }
+    let i = n
+    let cont: u64 = 0
+    while i > 0u64 && cont < 3u64 && (b[i - 1u64] & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+        cont += 1u64
+    }
+    if i == 0u64 { return 0u64 }
+    let lead = b[i - 1u64]
+    let need: u64 = if (lead & 0x80u8) == 0u8 { 1u64 } else if (lead & 0xE0u8) == 0xC0u8 { 2u64 } else if (lead & 0xF0u8) == 0xE0u8 { 3u64 } else if (lead & 0xF8u8) == 0xF0u8 { 4u64 } else { 0u64 }
+    if need == 0u64 { return 0u64 }
+    let have = n - (i - 1u64)
+    if have < need { have } else { 0u64 }
+}
+
+test "muse chat filter skips reasoning and keeps the answer" {
+    let f = muse_filter_new()
+    let out = ""
+    let p1: [u8] = " to=sel"
+    out.push(muse_filter_feed(mut f, p1))
+    let p2: [u8] = "f<|message|>thinking<|eom|><|start|>assistant<|message|>Hel"
+    out.push(muse_filter_feed(mut f, p2))
+    let p3: [u8] = "lo world<|eot|>"
+    out.push(muse_filter_feed(mut f, p3))
+    assert out == "Hello world"
+    let p4: [u8] = " trailing"
+    assert muse_filter_feed(mut f, p4) == ""
+    assert f.state == 3u64
+
+    // A section split right at the header marker still resolves correctly.
+    let g = muse_filter_new()
+    let g1: [u8] = "<|start|>assistant<|mess"
+    assert muse_filter_feed(mut g, g1) == ""
+    let g2: [u8] = "age|>Hi there<|eom|><|start|>assistant<|message|>bye"
+    assert muse_filter_feed(mut g, g2) == "Hi there"
+    assert muse_filter_flush(mut g) == "bye"
+
+    // Plain output with no markers is passed through once 64 bytes arrive.
+    let h = muse_filter_new()
+    let plain = ""
+    let i: u64 = 0
+    while i < 10u64 {
+        let chunk: [u8] = "0123456789"
+        plain.push(muse_filter_feed(mut h, chunk))
+        i += 1u64
+    }
+    plain.push(muse_filter_flush(mut h))
+    assert plain == "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+}
+
 pub fn muse_spec_core(
     mut e: MuseEngine,
     mut d: MdEngine,
@@ -871,7 +1199,8 @@ pub fn muse_spec_core(
     n_gen: u64,
     n_draft: u64,
     stop_at_eos: bool,
-) -> MuseSpecResult needs { MetalSys, std.Unsafe, std.sys.Clock } fails { std.Malformed, EngineFail } {
+    mut em: MuseEmit,
+) -> MuseSpecResult needs { MetalSys, std.Unsafe, std.sys.Clock, std.sys.Net, lbt.CAlloc } fails { std.Malformed, EngineFail } {
     if ids.len() == 0u64 { fail std.Malformed { at: 70_101u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 70_102u64 } }
     let max_ctx = e.max_ctx
@@ -919,6 +1248,7 @@ pub fn muse_spec_core(
     let vt: Vec<u32> = Vec.new()
     let drafts: Vec<u32> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
+    let emit_tmp: Vec<u8> = Vec.new()
 
     let id_last: u32 = tok0
     let pos: u64 = n_prompt
@@ -939,9 +1269,11 @@ pub fn muse_spec_core(
         out_ids.push(tok0)
         generated = 1u64
         if stop_at_eos && md_stop_token(tok0) { stop_hit = true }
+        if !stop_hit { muse_emit_token(mut em, tok0, mut emit_tmp) }
     }
     let t0 = std.sys.Clock.now()
-    while generated < n_gen && pos + 1u64 <= max_ctx && !stop_hit {
+    let stream_started = em.on
+    while generated < n_gen && pos + 1u64 <= max_ctx && !stop_hit && (!stream_started || em.on) {
         if pos + n_block <= max_ctx && md_pace_next(mut pace) {
             let td0 = std.sys.Clock.now()
             if inj_pending {
@@ -986,6 +1318,7 @@ pub fn muse_spec_core(
                 out_ids.push(tok)
                 generated += 1u64
                 if stop_at_eos && md_stop_token(tok) { stop_hit = true }
+                if !stop_hit { muse_emit_token(mut em, tok, mut emit_tmp) }
                 ci += 1u64
             }
             let bonus = metal_read_u32(argmax_v, acc * 4u64)
@@ -993,6 +1326,7 @@ pub fn muse_spec_core(
                 out_ids.push(bonus)
                 generated += 1u64
                 if stop_at_eos && md_stop_token(bonus) { stop_hit = true }
+                if !stop_hit { muse_emit_token(mut em, bonus, mut emit_tmp) }
             }
             total_proposed += block_drafts
             total_accepted += acc
@@ -1030,8 +1364,10 @@ pub fn muse_spec_core(
             id_last = tok
             pos += 1u64
             if stop_at_eos && md_stop_token(tok) { stop_hit = true }
+            if !stop_hit { muse_emit_token(mut em, tok, mut emit_tmp) }
         }
     }
+    muse_emit_finish(mut em)
     let t1 = std.sys.Clock.now()
     let total_ms = (t1 - t0).to_f64() / 1.0e6
     MuseSpecResult {
@@ -1072,7 +1408,7 @@ pub fn muse_spec_stats(r: MuseSpecResult) -> str {
 pub fn muse_spec_run_tokens(
     model_path: str, draft_path: str, ids_path: str, n_gen: u64, n_draft: u64,
     shader_path: str, dshader_path: str, max_ctx: u64,
-) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail } {
+) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Net, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let raw = std.sys.Fs.read(ids_path)?
     let ids: Vec<u32> = Vec.new()
     let i: u64 = 0
@@ -1084,7 +1420,8 @@ pub fn muse_spec_run_tokens(
     let d = md_load(draft_path, dshader_path, e.ctx, e.wbuf, e.tok_embd, e.tok_embd_rs,
         e.output_w, e.output_rs, e.cfg.n_vocab, e.cfg.logit_scale, e.cfg.softcap, max_ctx,
         e.p_gemm, e.p_gemm_n16, e.p_to_half, e.p_norm, e.p_swiglu, e.p_embed_b, e.p_logit_post)?
-    let r = muse_spec_core(mut e, mut d, ids[..], n_gen, n_draft, false)?
+    let mut_em = muse_emit_off()
+    let r = muse_spec_core(mut e, mut d, ids[..], n_gen, n_draft, false, mut mut_em)?
     let out = "generated:"
     for tok in r.tokens {
         out.push(" ")
@@ -1110,7 +1447,7 @@ priv fn md_detok_tokens(st: u64, toks: [u32]) -> str needs { std.Unsafe, lbt.CAl
 pub fn muse_spec_text_core(
     model_path: str, draft_path: str, text: str, n_gen: u64, n_draft: u64,
     add_special: bool, shader_path: str, dshader_path: str, max_ctx: u64,
-) -> (str, MuseSpecResult) needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+) -> (str, MuseSpecResult) needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, std.sys.Stdio, std.sys.Env, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 70_110u64 } }
@@ -1119,7 +1456,8 @@ pub fn muse_spec_text_core(
     let d = md_load(draft_path, dshader_path, e.ctx, e.wbuf, e.tok_embd, e.tok_embd_rs,
         e.output_w, e.output_rs, e.cfg.n_vocab, e.cfg.logit_scale, e.cfg.softcap, max_ctx,
         e.p_gemm, e.p_gemm_n16, e.p_to_half, e.p_norm, e.p_swiglu, e.p_embed_b, e.p_logit_post)?
-    let r = muse_spec_core(mut e, mut d, ids[..], n_gen, n_draft, true)?
+    let mut_em = muse_emit_off()
+    let r = muse_spec_core(mut e, mut d, ids[..], n_gen, n_draft, true, mut mut_em)?
     let out = md_detok_tokens(st, r.tokens[..])?
     md_free(mut d)
     muse_free(mut e)
@@ -1129,7 +1467,7 @@ pub fn muse_spec_text_core(
 pub fn muse_spec_text(
     model_path: str, draft_path: str, prompt_path: str, n_gen: u64, n_draft: u64,
     shader_path: str, dshader_path: str, max_ctx: u64,
-) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, std.sys.Stdio, std.sys.Env, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let raw = std.sys.Fs.read(prompt_path)?
     let text = std.text.from_utf8_lossy(raw[..])
     let (out, r) = muse_spec_text_core(model_path, draft_path, text, n_gen, n_draft, true, shader_path, dshader_path, max_ctx)?
@@ -1142,12 +1480,23 @@ pub fn muse_spec_text(
 pub fn muse_spec_chat(
     model_path: str, draft_path: str, request_path: str, n_gen: u64, n_draft: u64,
     shader_path: str, dshader_path: str, max_ctx: u64,
-) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, std.sys.Stdio, std.sys.Env, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let body = std.sys.Fs.read(request_path)?
-    let text = vein.chat_template.chat_muse_atem_json(body[..])?
+    let root = std.json.Value.parse_bytes(body[..]) catch { std.json.Bad { .. } => fail std.Malformed { at: 70_120u64 } }
+    let text = vein.chat_template.chat_muse_atem_request(root)?
     let (raw, r) = muse_spec_text_core(model_path, draft_path, text, n_gen, n_draft, false, shader_path, dshader_path, max_ctx)?
     if (std.sys.Env.var("VEIN_SPEC_STATS") ?? "1") != "0" {
         std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(muse_spec_stats(r))[..])?
+    }
+    if (std.sys.Env.var("VEIN_MUSE_RAW") ?? "0") == "1" {
+        let ids_out = "ids:"
+        for t in r.tokens {
+            ids_out.push(" ")
+            ids_out.push_u64(t.to_u64())
+        }
+        ids_out.push("\n")
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(ids_out)[..])?
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(raw)[..])?
     }
     let reply = muse_chat_parse_reply(raw)
     reply.text

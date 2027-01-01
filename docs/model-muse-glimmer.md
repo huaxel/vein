@@ -377,3 +377,26 @@ plain token pauses, while 8 tokens per 250 ms stays on without probing.
 A verify round reads all the weights once. It takes about 190-220 ms of GPU
 time against 127 ms for a plain token, and depends little on the draft count,
 so fewer drafts do not help.
+
+## Local server
+
+`vein muse serve MODEL DRAFT [port=8080] [max_ctx=8192] [shader] [dshader] [n_draft=15]`
+serves the model over HTTP with the same speculative loop and fallback.
+Routes: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`
+(and `/chat/completions`), `POST /v1/completions` (and `/completion`).
+Requests are handled one at a time and generation is greedy: sampling
+parameters are accepted and ignored, and stop strings are not applied
+(generation ends at end-of-text or end-of-turn, capped by `max_tokens`,
+default 128, max 512).
+
+Chat requests render the Atem template with `add_generation_prompt` defaulting
+to true when the client omits it, as the Qwen and Gemma templates do. Streaming
+chat filters the Atem sections so only the user-facing answer is sent as
+content deltas; reasoning and commentary sections are dropped. The filter is a
+fixed-buffer state machine covered by a unit test.
+
+Checked on one resident server: `health` and `models` answer; an unknown path
+returns 404; malformed JSON and an over-long prompt return 400; a chat reply
+was `Hello` with finish `stop`; streamed deltas concatenated to the same text;
+a second request on the same process returned the same answer; completion and
+streamed completion agreed.

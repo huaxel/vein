@@ -2518,6 +2518,27 @@ pub fn chat_muse_atem_json(body: [u8]) -> str fails { std.Malformed } {
     chat_muse_atem_root(root)?
 }
 
+/// Like `chat_muse_atem_root`, but defaults `add_generation_prompt` to true
+/// when the request omits it, as the Qwen and Gemma templates do.
+pub fn chat_muse_atem_request(root: std.json.Value) -> str fails { std.Malformed } {
+    let b = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    match root {
+        .Object { keys, values } => {
+            let n = std.buf.len(keys)
+            let i: u64 = 0
+            while i < n {
+                b.push(keys[i].clone(), values[i].clone())
+                i += 1u64
+            }
+        },
+        _ => fail std.Malformed { at: 482u64 },
+    }
+    if jget(root, "add_generation_prompt") is .None {
+        b.push("add_generation_prompt", .Bool { value: true })
+    }
+    chat_muse_atem_root((move b).finish())?
+}
+
 /// Render an OpenAI-style request with the Muse Glimmer Atem template.
 pub fn chat_muse_atem_root(root: std.json.Value) -> str fails { std.Malformed } {
     if !j_is_object(root) { fail std.Malformed { at: 482u64 } }

@@ -1,0 +1,199 @@
+/// Local OpenAI-compatible HTTP server for Muse Glimmer 1.5 30B.
+///
+/// Greedy only: the DFlash2 speculative path decodes with argmax, so sampling
+/// parameters are accepted and ignored. One request at a time; stop strings
+/// are not applied (generation ends at end-of-text or end-of-turn).
+namespace phase0
+
+const MUSE_SERVE_MODEL: str = "muse-glimmer-1.5-30b"
+
+pub fn muse_serve(
+    model_path: str, draft_path: str, port: u64, shader_path: str, dshader_path: str,
+    max_ctx: u64, n_draft: u64,
+) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let st = tokenizer_open_file(model_path)?
+    defer lbt.destroy(st)
+    if st == 0u64 { fail std.Malformed { at: 71_001u64 } }
+    let e = muse_load(model_path, shader_path, max_ctx)?
+    let d = md_load(draft_path, dshader_path, e.ctx, e.wbuf, e.tok_embd, e.tok_embd_rs,
+        e.output_w, e.output_rs, e.cfg.n_vocab, e.cfg.logit_scale, e.cfg.softcap, max_ctx,
+        e.p_gemm, e.p_gemm_n16, e.p_to_half, e.p_norm, e.p_swiglu, e.p_embed_b, e.p_logit_post)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 128 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let line = "vein muse serve: http://127.0.0.1:"
+    line.push_u64(port)
+    line.push("\n")
+    std.sys.Stdio.eprintln(line)
+    let running = true
+    while running {
+        let fd = std.sys.Net.accept(listener)?
+        let _ = try {
+            muse_serve_conn(fd, mut e, mut d, st, max_ctx, n_draft)?
+            true
+        } catch {
+            std.sys.IoError { .. } => true,
+            std.Malformed { .. } => true,
+            EngineFail { .. } => true,
+            lbt.OutOfMemory { .. } => true,
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    md_free(mut d)
+    muse_free(mut e)
+}
+
+priv fn muse_serve_conn(
+    fd: std.os.Fd, mut e: MuseEngine, mut d: MdEngine, st: u64, max_ctx: u64, n_draft: u64,
+) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let req_opt: Option<HttpRequest> = try {
+        .Some(http_read_request(fd)?)
+    } catch {
+        std.Malformed { at } => {
+            let _ = try {
+                http_send_error(fd, "400", http_malformed_status_message(at), "")?
+                true
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            .None
+        },
+        std.sys.IoError { .. } => .None,
+    }
+    match req_opt {
+        .Some(req) => {
+            let hs = HttpState { headers_sent: false, origin: req.origin.clone(), anthropic: false, request_id: req.request_id.clone() }
+            let _ = try {
+                muse_handle_request(fd, mut e, mut d, st, max_ctx, n_draft, req, mut hs)?
+                true
+            } catch {
+                std.Malformed { at } => {
+                    let msg = http_malformed_status_message(at)
+                    let _ = try {
+                        if !hs.headers_sent {
+                            http_send_error(fd, "400", msg, hs.origin)?
+                        } else {
+                            sse_error(fd, "generation failed")?
+                        }
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => true,
+                    }
+                    true
+                },
+                std.sys.IoError { .. } => true,
+                EngineFail { .. } => true,
+                lbt.OutOfMemory { .. } => {
+                    let _ = try {
+                        if !hs.headers_sent {
+                            http_send_error(fd, "500", "out of memory", hs.origin)?
+                        } else {
+                            sse_error(fd, "out of memory")?
+                        }
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => true,
+                    }
+                    true
+                },
+            }
+            ()
+        },
+        .None => (),
+    }
+}
+
+priv fn muse_handle_request(
+    fd: std.os.Fd, mut e: MuseEngine, mut d: MdEngine, st: u64, max_ctx: u64, n_draft: u64,
+    req: HttpRequest, mut hs: HttpState,
+) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+    let origin = hs.origin.clone()
+    let rid = hs.request_id.clone()
+    let method = req.method
+    let path = req.path
+    let body = req.body[..]
+    if (method == "GET" || method == "HEAD") && path == "/health" {
+        q_send_json_req(fd, "200", "{\"status\":\"ok\"}", origin, rid, method == "HEAD")?
+        return ()
+    }
+    if (method == "GET" || method == "HEAD") && path == "/v1/models" {
+        q_send_json_req(fd, "200", q_models_body(MUSE_SERVE_MODEL, "vein"), origin, rid, method == "HEAD")?
+        return ()
+    }
+    let is_chat = method == "POST" && (path == "/v1/chat/completions" || path == "/chat/completions")
+    let is_text = method == "POST" && (path == "/v1/completions" || path == "/completion")
+    if !is_chat && !is_text {
+        q_send_error_req(fd, "404", "not found", origin, rid)?
+        return ()
+    }
+    let root = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail std.Malformed { at: 71_010u64 } }
+    let stream = q_json_bool(root, "stream")
+    let text = if is_chat {
+        vein.chat_template.chat_muse_atem_request(root)?
+    } else {
+        q_json_str(root, "prompt")
+    }
+    let ids = lbt.tokenize_text(st, text[..], !is_chat, true)?
+    if ids.len() == 0u64 || ids.len() >= max_ctx { fail std.Malformed { at: 71_011u64 } }
+    let max_fit = max_ctx - ids.len()
+    let n_gen = q_gen_limit_fit(root, max_fit, 512u64, 128u64)
+    if n_gen == 0u64 { fail std.Malformed { at: 71_012u64 } }
+    let fd_raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    if stream {
+        sse_headers(fd, origin, rid)?
+        hs.headers_sent = true
+        if is_chat { sse_role(fd, MUSE_SERVE_MODEL)? }
+        let mut_em = MuseEmit {
+            on: true, chat: is_chat, fd_raw: fd_raw, model: MUSE_SERVE_MODEL,
+            st: st, filt: muse_filter_new(),
+        }
+        let r = muse_spec_core(mut e, mut d, ids[..], n_gen, n_draft, true, mut mut_em)?
+        let finish = if r.finish == "stop" { "stop" } else if r.tokens.len() >= n_gen { "length" } else { "stop" }
+        if is_chat {
+            sse_finish(fd, MUSE_SERVE_MODEL, finish)?
+        } else {
+            sse_finish_completion(fd, MUSE_SERVE_MODEL)?
+        }
+        return ()
+    }
+    let mut_em = muse_emit_off()
+    let r = muse_spec_core(mut e, mut d, ids[..], n_gen, n_draft, true, mut mut_em)?
+    let raw = muse_detok(st, r.tokens[..])
+    let finish = if r.finish == "stop" { "stop" } else if r.tokens.len() >= n_gen { "length" } else { "stop" }
+    let prompt_n = ids.len()
+    let gen_n = r.tokens.len()
+    let resp = if is_chat {
+        let reply = muse_chat_parse_reply(raw)
+        let out = "{\"id\":\"chatcmpl-vein-muse\",\"object\":\"chat.completion\",\"model\":\"muse-glimmer-1.5-30b\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
+        out.push(vein.ledger.jstr(reply.text))
+        out.push("},\"finish_reason\":")
+        out.push(vein.ledger.jstr(finish))
+        out.push("}]")
+        out
+    } else {
+        let out = "{\"id\":\"cmpl-vein-muse\",\"object\":\"text_completion\",\"model\":\"muse-glimmer-1.5-30b\",\"choices\":[{\"index\":0,\"text\":"
+        out.push(vein.ledger.jstr(raw))
+        out.push(",\"finish_reason\":")
+        out.push(vein.ledger.jstr(finish))
+        out.push("}]")
+        out
+    }
+    let full = resp
+    full.push(",\"usage\":{\"prompt_tokens\":")
+    full.push_u64(prompt_n)
+    full.push(",\"completion_tokens\":")
+    full.push_u64(gen_n)
+    full.push(",\"total_tokens\":")
+    full.push_u64(prompt_n + gen_n)
+    full.push("}}")
+    q_send_json_req(fd, "200", full, origin, rid, false)?
+}
+
+priv fn muse_detok(st: u64, toks: [u32]) -> str needs { std.Unsafe, lbt.CAlloc } {
+    let buf: Vec<u8> = Vec.new()
+    for tok in toks {
+        if tok != 200001u32 && tok != 200008u32 {
+            lbt.token_piece(st, tok, mut buf, false)
+        }
+    }
+    std.text.from_utf8_lossy(buf[..])
+}

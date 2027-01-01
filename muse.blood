@@ -1057,7 +1057,8 @@ pub fn muse_chat_parse_reply(raw: str) -> MuseChatReply {
 
 pub fn muse_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let body = std.sys.Fs.read(request_path)?
-    let text = vein.chat_template.chat_muse_atem_json(body[..])?
+    let root = std.json.Value.parse_bytes(body[..]) catch { std.json.Bad { .. } => fail std.Malformed { at: 70_120u64 } }
+    let text = vein.chat_template.chat_muse_atem_request(root)?
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 60_046u64 } }
