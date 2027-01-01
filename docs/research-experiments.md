@@ -92,7 +92,7 @@ effects, and LLVM/GPU lowering).
 duplicates of already-known limitations after narrowing the grammar and
 deduplication signature.
 
-**Status (2027-01-01, release `v0.0.30 #76630ce8`, macOS arm64):** four kinds of valid program refused by the ownership checker, no invalid
+**Status (2027-01-01, release `v0.0.30 #76630ce8`, macOS arm64):** eight kinds of valid program refused by the ownership checker, no invalid
 program accepted, no miscompilation.
 
 - **Typed generator** (`tools/blood_fuzz_typed.py`, `--families typed`): invents
@@ -101,7 +101,9 @@ program accepted, no miscompilation.
   Functions and closures can fail, with `?`, `??`, `catch`, `try`, `defer` and
   `errdefer`; closures can change what they capture. Generic structs, enums and
   functions are used at random types, and arena slices hold elements that own
-  memory, are cut into sub-slices, and are read during cleanup.
+  memory, are cut into sub-slices, and are read during cleanup. Structs and enums
+  hold `view` and slice fields, which are replaced, rewritten directly or through
+  a `mut` call, copied out, and read during cleanup.
   A Python model computes the expected result without Blood. About 40% of
   programs get one deliberate violation, which must be refused with the
   diagnostic of the rule it breaks. There are twelve kinds: use after move, move
@@ -116,14 +118,16 @@ program accepted, no miscompilation.
   unchanged (`compiler/codegen/sanitizer.blood`).
 - **Controls:** `--self-test` feeds each lane a wrong value and both ASan lanes a
   use-after-free read by Blood code. Run it after every toolchain change.
-- **Typed campaign:** 1,500 programs from seed 800000. 839 valid programs
-  agreed on every lane (449 of them without the VM) and 661 of 661 violations
-  were refused for the right rule. On `v0.0.29`, 1,500 programs from seed 700000
-  were also clean, and 150 of each violation kind were refused for the right rule.
+- **Typed campaign:** 1,500 programs from seed 900000. 916 valid programs agreed on
+  every lane (456 of them without the VM), 583 of 583 violations were refused for
+  the right rule, and one valid program was refused (false refusal 8). Separately,
+  150 each of the three view violations were refused for the right rule.
 - **False refusals:** found in earlier runs; reproducers and upstream links are in
-  `upstream/issues/08-ownership-false-refusals.md`. The generator avoids the
-  first three so they cannot hide other findings; `known_bugs=True` brings back
-  the first two. The fourth (seed 5066) is rare and can still appear.
+  `upstream/issues/08-ownership-false-refusals.md`. The generator avoids 1 to 3 and
+  5 to 7 so they cannot hide other findings; `known_bugs=True` brings back all of
+  those but 3. 4 (seed 5066) and 8 (seed 900666) are rare and can still appear.
+- **Shared messages:** findings with the same message are counted as duplicates, but
+  7 and 8 share one and differ in cause. `duplicate_summaries` lists their seeds.
 - **Cleanup sensitivity:** a unit test checks that results change if `defer`
   runs in the wrong order or is skipped on failure, or if `errdefer` never or
   always runs.
@@ -135,9 +139,12 @@ program accepted, no miscompilation.
   violations were refused.
 - **Disk:** each run uses its own compiler cache, emptied every 60 batches and
   deleted at the end. It peaked at 3.5 GB with ten programs per batch.
-- **View-holder gap:** no generated struct or enum has a slice or `view` field, so
-  the generator cannot reach holes like the one `v0.0.30` closed in `fd5c117b8`
-  (rebinding a local while a view points into its inline storage).
+- **Sensitivity to `fd5c117b8`** (the ownership hole closed in `v0.0.30`): compilers
+  built from the commit before it and from it differ on the same 150 violations of
+  each kind. Before, 49 `rebind_under_view` cases passed the access check and were
+  stopped only by the later BIR verifier, and 4 `view_escapes` cases got another
+  rule's message. After, all are refused for the right rule. None was accepted
+  before the fix, so this shows a weaker check, not unsafe code being compiled.
 - **Arena blind spot:** ASan does not report a read of arena memory after its
   `provide` block ends; a C helper that kept the pointer read it unnoticed in
   both ASan lanes. For arena slices only a wrong value or a wrong verdict can
@@ -145,7 +152,7 @@ program accepted, no miscompilation.
 - **Limits:** the typed family has no services, maps, trait-bound generics beyond
   `std.Clone`, or `break`/`continue`, and one error type. Twelve violation kinds do not
   cover the ownership rules, so this is not evidence that the checker is sound.
-- **Next:** add `view` and slice fields first, then services, maps and `break`/`continue`, to the typed generator, then AMDGCN/SPIR-V lanes on `fram`.
+- **Next:** add inline arrays, services, maps and `break`/`continue`, to the typed generator, then AMDGCN/SPIR-V lanes on `fram`.
 
 ```sh
 # v0.0.28 is upstream's pinned seed compiler; run from the blood checkout.
@@ -154,7 +161,7 @@ DIR/blood build --std-store DIR/std-store
 # Then, from vein:
 python3 tools/blood_fuzz.py --blood-bin DIR/blood --self-test
 python3 tools/blood_fuzz.py --blood-bin DIR/blood --families typed --count 1500 \
-  --batch-size 10 --seed 800000 --timeout 300 --out-dir OUT
+  --batch-size 10 --seed 900000 --timeout 300 --out-dir OUT
 ```
 
 ### R03 — Machine-checked equivalence for GGUF block-dequant math

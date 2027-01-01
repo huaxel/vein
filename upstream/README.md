@@ -28,7 +28,7 @@ requests** ("please open an issue instead").
 5. [issues/05-simd-gpu-lanes.md](issues/05-simd-gpu-lanes.md) — `simd<T, N>` lane → subgroup lowering.
 6. [issues/06-wmma-intrinsics.md](issues/06-wmma-intrinsics.md) — WMMA / cooperative-matrix and wave ops.
 7. [issues/07-cli-cpu.md](issues/07-cli-cpu.md) — `--cpu` on `build`/`run`/`profile`.
-8. [issues/08-ownership-false-refusals.md](issues/08-ownership-false-refusals.md) — four valid programs refused by the ownership checker.
+8. [issues/08-ownership-false-refusals.md](issues/08-ownership-false-refusals.md) — eight valid programs refused by the ownership checker.
 
 ## Proposed PR sequence
 

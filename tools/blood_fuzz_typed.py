@@ -34,6 +34,7 @@ HOLE_RULES = {
     "linear_leak_on_fail": ("linear_not_consumed",),
     "arena_escape": ("region_escape_return", "view_escapes"),
     "write_through_cut": ("cannot_mutate_immutable_borrow",),
+    "rebind_under_view": ("live_view",),
 }
 
 
@@ -42,7 +43,7 @@ HOLE_RULES = {
 
 @dataclass(frozen=True)
 class Ty:
-    kind: str  # int str atom tok vec opt struct enum slice
+    kind: str  # int str atom tok vec opt struct enum slice view
     name: str  # Blood spelling
     args: tuple = ()  # vec/opt/slice: (T,); struct: fields; enum: variants (tuples of fields)
 
@@ -64,7 +65,7 @@ class Ty:
     @property
     def inline_atom(self) -> bool:
         """Holds an atomic without a heap block in between."""
-        if self.kind in ("atom", "vec"):
+        if self.kind in ("atom", "vec", "slice", "view"):
             return self.kind == "atom"
         parts = [t for v in self.args for t in v] if self.kind == "enum" else self.args
         return any(t.inline_atom for t in parts)
@@ -105,6 +106,8 @@ def hash_value(t: Ty, v) -> int:
         for x in v:
             h = mix(h, hash_value(t.args[0], x))
         return h
+    if t.kind == "view":
+        return hash_value(t.args[0], v.get())
     if t.kind == "opt":
         return 5 if v is None else mix(3, hash_value(t.args[0], v[0]))
     if t.kind == "struct":
@@ -127,6 +130,10 @@ class Invalid(Exception):
 
 class Return(Exception):
     pass
+
+
+class NoSource(Exception):
+    """No existing place can be viewed without outliving it."""
 
 
 class Fail(Exception):
@@ -355,6 +362,7 @@ class Gen:
         self.fns: list[Fn] = []
         self.types: list[Ty] = [INT, STR, vec(INT), vec(STR), opt(STR), opt(vec(INT))]
         self.linear: list[Ty] = []
+        self.holders: list[Ty] = []
         self.helped: set[str] = set()
         self.reset()
 
@@ -365,6 +373,8 @@ class Gen:
         self.can_return = True
         self.fail_to = ""  # where a failure goes: "" (not allowed), "caller", "catch"
         self.closures = False
+        # When set, the only variables a holder may view (see `s_holder`).
+        self.only: set[str] | None = None
         # Variables treated as moved because a failure might have left them so. They must not
         # be used, but using one is not certain to be a violation either.
         self.unsure: set[str] = set()
@@ -416,6 +426,49 @@ class Gen:
         ]
         for t in self.types + self.linear + [self.tok] + [ATOM] * self.atomics:
             self.help(t)
+        self.make_holders()
+
+    def make_holders(self) -> None:
+        """Structs and an enum whose fields are views and slices of other values."""
+        g = self.tag
+
+        def fields() -> tuple:
+            out = []
+            for _ in range(self.r.randint(1, 3)):
+                t = self.r.choice([t for t in self.types if t.kind != "int"])
+                elem = Ty("slice", f"[{t.args[0].name}]", t.args) if t.kind == "vec" else None
+                out.append(elem if elem and self.r.random() < 0.5 else Ty("view", f"view {t.name}", (t,)))
+            out.insert(self.r.randint(0, len(out)), INT)
+            return tuple(out)
+
+        def spell(fs: tuple) -> str:
+            return ", ".join(f"f{j}: {ft.name}" for j, ft in enumerate(fs))
+
+        for i in range(2):
+            t = Ty("struct", f"H{i}_{g}", fields())
+            self.holders.append(t)
+            self.decls.append(f"struct {t.name} {{ {spell(t.args)} }}")
+            refs = [j for j, ft in enumerate(t.args) if ft.kind != "int"]
+            ps = ", ".join(
+                f"a{j}: {(ft.args[0] if ft.kind == 'view' else ft).name}" for j, ft in enumerate(t.args)
+            )
+            self.decls.append(
+                f"fn mk_{t.key}({ps}) -> {t.name} from {{ {', '.join(f'a{j}' for j in refs)} }} "
+                f"{{ {t.name} {{ {', '.join(f'f{j}: a{j}' for j in range(len(t.args)))} }} }}"
+            )
+            for j in refs:
+                if t.args[j].kind == "view":
+                    base = t.args[j].args[0].name
+                    self.decls += [
+                        f"fn get{j}_{t.key}(x: {t.name}) -> view {base} from {{ x }} {{ x.f{j} }}",
+                        f"fn put{j}_{t.key}(mut x: {t.name}, v: {base}) {{ x.f{j} = v }}",
+                    ]
+        t = Ty("enum", f"K0_{g}", (fields(), (INT,), fields()))
+        self.holders.append(t)
+        self.decls.append(f"enum {t.name} {{ {', '.join(f'V{i} {{ {spell(fs)} }}' for i, fs in enumerate(t.args))} }}")
+        for t in self.holders:
+            self.help(t)
+            self.decls.append(f"fn whole_{t.key}(x: {t.name}) -> view {t.name} from {{ x }} {{ x }}")
 
     def pair(self, a: Ty, b: Ty) -> Ty:
         return Ty("struct", f"Pair_{self.tag}<{a.name}, {b.name}>", (a, b))
@@ -441,10 +494,12 @@ class Gen:
         return t
 
     def hname(self, t: Ty) -> str:
-        return f"h_{t.key}_{self.tag}"
+        return f"h_{(t.args[0] if t.kind == 'view' else t).key}_{self.tag}"
 
     def help(self, t: Ty) -> None:
         """Emit the hash (borrowing) and eat (consuming) functions for `t`."""
+        if t.kind == "view":
+            return self.help(t.args[0])
         if t.name in self.helped:
             return
         self.helped.add(t.name)
@@ -477,7 +532,7 @@ class Gen:
                 arms.append(f"{pat} => {{ let h = {17 + i}i64; {steps}h }}")
             b = f"match x {{ {', '.join(arms)} }}"
         self.decls.append(f"fn {h}(x: {t.name}) -> i64 {{ {b} }}")
-        if t.kind == "slice":
+        if t.kind == "slice" or t.any("view") or t.any("slice"):
             return
         self.decls.append(f"fn eat_{t.key}_{self.tag}(move x: {t.name}) -> i64 {{ {h}(x) }}")
         self.decls.append(f"fn two_{t.key}_{self.tag}(mut a: {t.name}, b: {t.name}) -> i64 {{ {h}(a) + {h}(b) }}")
@@ -679,7 +734,8 @@ class Gen:
                 self.s_generic, self.s_generic, self.s_slice_write]
         nested = [self.s_if, self.s_loop, self.s_view, self.s_match_move, self.s_match_move,
                   self.s_match_view, self.s_linear, self.s_linear, self.s_defer, self.s_defer, self.s_return, self.s_escape,
-                  self.s_try, self.s_try, self.s_mut_closure, self.s_mut_closure, self.s_arena, self.s_arena]
+                  self.s_try, self.s_try, self.s_mut_closure, self.s_mut_closure, self.s_arena, self.s_arena,
+                  self.s_holder, self.s_holder, self.s_holder]
         for _ in range(8):
             got = self.r.choice(flat + (nested if depth < 3 else []))(depth)
             if got:
@@ -1284,6 +1340,189 @@ class Gen:
                 lit = self.literal(v.ty.args[0], 2, True).text
                 out.append(self.hole("write_under_view", f"{name}[{self.r.randrange(v.size)}] = {lit}"))
             return out + [self.feed(cut, v.ty)]
+
+        return [self.block(self.scoped(make))]
+
+    # holders: values that keep views of other values
+
+    def source(self, ft: Ty, pre: list[Stmt], fresh: bool) -> tuple[str, str, Callable[[dict], object]]:
+        """(place, text, value) for a view or slice field; may bind a new owner in `pre`."""
+        owner = ft.args[0] if ft.kind == "view" else vec(ft.args[0])
+        ps = [] if fresh else self.places("read", lambda t: t in (owner, ft))
+        if self.only is not None and not fresh:
+            ps = [p for p in ps if p[0].split(".")[0] in self.only]
+            if not ps:
+                raise NoSource
+        path = self.r.choice(ps)[0] if ps else None
+        if path is None:
+            path, s = self.bind(owner, self.literal(owner, 1, True))
+            pre.append(s)
+        get = self.ref(path)
+        if ft.kind == "view":
+            return path, path, get
+        return path, f"{path}[..]", lambda env: get(env).get()
+
+    def holder_value(self, t: Ty, pre: list[Stmt], fresh: bool = False):
+        """A value of holder type `t` and, per field, the place it keeps a view of."""
+        i = self.r.randrange(len(t.args)) if t.kind == "enum" else 0
+        fs = t.args[i] if t.kind == "enum" else t.args
+        texts, gets, held = [], [], {}
+        for j, ft in enumerate(fs):
+            if ft.kind == "int":
+                e = self.literal(INT, 1, True)
+                texts.append(e.text)
+                gets.append(e.run)
+            else:
+                path, text, get = self.source(ft, pre, fresh)
+                held[j] = [path]
+                texts.append(text)
+                gets.append(get)
+        inner = ", ".join(f"f{j}: {x}" for j, x in enumerate(texts))
+        if t.kind == "enum":
+            return Expr(f"{t.name}.V{i} {{ {inner} }}", lambda env: (i, [g(env) for g in gets])), held
+        named_view = any(x.startswith("w") for x in texts)  # anomalyco/blood#1610
+        made = self.r.random() < 0.4 and not named_view
+        text = f"mk_{t.key}({', '.join(texts)})" if made else f"{t.name} {{ {inner} }}"
+        return Expr(text, lambda env: [g(env) for g in gets]), held
+
+    def s_holder(self, depth: int) -> list[Stmt]:
+        t, k = self.r.choice(self.holders), self.fresh("k")
+        held: dict[int, list[str]] = {}
+        last = ""
+        # Locals declared after a `defer` are gone when it runs, so once one reads the holder,
+        # the holder may only view what was declared before it.
+        early: set[str] | None = None
+        # Blood wrongly refuses a direct field write when the holder ever views something
+        # declared after it. Once a `mut` call stored a `mut` parameter, it also refuses a second
+        # such call, and rebinding under a getter's view. See upstream/issues/08-ownership-false-refusals.md.
+        direct, stored = self.r.random() < 0.5, False
+
+        def limited(make: Callable[[], object]):
+            outer, self.only = self.only, early
+            try:
+                return make()
+            except NoSource:
+                return None
+            finally:
+                self.only = outer
+
+        def keep(new: dict[int, list[str]], replace: bool) -> None:
+            if replace:
+                held.clear()
+            for j, ps in new.items():
+                held[j] = held.get(j, []) + ps
+                self.locks.extend(ps)
+
+        def rebind() -> list[Stmt]:
+            nonlocal last
+            pre: list[Stmt] = []
+            got = limited(lambda: self.holder_value(t, pre))
+            if got is None:
+                return []
+            e, new = got
+            last = e.text
+            cond, c = self.r.random() < 0.4, self.r.randrange(INPUTS)
+            keep(new, not cond)
+
+            def run(env: dict) -> None:
+                if not cond or env["c"].get() > c:
+                    env[k] = Ref([e.run(env)], 0)
+
+            text = f"{k} = {e.text}"
+            return [*pre, self.line(f"if c > {c}i64 {{ {text} }}" if cond else text, run)]
+
+        def whole() -> list[Stmt]:
+            """A view of the holder itself: the holder can't be rebound while it is live."""
+            w = self.fresh("w")
+            text = f"whole_{t.key}({k})" if self.r.random() < 0.5 else k
+            return [self.block(Block([
+                self.line(f"let {w}: view {t.name} = {text}", lambda env: env.__setitem__(w, env[k])),
+                *self.scoped(lambda: self.stmts(self.r.randint(0, 2), depth + 1)).stmts,
+                self.hole("rebind_under_view", f"{k} = {last}"),
+                self.feed(w, t),
+            ]))]
+
+        def views() -> list[int]:
+            return [j for j, ft in enumerate(t.args) if ft.kind == "view"] if t.kind == "struct" else []
+
+        def take() -> list[Stmt]:
+            """Copy a view out of the holder; it outlives rebinding the holder."""
+            if not views():
+                return []
+            j, w = self.r.choice(views()), self.fresh("w")
+            base = t.args[j].args[0]
+            getter = self.r.random() < 0.5 and (self.known_bugs or not stored)
+            text = f"get{j}_{t.key}({k})" if getter else f"{k}.f{j}"
+            out = [self.line(
+                f"let {w}: view {base.name} = {text}", lambda env: env.__setitem__(w, env[k].get()[j])
+            )]
+            self.vars[w] = Var(base, "view")
+            return [*out, *rebind(), self.feed(w, base)]
+
+        def put() -> list[Stmt]:
+            """Point one field somewhere else, directly or through a `mut` call."""
+            nonlocal stored
+            if not views():
+                return []
+            j, pre = self.r.choice(views()), []
+            got = limited(lambda: self.source(t.args[j], pre, False))
+            if got is None:
+                return []
+            path, text, get = got
+            call = not direct or self.r.random() < 0.5
+            if call and (path.startswith("w") or stored) and not self.known_bugs:
+                return []
+            held[j] = [path]
+            self.locks.append(path)
+            stored = stored or call
+            line = f"put{j}_{t.key}(mut {k}, {text})" if call else f"{k}.f{j} = {text}"
+            return [*pre, self.line(line, lambda env: env[k].get().__setitem__(j, get(env)))]
+
+        def make() -> list[Stmt]:
+            nonlocal last, early
+            outer, self.only = self.only, None
+            try:
+                return fill()
+            finally:
+                self.only = outer
+
+        def fill() -> list[Stmt]:
+            nonlocal last, early
+            out: list[Stmt] = []
+            word = ""
+            e, new = self.holder_value(t, out)
+            last = e.text
+            keep(new, True)
+            if direct and not self.known_bugs:
+                early = set(self.vars)
+            out.append(self.line(
+                f"let {k}: {t.name} = {e.text}", lambda env: env.__setitem__(k, Ref([e.run(env)], 0))
+            ))
+            if self.r.random() < 0.3:
+                use = self.feed(k, t)
+                word = self.r.choice(["defer", "errdefer"]) if self.fail_to else "defer"
+                out.append(Stmt(lambda ind: [f"{ind}{word} {{ {use.text('')[0]} }}"], use.run, deferred=word))
+                early = early or set(self.vars)
+            for _ in range(self.r.randint(1, 4)):
+                out += self.r.choice([
+                    rebind, rebind, whole, take, put, lambda: [self.feed(k, t)],
+                    lambda: self.stmts(1, depth + 1),
+                ])()
+            writable = [
+                (p, u) for ps in held.values() for p in ps for q, u in self.places("read", lambda u: u.cloneable)
+                if p == q and self.vars[p.split(".")[0]].kind in ("own", "mut")
+            ]
+            if writable:
+                p, u = self.r.choice(writable)
+                out.append(self.hole("write_under_view", f"{p} = {self.literal(u, 2, True).text}"))
+            short: list[Stmt] = []
+            e2, new2 = self.holder_value(t, short, fresh=True)
+            if new2:
+                lines = [ln for s in short for ln in s.text("    ")]
+                out.append(self.hole("view_escapes", "{", *lines, f"    {k} = {e2.text}", "}"))
+                if word == "defer":
+                    out.append(self.hole("view_escapes", *(ln.strip() for ln in lines), f"{k} = {e2.text}"))
+            return out + [self.feed(k, t)]
 
         return [self.block(self.scoped(make))]
 

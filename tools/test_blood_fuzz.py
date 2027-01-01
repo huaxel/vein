@@ -88,6 +88,12 @@ ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
             kinds |= {h.hole for h in case.program.holes()}
         self.assertEqual(kinds, set(bf.blood_fuzz_typed.HOLE_RULES))
 
+    def test_typed_programs_keep_views_in_structs_and_enums(self) -> None:
+        src = "\n".join(bf.blood_fuzz_typed.generate(seed, "t").helpers() for seed in range(60))
+        self.assertRegex(src, r"struct H\d+_t \{[^}]*: view ")
+        self.assertRegex(src, r"struct H\d+_t \{[^}]*: \[")
+        self.assertRegex(src, r"enum K\d+_t \{.*: view ")
+
     def test_model_unwinds_like_blood(self) -> None:
         t = bf.blood_fuzz_typed
         log: list[str] = []
@@ -194,6 +200,7 @@ ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
         self.assertEqual(sum(st[k] for k in bf.OUTCOMES), 30)
         self.assertEqual(st["findings"], 1)
         self.assertGreater(st["duplicate_findings"], 0)
+        self.assertEqual(len(st["duplicate_summaries"]), st["duplicate_findings"])
         self.assertGreater(st["rejected_expected"], 0)
 
     def test_failure_signature_normalizes_numbers(self) -> None:
