@@ -569,8 +569,27 @@ def main():
                 except json.JSONDecodeError:
                     return {}
 
-            small = device_bench([128, 128, 128], 16)
-            mid = device_bench([256, 256, 256], 16)
+            # Contention on a shared host only ever adds device time, so the
+            # fastest attempt is the best estimate of the true cost. Repeat the
+            # pair until the ratio holds or the attempts run out: this removes
+            # the false reds this check produced while another process held the
+            # GPU (3.13x, 1.46x and 0.8x at load 5-32) without weakening it,
+            # because a unit error is off by about 1000x on every attempt.
+            tries = max(1, int(os.environ.get("VEIN_TIMING_TRIES", "6")))
+            small, mid = {}, {}
+            for attempt in range(tries):
+                bs = device_bench([128, 128, 128], 16)
+                bm = device_bench([256, 256, 256], 16)
+                if bs.get("median_us") and (not small or bs["median_us"] < small["median_us"]):
+                    small = bs
+                if bm.get("median_us") and (not mid or bm["median_us"] < mid["median_us"]):
+                    mid = bm
+                if not (small and mid):
+                    continue
+                if mid["median_us"] / small["median_us"] >= 4.0:
+                    break
+            if tries > 1:
+                print("      device timing: %d attempt(s)" % (attempt + 1))
             gpu_s = small.get("median_us")
             gpu_m, wall_m = mid.get("median_us"), mid.get("wall_median_us")
             # A unit error shows up as ~1/1000 of the wall clock, so the floor
