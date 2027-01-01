@@ -592,6 +592,15 @@ Design, measured results and limits in
   `VEIN_BLOOD_DENSEF16` opt in); only the padded `mix_out` dense_f16 path from
   1,024 tokens stays on Blood, where it is 1.09-1.14x. Table in
   `gufo_host/README.md`, "Blood or Gufo per call".
+- **Landed 2027-01-01 — route speed check:** `just routes-verify`
+  (`blood_gpu/verify_routes.sh`, `blood_gpu/native/route_bench.cpp`) times every
+  `gk_*` call the host can route twice, against the Gufo function behind it, in
+  interleaved ABBA rounds, and fails when the default is slower (median and
+  upper quartile under 0.97), when the outputs differ by more than 1% of the peak
+  value, when a call that should use Blood has it declined, or when the A/A
+  control is more than 3% from 1. Each kernel kept off for being slower is turned
+  back on with its opt-in and must be caught, so the lane cannot pass by grading
+  Gufo. 50 cases pass on gfx1151 with three controls caught.
 - **Open — the shorter batches:** at 4,096 tokens in one call the routing
   change is inside noise (1,235.8 against 1,237.2 ms) because every switched
   call is within 2% at that length. The server prefills in 512-row slices, where

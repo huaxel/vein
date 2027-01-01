@@ -1074,6 +1074,16 @@ rounds, A/A control within 0.3%; above 1 means Blood is faster):
 `gk_small_f16` outputs are bit-identical either way. The others differ from
 Gufo by F16 rounding in a few values per 10,000 or fewer.
 
+`just routes-verify` (`blood_gpu/verify_routes.sh`) enforces the column above.
+It times the production `gk_*` entry point against the Gufo function behind it,
+24 interleaved rounds per case, and fails when the default route is slower
+(median and upper quartile both under 0.97), when the two disagree by more than
+1% of the peak value, when a call that should use Blood has it declined, or when
+the run is too noisy to judge (A/A further than 3% from 1). It also proves it can
+fail: every kernel kept off for being slower is switched back on with its opt-in
+and has to be caught. On 2027-01-01, 50 cases pass on gfx1151 and all three
+controls are caught.
+
 On Qwen4-35B-A3B Q4_K_XL at 4,096 tokens in one call, the whole prefill is
 1,235.8 ms with these defaults against 1,237.2 ms with the Blood dense kernels
 on, i.e. inside run-to-run noise. That is what the table predicts: at 4,096

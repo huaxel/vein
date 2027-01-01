@@ -55,6 +55,20 @@ directory with a gap produces a *passing* line that graded the fallback. Three
 kernels were absent from that directory, which is how the Q5_K gate layer went
 unverified while the lane reported `fails=0`.
 
+Speed needs its own lane: `verify_routes.sh KERNELS HOST` (`just routes-verify`,
+remote variant `routes-verify-remote`) reads `native/route_bench.cpp` and times
+every `gk_*` entry point `gufo_host/shim.cpp` routes, against the Gufo function
+behind it, in 24 interleaved ABBA rounds. It fails when the default route is
+slower than Gufo's (median and upper quartile both below 0.97), when the outputs
+differ by more than 1% of the peak value, when a call the host should send to
+Blood is declined, or when the A/A control is further than 3% from 1. Every
+kernel kept off for being slower is switched back on with its `VEIN_BLOOD_*`
+opt-in and has to be caught, so the lane cannot pass by quietly grading Gufo.
+Bit-for-bit parity between the two paths does not make a route acceptable: that
+is how Blood `hcmix_to`, `w8a8_hcdown_wmma`, `w8a8gemm_wmma` and
+`q8f16reg_wmma` were all merged as defaults while slower than the kernels they
+replaced.
+
 ## Tuning spaces (`knobs.blood`, `tools/vein_tune.py`)
 
 A kernel package may carry a generated `knobs.blood` holding its tuning values as
