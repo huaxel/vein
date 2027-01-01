@@ -567,14 +567,12 @@ Design, measured results and limits in
   every feasible config through `blood_gpu/check_spills` and the schema gate,
   caches artifacts by content hash, and lints kernel structure for pinned
   tuning values. `f32gemm` is parameterized end to end (codegen-identical at its
-  default config); 4 of 18 configurations are feasible, bounded by std.gpu's
-  4096 B `smem` window and by `tile_m >= tile_n`. `just space-verify` runs each
+  default config); 8 of 18 configurations are feasible, bounded by `tile_m >=
+  tile_n` and the 1024-thread workgroup cap. `just space-verify` runs each
   feasible SPIR-V variant on a Vulkan device and compares bit for bit (passes on
   an Apple M5 through KosmicKrisp). `just check` runs the lint and the unit tests
   but not `space-verify`, which needs a device. `vein blood-f32gemm` takes the
   variant's tiles as arguments.
-- **Open — wider tiles:** stage through the 16 KiB `smem16` window so 32x32 and
-  64x16 become feasible; this changes the baseline kernel's codegen.
 - **Open — HSACO numeric gate and timing:** the runner exists but has not been run on
   a gfx1151 host: `just space-verify f32gemm --target rocm:gfx1151 --bench`. Then
   have `vein-verify` refuse promotion of a tuned variant without it.

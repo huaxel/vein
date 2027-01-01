@@ -105,32 +105,38 @@ compiler version — not by mtime, so a reverted experiment returns instantly.
 
 `f32gemm` is the row-major f32 GEMM probe (`y[m,n] = sum_k a[m,k] * w[n,k]`). Its
 knobs are `tile_m` and `tile_n` (tier 1) and `assume_multiple` (tier 2); `threads`,
-`log2_tile_n` and `lds_bytes` are derived. 18 combinations, 4 feasible on both
-targets:
+`log2_tile_n`, `lds_bytes` and `wide_smem` are derived. 18 combinations, 8 feasible
+on both targets:
 
 ```
 tile_m=16 tile_n=16 assume_multiple=False   ok  vgpr=33 sgpr=17 lds=12288B priv=0B spill=(v:0,s:0)
 tile_m=16 tile_n=16 assume_multiple=True    ok  vgpr=48 sgpr=14 lds=12288B priv=0B spill=(v:0,s:0)
 tile_m=32 tile_n=16 assume_multiple=False   ok  vgpr=33 sgpr=17 lds=12288B priv=0B spill=(v:0,s:0)
 tile_m=32 tile_n=16 assume_multiple=True    ok  vgpr=48 sgpr=14 lds=12288B priv=0B spill=(v:0,s:0)
-saturated: tile_m=64, tile_n=32, tile_n=64
+tile_m=32 tile_n=32 assume_multiple=False   ok  vgpr=41 sgpr=17 lds=24576B priv=0B spill=(v:0,s:0)
+tile_m=32 tile_n=32 assume_multiple=True    ok  vgpr=87 sgpr=14 lds=24576B priv=0B spill=(v:0,s:0)
+tile_m=64 tile_n=16 assume_multiple=False   ok  vgpr=33 sgpr=17 lds=24576B priv=0B spill=(v:0,s:0)
+tile_m=64 tile_n=16 assume_multiple=True    ok  vgpr=48 sgpr=15 lds=24576B priv=0B spill=(v:0,s:0)
+saturated: tile_n=64
 ```
 
-- **The shared-memory budget is 4096 B.** `smem_*` addresses `__blood_gpu_smem`,
-  a `[1024 x i32]` array on both targets (visible in `blood build --emit ir`). The
-  12288 B in the HSACO metadata is that array plus an 8192 B trap-slot table, so
-  group-segment size is not a staging budget. 32x32 and 64x16 stage 8192 B: they
-  compile, pass the resource gate, and return wrong answers.
+- **The staging window is the compiler's.** `smem_*` addresses a `[1024 x i32]`
+  array (4096 B) and `smem16_*` a `[4096 x i32]` array (16384 B), on both targets
+  (visible in `blood build --emit ir`). `WIDE_SMEM` picks `smem16` only for tiles
+  that overflow `smem`, 32x32 and 64x16, so smaller tiles keep their code and
+  footprint. HSACO metadata adds an 8192 B trap-slot table to the window, so
+  group-segment size is not a staging budget: staging 32x32 through `smem`
+  compiles, passes the resource gate, and returns wrong answers.
 - **`tile_m >= tile_n` is a correctness condition.** Each thread stages one W
   element per k-step, so a 16x32 tile leaves half of its W rows unstaged. It also
   compiles and passes the resource gate.
-- **Doubling `tile_m` costs no registers**, and **`assume_multiple` raises VGPR
-  33 -> 48**. Whether either is faster needs a benchmark.
+- **`tile_m` costs no VGPRs; `tile_n` does** (33 -> 41 at 32x32), and
+  **`assume_multiple` raises VGPR** 33 -> 48, or 41 -> 87 at 32x32. Whether any of
+  them is faster needs a benchmark.
 
-Run on an Apple M5, those three shapes fail the bit comparison with their
-constraints removed, and the 4 feasible configurations pass every shape in the
-schema's `verify` block. The window is what keeps this space small: larger tiles
-need a structural change, such as staging through the 16 KiB `smem16` window.
+On an Apple M5 all 8 feasible configurations pass every applicable shape in the
+schema's `verify` block. Tiles above 1024 elements hit the per-workgroup thread
+cap, so going further needs more than one output element per thread.
 
 ## What the lint enforces
 

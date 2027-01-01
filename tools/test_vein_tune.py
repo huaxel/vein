@@ -27,7 +27,7 @@ def hand_feasible(tile_m, tile_n):
         and read <= staged
         and threads <= 1024
         and threads % 32 == 0
-        and max(staged | read) < 1024  # std.gpu smem is [1024 x i32]
+        and max(staged | read) < 4096  # std.gpu smem16 is [4096 x i32]
     )
 
 
@@ -91,21 +91,26 @@ class FeasibilityTests(unittest.TestCase):
         self.assertEqual(space.feasible("rocm:gfx1151"), expected)
 
     def test_tiles_that_compile_but_compute_wrong_answers_are_rejected(self):
-        # Each of these builds cleanly and fails on a device (see docs/tuning-space.md).
-        for tile_m, tile_n, want in ((16, 32, ["w_tile_staged"]),
-                                     (32, 32, ["lds_fits"]),
-                                     (64, 16, ["lds_fits"])):
+        # Both build cleanly and fail on a device (see docs/tuning-space.md).
+        for tile_m, tile_n in ((16, 32), (16, 64)):
             for target in self.space.targets:
                 with self.subTest(tile=(tile_m, tile_n), target=target):
                     violations = self.space.violations(
                         {"tile_m": tile_m, "tile_n": tile_n, "assume_multiple": False}, target)
-                    self.assertEqual([v["constraint"] for v in violations], want)
+                    self.assertEqual([v["constraint"] for v in violations], ["w_tile_staged"])
+
+    def test_wide_window_is_selected_exactly_when_smem_overflows(self):
+        # smem is [1024 x i32] and staging takes two i32 slots per thread.
+        for config in self.space.feasible("rocm:gfx1151"):
+            wide = 2 * config["tile_m"] * config["tile_n"] > 1024
+            with self.subTest(config=config):
+                self.assertIn("pub const WIDE_SMEM: bool = %s\n" % str(wide).lower(),
+                              vt.knobs_blood(self.space, config))
 
     def test_thread_cap_rejects_oversubscribed_groups(self):
         violations = self.space.violations(
-            {"tile_m": 32, "tile_n": 64, "assume_multiple": True}, "rocm:gfx1151")
-        self.assertEqual([v["constraint"] for v in violations],
-                         ["w_tile_staged", "threads_in_group", "lds_fits"])
+            {"tile_m": 64, "tile_n": 32, "assume_multiple": True}, "rocm:gfx1151")
+        self.assertEqual([v["constraint"] for v in violations], ["threads_in_group"])
 
     def test_domain_violation_is_reported(self):
         ok, messages = vt.validate(
@@ -130,9 +135,9 @@ class ManifestTests(unittest.TestCase):
         m = vt.manifest(space, "rocm:gfx1151")
         self.assertEqual(m["kernel"], KERNEL)
         self.assertEqual(m["symbol"], "k_f32gemm_kernel")
-        self.assertEqual(m["feasible_count"], 4)
+        self.assertEqual(m["feasible_count"], 8)
         self.assertEqual(m["combinations"], 18)
-        self.assertEqual(m["rejected_count"], 14)
+        self.assertEqual(m["rejected_count"], 10)
         self.assertEqual(m["knobs"]["tier1"], {"tile_m": [16, 32, 64], "tile_n": [16, 32, 64]})
         self.assertEqual(m["knobs"]["tier2"], {"assume_multiple": [False, True]})
         self.assertEqual({c["id"] for c in m["constraints"]},
@@ -347,7 +352,7 @@ class SweepReportTests(unittest.TestCase):
         space = space_for()
         with tempfile.TemporaryDirectory() as tmp:
             report = vt.sweep(space, "rocm:gfx1151", build=False, cache=Path(tmp))
-        self.assertEqual(report["config_count"], 4)
+        self.assertEqual(report["config_count"], 8)
         self.assertEqual(report["ok_count"], 0)
         self.assertTrue(all(c["status"] == "unbuilt" for c in report["configs"]))
         self.assertIsNone(report["timing"])
@@ -363,8 +368,9 @@ class SweepReportTests(unittest.TestCase):
         tile_n = {v["value"]: v for v in rows["tile_n"]["values"]}
         self.assertEqual(tile_n[64]["feasible_configs"], 0)
         self.assertIn("lds_fits", tile_n[64]["blocked_by"])
-        self.assertEqual(tile_n[16]["feasible_configs"], 4)
-        self.assertEqual(rows["tile_n"]["max_feasible"], 16)
+        self.assertEqual(tile_n[16]["feasible_configs"], 6)
+        self.assertEqual(tile_n[32]["feasible_configs"], 2)
+        self.assertEqual(rows["tile_n"]["max_feasible"], 32)
 
     def test_vgpr_cap_rejects_on_measurement(self):
         outcomes = [
@@ -389,7 +395,7 @@ class VerifyTests(unittest.TestCase):
         self.assertIn(((33, 17, 50), [2, 2]), cases(32, False))
         self.assertIn(((96, 80, 128), [5, 3]), cases(32, False))
         self.assertEqual([s for s, _ in cases(32, True)],
-                         [(32, 16, 16), (64, 64, 64), (96, 80, 128)])
+                         [(32, 16, 16), (64, 64, 64), (96, 80, 128), (128, 96, 64)])
 
     def test_every_feasible_config_has_a_case(self):
         for config in self.space.feasible("vulkan:spirv"):
@@ -416,7 +422,8 @@ class VerifyTests(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertIn("v0 33 17 50 2 3 256", calls)
         self.assertIn("v2 33 17 50 2 2 512", calls)
-        self.assertIn("--bench 48 64 64 64 v0 4 4 256 v1 4 4 256 v2 4 2 512 v3 4 2 512", calls)
+        self.assertIn("--bench 48 64 64 64 v0 4 4 256 v1 4 4 256 v2 4 2 512 v3 4 2 512 "
+                      "v4 2 2 1024 v5 2 2 1024 v6 4 1 1024 v7 4 1 1024", calls)
         # A runner that accepts everything fails the negative control.
         report, calls = self.run_rocm("exit 0", bench=True)
         self.assertFalse(report["ok"])

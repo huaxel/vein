@@ -31,8 +31,9 @@
     }
   },
   "limits": {
-    "smem_scratch_bytes": 4096,
-    "note": "std.gpu's smem_* window is __blood_gpu_smem, [1024 x i32] on both targets (read from --emit ir). The 12288 B group segment in the HSACO metadata is this window plus an 8192 B trap-slot table, so it is not a staging budget."
+    "smem_bytes": 4096,
+    "smem16_bytes": 16384,
+    "note": "std.gpu's smem_* window is [1024 x i32] and smem16_* is [4096 x i32] on both targets (read from --emit ir). The kernel uses smem16 only when the staging does not fit in smem. HSACO group-segment metadata adds an 8192 B trap-slot table to the window, so it is not a staging budget."
   },
   "knobs": [
     {
@@ -91,6 +92,13 @@
       "tier": 1,
       "type": "int",
       "expr": "2 * threads * 4"
+    },
+    {
+      "name": "wide_smem",
+      "blood": "WIDE_SMEM",
+      "tier": 1,
+      "type": "bool",
+      "expr": "lds_bytes > limit.smem_bytes"
     }
   ],
   "constraints": [
@@ -116,8 +124,8 @@
     },
     {
       "id": "lds_fits",
-      "expr": "lds_bytes <= limit.smem_scratch_bytes",
-      "msg": "A and W staging (one f32 each per thread) exceeds std.gpu's 4096 B smem window, so the tile would index past the array"
+      "expr": "lds_bytes <= limit.smem16_bytes",
+      "msg": "A and W staging (one f32 each per thread) exceeds std.gpu's 16384 B smem16 window, so the tile would index past the array"
     }
   ],
   "resource_gate": {
@@ -183,6 +191,11 @@
         "m": 96,
         "n": 80,
         "k": 128
+      },
+      {
+        "m": 128,
+        "n": 96,
+        "k": 64
       },
       {
         "m": 33,

@@ -11,6 +11,7 @@ pub const TILE_M: i32 = 16
 pub const TILE_N: i32 = 16
 pub const THREADS: i32 = 256
 pub const LOG2_TILE_N: i32 = 4
+pub const WIDE_SMEM: bool = false
 
 /// Tier 2 (branch-pruning specialization constant; folded per config on ROCm, pipeline constant on Metal/Vulkan):
 /// - assume_multiple: drop bounds predication; only valid when the caller guarantees the shape invariants
