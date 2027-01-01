@@ -293,7 +293,8 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   for bit.
 - `k_f32gemm`: tiled scalar f32 GEMM `y[m,n] = sum_k a[m,k]*w[n,k]`, 16x16
   output tile per 256-thread workgroup, 16x16 f32 A and W tiles staged in
-  shared memory (skew = 256), two barriers per K step. Each product and add
+  shared memory (W at offset 256, rows 17 slots apart to spread reads over the
+  banks), two barriers per K step. Each product and add
   is exact and uncontracted (`NoContraction` in SPIR-V), accumulated in
   ascending k order: bit-for-bit identical to the host reference.
 - `k_rmsnorm`: row-wise RMSNorm over 256-wide rows (`y[r,k] = x[r,k] * (1 / sqrt(mean(x^2) + eps)) * w[k]`).
@@ -781,7 +782,7 @@ array (`group_segment_fixed_size`, 1024 i32; tree kernels only touch the first
 All kernels use wavefront 32 with no spills; blocksum: 4 VGPR / 10 SGPR and 9 `s_barrier`;
 blocksum_wave: 10 VGPR / 10 SGPR and 2 `s_barrier`; i8gemm: 32 VGPR / 22 SGPR
 and 2 `s_barrier`; f32sum: 2 `s_barrier` and one NoContraction `OpFAdd`;
-f32gemm: 33 VGPR / 17 SGPR, 2 `s_barrier`, 2 NoContraction float ops;
+f32gemm: 34 VGPR / 17 SGPR, 2 `s_barrier`, 2 NoContraction float ops;
 rmsnorm: 10 VGPR / 14 SGPR, 9 `s_barrier`, 18 NoContraction float ops;
 bf16gemm_wmma (2x2 K-loop): 83 VGPR / 18 SGPR, 4
 `v_wmma_f32_16x16x16_bf16`, 8 `global_load_b128` per K block, no spills; the

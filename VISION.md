@@ -78,7 +78,8 @@ measurement harness. A measured "do not build" is a valid outcome.
   Vulkan copy probe, prefix-cache probe, and the pinned Phase 0 ledger.
 - **Lead:** automated kernel search behind a sealed verifier, using real kernels
   from the hybrid MoE prefill path as targets.
-- **Strix Halo prefill:** level with Gufo on ROCm/HIP. Faster dense and MoE
+- **Strix Halo prefill:** level with Gufo 0.44.0 at 4,096 tokens on ROCm/HIP, and
+  behind the newer 0.45.0 at 1,024. Faster dense and MoE
   kernels alone can't reach 1.5x; the rest of the pass has to shrink too. The
   dense Qwen3.8 control must not regress.
 - **Later, only if a kernel win exists:** static graph specialization, packed

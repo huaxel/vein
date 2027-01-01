@@ -19,7 +19,9 @@ fn stage_ld(i: i32) -> f32 {
 /// Every feasible tile pair accumulates k in ascending order, so variants agree bit
 /// for bit. Each thread stages one element of A and one of W per k-step: A needs
 /// TILE_M rows and W needs TILE_N rows, so a tile with TILE_M < TILE_N would leave W
-/// rows unstaged (the space rejects it). `assume_multiple` only drops predication
+/// rows unstaged (the space rejects it). W rows are TILE_N + W_PAD slots apart: lanes
+/// read one column of W at a time, and a power-of-two stride would put those reads in
+/// the same few shared-memory banks. `assume_multiple` only drops predication
 /// that the caller guarantees is unnecessary.
 @overflow(wrap)
 @kernel("k_f32gemm_kernel")
@@ -41,14 +43,14 @@ pub fn k_f32gemm(a: u64, w: u64, y: u64, m: i32, n: i32, k: i32) {
         let alk: f32 = if ok_a { std.gpu.ld_f32(a, (row * k + kt + tc).to_u64()) } else { 0.0f32 }
         let wlk: f32 = if ok_b { std.gpu.ld_f32(w, (wrow * k + kt + tc).to_u64()) } else { 0.0f32 }
         stage_st(t, alk)
-        stage_st(THREADS + t, wlk)
+        stage_st(THREADS + tr * (TILE_N + W_PAD) + tc, wlk)
         std.gpu.sync()
         let ok_c = if ASSUME_MULTIPLE { true } else { row < m && col < n }
         if ok_c {
             let kk = 0i32
             while kk < TILE_N {
                 let av = stage_ld(tr * TILE_N + kk)
-                let bv = stage_ld(THREADS + tc * TILE_N + kk)
+                let bv = stage_ld(THREADS + tc * (TILE_N + W_PAD) + kk)
                 acc = acc + av * bv
                 kk += 1
             }
