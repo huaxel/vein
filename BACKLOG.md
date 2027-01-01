@@ -481,21 +481,23 @@ above:
   (36.22 vs 36.51 ms/step, 219.7 vs 216.8 agg t/s, identical first-session
   greedy tokens). Kill criterion triggered: no subset closes natural-prompt
   greedy parity (mask3 1/3, mask2 2/3, mask1 0/3); default stays Q8.
-- **`RF-16` / `RF-17` (Mac batched decode + ANE FFN offload):** implement
-  `B=2..8` batched Metal decode with batch-adaptive DFlash/MTP width
-  (`K=8` at `B=1`, `K=4` at `B=2`, `K<=2`/AR at `B=8`), followed by ANE FFN
-  offload for `B>=4` once MoE repacking (`RF-14`) lands.
+- **`RF-16` / `RF-17` (Mac batched decode + ANE FFN offload), parked:** batched
+  decode for `B=2..8` exists for Gemma-4 (E13) and Qwen3.6 (E13b). Batching
+  different prompts in the Qwen server was not kept (E16b: no gain at 3 requests,
+  20% at 8, 45-50% longer completion times). Not done: batch-adaptive DFlash/MTP
+  width, the Splash comparison, and ANE FFN offload for `B>=4` (also listed as
+  E14).
 - **`RF-18` (New-model roofline intake gate):** run hardware probes +
   `vein roofline` + pinned baseline comparison before writing model-specific
   kernels for any future architecture or accelerator.
 
 ### 16. Research experiment queue
 
-Longer-horizon, cross-platform, and compiler research bets (protected-driver
-fused multi-op subgraph hill-climbing on `gfx1151`/Metal, and autonomous
-adversarial fuzzing + delta-shrinking for Blood's ownership/effect checker and
-VM/LLVM/GPU backends) are tracked in
-[`docs/research-experiments.md`](docs/research-experiments.md).
+Goals and priorities are in [`docs/research.md`](docs/research.md).
+Longer-horizon, cross-platform, and compiler research bets (an automated kernel
+search campaign on `gfx1151`, and autonomous adversarial fuzzing +
+delta-shrinking for Blood's ownership/effect checker and VM/LLVM/GPU backends)
+are tracked in [`docs/research-experiments.md`](docs/research-experiments.md).
 
 ### 17. Verification harness and autonomous hill-climb
 
