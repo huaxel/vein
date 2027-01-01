@@ -578,10 +578,14 @@ Design, measured results and limits in
   More tile sizes for this kernel are not worth pursuing without a structural change.
 - **Open — promotion gate:** have `vein-verify` refuse a tuned variant that has not
   passed `just space-verify <kernel> --target rocm:gfx1151`.
-- **Open — production adoption:** port the tier-1 tile set to a weight-bearing
-  kernel (`bf16gemm_wmma`, `f16gemm_wmma`, `w8a8gemm_wmma`) with a numeric gate on
-  gfx1151 before any tuning claim; those kernels need WMMA fragment shaping per
-  tile, not just index arithmetic.
+- **Open — production adoption:** start with `hcmix_to`. `bf16gemm_wmma` is not
+  launched by the host. Blood's `hcmix_to` takes 1.4-1.8x Gufo's time, so the host
+  defaults to Gufo (table in `gufo_host/README.md`). A 64-hidden tile with Gufo's
+  prefetch and launch order was bit-identical and 11-18% faster, still 1.3-1.6x
+  Gufo's time. Cheaper division, LDS bank-free strides, two K blocks per barrier
+  and larger token groups did not help; LDS-only fences gave 1-3%.
+- **Open — confirm on the full model:** compare Qwen4 pp4096 with and without
+  `VEIN_BLOOD_HCMIX=1` (needs about 21 GB of free GPU memory).
 - **Open — Metal and SPIR-V tiers:** Blood has no Metal/AIR backend, so Metal
   needs generated MSL with `[[function_constant]]` declarations; the SPIR-V path
   re-specializes per config today and has no `OpSpecConstant` plumbing. The

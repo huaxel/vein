@@ -297,9 +297,26 @@ std::int32_t gk_dense_f16(const void* w, const H* x, F* out, std::uint64_t n, st
   }
   return q::DenseF16Gemm(w, x, out, n, m, k, g_stream, stride) ? 0 : -1;
 }
+// Blood kernels measured slower than Gufo's stay off unless asked for; timings
+// are in README.md, "Blood or Gufo per call".
+static bool OptIn(const char* name) {
+  const char* v = std::getenv(name);
+  return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+static bool BloodHcMix() {
+  static const bool on = OptIn("VEIN_BLOOD_HCMIX");
+  return on;
+}
+static bool BloodHcDown() {
+  static const bool on = OptIn("VEIN_BLOOD_HCDOWN");
+  return on;
+}
+// Below this many tokens Gufo's 64-token tile wins; the outputs are identical.
+constexpr std::uint64_t kBloodSmallF16MinTokens = 1024;
 std::int32_t gk_small_f16(const void* w, const H* x, F* out, std::uint64_t n, std::uint64_t m,
                           std::uint64_t k) {
-  const int bs = blood_small_f16(w, x, out, n, m, k, g_stream);
+  const int bs =
+      n >= kBloodSmallF16MinTokens ? blood_small_f16(w, x, out, n, m, k, g_stream) : 0;
   if (bs == 1) return 0;
   if (bs < 0) return -1;
   return q::UnquantizedF16Gemm(w, x, out, n, m, k, g_stream) ? 0 : -1;
@@ -388,15 +405,16 @@ std::int32_t gk_expand_res16(const std::uint16_t* src, F* dst, std::uint64_t cou
   return FinishLaunch();
 }
 std::int32_t gk_hc_down(const void* w, const void* xn_q8, H* out, std::uint32_t n) {
-  const int bw = blood_w8a8_hcdown(w, xn_q8, out, n, kRank, kHc, g_stream);
+  const int bw = BloodHcDown() ? blood_w8a8_hcdown(w, xn_q8, out, n, kRank, kHc, g_stream) : 0;
   if (bw == 1) return 0;
   if (bw < 0) return -1;
   return q::HcDownF16Gemm(w, xn_q8, out, n, kRank, kHc, g_stream) ? 0 : -1;
 }
 std::int32_t gk_hc_mix(const void* up, const H* lo, const H* xn, H* mixed, void* mixed_q8,
                        std::uint32_t n) {
-  const int bh = blood_hcmix_f16(up, lo, xn, nullptr, mixed, mixed_q8, n, kHidden, kRank, 0u, 0u,
-                                 g_stream);
+  const int bh = BloodHcMix() ? blood_hcmix_f16(up, lo, xn, nullptr, mixed, mixed_q8, n, kHidden,
+                                                kRank, 0u, 0u, g_stream)
+                              : 0;
   if (bh == 1) return 0;
   if (bh < 0) return -1;
   return q::HcMixF16Gemm(up, lo, xn, nullptr, nullptr, mixed, mixed_q8, nullptr, n, kHidden, kRank,
@@ -460,8 +478,9 @@ std::int32_t gk_dense_bf16(const void* w, const void* x, F* out, std::uint64_t n
 // mixed and mixed_q8 may be null; the inject partials come from the combine.
 std::int32_t gk_hc_mix_to(const void* up, const H* lo, const H* xn, F* mixed, H* mixed_half,
                           void* mixed_q8, std::uint32_t n) {
-  const int bh = blood_hcmix_f16(up, lo, xn, mixed, mixed_half, mixed_q8, n, kHidden, kRank, 0u,
-                                 0u, g_stream);
+  const int bh = BloodHcMix() ? blood_hcmix_f16(up, lo, xn, mixed, mixed_half, mixed_q8, n, kHidden,
+                                                kRank, 0u, 0u, g_stream)
+                              : 0;
   if (bh == 1) return 0;
   if (bh < 0) return -1;
   return q::HcMixF16Gemm(up, lo, xn, nullptr, mixed, mixed_half, mixed_q8, nullptr, n, kHidden,

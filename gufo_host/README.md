@@ -1045,12 +1045,30 @@ faster); served 8x385-token burst prompt phase 1010-1024 -> 977-987 ms
 most Qwen4 shapes; see `blood_gpu/README.md` and `native/dense_regw_bench.cpp`.
 
 
+### Blood or Gufo per call
+
+`shim.cpp` uses a Blood kernel only where it is at least as fast as Gufo's. Blood
+time relative to Gufo through the same `gk_*` entry points, on a Radeon 8060S
+with synthetic Qwen4-shaped inputs (2027-01-01, above 1 means Blood is faster):
+
+| Call | 128 tokens | 1,024 | 4,096 | Default |
+|---|---:|---:|---:|---|
+| `gk_hc_mix_to`, F16 output | 0.72 | 0.67 | 0.64 | Gufo (`VEIN_BLOOD_HCMIX=1` for Blood) |
+| `gk_hc_mix_to`, F16 + Q8 output | 0.66 | 0.56 | 0.57 | Gufo (same switch) |
+| `gk_hc_down` | 0.49 | 1.03 | 0.86 | Gufo (`VEIN_BLOOD_HCDOWN=1` for Blood) |
+| `gk_small_f16`, router 257x2048 | 0.76 | 1.11 | 1.05 | Blood from 1,024 tokens |
+| `gk_small_f16`, `ssm_ab` 64x2048 | 0.73 | 1.24 | 1.28 | Blood from 1,024 tokens |
+
+`gk_small_f16` outputs are bit-identical either way. The other two differ from
+Gufo by F16 rounding in a few values per 10,000 or fewer. The effect on full-model
+prefill time has not been measured.
+
 ### HcMix prefill kernel (`hcmix_to`)
 
 `VEIN_BLOOD_DENSE_DIR` can also contain `hcmix_to.hsaco` (built by
 `blood_gpu/build_pure.sh`). The launcher validates the 68-byte kernarg ABI and
-routes `gk_hc_mix_to` / `gk_hc_mix` to the pure-Blood fused four-stream
-gate/SiLU + F32/F16/tiled-Q8 epilogue kernel when the Gufo shape contract holds
+with `VEIN_BLOOD_HCMIX=1` routes `gk_hc_mix_to` / `gk_hc_mix` to the pure-Blood
+fused four-stream gate/SiLU + F32/F16/tiled-Q8 epilogue kernel when the Gufo shape contract holds
 (`n >= 96`, `hidden % 64 == 0`, `rank % 32 == 0`, non-null `up`/`low_rank`/`xn`
 and at least one output). It otherwise falls back to Gufo's `HcMixF16Gemm`.
 Parity against pinned Gufo on Qwen4 shapes (`hidden=2048`, `rank=256`) is
@@ -1060,11 +1078,11 @@ Parity against pinned Gufo on Qwen4 shapes (`hidden=2048`, `rank=256`) is
 
 `VEIN_BLOOD_DENSE_DIR` can also contain `f16gemm_wmma.hsaco` (built by
 `blood_gpu/build_pure.sh`). The launcher validates the 36-byte kernarg ABI and
-routes `gk_small_f16` (router [257x2048] and ssm_ab [64x2048] on prefill, plus
-decode small projections) to the pure-Blood 64x128 tile when `k % 32 == 0`;
+routes `gk_small_f16` (router [257x2048] and ssm_ab [64x2048]) to the pure-Blood 64x128 tile when `k % 32 == 0` and
+the batch has at least 1,024 tokens;
 unsupported shapes or a missing kernel fall back to Gufo's
 `UnquantizedF16Gemm`. The kernel is bit-identical to Gufo on all tested shapes
-(including `64x4096x2048` and `257x4096x2048`) and faster in same-window
+(including `64x4096x2048` and `257x4096x2048`) and faster at 4,096 tokens in same-window
 paired runs (router 0.236 vs 0.254 ms, ssm_ab 0.067 vs 0.089 ms on gfx1151).
 
 ### W8A8 prefill kernel (`w8a8gemm_wmma`)
