@@ -92,6 +92,11 @@ clamped to 1..40; invalid values mean 4). Larger values shorten the wait for a
 new prompt's first token and lengthen the token gaps of requests already
 decoding.
 
+Waiting prompts are admitted longest wait first. If the first one cannot share a
+packed pass (under 96 or over 4,096 tokens, a cached prefix, or a snapshot to
+capture), it uses the per-request path. No new packed pass starts until that
+finishes, and prompts that are waiting meanwhile use the per-request path too.
+
 Measured on `gfx1151` on 2027-01-01 with Qwen4-35B-A3B Q4_K_XL and DFlash2: 90 s
 of continuous mixed load (about 140- and 1,750-token prompts) at 4 / 8 requests
 in flight. Setting 1 was run twice; the others once.

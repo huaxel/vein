@@ -309,11 +309,11 @@ is a proposal, not a measured claim; pick them by expected value and keep
   prefill burst, error and truncation accounting) run in `just check`;
   definitions, limits and the real-run commands are in
   [`docs/serving-bench.md`](docs/serving-bench.md). The first-token
-  wait it exposed led to `VEIN_PACK_LAYERS` (default 4). Open: prompts
-  outside 96..4,096 tokens starve under load, because `m_admit_pending` starts
-  another packed pass whenever a packable prompt is pending (a 93-token prompt
-  waited 16.2 s while 31 later requests overtook it). A fix needs an age or turn
-  limit.
+  wait it exposed led to `VEIN_PACK_LAYERS` (default 4). Prompts
+  outside 96..4,096 tokens used to starve under load (a 93-token prompt waited
+  16.2 s while 31 later requests overtook it); admission now takes the longest
+  wait first. Open: measure it on `gfx1151`, including the throughput cost when
+  long or snapshotting prompts reach the front and pause packing.
 - **Smaller/format-specific:** `qwen3.blood` (MIT) removes redundant MLX 4-bit
   scale+bias metadata losslessly (5.6% fewer bytes read/token); useful only if
   vein adds its own packed formats where metadata is derivable, not for

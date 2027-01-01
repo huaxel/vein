@@ -24,6 +24,71 @@ pub fn pack_eligible(base: u64, n_prompt: u64, total: u64) -> bool {
         && total + n_prompt <= MAX_TOKENS
 }
 
+/// A request waiting for prefill. `packable` is false when it needs the chunked
+/// path for a reason other than its length, such as a mid-prompt snapshot.
+@derive(Copy, Eq)
+pub struct Waiting {
+    pub slot: u64
+    /// Arrival time; lower has waited longer. Ties go to the earlier entry.
+    pub since: u64
+    pub base: u64
+    pub n_prompt: u64
+    pub packable: bool
+}
+
+/// Choose what to prefill next. Fills `group` with the slots of one packed pass, or
+/// `chunked` with slots for the per-slot path, and never both. The request that has
+/// waited longest is always chosen, so no stream of later arrivals can starve it.
+/// The rest of a pass is filled in arrival order, skipping prompts that do not fit.
+pub fn admit(waiting: [Waiting], allow_pack: bool, min_group: u64, mut group: Vec<u64>, mut chunked: Vec<u64>) {
+    group.clear()
+    chunked.clear()
+    let order: Vec<u64> = Vec.new()
+    while order.len() < waiting.len() {
+        let best = waiting.len()
+        let i: u64 = 0
+        while i < waiting.len() {
+            let taken = false
+            let k: u64 = 0
+            while k < order.len() {
+                if order[k] == i { taken = true }
+                k += 1u64
+            }
+            if !taken && (best == waiting.len() || waiting[i].since < waiting[best].since) {
+                best = i
+            }
+            i += 1u64
+        }
+        order.push(best)
+    }
+    if order.len() == 0u64 { return () }
+    if allow_pack {
+        let head = waiting[order[0]]
+        if !head.packable || !pack_eligible(head.base, head.n_prompt, 0u64) {
+            // Only the oldest: the others can still share a pass after it.
+            chunked.push(head.slot)
+            return ()
+        }
+        let total: u64 = 0
+        let n: u64 = 0
+        while n < order.len() {
+            let w = waiting[order[n]]
+            if w.packable && pack_eligible(w.base, w.n_prompt, total) {
+                group.push(w.slot)
+                total += w.n_prompt
+            }
+            n += 1u64
+        }
+        if group.len() >= min_group { return () }
+        group.clear()
+    }
+    let c: u64 = 0
+    while c < order.len() {
+        chunked.push(waiting[order[c]].slot)
+        c += 1u64
+    }
+}
+
 /// Most packed layers one tick may run while decode is active; one full pass.
 pub const MAX_LAYERS_PER_TICK: u64 = 40
 /// Measured trade-off between first-token wait and token gaps; see docs/server-api.md.

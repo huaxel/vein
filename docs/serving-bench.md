@@ -175,10 +175,12 @@ layers per tick rise, and the default is now 4 (see
 [`server-api.md`](server-api.md#prefill-and-decode-interleaving-linux-rocm)). One
 short request in the short-only run waited 16.2 s and one at C=8 waited 8.9 s. Each
 had 93 tokens and was the only prompt under 96 tokens in its run; 31 and 9
-later requests got their first token before it. The code explains this:
-prompts under 96 tokens cannot join a packed pass, and `m_admit_pending`
-returns as soon as it starts one, so they wait until no packable prompt is
-pending. Prompts above 4,096 tokens follow the same rule, so the chunked run
-above may show long waits too. No scheduler fix has been tested.
+later requests got their first token before it. In these runs the server started
+another packed pass whenever a packable prompt was pending, and prompts outside
+96..4,096 tokens cannot join one, so they waited until none was left. The chunked
+run above may show long waits for the same reason.
+
+Admission now takes the longest-waiting prompt first (`vein.pack_policy.admit`).
+VM tests cover the rule; its effect on these numbers has not been measured.
 The host ran with Blood `w8a8_hcdown` disabled by a kernel ABI
 mismatch.
