@@ -24,6 +24,19 @@ pub fn pack_eligible(base: u64, n_prompt: u64, total: u64) -> bool {
         && total + n_prompt <= MAX_TOKENS
 }
 
+/// Most packed layers one tick may run while decode is active; one full pass.
+pub const MAX_LAYERS_PER_TICK: u64 = 40
+/// Measured trade-off between first-token wait and token gaps; see docs/server-api.md.
+pub const DEFAULT_LAYERS_PER_TICK: u64 = 4
+
+/// Packed layers to run this tick. Active decode waits for all of them, so more
+/// layers mean a shorter wait for the new prompt and longer token gaps for the
+/// others. An idle server steps one layer at a time to keep polling sockets.
+pub fn layers_per_tick(active: u64, configured: u64) -> u64 {
+    if active == 0u64 || configured == 0u64 { return 1u64 }
+    if configured > MAX_LAYERS_PER_TICK { MAX_LAYERS_PER_TICK } else { configured }
+}
+
 /// Configurable bounds for the finite model (`max_tokens` stands in for `MAX_TOKENS`,
 /// `min_prompt` for `MIN_PROMPT`). `m` carries configuration only.
 @derive(Copy, Eq)
