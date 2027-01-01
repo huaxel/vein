@@ -263,7 +263,8 @@ with a double-precision dequant reference computed inside
 `blood_gpu/native/run_native.cpp`.
 
 On 2027-01-01 that lane ran on `fram` (gfx1151, ROCm 7.2.4 from nixpkgs):
-**74 checks PASS, 0 FAIL**, including every kernel that carries the dequant.
+**74 checks PASS, 0 FAIL**, including the q4_K/q5_K/q6_K GEMM kernels and their
+f16 variants, the down-projection kernels, and the MoE chains.
 
 | Kernel | Shape | bad | max_err | max_mag |
 |---|---|---:|---:|---:|
