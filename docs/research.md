@@ -42,9 +42,9 @@ nothing. On M5, `vein` also converts some weights to Q4 on load. Sources:
 
 **State:** the verifier can tell a real speedup from noise, on public and sealed
 shapes, and the driver ranks candidates by it. On CPU test kernels it found a 2%
-gain every time and never reported one that wasn't there
-([evidence](../harness/README.md#evidence)). The search can't answer the question
-yet:
+gain every time. An identical kernel once won by 0.03%, so a win now also needs at
+least 0.5%; 300 repeats since then gave no false win. The search can't answer the
+question yet:
 
 - The search never sees sealed shapes. `seal.py` generates them outside the repo and
   `final.py` checks the winners once, afterwards. Code running as the same user can
