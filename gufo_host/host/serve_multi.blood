@@ -869,14 +869,14 @@ priv fn m_disk_max_from_mb(raw: str) -> u64 {
 }
 
 /// `VEIN_PACK_LAYERS`: packed layers per tick while decode is active. Unset or
-/// invalid means 1; `layers_per_tick` clamps the rest.
+/// invalid means the default; `layers_per_tick` clamps the rest.
 priv fn m_pack_layers(raw: str) -> u64 {
-    if raw.len() == 0u64 { return 1u64 }
+    if raw.len() == 0u64 { return vein.pack_policy.DEFAULT_LAYERS_PER_TICK }
     try {
         std.num.parse_u64(raw)?
     } catch {
-        std.Malformed { .. } => 1u64,
-        std.Overflow { .. } => 1u64,
+        std.Malformed { .. } => vein.pack_policy.DEFAULT_LAYERS_PER_TICK,
+        std.Overflow { .. } => vein.pack_policy.DEFAULT_LAYERS_PER_TICK,
     }
 }
 
@@ -4398,10 +4398,10 @@ test "m_pack_policy requires a pair when idle and allows one busy prompt" {
     assert !a3
 }
 
-test "m_pack_layers defaults to one and ignores bad input" {
-    assert m_pack_layers("") == 1u64
-    assert m_pack_layers("x") == 1u64
-    assert m_pack_layers("4") == 4u64
+test "m_pack_layers defaults to four and ignores bad input" {
+    assert m_pack_layers("") == 4u64
+    assert m_pack_layers("x") == 4u64
+    assert m_pack_layers("1") == 1u64
 }
 
 test "m_pack_eligible enforces fresh, length, and pass-budget bounds" {

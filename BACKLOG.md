@@ -99,8 +99,8 @@ wrapper count keeps growing.
   or fixed-width capture where the cache can hit.
 - **Overlap prefill with active decode:** busy-server fresh prompts now use
   the layer-incremental packed path too when no chunked slot prefill is running
-  (`allow_pack = prefilling == 0`, minimum group 1 while `active > 0`), so one
-  packed layer advances per loop tick and active decode runs every tick; idle
+  (`allow_pack = prefilling == 0`, minimum group 1 while `active > 0`), so `VEIN_PACK_LAYERS` packed
+  layers (default 4) advance per loop tick and active decode runs every tick; idle
   servers still require a group of two. Added the live regression
   `test_busy_packed_prefill_overlaps_active_decode` (prefilled buffers warmed so
   the assertion measures overlap rather than `alloc_bufs`). Admission policy
@@ -406,7 +406,7 @@ above:
 - **`RF-11` (continuous prefill/decode chunk mixing — DONE 2026-12-30,
   already implemented):** `m_prefill_step` advances one chunk
   (`PREFILL_SLICE`) or short suffix (`<96`) per tick while active slots
-  decode; packed prefill advances one layer per tick; cached suffix bases and
+  decode; packed prefill advances `VEIN_PACK_LAYERS` layers (default 4) per tick; cached suffix bases and
   `>4,096` prompts use the chunked path. Rebuilt current host, live
   `test_busy_packed_prefill_overlaps_active_decode` PASS (33.6 s; health max
   latency <0.35 s during 9.5k-token prefill). Mixed-load replenishing bench
