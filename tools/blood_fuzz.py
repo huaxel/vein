@@ -11,6 +11,10 @@ other families are templates with random parameters.
   `--asan` and `--release --asan`. All must agree with each other, and `typed`
   programs also with the model. Refusing a valid `typed` program is a finding.
 
+The GPU lanes live in `blood_fuzz_gpu.py` (SPIR-V on lavapipe, AMDGCN on
+`gfx1151`), which fuzzes compute kernels against its own model; see R02 in
+`docs/research-experiments.md`.
+
 There is no UBSan lane: Blood's `--ubsan` instruments only linked C/Obj-C and
 leaves Blood's own IR unchanged. `--self-test` feeds the oracle known-bad
 programs, including a use-after-free read by Blood code, and fails if any lane
