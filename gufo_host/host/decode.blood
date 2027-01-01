@@ -1183,6 +1183,10 @@ priv fn row_score(row: u64, target: u64) -> (f64, u64) needs { std.Unsafe, LibM,
 /// `PREFIX.manifest.json` names them with the switch environment. Two runs
 /// with the same `n, k, stride` pair offline per position.
 ///
+/// A dump is `vocab` float32 values followed by the 8-byte FNV-1a checksum
+/// `write_device_segments` appends, so a reader expects `VOCAB * 4 + 8`
+/// bytes and should verify the trailer rather than treat it as logits.
+///
 /// The head here is `decode_head` (full vocabulary, no screen), so a scored
 /// row is the exact distribution and not the greedy shortcut real decode uses.
 pub fn run_decode_nll(path0: str, path1: str, tokens_path: str, n: u64, k: u64, stride: u64, prefix: str) needs { std.Unsafe, CMem, LibM, LibLog, Hip, Gufo, Layer, Model, Dk, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.Malformed, std.sys.IoError } {

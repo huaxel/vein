@@ -38,8 +38,20 @@ if cmd in ('decode-gen', 'dflash-gen'):
         print('fake host: speed run fails on purpose', file=sys.stderr)
         sys.exit(1)
     no_gain = os.environ.get('FAKE_SPEED_GAIN', '1') == '0'
+    noisy = os.environ.get('FAKE_SPEED_NOISY', '0') == '1'
+    counter = os.environ.get('FAKE_SPEED_COUNT')
+    index = 0
+    if counter:
+        if os.path.isfile(counter):
+            with open(counter) as f:
+                index = int(f.read().strip() or '0')
+        with open(counter, 'w') as f:
+            f.write(str(index + 1))
     on = 'VEIN_Q4_DENSE' in vein
-    if no_gain:
+    if noisy:
+        # on runs at 0.90x and 1.05x of off: the intervals overlap
+        ms = 15.0 * ((0.90 if index % 4 == 1 else 1.05) if on else 1.0)
+    elif no_gain:
         ms = 15.0 * (1.1 if on else 1.0)
     else:
         ms = 15.0 * (0.85 if on else 1.0)
@@ -130,6 +142,7 @@ class ScriptRun:
             'HOST': fake,
             'VEIN_GPU_LOCK': self.lock,
             'FAKE_RECORD': self.record,
+            'FAKE_SPEED_COUNT': os.path.join(self.tmp, 'speed-count'),
             'BLOCK': '32',
         })
         env.update(extra_env or {})
@@ -215,8 +228,9 @@ class HappyPathTests(unittest.TestCase):
 
     def test_speed_verdict_is_reported(self):
         text = self.run.read('out/run.log')
-        self.assertIn('switch is faster', text)
-        self.assertNotIn('no speed gain', text)
+        self.assertIn('gain resolved', text)
+        self.assertIn('ms [', text)  # the off/on spread, not just the mean
+        self.assertNotIn('no gain resolved', text)
 
     def test_lock_path_override_is_honoured(self):
         self.assertTrue(os.path.exists(self.run.lock))
@@ -230,6 +244,48 @@ class HappyPathTests(unittest.TestCase):
         self.assertIn('+0.010000', text)
         self.assertIn('known-bad arm failed the gate as required',
                       self.run.read('out/run.log'))
+
+
+class SpeedParseTests(unittest.TestCase):
+    """The A/B regexes must keep matching what blood-host actually prints.
+
+    If a host print is reworded the parse silently finds nothing, speed_ab says
+    "could not read ms" and the early-exit logic degrades to "no measurement".
+    These assertions make that drift a test failure instead.
+    """
+
+    def test_host_sources_still_print_the_parsed_fields(self):
+        with open(os.path.join(ROOT, 'gufo_host', 'host', 'decode.blood')) as f:
+            decode = f.read()
+        with open(os.path.join(ROOT, 'gufo_host', 'host', 'dflash.blood')) as f:
+            dflash = f.read()
+        self.assertIn(
+            'decode step (device, 40 layers + head): median $ms ms = $tps '
+            'tokens/s', decode)
+        self.assertIn('mean $ms ms = $tps tokens/s', dflash)
+
+    def test_script_expressions_parse_rendered_host_lines(self):
+        import re
+        with open(SCRIPT) as f:
+            script = f.read()
+        exprs = re.findall(r"'(/\^[^']+)'", script)
+        self.assertEqual(len(exprs), 2, exprs)
+        decode_line = ('decode step (device, 40 layers + head): median 15.070 ms '
+                       '= 66.36 tokens/s; host input prep median 1.235 ms')
+        dflash_line = ('dflash: 16 tokens in 8 passes = 2 per pass; drafts '
+                       'accepted 8/16, copied 8/8; mean 25.300 ms = 59.10 '
+                       'tokens/s (depth 7)')
+        out = {}
+        for expr in exprs:
+            for line in (decode_line, dflash_line):
+                proc = subprocess.run(['sed', '-nE', expr],
+                                      input=line + '\n', capture_output=True,
+                                      text=True)
+                if proc.stdout.strip():
+                    out.setdefault(line.split()[0], []).append(
+                        proc.stdout.strip())
+        self.assertEqual(out.get('decode'), ['15.070'])
+        self.assertEqual(out.get('dflash:'), ['25.300'])
 
 
 class AbortTests(unittest.TestCase):
@@ -264,11 +320,20 @@ class AbortTests(unittest.TestCase):
         self.assertIn('### plumbing-control', text)
         self.assertNotIn('### rf09-q4mask3', text)
 
+    def test_overlapping_runs_do_not_resolve_a_gain(self):
+        """Repeats differ by more than the effect: that is not evidence."""
+        run = ScriptRun({'FAKE_SPEED_NOISY': '1'})
+        log = run.read('out/run.log')
+        self.assertIn('NO gain resolved (runs overlap)', log)
+        # both A/Bs unresolved, so the run ends before the arms
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        self.assertEqual(run.arms(), [])
+
     def test_no_speed_gain_stops_the_experiment(self):
         run = ScriptRun({'FAKE_SPEED_GAIN': '0'})
         self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
         self.assertEqual(run.arms(), [])
-        self.assertIn('no speed gain', run.read('out/run.log'))
+        self.assertIn('no gain resolved', run.read('out/run.log'))
 
     def test_no_speed_gain_continues_when_asked(self):
         run = ScriptRun({'FAKE_SPEED_GAIN': '0', 'SPEED_ABORT': '0'})
