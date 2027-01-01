@@ -291,6 +291,17 @@ measured error falls as 1/sqrt(K) (5.4x over the range against 5.66x predicted)
 while the derived bound rises, so the worst-case margin (3.88x down to 2.00x) and
 the real margin (20x up to 111x) move in opposite directions.
 
+**Ninth stage (the Metal oracle):** Metal parity numbers come from
+`just check-metal`, which grades the shipped `q_gemv_*` kernels against
+references inside `tools/metal_check.m`. `tools/quant_metal_ref.py` transcribes
+`ref_q6k_row` (half/quarter/lane addressing, a third formulation) and shows all
+7,424 weights over 29 blocks equal the proved model, with directed extremes and a
+caught mutation. So the Metal parity suite's oracle is the same arithmetic as the
+proof. Two limits: the transcription is anchored by agreement with the model
+rather than by reproducing a printed number, so a change to `ref_q6k_row` would
+drift instead of failing, and `ref_iq4xs_row` has no proved counterpart because
+link 1 covers Q4_K/Q5_K/Q6_K/Q8_0 only.
+
 **Kill (if revisited):** a format whose scale/accumulation path cannot be
 expressed exactly in the scaled integer domain (e.g. row-dot accumulation,
 which is tolerance-gated instead).

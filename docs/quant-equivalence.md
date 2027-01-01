@@ -372,6 +372,35 @@ running maximum: the failing run printed a reassuring 7.55e-5 next to `FAIL`.
 `routed_probe.blood` counts non-finite sampled outputs and prints the count, so
 458 NaNs can no longer hide behind a small ratio.
 
+### Link 7: the Metal oracle
+
+Metal is the other target machine, and its parity numbers come from
+`just check-metal`, which compares the shipped `q_gemv_*` kernels with
+references computed inside `tools/metal_check.m` (`ref_q6k_row`,
+`ref_iq4xs_row`). The same question applies: is that oracle the arithmetic this
+document proves?
+
+`tools/quant_metal_ref.py` transcribes `ref_q6k_row` — which addresses the block
+by half, quarter and lane, a different formulation from the one used here and
+from the one in the gfx1151 harness — and compares every weight with the proved
+model: **7,424 weights over 29 blocks, all equal**, with the directed extremes
+(all-zero body, all-0xFF body, largest finite and smallest subnormal scale) and a
+control that the comparison catches a model mutation (on block 1; block 0 does
+not expose it, so the control tries several).
+
+Three independent formulations of the Q6_K layout now agree with the proof: this
+one, the gfx1151 harness reference, and the Blood source itself.
+
+Two things this does not give:
+- **No hardware number is re-derived.** The transcription is checked against the
+  proved model, not against a value the Metal suite printed, so if `ref_q6k_row`
+  changes, this anchor drifts instead of failing. The mitigation is that the
+  Metal suite still has to pass, so a changed reference shows up as a parity
+  failure rather than a silent divergence.
+- **IQ4_XS is unanchored.** `ref_iq4xs_row` is graded by `check-metal` but link 1
+  proves only Q4_K/Q5_K/Q6_K/Q8_0, so there is nothing proved to compare it with.
+  That gap is open, not covered.
+
 **What this does not establish.** The quant check is a tolerance comparison over
 the shapes `verify_pure.sh` lists and the blocks the fixed xorshift corpus
 draws, not a proof about every shape or every block. Metal is a separate lane
@@ -388,6 +417,7 @@ just quant-equiv      # 69/69 lemmas, 7/7 proof controls
                       # gate: 8 widths covered with >=2x headroom, 3/3 controls
                       # fuzz: 153,600 values, 4/4 boundary controls
                       # gpu oracle: 2 shapes, 49,152 weights equal the model
+                      # metal oracle: 29 blocks, 7,424 weights equal the model
 just kernels-verify-remote   # gfx1151: 74 checks PASS, 0 FAIL
 just kernels-verify-vulkan-remote  # gfx1151 RADV: 12 checks PASS, 0 FAIL
 just routed-probe-remote     # routed kernel: 512/512 pass at 4.25e-5 of mag
@@ -466,6 +496,7 @@ python3 tools/quant_fuzz.py --z3 "$Z3_BIN" --blocks 32 --epochs 3 \
   --seed 0xbeef --self-test   # 76,800 values on a second seed, controls still caught
 python3 tools/quant_gpu_ref.py --z3 "$Z3_BIN" --self-test --fingerprint  # whole shapes
 just routed-probe-remote          # the routed shader on gfx1151, both corpora
+python3 tools/quant_metal_ref.py --z3 "$Z3_BIN" --self-test   # Metal Q6_K oracle
 just routed-widths-remote         # the same at K = 256..8192, every width must pass
 
 # plumbing-only unit tests; the solver/oracle comparisons need Z3_BIN set

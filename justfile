@@ -78,7 +78,8 @@ quant-equiv:
     Z3_BIN="$z3" python3 tools/quant_crosscheck.py --z3 "$z3" --self-test --sweep 8 $ggml && \
     Z3_BIN="$z3" python3 tools/quant_dot.py --z3 "$z3" --self-test && \
     Z3_BIN="$z3" python3 tools/quant_fuzz.py --z3 "$z3" --self-test $ggml && \
-    Z3_BIN="$z3" python3 tools/quant_gpu_ref.py --z3 "$z3" --self-test --blocks 16
+    Z3_BIN="$z3" python3 tools/quant_gpu_ref.py --z3 "$z3" --self-test --blocks 16 && \
+    Z3_BIN="$z3" python3 tools/quant_metal_ref.py --z3 "$z3" --self-test
 
 # GPU-free C++/HIP syntax check for standalone shims/kernels, plus the Gufo-
 # dependent host shims when a Gufo checkout is available.
