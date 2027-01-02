@@ -316,7 +316,7 @@ modules on RADV, Mesa's Radeon driver (opt-in via `--lane radv`), and AMDGCN on
   the `hip` lane covers. RADV is opt-in, so the default run still costs no GPU
   time.
 - **Not run:** UBSan/ASan on GPU (Blood instruments only linked C), AMDVLK or
-  the vendor Vulkan driver, floats, and any campaign beyond those above.
+  the vendor Vulkan driver, and any campaign beyond those above.
 
 ```sh
 # v0.0.28 is upstream's pinned seed compiler; run from the blood checkout.
