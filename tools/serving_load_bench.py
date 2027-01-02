@@ -172,7 +172,43 @@ def frame_text(obj):
     return ''
 
 
-def stream_request(host, port, item, salt, timeout, cache_prompt, temperature):
+CHAT_ENDPOINT = '/v1/chat/completions'
+
+
+def request_body(item, salt, temperature, cache_prompt, chat, system):
+    """Body and path for one request.
+
+    `chat` sends the prompt as the user message of a chat completion, with an
+    optional system message. That shape is what arms the server's capture
+    boundary, so it is the only way to exercise the prefix-snapshot path from a
+    load test; the plain completion shape leaves `sys_capture_n` at zero.
+    """
+    if chat:
+        messages = []
+        if system:
+            messages.append({'role': 'system', 'content': system})
+        messages.append({'role': 'user', 'content': salt + ' ' + item['prompt']})
+        body = {
+            'messages': messages,
+            'max_tokens': item['max_tokens'],
+            'temperature': temperature,
+            'stream': True,
+            'cache_prompt': cache_prompt,
+        }
+        return CHAT_ENDPOINT, json.dumps(body)
+    body = {
+        'prompt': salt + ' ' + item['prompt'],
+        'max_tokens': item['max_tokens'],
+        'temperature': temperature,
+        'stream': True,
+        'cache_prompt': cache_prompt,
+        'ignore_eos': True,
+    }
+    return ENDPOINT, json.dumps(body)
+
+
+def stream_request(host, port, item, salt, timeout, cache_prompt, temperature,
+                   chat=False, system=''):
     """Run one streamed request and return its timing record."""
     rec = {
         'index': item['index'], 'kind': item['kind'], 'words': item['words'],
@@ -182,18 +218,11 @@ def stream_request(host, port, item, salt, timeout, cache_prompt, temperature):
         'saw_done': False, 'malformed_frames': 0, 't_send': time.perf_counter(),
         't_first': None, 't_end': None,
     }
-    body = json.dumps({
-        'prompt': salt + ' ' + item['prompt'],
-        'max_tokens': item['max_tokens'],
-        'temperature': temperature,
-        'stream': True,
-        'cache_prompt': cache_prompt,
-        'ignore_eos': True,
-    })
+    path, body = request_body(item, salt, temperature, cache_prompt, chat, system)
     conn = None
     try:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
-        conn.request('POST', ENDPOINT, body, {
+        conn.request('POST', path, body, {
             'Content-Type': 'application/json',
             'Accept': 'text/event-stream',
         })
@@ -479,7 +508,9 @@ def summarize(records, config):
                 sum(rec['max_tokens'] for rec in subset) / len(subset), 1),
         }
     return {
-        'endpoint': ENDPOINT,
+        'endpoint': CHAT_ENDPOINT if config.get('chat') else ENDPOINT,
+        'chat': bool(config.get('chat')),
+        'system': config.get('system') or '',
         'concurrency': config['concurrency'],
         'seed': config['seed'],
         'salt': config['salt'],
@@ -601,7 +632,8 @@ def run(host, port, config):
     for i in range(cfg.get('warmup') or 0):
         finalize_record(stream_request(
             host, port, plan_item(cfg['seed'], -1 - i, plan), cfg['salt'],
-            cfg['timeout'], cfg['cache_prompt'], cfg['temperature']))
+            cfg['timeout'], cfg['cache_prompt'], cfg['temperature'],
+            cfg.get('chat') or False, cfg.get('system') or ''))
     duration = cfg.get('duration') or 0
     deadline = (time.perf_counter() + duration) if duration > 0 else float('inf')
     max_requests = cfg.get('requests') or 0
@@ -616,7 +648,9 @@ def run(host, port, config):
             try:
                 record = stream_request(host, port, item, cfg['salt'],
                                         cfg['timeout'], cfg['cache_prompt'],
-                                        cfg['temperature'])
+                                        cfg['temperature'],
+                                        cfg.get('chat') or False,
+                                        cfg.get('system') or '')
             except Exception as exc:  # keep the totals honest
                 record = failed_record(index, item, exc)
             shared.finish(finalize_record(record))
@@ -767,6 +801,13 @@ def main(argv=None):
     parser.add_argument('--cache-prompt', action='store_true',
                         help='let the server reuse prompt prefixes'
                              ' (default: off, so every request prefills)')
+    parser.add_argument('--chat', action='store_true',
+                        help='send /v1/chat/completions with the prompt as the'
+                             ' user message, so the server can arm a prefix'
+                             ' snapshot (needs --cache-prompt to matter)')
+    parser.add_argument('--system', default='',
+                        help='system message for --chat (default: none, which'
+                             ' leaves the capture boundary at zero)')
     parser.add_argument('--temperature', type=float, default=0.0)
     parser.add_argument('--timeout', type=float, default=300.0,
                         help='per-request socket timeout in seconds')
@@ -811,6 +852,8 @@ def main(argv=None):
         'seed': args.seed,
         'salt': salt,
         'cache_prompt': args.cache_prompt,
+        'chat': args.chat,
+        'system': args.system,
         'temperature': args.temperature,
         'timeout': args.timeout,
         'warmup': args.warmup,

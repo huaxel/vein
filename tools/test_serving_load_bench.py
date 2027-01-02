@@ -50,11 +50,13 @@ class _Handler(http_server.BaseHTTPRequestHandler):
         length = int(self.headers.get('Content-Length') or 0)
         raw = self.rfile.read(length) if length else b'{}'
         try:
-            json.loads(raw)
+            parsed = json.loads(raw)
         except ValueError:
             self.send_error(400)
             return
         fake = self.server.fake
+        with fake.lock:
+            fake.requests.append({'path': self.path, 'body': parsed})
         behaviour = fake.next_behaviour()
         kind = behaviour.get('kind', 'ok')
         if kind == 'http_error':
@@ -144,6 +146,7 @@ class FakeServer:
         self.first_frame = threading.Event()
         self.lock = threading.Lock()
         self.order = 0
+        self.requests = []
         self.httpd = _Server(('127.0.0.1', 0), handler)
         self.httpd.fake = self
         self.thread = threading.Thread(target=self.httpd.serve_forever,
@@ -189,6 +192,49 @@ def config(**overrides):
     }
     cfg.update(overrides)
     return cfg
+
+
+class RequestShapeTests(unittest.TestCase):
+    """The chat shape is the only one that arms the server's capture boundary.
+
+    A load test that never sends it cannot reach the prefix-snapshot path, which
+    is where a sub-96-row pass split once killed the server.
+    """
+
+    def test_default_shape_is_a_plain_completion(self):
+        with FakeServer([{'frames': 2, 'frame_ms': 1.0,
+                          'usage_completion': 2}]) as fake:
+            bench.run('127.0.0.1', fake.port, config(cache_prompt=True))
+            sent = fake.requests[0]
+        self.assertEqual(sent['path'], '/v1/completions')
+        self.assertIn('prompt', sent['body'])
+        self.assertNotIn('messages', sent['body'])
+        self.assertTrue(sent['body']['ignore_eos'])
+
+    def test_chat_shape_sends_the_prompt_as_a_user_message(self):
+        with FakeServer([{'frames': 2, 'frame_ms': 1.0,
+                          'usage_completion': 2}]) as fake:
+            summary, _ = bench.run('127.0.0.1', fake.port,
+                                   config(cache_prompt=True, chat=True,
+                                          system='Be terse.'))
+            sent = fake.requests[0]
+        self.assertEqual(sent['path'], '/v1/chat/completions')
+        self.assertNotIn('prompt', sent['body'])
+        messages = sent['body']['messages']
+        self.assertEqual([m['role'] for m in messages], ['system', 'user'])
+        self.assertEqual(messages[0]['content'], 'Be terse.')
+        self.assertTrue(messages[1]['content'].startswith('test-salt'))
+        self.assertTrue(sent['body']['cache_prompt'])
+        self.assertEqual(summary['endpoint'], '/v1/chat/completions')
+        self.assertTrue(summary['chat'])
+        self.assertEqual(summary['system'], 'Be terse.')
+
+    def test_chat_without_a_system_message_sends_one_message(self):
+        with FakeServer([{'frames': 2, 'frame_ms': 1.0,
+                          'usage_completion': 2}]) as fake:
+            bench.run('127.0.0.1', fake.port, config(chat=True))
+            messages = fake.requests[0]['body']['messages']
+        self.assertEqual([m['role'] for m in messages], ['user'])
 
 
 class MultiTokenChunkTests(unittest.TestCase):

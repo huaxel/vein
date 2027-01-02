@@ -247,13 +247,15 @@ it, because they are sized for the longest pass of the prompt. Measured on
 | default mix, C=4, 120 s | (unaffected) | 166/166 clean, 171.7 t/s |
 | mixed `--long-words 2700 3600`, **C=8** (every slot), 90 s | exits after 22 requests, same code | **89/89 clean**, 130.6 t/s |
 
-**A second trigger of the same exit is open** (`TODO-8ca0ed34`): with
-`cache_prompt` on, a chat request arms a capture boundary at its system prefix,
-and a short system prompt splits the first pass there — under the floor again.
-Verified on `2291224`: `/v1/chat/completions` with system `Be terse.` and a
-~2.8k-token user message exits the server before answering. No benchmark in this
-document reaches it, because `serving_load_bench.py` sends `cache_prompt: false`
-and no system prompt. Both sources now live in one place: `prefill_step_len`
+**A second trigger of the same exit was the system-prefix capture**
+(`TODO-8ca0ed34`): with `cache_prompt` on, a chat request arms a capture boundary
+at its system prefix, and a short system prompt split the first pass there —
+under the floor again. Verified on `2291224`: `/v1/chat/completions` with system
+`Be terse.` and a ~2.8k-token user message exited the server before answering.
+Every run in this document sends plain completions with `cache_prompt: false`, so
+none of them reaches that path; `serving_load_bench.py --chat --system 'Be
+terse.' --cache-prompt` now sends it, which is how the regression is driven
+rather than by hand. Both sources now live in one place: `prefill_step_len`
 (`shared/passes.blood`) chooses the next step, honours a capture boundary only
 when it clears the floor and fits inside a slice, and folds a short tail into the
 step instead of emitting it. Its VM test pins the invariant over 11 pass lengths
