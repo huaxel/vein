@@ -228,6 +228,16 @@ check-metal:
 	xcrun -sdk macosx metal -fno-fast-math -c shaders/mac/muse.metal -o "$out/muse.air" && \
 	xcrun -sdk macosx metal -fno-fast-math -c shaders/mac/muse_dflash.metal -o "$out/muse_dflash.air"
 
+# macOS: prove the threadgroup reductions are invariant to simdgroup skew.
+# Runs every two-phase reduction (the Gemma-4 and Qwen router top-k kernels) with
+# the odd simdgroups delayed after each barrier, and requires the result not to
+# move. --self-test also deletes a real barrier and requires the probe to catch
+# it, which is what makes a pass meaningful: an ordinary parity run cannot see a
+# missing barrier at all. No model file needed.
+metal-race-probe:
+	@if [ "$(uname -s)" != "Darwin" ]; then echo "metal-race-probe: macOS only, skipped"; exit 0; fi; \
+	python3 tools/metal_race_probe.py --self-test
+
 # Manifest a classical auto-tuner consumes: tiers, domains, derived geometry, predicates.
 space-manifest kernel target="rocm:gfx1151":
     python3 tools/vein_tune.py manifest {{kernel}} --target {{target}}
@@ -261,4 +271,4 @@ space-verify kernel="f32gemm" *args:
 space-lint kernel="f32gemm":
     python3 tools/vein_tune.py lint {{kernel}}
 
-ci: check test test-native kernels shaders check-metal check-cpp
+ci: check test test-native kernels shaders check-metal metal-race-probe check-cpp
