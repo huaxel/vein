@@ -174,12 +174,13 @@ the whole run, not only the steady window. Between 61% and 64% of raw gaps were
 under 1 ms, which is why `itl_ms` understates latency here.
 
 About half of all request time passes before the first token, even for short
-prompts. While decode is active, packed prefill advances one of 40 layers per
-scheduler tick, and the median gap between decode bursts is 28 ms (short, C=4),
+prompts. These runs used one packed-prefill layer per tick
+(`VEIN_PACK_LAYERS=1`) out of 40, and the median gap between decode bursts is 28 ms (short, C=4),
 33 ms (mixed, C=4) and 51 ms (C=8). Forty ticks predict 1.1, 1.3 and 2.0 s,
-close to the measured medians. That is an inference from client timing, not a
-server trace; advancing several layers per tick would test it. One short
-request in the short-only run waited 16.2 s and one at C=8 waited 8.9 s. Each
+close to the measured medians. Raising the setting confirmed it: the wait falls as
+layers per tick rise, and the default is now 4 (see
+[`server-api.md`](server-api.md#prefill-and-decode-interleaving-linux-rocm)). One
+short request in the short-only run waited 16.2 s and one at C=8 waited 8.9 s. Each
 had 93 tokens and was the only prompt under 96 tokens in its run; 31 and 9
 later requests got their first token before it. The code explains this:
 prompts under 96 tokens cannot join a packed pass, and `m_admit_pending`

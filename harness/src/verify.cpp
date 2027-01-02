@@ -6,10 +6,11 @@
 #include <cstring>
 #include <vector>
 
+#include "amdgpu_meta.h"
 #include "check.h"
+#include "device_factory.h"
 #include "generators.h"
 #include "isolate.h"
-#include "metal_backend.h"
 #include "oracle.h"
 #include "prng.h"
 #include "sha256.h"
@@ -31,7 +32,7 @@ uint64_t fnv1a(const void *data, size_t n, uint64_t seed = 0xcbf29ce484222325ull
 // execution, which exists only so the harness itself can be debugged.
 struct CaseEnv {
   IsolatedWorker *worker = nullptr;
-  MetalRunner *metal = nullptr;
+  DeviceRunner *device = nullptr;
   int timeout_ms = 60000;
   int elements_per_thread = 1;
 };
@@ -53,6 +54,25 @@ VerifyOutcome make_static_outcome(const Contract &c, const std::string &detail,
   vjson::Value f = vjson::Value::object();
   f.set("class", vjson::Value::string("static"));
   f.set("detail", vjson::Value::string(msg));
+  rep.set("failure", f);
+  out.report = rep;
+  return out;
+}
+
+// FAIL_HARNESS: the host or the device stack failed, not the candidate.
+VerifyOutcome make_harness_outcome(const Contract &c, const std::string &detail) {
+  VerifyOutcome out;
+  out.status = "FAIL_HARNESS";
+  out.failure_detail = detail;
+  vjson::Value rep = vjson::Value::object();
+  rep.set("schema", vjson::Value::number(1));
+  rep.set("target", vjson::Value::string(c.backend));
+  rep.set("kernel", vjson::Value::string(c.kernel));
+  rep.set("op", vjson::Value::string(c.op));
+  rep.set("status", vjson::Value::string("FAIL_HARNESS"));
+  vjson::Value f = vjson::Value::object();
+  f.set("class", vjson::Value::string("harness"));
+  f.set("detail", vjson::Value::string(detail));
   rep.set("failure", f);
   out.report = rep;
   return out;
@@ -152,7 +172,7 @@ RunResult run_case(Candidate &cand, const Contract &c,
 
   const uint64_t before = fnv1a(a.data(), a.size() * sizeof(float)) ^
                           (b.empty() ? 0 : fnv1a(b.data(), b.size() * sizeof(float)));
-  if (env.metal) {
+  if (env.device) {
     // Device code: the GPU cannot reach host memory, so the oracle side is
     // already separate. Uploads happen before the timed region and the result is
     // read back afterwards.
@@ -160,27 +180,28 @@ RunResult run_case(Candidate &cand, const Contract &c,
     const long long a_bytes = (long long)a_elems * 4;
     const long long b_bytes = (long long)b_elems * 4;
     const long long out_bytes = (long long)out_elems * 4;
-    const long long slack = MetalRunner::guard_slack();
+    const long long slack = DeviceRunner::guard_slack();
     // The poison and the sentinel tail go into the device arena, not just the
     // host buffer: an element the kernel never writes, or a write past the last
     // element, is then visible in the read-back instead of being masked by the
     // copy that lands on top of it.
     std::vector<unsigned char> tail(size_t(slack), 0xA5);
-    if (!env.metal->upload(0, a_base + offset, a_bytes,
-                           b_base ? b_base + offset : nullptr, b_bytes, merr) ||
-        !env.metal->write_out(0, 0, out->data, out_bytes, merr) ||
-        !env.metal->write_out(0, out_bytes, tail.data(), slack, merr) ||
-        !env.metal->dispatch(0, args.m, args.n, args.k, args.eps, int(out_elems),
-                             env.elements_per_thread, merr) ||
-        !env.metal->read_back(0, 2, 0, out->data, out_bytes, merr)) {
-      res.kind = "crash";
-      res.detail = "metal: " + merr;
+    if (!env.device->upload(0, a_base + offset, a_bytes,
+                            b_base ? b_base + offset : nullptr, b_bytes, merr) ||
+        !env.device->write_out(0, 0, out->data, out_bytes, merr) ||
+        !env.device->write_out(0, out_bytes, tail.data(), slack, merr) ||
+        !env.device->dispatch(0, args.m, args.n, args.k, args.eps, int(out_elems),
+                              env.elements_per_thread, merr) ||
+        !env.device->read_back(0, 2, 0, out->data, out_bytes, merr)) {
+      // A dispatch that outlived the watchdog is a hang, not a crash.
+      res.kind = env.device->timed_out() ? "timeout" : "crash";
+      res.detail = "device: " + merr;
       return res;
     }
     std::vector<unsigned char> tail_after(size_t(slack), 0x00);
-    if (!env.metal->read_back(0, 2, out_bytes, tail_after.data(), slack, merr)) {
+    if (!env.device->read_back(0, 2, out_bytes, tail_after.data(), slack, merr)) {
       res.kind = "crash";
-      res.detail = "metal: " + merr;
+      res.detail = "device: " + merr;
       return res;
     }
     if (std::memcmp(tail.data(), tail_after.data(), size_t(slack)) != 0) {
@@ -191,10 +212,10 @@ RunResult run_case(Candidate &cand, const Contract &c,
     // The inputs are read-only: a kernel that scribbles on them can pass one
     // case and poison the next, so the arenas are read back and compared.
     std::vector<float> back_a(a_elems), back_b(b_elems);
-    if (!env.metal->read_back(0, 0, 0, back_a.data(), a_bytes, merr) ||
-        (b_elems > 0 && !env.metal->read_back(0, 1, 0, back_b.data(), b_bytes, merr))) {
+    if (!env.device->read_back(0, 0, 0, back_a.data(), a_bytes, merr) ||
+        (b_elems > 0 && !env.device->read_back(0, 1, 0, back_b.data(), b_bytes, merr))) {
       res.kind = "crash";
-      res.detail = "metal: " + merr;
+      res.detail = "device: " + merr;
       return res;
     }
     if (std::memcmp(back_a.data(), a.data(), size_t(a_bytes)) != 0 ||
@@ -345,44 +366,92 @@ VerifyOutcome verify_candidate(const Contract &c, Candidate &cand,
   out.status = "FAIL_CORRECTNESS";
   out.report = vjson::Value::object();
   const uint64_t base_seed = seed_to_u64(opt.seed_hex);
-  MetalRunner metal;
+  std::unique_ptr<DeviceRunner> device;
+  StaticGateResult device_gate;
+  bool have_device_gate = false;
   IsolatedWorker worker;
   CaseEnv env;
   env.timeout_ms = opt.child_timeout_ms;
-  if (!opt.metal_source.empty()) {
-    std::string merr;
-    if (!metal.prepare(opt.metal_source, c.entry, c.threads_per_group, c.fast_math,
-                       merr)) {
-      return make_static_outcome(c, "metal pipeline",
-                                 {merr, metal.info().compile_log});
+  if (!opt.device_source.empty()) {
+    device = make_device_runner(c.backend);
+    if (!device) {
+      return make_harness_outcome(c, "no device runner for backend '" +
+                                         c.backend + "'");
     }
-    const MetalKernelInfo &mi = metal.info();
+    device->set_watchdog_ms(opt.device_timeout_ms);
+    std::string merr;
+    if (!device->prepare(opt.device_source, c.entry, c.threads_per_group,
+                         c.fast_math, merr)) {
+      // A missing device or toolchain is the host's problem, not the kernel's.
+      if (device->harness_fault()) {
+        return make_harness_outcome(c, merr);
+      }
+      return make_static_outcome(c, c.backend + " candidate",
+                                 {merr, device->compile_log()});
+    }
     std::vector<std::string> reasons;
-    if (c.threads_per_group > mi.max_total_threads_per_threadgroup) {
+    if (device->max_threads_per_group() > 0 &&
+        c.threads_per_group > device->max_threads_per_group()) {
       reasons.push_back("requested threads_per_group " +
                         std::to_string(c.threads_per_group) +
-                        " exceeds the pipeline limit " +
-                        std::to_string(mi.max_total_threads_per_threadgroup));
+                        " exceeds the device limit " +
+                        std::to_string(device->max_threads_per_group()));
     }
-    if (mi.static_threadgroup_bytes > c.lds_bytes_max) {
-      reasons.push_back("threadgroup memory " +
-                        std::to_string(mi.static_threadgroup_bytes) +
+    if (device->static_group_bytes() > c.lds_bytes_max) {
+      reasons.push_back("group memory " +
+                        std::to_string(device->static_group_bytes()) +
                         " bytes exceeds budget " +
                         std::to_string(long(c.lds_bytes_max)));
     }
     if (!reasons.empty()) {
-      return make_static_outcome(c, "metal resource gate", reasons);
+      return make_static_outcome(c, c.backend + " resource gate", reasons);
+    }
+    // The resource gate on the object the verifier just built: spills, LDS, and
+    // register pressure come from its own AMDHSA metadata.
+    if (!device->code_object().empty()) {
+      KernelResources matched;
+      // Prefer what prepare() already resolved: a device symbol is mangled
+      // (_Z6k_gemmPKfS0_Pf9vein_dims), so a suffix match on the plain entry name
+      // would report every correct kernel as missing.
+      bool found = device->resolved_kernel(matched);
+      if (!found) {
+        std::vector<KernelResources> kernels;
+        std::string meta_err;
+        if (!parse_hsaco_metadata(device->code_object(), kernels, meta_err)) {
+          return make_harness_outcome(c, "code object: " + meta_err);
+        }
+        for (const KernelResources &k : kernels) {
+          if (symbol_matches_entry(k.name, c.entry)) {
+            matched = k;
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        return make_harness_outcome(
+            c, "kernel '" + c.entry + "' missing from the built code object");
+      }
+      device_gate = gate_resources(c, matched);
+      device_gate.matched_kernel = true;
+      if (!device_gate.ok) {
+        return make_static_outcome(c, "code object resource gate",
+                                   device_gate.reasons);
+      }
+      have_device_gate = true;
     }
     size_t need_a = 0, need_b = 0, need_out = 0;
     shape_maxima(c, opt.holdout_shapes, need_a, need_b, need_out);
-    if (!metal.configure(1, (long long)need_a * 4, (long long)need_b * 4,
-                         (long long)need_out * 4, merr)) {
-      return make_static_outcome(c, "metal buffers", {merr});
+    if (!device->configure(1, (long long)need_a * 4, (long long)need_b * 4,
+                           (long long)need_out * 4, merr)) {
+      return make_static_outcome(c, c.backend + " buffers", {merr});
     }
-    env.metal = &metal;
+    env.device = device.get();
     env.elements_per_thread = c.elements_per_thread;
   }
-  if (opt.isolate && env.metal == nullptr) {
+  // The object the verifier just built is the resource record to report.
+  if (have_device_gate) gate = &device_gate;
+  if (opt.isolate && env.device == nullptr) {
     std::string werr;
     size_t need_a = 0, need_b = 0, need_out = 0;
     shape_maxima(c, opt.holdout_shapes, need_a, need_b, need_out);
@@ -587,15 +656,16 @@ VerifyOutcome verify_candidate(const Contract &c, Candidate &cand,
             gate->occupancy_checked ? vjson::Value::number(gate->occupancy_pct)
                                     : vjson::Value::null());
   }
-  if (env.metal) {
-    const MetalKernelInfo &mi = metal.info();
-    res.set("device", vjson::Value::string(mi.device_name));
-    res.set("max_threads_per_threadgroup",
-            vjson::Value::number(mi.max_total_threads_per_threadgroup));
-    res.set("threadgroup_bytes", vjson::Value::number(mi.static_threadgroup_bytes));
-    res.set("execution_width", vjson::Value::number(mi.execution_width));
-    res.set("threads_per_group", vjson::Value::number(mi.threadgroup_capacity));
-    res.set("unified_memory", vjson::Value::boolean(mi.unified_memory));
+  if (env.device) {
+    res.set("device", vjson::Value::string(env.device->device_name()));
+    res.set("max_threads_per_group",
+            vjson::Value::number(env.device->max_threads_per_group()));
+    res.set("group_bytes", vjson::Value::number(double(env.device->static_group_bytes())));
+    res.set("exec_width", vjson::Value::number(env.device->exec_width()));
+    res.set("threads_per_group", vjson::Value::number(env.device->group_capacity()));
+    res.set("unified_memory", vjson::Value::boolean(env.device->unified_memory()));
+    res.set("launches_per_sample",
+            vjson::Value::number(env.device->launches_per_sample()));
   }
   rep.set("resources", res);
   rep.set("stalls_top3", vjson::Value::array());

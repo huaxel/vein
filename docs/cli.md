@@ -128,6 +128,7 @@ file: ...`.
 | `layer` | `SHARD TOKENS N REF REF2 [REPS=20]` |
 | `decode-gen` | `SHARD1 SHARD2 TOKENS N K [GRAPH=0] [PREFETCH=1]` |
 | `decode-check` | `SHARD1 SHARD2 TOKENS N` |
+| `decode-nll` | `SHARD1 SHARD2 TOKENS N K [STRIDE=16] [PREFIX=decode-nll]`; teacher-forced decode-path NLL at K positions, a full-logits row every STRIDE for KL |
 | `model` | `MODE SHARD1 SHARD2 TOKENS N F32_REF DEC_REF [REPS=3] [STRIDE=64]` |
 | `spec-check` | `SHARD1 SHARD2 TOKENS N [REPS=5]` |
 | `spec-gen` | `SHARD1 SHARD2 TOKENS N K DEPTH [CONF=0] [COPY=1]` |

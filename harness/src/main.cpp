@@ -1,8 +1,10 @@
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,10 +17,11 @@
 #include "candidate.h"
 #include "check.h"
 #include "contract.h"
+#include "device_factory.h"
 #include "json.h"
-#include "metal_backend.h"
 #include "oracle.h"
 #include "proc.h"
+#include "rocm_backend.h"
 #include "sha256.h"
 #include "static_gate.h"
 #include "verify.h"
@@ -181,9 +184,7 @@ int emit(const vjson::Value &rep, const Args &args, int code) {
   return code;
 }
 
-void attach_timing(vjson::Value &rep, const BenchStats &s,
-                   double baseline_median_ns, bool have_baseline,
-                   const char *clock = "thread_cpu_time") {
+vjson::Value timing_json(const BenchStats &s, const char *clock) {
   vjson::Value t = vjson::Value::object();
   t.set("median_us", vjson::Value::number(s.median_ns / 1000.0));
   t.set("p95_us", vjson::Value::number(s.p95_ns / 1000.0));
@@ -195,21 +196,112 @@ void attach_timing(vjson::Value &rep, const BenchStats &s,
   t.set("slots_verified", vjson::Value::boolean(s.slots_verified));
   t.set("clock", vjson::Value::string(clock));
   t.set("wall_median_us", vjson::Value::number(s.wall_median_ns / 1000.0));
-  if (have_baseline && s.median_ns > 0) {
-    t.set("speedup_vs_baseline",
-          vjson::Value::number(baseline_median_ns / s.median_ns));
-  }
-  rep.set("timing", t);
+  return t;
 }
+
+// A short kernel whose launch is close to the event timer quantum, so the probe
+// can measure that quantum instead of assuming it.
+const char *kTimerProbeSource =
+    "__global__ void k_timer_probe(const float *a, const float *b, float *out, vein_dims d) {\n"
+    "  const int idx = int(blockIdx.x * blockDim.x + threadIdx.x);\n"
+    "  if (idx >= d.m * d.n) return;\n"
+    "  out[idx] = a[0] + b[0];\n"
+    "}\n";
 
 int cmd_metal_probe(const Args &args) {
   vjson::Value out = vjson::Value::object();
-  const bool ok = metal_available();
+  const bool ok = device_available("metal");
   out.set("available", vjson::Value::boolean(ok));
-  out.set("device", vjson::Value::string(metal_device_name()));
+  out.set("device", vjson::Value::string(device_name("metal")));
   if (ok) {
     out.set("subnormals_preserved",
-            vjson::Value::boolean(metal_subnormals_preserved()));
+            vjson::Value::boolean(device_subnormals_preserved("metal")));
+  }
+  return emit(out, args, ok ? kExitPass : kExitHarness);
+}
+
+// ROCm probe: is a device there, what is it, and does the host have a toolchain
+// that can build a kernel for it. Unavailable is a harness problem (exit 3).
+int cmd_rocm_probe(const Args &args) {
+  vjson::Value out = vjson::Value::object();
+  // The lock is taken here, before any HIP call, and held until exit.
+  std::string lock_err;
+  if (!rocm_gpu_lock(lock_err)) {
+    out.set("available", vjson::Value::boolean(false));
+    out.set("gpu_lock", vjson::Value::string(lock_err));
+    return emit(out, args, kExitHarness);
+  }
+  out.set("gpu_lock", vjson::Value::string(rocm_gpu_lock_path()));
+  const bool ok = rocm_available();
+  out.set("available", vjson::Value::boolean(ok));
+  std::string err;
+  RocmToolchain tc;
+  const bool toolchain = rocm_find_toolchain(tc, err);
+  vjson::Value t = vjson::Value::object();
+  t.set("ok", vjson::Value::boolean(toolchain));
+  t.set("found_by", vjson::Value::string(tc.source));
+  t.set("clang", vjson::Value::string(tc.clang));
+  t.set("runtime", vjson::Value::string(tc.lib));
+  t.set("device_libs", vjson::Value::string(tc.device_libs));
+  t.set("arch", vjson::Value::string(tc.arch));
+  t.set("include", vjson::Value::string(tc.include_dir));
+  if (!toolchain && !err.empty()) t.set("detail", vjson::Value::string(err));
+  out.set("toolchain", t);
+  // The HIP constants the backend runs on, so a test can compare them with the
+  // header instead of trusting the numbers copied into this build.
+  const RocmHipConstants hc = rocm_hip_constants();
+  vjson::Value constants = vjson::Value::object();
+  constants.set("not_ready", vjson::Value::number(double(hc.not_ready)));
+  constants.set("attr_max_threads_per_group",
+                vjson::Value::number(double(hc.attr_max_threads_per_group)));
+  constants.set("attr_cu_count", vjson::Value::number(double(hc.attr_cu_count)));
+  constants.set("attr_max_shared_per_group",
+                vjson::Value::number(double(hc.attr_max_shared_per_group)));
+  constants.set("attr_wave_size", vjson::Value::number(double(hc.attr_wave_size)));
+  out.set("constants", constants);
+  out.set("device", vjson::Value::string(device_name("rocm")));
+  if (ok) {
+    std::string sub_detail;
+    const int sub = rocm_subnormal_probe(sub_detail);
+    out.set("subnormals_preserved",
+            sub < 0 ? vjson::Value::null() : vjson::Value::boolean(sub == 1));
+    if (sub < 0) out.set("subnormals_detail", vjson::Value::string(sub_detail));
+    // Timer honesty: one launch against a batch of the same kernel. The
+    // difference is the event quantum, which is why short kernels are batched.
+    RocmRunner runner;
+    std::string perr;
+    std::vector<float> a(1, 1.0f), b(1, 2.0f), result(4096, 0.0f);
+    bool ran =
+        runner.prepare(kTimerProbeSource, "k_timer_probe", 256, false, perr) &&
+        runner.configure(1, 4, 4, (long long)result.size() * 4, perr) &&
+        runner.upload(0, a.data(), 4, b.data(), 4, perr) &&
+        runner.dispatch(0, 1, 1, 0, 0.0f, int(result.size()), 1, perr) &&
+        runner.download(0, result.data(), (long long)result.size() * 4, perr);
+    double single = 0.0, many = 0.0;
+    int batch = 1;
+    if (ran) {
+      single = runner.last_gpu_ms();
+      for (int i = 0; i < 8 && ran; ++i) {
+        ran = runner.dispatch(0, 1, 1, 0, 0.0f, int(result.size()), 1, perr);
+        many = runner.last_gpu_ms();
+        batch = runner.launches_per_sample();
+      }
+    }
+    // The probe dispatches a 1x1 problem, so the kernel writes element 0 and
+    // nothing else. A sample taken from a launch that wrote nothing would be a
+    // plausible but meaningless time.
+    const bool wrote = ran && result[0] == 3.0f;
+    if (ran && wrote) {
+      vjson::Value timer = vjson::Value::object();
+      timer.set("single_launch_us", vjson::Value::number(single * 1000.0));
+      timer.set("per_launch_us", vjson::Value::number(many * 1000.0));
+      timer.set("quantum_us", vjson::Value::number(std::fabs(single - many) * 1000.0));
+      timer.set("launches_per_sample", vjson::Value::number(batch));
+      out.set("timer", timer);
+    } else {
+      out.set("timer_error",
+              vjson::Value::string(wrote ? perr : "the probe kernel wrote no output"));
+    }
   }
   return emit(out, args, ok ? kExitPass : kExitHarness);
 }
@@ -219,19 +311,14 @@ int cmd_metal_probe(const Args &args) {
 struct Measured {
   BenchStats stats;
   bool measured = false;
-  bool harness_error = false;
 };
 
-Measured measure_best(Candidate *plugin, MetalRunner *metal, Contract &c,
-                      const BenchConfig &cfg) {
+Measured measure_best(BenchArm &arm, const Contract &c, const BenchConfig &cfg) {
   Measured out;
   for (int attempt = 0; attempt < 5; ++attempt) {
     BenchStats trial;
-    const bool ok = metal ? benchmark_metal(*metal, c, c.tuning_shapes.front(), cfg, trial)
-                          : benchmark_candidate(*plugin, c, c.tuning_shapes.front(), cfg, trial);
-    if (!ok) {
+    if (!benchmark_one(arm, c, c.tuning_shapes.front(), cfg, trial)) {
       out.stats = trial;
-      out.harness_error = attempt == 0;
       break;
     }
     if (attempt == 0 || trial.cov_pct < out.stats.cov_pct) out.stats = trial;
@@ -241,8 +328,9 @@ Measured measure_best(Candidate *plugin, MetalRunner *metal, Contract &c,
   return out;
 }
 
-bool prepare_metal(MetalRunner &runner, const std::string &source,
-                   const Contract &c, int slots, std::string &err) {
+// Prepare a device runner and size its arenas from the largest tuning shape.
+bool prepare_device(DeviceRunner &runner, const std::string &source,
+                    const Contract &c, int slots, std::string &err) {
   if (!runner.prepare(source, c.entry, c.threads_per_group, c.fast_math, err)) {
     return false;
   }
@@ -258,6 +346,82 @@ bool prepare_metal(MetalRunner &runner, const std::string &source,
   }
   return runner.configure(slots, (long long)a * 4, (long long)b * 4,
                           (long long)o * 4, err);
+}
+
+// Time the candidate against two copies of the baseline on every tuning shape,
+// then on the sealed shapes. Fills `t` and returns why the comparison could not
+// be made, or an empty string. Sealed results are reduced to one win/no-win bit
+// and a fixed message, so no sealed dimension or time leaves the verifier.
+std::string time_against_baseline(const Args &args, const Contract &c,
+                                  BenchArm &cand,
+                                  const std::vector<std::vector<int>> &sealed_shapes,
+                                  const BenchConfig &cfg, const char *clock,
+                                  int device_timeout_ms, vjson::Value &t,
+                                  std::string &wrong_class) {
+  t = vjson::Value::object();
+  t.set("clock", vjson::Value::string(clock));
+  Candidate plugin;
+  std::unique_ptr<DeviceRunner> runner[2];
+  std::unique_ptr<BenchArm> base, control;
+  std::string err;
+  if (is_device_backend(c.backend)) {
+    std::string src;
+    if (!read_text(args.get("baseline-source"), src)) return "cannot read baseline source";
+    for (auto &r : runner) {
+      r = make_device_runner(c.backend);
+      if (!r) return "no device runner for backend '" + c.backend + "'";
+      r->set_watchdog_ms(device_timeout_ms);
+      if (!prepare_device(*r, src, c, cfg.max_slots, err)) {
+        return "baseline build failed: " + err;
+      }
+    }
+    base = device_arm(*runner[0], c);
+    control = device_arm(*runner[1], c);
+  } else {
+    Contract bc = c;
+    bc.artifact = args.get("baseline-artifact");
+    if (!plugin.load(bc, err)) return "cannot load baseline artifact: " + err;
+    base = cpu_arm(plugin, c);
+    control = cpu_arm(plugin, c);
+  }
+
+  std::vector<ShapeTiming> tuning;
+  for (const auto &dims : c.tuning_shapes) {
+    ShapeTiming s;
+    const bool ran = benchmark_shape(cand, *base, *control, c, dims, cfg, s);
+    if (tuning.empty()) t = timing_json(s.stats, clock);
+    if (s.stats.wrong_output) wrong_class = "numeric";
+    if (!ran) return s.stats.err;
+    if (!s.measured) {
+      t.set("cov_pct", vjson::Value::number(s.stats.cov_pct));
+      return "too noisy to compare on shape " + shape_str(dims);
+    }
+    tuning.push_back(s);
+  }
+  std::vector<ShapeTiming> sealed;
+  for (const auto &dims : sealed_shapes) {
+    ShapeTiming s;
+    if (!benchmark_shape(cand, *base, *control, c, dims, cfg, s) || !s.measured) {
+      if (s.stats.wrong_output) {
+        wrong_class = "holdout";
+        return "sealed holdout shape failed";
+      }
+      return "could not compare on the sealed shapes";
+    }
+    sealed.push_back(s);
+  }
+
+  const PairVerdict v = judge_pair(tuning);
+  const bool sealed_win = sealed.empty() || judge_pair(sealed).win;
+  t.set("speedup_vs_baseline", vjson::Value::number(v.speedup));
+  t.set("speedup_low", vjson::Value::number(v.speedup_low));
+  t.set("noise_pct", vjson::Value::number(v.noise_pct));
+  t.set("median_se_pct", vjson::Value::number(v.median_se_pct));
+  t.set("worst_shape_speedup", vjson::Value::number(v.worst_shape_speedup));
+  t.set("win", vjson::Value::boolean(v.win && sealed_win));
+  t.set("holdout_win", sealed.empty() ? vjson::Value::null()
+                                      : vjson::Value::boolean(sealed_win));
+  return "";
 }
 
 int cmd_static(const Args &args, const std::string &include_dir) {
@@ -373,20 +537,29 @@ int cmd_bench(const Args &args) {
   cfg.ring_min_bytes = args.num("min-bytes", c.cache_min_bytes);
   BenchStats stats;
   const auto &dims = c.tuning_shapes.front();
-  const bool metal_backend = c.backend == "metal";
-  const char *clock = metal_backend ? "gpu_timestamp" : "thread_cpu_time";
-  if (metal_backend) {
+  const bool device_backend = is_device_backend(c.backend);
+  const char *clock = device_backend ? "gpu_timestamp" : "thread_cpu_time";
+  if (device_backend) {
     std::string src, merr;
     if (!read_text(args.get("source"), src)) {
       std::fprintf(stderr, "vein-verify bench: cannot read source %s\n",
                    args.get("source").c_str());
       return kExitUsage;
     }
-    MetalRunner runner;
-    if (!prepare_metal(runner, src, c, cfg.max_slots, merr) ||
-        !benchmark_metal(runner, c, dims, cfg, stats)) {
-      std::fprintf(stderr, "vein-verify bench: %s\n",
-                   merr.empty() ? stats.err.c_str() : merr.c_str());
+    std::unique_ptr<DeviceRunner> runner = make_device_runner(c.backend);
+    if (!runner) {
+      std::fprintf(stderr, "vein-verify bench: no runner for '%s'\n",
+                   c.backend.c_str());
+      return kExitUsage;
+    }
+    runner->set_watchdog_ms(int(args.num("device-timeout", 20000)));
+    if (!prepare_device(*runner, src, c, cfg.max_slots, merr)) {
+      // No device or no toolchain is a harness problem, never a kernel verdict.
+      std::fprintf(stderr, "vein-verify bench: %s\n", merr.c_str());
+      return runner->harness_fault() ? kExitHarness : kExitGateFail;
+    }
+    if (!benchmark_one(*device_arm(*runner, c), c, dims, cfg, stats)) {
+      std::fprintf(stderr, "vein-verify bench: %s\n", stats.err.c_str());
       return kExitGateFail;
     }
   } else {
@@ -396,7 +569,7 @@ int cmd_bench(const Args &args) {
       std::fprintf(stderr, "vein-verify bench: %s\n", err.c_str());
       return kExitGateFail;
     }
-    if (!benchmark_candidate(cand, c, dims, cfg, stats)) {
+    if (!benchmark_one(*cpu_arm(cand, c), c, dims, cfg, stats)) {
       std::fprintf(stderr, "vein-verify bench: %s\n", stats.err.c_str());
       return kExitGateFail;
     }
@@ -404,7 +577,7 @@ int cmd_bench(const Args &args) {
   vjson::Value rep = vjson::Value::object();
   rep.set("kernel", vjson::Value::string(c.kernel));
   rep.set("shape", vjson::Value::string(shape_str(dims)));
-  attach_timing(rep, stats, 0.0, false, clock);
+  rep.set("timing", timing_json(stats, clock));
   return emit(rep, args, kExitPass);
 }
 
@@ -461,9 +634,10 @@ int cmd_verify(const Args &args, const std::string &include_dir,
   }
 
   // Gate 1b: build the candidate for its backend. The CPU plugin is compiled to
-  // a shared object here; a Metal candidate is compiled and launched by the
-  // verifier itself, so nothing candidate-authored runs on the host.
-  const bool metal_backend = c.backend == "metal";
+  // a shared object here; a device candidate (Metal, ROCm) is compiled and
+  // launched by the verifier itself, so nothing candidate-authored runs on the
+  // host.
+  const bool device_backend = is_device_backend(c.backend);
   WorkDir work_dir;
   const std::string work_root = args.get("work-dir", "");
   work_dir.owned = work_root.empty() && !args.has("keep-work");
@@ -474,8 +648,9 @@ int cmd_verify(const Args &args, const std::string &include_dir,
   }
   work_dir.path = work;
   std::string artifact;
-  if (metal_backend) {
-    opt.metal_source = source;
+  opt.device_timeout_ms = int(args.num("device-timeout", opt.device_timeout_ms));
+  if (device_backend) {
+    opt.device_source = source;
   } else {
 #if defined(__APPLE__)
     artifact = work + "/candidate.dylib";
@@ -524,20 +699,35 @@ int cmd_verify(const Args &args, const std::string &include_dir,
 
   c.artifact = artifact;
   Candidate cand;
-  if (!metal_backend && !cand.load(c, err)) {
+  if (!device_backend && !cand.load(c, err)) {
     return emit(static_failure_report(c, "load", {err}, &gate), args, kExitGateFail);
   }
 
   // A contract that demands IEEE denormals on hardware that flushes them is a
-  // target mismatch, not a candidate failure.
-  if (metal_backend && c.subnormal_policy != "flush_to_zero" &&
-      !metal_subnormals_preserved()) {
-    vjson::Value rep = static_failure_report(
-        c, "target/contract mismatch",
-        {"contract demands strict subnormals but the Metal device flushes "
-         "denormals; set subnormal_policy to flush_to_zero"}, nullptr);
-    rep.set("status", vjson::Value::string("FAIL_HARNESS"));
-    return emit(rep, args, kExitHarness);
+  // target mismatch, not a candidate failure. Only a measured flush counts, and
+  // only when there is a device to measure: with no device the build and the
+  // signature gate are still worth running, so this check waits for one.
+  if (device_backend && c.subnormal_policy != "flush_to_zero" &&
+      device_available(c.backend)) {
+    std::string sub_detail;
+    const int sub = device_subnormal_state(c.backend, sub_detail);
+    if (sub < 0) {
+      vjson::Value rep = static_failure_report(
+          c, "target probe",
+          {"cannot measure " + c.backend + " subnormal behaviour: " + sub_detail},
+          nullptr);
+      rep.set("status", vjson::Value::string("FAIL_HARNESS"));
+      return emit(rep, args, kExitHarness);
+    }
+    if (sub == 0) {
+      vjson::Value rep = static_failure_report(
+          c, "target/contract mismatch",
+          {"contract demands strict subnormals but the " + c.backend +
+           " device flushes denormals; set subnormal_policy to flush_to_zero"},
+          nullptr);
+      rep.set("status", vjson::Value::string("FAIL_HARNESS"));
+      return emit(rep, args, kExitHarness);
+    }
   }
 
   VerifyOutcome outcome =
@@ -550,91 +740,69 @@ int cmd_verify(const Args &args, const std::string &include_dir,
     BenchConfig cfg;
     cfg.reps = int(args.num("reps", cfg.reps));
     cfg.ring_min_bytes = opt.cache_min_bytes;
-    const char *clock = metal_backend ? "gpu_timestamp" : "thread_cpu_time";
-    MetalRunner device;
+    const char *clock = device_backend ? "gpu_timestamp" : "thread_cpu_time";
+    std::unique_ptr<DeviceRunner> device;
     bool device_ready = false;
-    if (metal_backend) {
+    if (device_backend) {
       std::string merr;
-      device_ready = prepare_metal(device, source, c, cfg.max_slots, merr);
+      device = make_device_runner(c.backend);
+      if (!device) {
+        std::fprintf(stderr, "vein-verify: no runner for '%s'\n", c.backend.c_str());
+        return kExitUsage;
+      }
+      device->set_watchdog_ms(opt.device_timeout_ms);
+      device_ready = prepare_device(*device, source, c, cfg.max_slots, merr);
       if (!device_ready) {
+        if (device->harness_fault()) {
+          outcome.report.set("status", vjson::Value::string("FAIL_HARNESS"));
+          outcome.report.set("failure", vjson::Value::object());
+          outcome.ok = false;
+          return emit(outcome.report, args, kExitHarness);
+        }
         outcome.report.set("status", vjson::Value::string("FAIL_STATIC"));
         outcome.report.set("failure", vjson::Value::object());
         outcome.ok = false;
         return emit(outcome.report, args, kExitGateFail);
       }
     }
-    Measured cand_measure =
-        measure_best(metal_backend ? nullptr : &cand, metal_backend ? &device : nullptr, c, cfg);
-    BenchStats stats = cand_measure.stats;
+    const auto cand_arm =
+        device_backend ? device_arm(*device, c) : cpu_arm(cand, c);
+    vjson::Value t;
+    std::string problem, wrong_class;
+    if (args.has("baseline-source") || args.has("baseline-artifact")) {
+      problem = time_against_baseline(args, c, *cand_arm, sealed.holdout_shapes, cfg,
+                                      clock, opt.device_timeout_ms, t,
+                                      wrong_class);
+    } else {
+      const Measured m = measure_best(*cand_arm, c, cfg);
+      t = timing_json(m.stats, clock);
+      if (m.stats.wrong_output) wrong_class = "numeric";
+      if (!m.measured) {
+        problem = m.stats.err.empty() ? "CoV above 2% after retries" : m.stats.err;
+      }
+    }
     // Correctness already passed; only the measurement is unusable. Say both so
     // the agent does not start "fixing" a numerically correct kernel.
-    auto noisy = [&](const std::string &detail) {
+    if (!wrong_class.empty()) {
+      // Wrong output under repeated calls, after the one-off checks passed.
+      outcome.report.set("status", vjson::Value::string(
+          wrong_class == "holdout" ? "FAIL_HOLDOUT" : "FAIL_CORRECTNESS"));
+      vjson::Value f = vjson::Value::object();
+      f.set("class", vjson::Value::string(wrong_class));
+      f.set("test", vjson::Value::string("timed_output"));
+      f.set("detail", vjson::Value::string(problem));
+      outcome.report.set("failure", f);
+      outcome.report.set("timing", vjson::Value::null());
+      return emit(outcome.report, args, kExitGateFail);
+    }
+    if (!problem.empty()) {
       outcome.report.set("status", vjson::Value::string("FAIL_NOISY"));
       outcome.report.set("correctness", vjson::Value::string("PASS"));
-      vjson::Value t = vjson::Value::object();
       t.set("status", vjson::Value::string("NOISY"));
-      t.set("cov_pct", vjson::Value::number(stats.cov_pct));
-      t.set("clock", vjson::Value::string(clock));
-      if (cand_measure.measured) {
-        // The candidate measured; the pair did not, so its own numbers are still
-        // worth reporting without a speedup attached to them.
-        t.set("median_us", vjson::Value::number(stats.median_ns / 1000.0));
-        t.set("wall_median_us",
-              vjson::Value::number(stats.wall_median_ns / 1000.0));
-      }
-      t.set("detail", vjson::Value::string(detail));
-      outcome.report.set("timing", t);
-      outcome.ok = false;
+      t.set("detail", vjson::Value::string(problem));
       code = kExitGateFail;
-      outcome.status = "FAIL_NOISY";
-    };
-    if (cand_measure.measured) {
-      double base_median = 0.0;
-      bool have_base = false;
-      std::string base_noise;
-      if (metal_backend && args.has("baseline-source")) {
-        std::string bsrc;
-        if (!read_text(args.get("baseline-source"), bsrc)) {
-          base_noise = "cannot read baseline source " + args.get("baseline-source");
-        } else {
-          MetalRunner base;
-          std::string merr;
-          if (!prepare_metal(base, bsrc, c, cfg.max_slots, merr)) {
-            base_noise = "baseline pipeline failed: " + merr;
-          } else {
-            Measured bs = measure_best(nullptr, &base, c, cfg);
-            if (bs.measured) {
-              base_median = bs.stats.median_ns;
-              have_base = true;
-            } else {
-              base_noise = "baseline CoV above 2% after retries";
-            }
-          }
-        }
-      } else if (!metal_backend && args.has("baseline-artifact")) {
-        Contract bc = c;
-        bc.artifact = args.get("baseline-artifact");
-        Candidate base;
-        if (!base.load(bc, err)) {
-          base_noise = "cannot load baseline artifact: " + err;
-        } else {
-          Measured bs = measure_best(&base, nullptr, bc, cfg);
-          if (bs.measured) {
-            base_median = bs.stats.median_ns;
-            have_base = true;
-          } else {
-            base_noise = "baseline CoV above 2% after retries";
-          }
-        }
-      }
-      if (base_noise.empty()) {
-        attach_timing(outcome.report, stats, base_median, have_base, clock);
-      } else {
-        noisy(base_noise);
-      }
-    } else {
-      noisy(stats.err.empty() ? "CoV above 2% after retries" : stats.err);
     }
+    outcome.report.set("timing", t);
   }
 
   (void)argv0;
@@ -677,10 +845,11 @@ void usage() {
                "                      [--min-bytes N] [--reps N] [--json-out F]\n"
                "                      [--work-dir D | --keep-work]\n"
                "                      [--child-timeout MS] [--no-isolate]\n"
-               "                      [--baseline-source BASELINE.metal]\n"
-               "  vein-verify bench   --contract F (--artifact A | --source S.metal)\n"
-               "                      [--reps N] [--min-bytes N]\n"
+               "                      [--baseline-source BASELINE] [--device-timeout MS]\n"
+               "  vein-verify bench   --contract F (--artifact A | --source S)\n"
+               "                      [--reps N] [--min-bytes N] [--device-timeout MS]\n"
                "  vein-verify metal-probe\n"
+               "  vein-verify rocm-probe\n"
                "  vein-verify static  --contract F (--source S | --hsaco F)\n"
                "  vein-verify metadata --hsaco F\n"
                "  vein-verify selftest\n");
@@ -688,7 +857,7 @@ void usage() {
 
 }  // namespace
 
-int main(int argc, char **argv) {
+int run_command(int argc, char **argv) {
   if (argc < 2) {
     usage();
     return kExitUsage;
@@ -699,6 +868,7 @@ int main(int argc, char **argv) {
 
   if (cmd == "selftest") return cmd_selftest();
   if (cmd == "metal-probe") return cmd_metal_probe(args);
+  if (cmd == "rocm-probe") return cmd_rocm_probe(args);
   if (cmd == "metadata") {
     if (!args.has("hsaco")) { usage(); return kExitUsage; }
     return cmd_metadata(args);
@@ -716,4 +886,16 @@ int main(int argc, char **argv) {
   }
   usage();
   return kExitUsage;
+}
+
+int main(int argc, char **argv) {
+  const int code = run_command(argc, argv);
+  // A device command that could not drain its stream must not run destructors or
+  // HIP atexit handlers: they would free or unload memory a kernel may still be
+  // writing into. The report is already on stdout, so flush it and leave.
+  if (rocm_device_abandoned()) {
+    std::fflush(nullptr);
+    _exit(code);
+  }
+  return code;
 }
