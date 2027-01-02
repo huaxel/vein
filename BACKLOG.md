@@ -223,7 +223,7 @@ scope, measurement, guardrails) is in
   before quoting Muse determinism, and consider pinning the mode for
   reproducibility runs.
 
-- **Mac server `timings` (done, one wire check outstanding):** both Mac
+- **Mac server `timings` (done, checked on both engines):** both Mac
   servers report the llama.cpp fields `cache_n`, `prompt_n`, `prompt_ms`,
   `prompt_per_second`, `predicted_n`, `predicted_ms` and
   `predicted_per_second` on their JSON responses and on the streaming final
@@ -246,10 +246,18 @@ scope, measurement, guardrails) is in
   socket pair and read the frames back. `tools/server_protocol_test.py` now
   requires all seven fields on the host server's JSON and streaming final
   frames. The host's `prompt_per_second` was added at the same time so the two
-  engines list the same fields. Still open: no request has been made against a
-  running Gemma4 server and read back, because that needs the model loaded on a
-  quiet host. The sink tests cover the frames, not the prompt and decode clocks
-  that feed them.
+  engines list the same fields.
+
+  Read back from a running Gemma4 server on 2027-01-02 (26B-A4B Q4_0, port
+  18471-18473, load 4-8): chat and completion, streaming and JSON, greedy and
+  sampled, on the plain server, on the DFlash server (`gemma4_spec_run` and
+  `gemma4_spec_run_sampled`) and on the batched server with three overlapping
+  requests. Every case carried all seven fields, `prompt_n` matched
+  `prompt_tokens - cache_n` and `predicted_n` matched the completion count.
+  A repeated prompt correctly reported `prompt_n` 0 and a rate of 0.0. Still
+  unmeasured: no request has been timed against llama.cpp on the same host, so
+  only the presence and arithmetic of the fields is checked, not their accuracy
+  against another engine.
 
 - **Gemma-4 pp512 gap vs oMLX:** vein paired profile improved from 478.1 to
   460.9 ms (~3.7% tps, ~1105-1110 t/s in quiet windows) vs oMLX 1051 avg
