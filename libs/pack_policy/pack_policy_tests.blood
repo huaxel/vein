@@ -20,6 +20,91 @@ test "pack_eligible enforces fresh, length, and pass-budget bounds" {
     assert pack_eligible(0u64, 2048u64, 2048u64)
 }
 
+priv fn waiting(slot: u64, since: u64, n_prompt: u64) -> Waiting {
+    Waiting { slot, since, base: 0u64, n_prompt, packable: true }
+}
+
+test "admit serves an older short prompt before packable ones" {
+    let g: Vec<u64> = Vec.new()
+    let c: Vec<u64> = Vec.new()
+    let w: Vec<Waiting> = [waiting(0u64, 20u64, 140u64), waiting(1u64, 30u64, 140u64), waiting(5u64, 10u64, 93u64)]
+    admit(w[..], true, 1u64, mut g, mut c)
+    assert g.len() == 0u64
+    assert c.len() == 1u64 && c[0] == 5u64
+}
+
+test "admit packs around a younger short prompt" {
+    let g: Vec<u64> = Vec.new()
+    let c: Vec<u64> = Vec.new()
+    let w: Vec<Waiting> = [waiting(0u64, 20u64, 140u64), waiting(1u64, 10u64, 140u64), waiting(5u64, 30u64, 93u64)]
+    admit(w[..], true, 1u64, mut g, mut c)
+    assert c.len() == 0u64
+    assert g.len() == 2u64 && g[0] == 1u64 && g[1] == 0u64
+}
+
+test "admit fills the pass budget oldest first" {
+    let g: Vec<u64> = Vec.new()
+    let c: Vec<u64> = Vec.new()
+    let w: Vec<Waiting> = [waiting(0u64, 20u64, 2000u64), waiting(1u64, 30u64, 96u64), waiting(7u64, 10u64, 4000u64)]
+    admit(w[..], true, 1u64, mut g, mut c)
+    assert c.len() == 0u64
+    assert g.len() == 2u64 && g[0] == 7u64 && g[1] == 1u64
+}
+
+test "admit uses the chunked path for snapshots, lone idle prompts and a busy buffer" {
+    let g: Vec<u64> = Vec.new()
+    let c: Vec<u64> = Vec.new()
+    let snap: Vec<Waiting> = [Waiting { packable: false, ..waiting(3u64, 1u64, 500u64) }, waiting(4u64, 2u64, 500u64)]
+    admit(snap[..], true, 1u64, mut g, mut c)
+    assert g.len() == 0u64 && c.len() == 1u64 && c[0] == 3u64
+    let lone: Vec<Waiting> = [waiting(2u64, 1u64, 500u64)]
+    admit(lone[..], true, 2u64, mut g, mut c)
+    assert g.len() == 0u64 && c.len() == 1u64 && c[0] == 2u64
+    let pair: Vec<Waiting> = [waiting(2u64, 2u64, 500u64), waiting(6u64, 1u64, 500u64)]
+    admit(pair[..], false, 1u64, mut g, mut c)
+    assert g.len() == 0u64 && c.len() == 2u64 && c[0] == 6u64
+    let none: Vec<Waiting> = []
+    admit(none[..], true, 1u64, mut g, mut c)
+    assert g.len() == 0u64 && c.len() == 0u64
+}
+
+test "admit never lets later arrivals starve a waiting request" {
+    // Eight always-full slots: each served slot is refilled at once. Every request
+    // must be served within eight rounds, whatever its length.
+    let lens: Vec<u64> = [140u64, 93u64, 4096u64, 1750u64, 20u64, 96u64, 8000u64]
+    let w: Vec<Waiting> = Vec.new()
+    let round_in: Vec<u64> = Vec.new()
+    let clock: u64 = 0
+    while clock < 8u64 {
+        w.push(waiting(clock, clock, lens[clock % lens.len()]))
+        round_in.push(0u64)
+        clock += 1u64
+    }
+    let g: Vec<u64> = Vec.new()
+    let c: Vec<u64> = Vec.new()
+    let round: u64 = 1
+    while round <= 200u64 {
+        admit(w[..], true, 1u64, mut g, mut c)
+        assert g.len() + c.len() > 0u64
+        assert g.len() == 0u64 || c.len() == 0u64
+        let k: u64 = 0
+        while k < g.len() + c.len() {
+            let s = if k < g.len() { g[k] } else { c[k - g.len()] }
+            assert round - round_in[s] <= 8u64
+            w[s] = waiting(s, clock, lens[(clock * 5u64 + round) % lens.len()])
+            round_in[s] = round
+            clock += 1u64
+            k += 1u64
+        }
+        let j: u64 = 0
+        while j < 8u64 {
+            assert round - round_in[j] < 8u64
+            j += 1u64
+        }
+        round += 1u64
+    }
+}
+
 test "layers_per_tick clamps the setting and steps singly when idle" {
     assert layers_per_tick(0u64, 8u64) == 1u64
     assert layers_per_tick(1u64, 0u64) == 1u64

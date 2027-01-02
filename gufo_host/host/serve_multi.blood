@@ -2800,128 +2800,126 @@ priv fn m_pack_eligible(base: u64, n_prompt: u64, total: u64) -> bool {
     vein.pack_policy.pack_eligible(base, n_prompt, total)
 }
 
-/// Prefill pending completions. Fresh prompts of 96..4096 tokens are packed
-/// into shared prefill passes (weights read once across requests) until the
-/// 4096-token pass budget. Idle servers require a pair of prompts; busy
-/// servers can pack a single prompt while decode is active. Cached, short, or
-/// long pending slots are promoted to the chunked per-slot prefill path.
+/// Start prefilling pending completions, longest wait first
+/// (`vein.pack_policy.admit`). Fresh prompts of 96..4096 tokens share one packed
+/// pass, which reads the weights once across requests, up to 4096 tokens. Idle
+/// servers require a pair of prompts; busy servers can pack a single prompt while
+/// decode is active. Cached, short, long or snapshotting prompts take the chunked
+/// per-slot path. Slots left pending are admitted on a later tick.
 priv fn m_admit_pending(
     sts_all: Vec<LState>, src: SpecSrc, mut pbuf: Bufs, mut pbuf_rows: u64,
     mut slots: Vec<MSlot>, d2_slots: [u64], pack_pos_dev: u64,
     mut pack: PackRun, allow_pack: bool, min_group: u64
 ) -> () needs { std.Unsafe, CMem, Hip, Gufo, Layer, Model, Dk, D2, Graph, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.os.Libc } fails { std.Malformed, std.sys.IoError } {
-    if allow_pack {
-        let si0: u64 = 0
-        while si0 < MSLOTS {
-            if !slots[si0].pending || slots[si0].sys_capture_n > 0u64 || slots[si0].usr_capture_n > 0u64 {
-                si0 += 1u64
-                continue
-            }
-            if m_pack_eligible(slots[si0].base, slots[si0].n_prompt, 0u64) {
-                let group: Vec<u64> = Vec.new()
-                let lens: Vec<u64> = Vec.new()
-                let total: u64 = 0
-                let j = si0
-                while j < MSLOTS {
-                    if slots[j].pending && slots[j].sys_capture_n == 0u64 && slots[j].usr_capture_n == 0u64 && m_pack_eligible(slots[j].base, slots[j].n_prompt, total) {
-                        group.push(j)
-                        lens.push(slots[j].n_prompt)
-                        total += slots[j].n_prompt
-                    }
-                    j += 1u64
-                }
-                if group.len() >= min_group {
-                    if total > pbuf_rows {
-                        let nb = try {
-                            alloc_bufs(total)?
-                        } catch {
-                            std.Malformed { .. } => {
-                                let gj: u64 = 0
-                                while gj < group.len() {
-                                    m_reject_pending(mut slots, group[gj], "out of memory growing prefill buffers")
-                                    gj += 1u64
-                                }
-                                si0 += 1u64
-                                continue
-                            },
-                        }
-                        free_bufs(pbuf)
-                        pbuf = nb
-                        pbuf_rows = total
-                    }
-                    let flat: Vec<u8> = Vec.new()
-                    let seq_offs: Vec<u64> = Vec.new()
-                    let psts: Vec<LState> = Vec.new()
-                    let feat_offs: Vec<u64> = Vec.new()
-                    let any_d2 = false
-                    let cum: u64 = 0
-                    let gi: u64 = 0
-                    while gi < group.len() {
-                        let s0 = group[gi]
-                        let slo = s0 * LAYERS
-                        seq_offs.push(cum)
-                        feat_offs.push(cum)
-                        let bytes = slots[s0].seq[..]
-                        let bi: u64 = 0
-                        while bi < bytes.len() {
-                            flat.push(bytes[bi])
-                            bi += 1u64
-                        }
-                        let lh: u64 = 0
-                        while lh < LAYERS {
-                            psts.push(sts_all[slo + lh])
-                            lh += 1u64
-                        }
-                        if slots[s0].d2_ready && s0 < d2_slots.len() && d2_slots[s0] != 0u64 {
-                            any_d2 = true
-                        }
-                        cum += slots[s0].n_prompt
-                        gi += 1u64
-                    }
-                    let feats_ok = true
-                    let feats: u64 = if any_d2 {
-                        try {
-                            dev(total * 5 * HID * 2)?
-                        } catch {
-                            std.Malformed { .. } => {
-                                feats_ok = false
-                                0u64
-                            },
-                        }
-                    } else { 0u64 }
-                    if !feats_ok {
-                        let gj: u64 = 0
-                        while gj < group.len() {
-                            m_reject_pending(mut slots, group[gj], "out of memory allocating DFlash features")
-                            gj += 1u64
-                        }
-                        si0 += 1u64
-                        continue
-                    }
-                    let pp = prefill_packed_start(pbuf, src, flat[..], seq_offs[..], lens[..], group.len(), pack_pos_dev)?
-                    pack.group = group
-                    pack.flat = flat
-                    pack.seq_offs = seq_offs
-                    pack.lens = lens
-                    pack.psts = psts
-                    pack.feat_offs = feat_offs
-                    pack.any_d2 = any_d2
-                    pack.feats = feats
-                    pack.p = pp
-                    pack.active = true
-                    return ()
-                }
-            }
-            si0 += 1u64
+    let waiting: Vec<vein.pack_policy.Waiting> = Vec.new()
+    let wi: u64 = 0
+    while wi < MSLOTS {
+        if slots[wi].pending {
+            waiting.push(vein.pack_policy.Waiting {
+                slot: wi,
+                since: slots[wi].pf_t0,
+                base: slots[wi].base,
+                n_prompt: slots[wi].n_prompt,
+                packable: slots[wi].sys_capture_n == 0u64 && slots[wi].usr_capture_n == 0u64,
+            })
         }
+        wi += 1u64
     }
-    let si: u64 = 0
-    while si < MSLOTS {
-        if slots[si].pending {
-            slots[si].pending = false
-            slots[si].prefilling = true
+    let group: Vec<u64> = Vec.new()
+    let chunked: Vec<u64> = Vec.new()
+    vein.pack_policy.admit(waiting[..], allow_pack, min_group, mut group, mut chunked)
+    if group.len() > 0u64 {
+        let lens: Vec<u64> = Vec.new()
+        let total: u64 = 0
+        let li: u64 = 0
+        while li < group.len() {
+            lens.push(slots[group[li]].n_prompt)
+            total += slots[group[li]].n_prompt
+            li += 1u64
         }
-        si += 1u64
+        if total > pbuf_rows {
+            let nb = try {
+                alloc_bufs(total)?
+            } catch {
+                std.Malformed { .. } => {
+                    let gj: u64 = 0
+                    while gj < group.len() {
+                        m_reject_pending(mut slots, group[gj], "out of memory growing prefill buffers")
+                        gj += 1u64
+                    }
+                    return ()
+                },
+            }
+            free_bufs(pbuf)
+            pbuf = nb
+            pbuf_rows = total
+        }
+        let flat: Vec<u8> = Vec.new()
+        let seq_offs: Vec<u64> = Vec.new()
+        let psts: Vec<LState> = Vec.new()
+        let feat_offs: Vec<u64> = Vec.new()
+        let any_d2 = false
+        let cum: u64 = 0
+        let gi: u64 = 0
+        while gi < group.len() {
+            let s0 = group[gi]
+            let slo = s0 * LAYERS
+            seq_offs.push(cum)
+            feat_offs.push(cum)
+            let bytes = slots[s0].seq[..]
+            let bi: u64 = 0
+            while bi < bytes.len() {
+                flat.push(bytes[bi])
+                bi += 1u64
+            }
+            let lh: u64 = 0
+            while lh < LAYERS {
+                psts.push(sts_all[slo + lh])
+                lh += 1u64
+            }
+            if slots[s0].d2_ready && s0 < d2_slots.len() && d2_slots[s0] != 0u64 {
+                any_d2 = true
+            }
+            cum += slots[s0].n_prompt
+            gi += 1u64
+        }
+        let feats_ok = true
+        let feats: u64 = if any_d2 {
+            try {
+                dev(total * 5 * HID * 2)?
+            } catch {
+                std.Malformed { .. } => {
+                    feats_ok = false
+                    0u64
+                },
+            }
+        } else { 0u64 }
+        if !feats_ok {
+            let gj: u64 = 0
+            while gj < group.len() {
+                m_reject_pending(mut slots, group[gj], "out of memory allocating DFlash features")
+                gj += 1u64
+            }
+            return ()
+        }
+        let pp = prefill_packed_start(pbuf, src, flat[..], seq_offs[..], lens[..], group.len(), pack_pos_dev)?
+        pack.group = group
+        pack.flat = flat
+        pack.seq_offs = seq_offs
+        pack.lens = lens
+        pack.psts = psts
+        pack.feat_offs = feat_offs
+        pack.any_d2 = any_d2
+        pack.feats = feats
+        pack.p = pp
+        pack.active = true
+        return ()
+    }
+    let ci: u64 = 0
+    while ci < chunked.len() {
+        slots[chunked[ci]].pending = false
+        slots[chunked[ci]].prefilling = true
+        ci += 1u64
     }
 }
 
@@ -3767,7 +3765,9 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
                 woke = true
             }
         }
-        if !shutting_down && !pack.active && (ne > 0u64 || woke) {
+        // Admission may leave younger prompts pending behind the oldest one, so retry
+        // whenever any wait, not only after socket activity.
+        if !shutting_down && !pack.active && (ne > 0u64 || woke || counts0.pending > 0u64) {
             let after_accept = m_slot_counts(slots)
             if after_accept.pending > 0u64 && after_accept.active == 0u64 && after_accept.prefilling == 0u64 {
                 let deadline = std.sys.Clock.now() + 10_000_000u64
