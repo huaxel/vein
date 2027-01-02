@@ -3119,12 +3119,15 @@ pub fn gemma4_generate_text_sampled(mut e: G4Engine, st: u64, text: str, n_gen: 
 }
 
 /// Streaming Gemma4 greedy decode: emits SSE content deltas per token.
-pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample, stops: [str], opts: G4StreamOpts, fd: std.os.Fd, model: str) -> (u64, u64) needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample, stops: [str], opts: G4StreamOpts, fd: std.os.Fd, model: str) -> (u64, u64) needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let ids = lbt.tokenize_text(st, text[..], add_special, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 40_300u64 } }
     let N = ids.len()
     if N >= e.max_ctx { fail std.Malformed { at: 40_301u64 } }
+    let pf_t0 = std.sys.Clock.now()
     g4_prepare_prompt(mut e, ids[..], N)?
+    let prompt_ns = std.sys.Clock.now() - pf_t0
+    let dc_t0 = std.sys.Clock.now()
     if sp.temperature <= 0.0f32 {
         MetalSys.vm_cmd_begin(e.ctx.h)
         g4_argmax(mut e)?
@@ -3134,6 +3137,7 @@ pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, a
     }
     let sink = g4_stream_new(stops, opts)
     sink.n_gen = n_gen
+    sink.prompt_n = N
     if sp.temperature > 0.0f32 {
         let mut_work = lbs.work_new()
         defer lbs.work_free(move mut_work)
@@ -3157,6 +3161,9 @@ pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, a
             pos += 1u64
             if g4_stop_token(mut_c) || sink.stopped { stop = true }
         }
+        sink.cache_n = e.cache_reused
+        sink.prompt_ns = prompt_ns
+        sink.decode_ns = std.sys.Clock.now() - dc_t0
         g4_stream_finish(fd, model, mut sink)?
         return (N, generated)
     }
@@ -3183,6 +3190,9 @@ pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, a
         pos += 1u64
         if g4_stop_token(cur) || sink.stopped { stop = true }
     }
+    sink.cache_n = e.cache_reused
+    sink.prompt_ns = prompt_ns
+    sink.decode_ns = std.sys.Clock.now() - dc_t0
     g4_stream_finish(fd, model, mut sink)?
     (N, generated)
 }
@@ -3193,17 +3203,21 @@ pub fn gemma4_stream_generate(mut e: G4Engine, st: u64, text: str, n_gen: u64, a
 pub fn gemma4_generate_ids_constrained(
     mut e: G4Engine, st: u64, ids: [u32], n_gen: u64, sp: GenSample, mut c: QConstraint,
     stream: bool, stops: [str], opts: G4StreamOpts, fd: std.os.Fd, model: str
-) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let N = ids.len()
     if N == 0u64 { fail std.Malformed { at: 40_420u64 } }
     if N >= e.max_ctx { fail std.Malformed { at: 40_421u64 } }
+    let pf_t0 = std.sys.Clock.now()
     g4_prepare_prompt(mut e, ids[..], N)?
+    let prompt_ns = std.sys.Clock.now() - pf_t0
+    let dc_t0 = std.sys.Clock.now()
     let mut_work = lbs.work_new()
     defer lbs.work_free(move mut_work)
     let rng = lbs.rng_new(sp.seed)?
     defer lbs.rng_free(rng)
     let sink = g4_stream_new(stops, opts)
     sink.n_gen = n_gen
+    sink.prompt_n = N
     let piece: Vec<u8> = Vec.new()
     let out_ids: Vec<u32> = Vec.new()
     q_constraint_apply(mut c, e.logits.ptr, e.cfg.n_vocab)
@@ -3243,18 +3257,24 @@ pub fn gemma4_generate_ids_constrained(
         if g4_stop_token(nid) || sink.stopped { stop = true }
         mut_c = nid
     }
-    if stream { g4_stream_finish(fd, model, mut sink)? }
+    let decode_ns = std.sys.Clock.now() - dc_t0
+    if stream {
+        sink.cache_n = e.cache_reused
+        sink.prompt_ns = prompt_ns
+        sink.decode_ns = decode_ns
+        g4_stream_finish(fd, model, mut sink)?
+    }
     let mut_bytes: Vec<u8> = Vec.new()
     for tok in out_ids {
         if !g4_stop_token(tok) {
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
-    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: N, generated_tokens: generated, stats: "", finish: if stop { "stop" } else { "length" } }
+    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: N, generated_tokens: generated, stats: "", finish: if stop { "stop" } else { "length" }, prompt_ns: prompt_ns, decode_ns: decode_ns }
 }
 
 /// Tokenize text and run the constrained Gemma4 path (buffered).
-pub fn gemma4_generate_text_constrained(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample, mut c: QConstraint) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+pub fn gemma4_generate_text_constrained(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample, mut c: QConstraint) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let ids = lbt.tokenize_text(st, text[..], add_special, true)?
     let no_stops: Vec<str> = Vec.new()
     let dummy_fd = std.sys.Fs.open("/dev/null", std.sys.OpenHow.Read)?
@@ -3288,6 +3308,13 @@ struct G4BatchSlot {
     stops: Vec<str>,
     out_bytes: Vec<u8>,
     sink: G4StreamSink,
+    /// This slot's own prompt and decode wall time. A batched decode step is
+    /// shared, so each active slot is charged the whole step it took part in:
+    /// that is the time it waited on, and summing the steps is the time from its
+    /// first token to its last. Polling between steps is not attributed.
+    cache_n: u64,
+    prompt_ns: u64,
+    decode_ns: u64,
 }
 
 struct G4Conn {
@@ -3317,6 +3344,7 @@ priv fn g4_batch_slot_new() -> G4BatchSlot {
         sp: GenSample { temperature: 0.0f32, top_k: 40i32, top_p: 0.95f32, min_p: 0.0f32, seed: 0u32 },
         rng: 0u64, stops: Vec.new(), out_bytes: Vec.new(),
         sink: g4_stream_new(empty[..], g4_opts_chat()),
+        cache_n: 0u64, prompt_ns: 0u64, decode_ns: 0u64,
     }
 }
 
@@ -3341,6 +3369,9 @@ priv fn g4_slot_release(mut slots: Vec<G4BatchSlot>, si: u64) needs { lbs.CAlloc
     slots[si].request_id = ""
     slots[si].stops.clear()
     slots[si].out_bytes.clear()
+    slots[si].cache_n = 0u64
+    slots[si].prompt_ns = 0u64
+    slots[si].decode_ns = 0u64
 }
 
 priv fn g4_close_raw(raw: i32) needs { std.sys.Net, std.os.Libc } {
@@ -3537,6 +3568,10 @@ priv fn g4_read_conns(mut poller: std.sys.Poller, mut conns: Vec<G4Conn>, mut re
 
 priv fn g4_finish_slot_fd(fd: std.os.Fd, mut slots: Vec<G4BatchSlot>, si: u64) needs { std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc } {
     if !slots[si].active { return () }
+    slots[si].sink.cache_n = slots[si].cache_n
+    slots[si].sink.prompt_n = slots[si].n_prompt
+    slots[si].sink.prompt_ns = slots[si].prompt_ns
+    slots[si].sink.decode_ns = slots[si].decode_ns
     if slots[si].stream {
         let _ = try {
             g4_stream_finish(fd, "gemma-4-26b-a4b", mut slots[si].sink)?
@@ -3567,8 +3602,11 @@ priv fn g4_finish_slot_fd(fd: std.os.Fd, mut slots: Vec<G4BatchSlot>, si: u64) n
         resp.push_u64(gen_n)
         resp.push(",\"total_tokens\":")
         resp.push_u64(prompt_n + gen_n)
-        resp.push("},\"timings\":{\"cache_n\":0,\"prompt_n\":")
-        resp.push_u64(prompt_n)
+        resp.push("},\"timings\":{\"cache_n\":")
+        resp.push_u64(slots[si].cache_n)
+        resp.push(",\"prompt_n\":")
+        resp.push_u64(prompt_n - slots[si].cache_n)
+        sr_timings_tail(mut resp, prompt_n - slots[si].cache_n, gen_n, slots[si].prompt_ns, slots[si].decode_ns)
         resp.push("}}")
         let _ = try {
             q_send_json_req(fd, "200", resp, slots[si].origin, slots[si].request_id, false)?
@@ -3605,13 +3643,18 @@ priv fn g4_batch_admit(
         q_send_error_req(fd, "503", "server busy", hs.origin, hs.request_id)?
         return false
     }
+    let pf_t0 = std.sys.Clock.now()
     g4_batch_prefill_slot(mut e, ids[..], ids.len(), si)?
+    let prompt_ns = std.sys.Clock.now() - pf_t0
+    let dc_t0 = std.sys.Clock.now()
     let rng = if sp.temperature > 0.0f32 { lbs.rng_new(sp.seed)? } else { 0u64 }
     let tok = if sp.temperature > 0.0f32 {
         q_sample_next(mut work, e.logits.ptr, e.cfg.n_vocab, sp, rng)?
     } else {
         q_argmax_host(e.logits.ptr, e.cfg.n_vocab)
     }
+    // The first token belongs to decode, so the slot starts its clock with it.
+    let decode_ns = std.sys.Clock.now() - dc_t0
     if stream {
         sse_headers(fd, hs.origin, hs.request_id)?
         hs.headers_sent = true
@@ -3637,6 +3680,9 @@ priv fn g4_batch_admit(
     slots[si].stops = stops.clone()
     slots[si].out_bytes.clear()
     slots[si].sink = sink
+    slots[si].cache_n = 0u64
+    slots[si].prompt_ns = prompt_ns
+    slots[si].decode_ns = decode_ns
     if !slots[si].stop_tok {
         if stream {
             let emitted = try {
@@ -3666,7 +3712,7 @@ priv fn g4_batch_admit(
 priv fn g4_batch_step(
     mut e: G4Engine, st: u64, mut slots: Vec<G4BatchSlot>, mut work: lbs.Work,
     logits_all: MetalBuf, argmax_out: MetalBuf
-) -> () needs { MetalSys, std.Unsafe, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.os.Libc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+) -> () needs { MetalSys, std.Unsafe, std.sys.Net, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.os.Libc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let b = 0u64
     let i: u64 = 0u64
     while i < G4_SERVE_SLOTS {
@@ -3687,15 +3733,18 @@ priv fn g4_batch_step(
         }
         i += 1u64
     }
+    let step_t0 = std.sys.Clock.now()
     MetalSys.vm_cmd_begin(e.ctx.h)
     g4_decode_batch(mut e, tokens[..], positions[..], b, logits_all, argmax_out, true, true)?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
     let rc = MetalSys.vm_cmd_wait(e.ctx.h)
     if rc != 0i32 { fail EngineFail { at: 40_605u64 } }
+    let step_ns = std.sys.Clock.now() - step_t0
     let vocab = e.cfg.n_vocab
     i = 0u64
     while i < b {
         if slots[i].active {
+            slots[i].decode_ns += step_ns
             let tok = if slots[i].sp.temperature > 0.0f32 {
                 q_sample_next(mut work, logits_all.ptr + (i * vocab * 4u64), vocab, slots[i].sp, slots[i].rng)?
             } else {
@@ -4651,6 +4700,9 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             resp.push_u64(r.generated_tokens)
             resp.push(",\"total_tokens\":")
             resp.push_u64(r.prompt_tokens + r.generated_tokens)
+            resp.push("},\"timings\":{\"cache_n\":0,\"prompt_n\":")
+            resp.push_u64(r.prompt_tokens)
+            sr_timings_tail(mut resp, r.prompt_tokens, r.generated_tokens, r.prompt_ns, r.decode_ns)
             resp.push("}}")
             q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
             return ()
@@ -4686,6 +4738,9 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         resp.push_u64(r.generated_tokens)
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
+        resp.push("},\"timings\":{\"cache_n\":0,\"prompt_n\":")
+        resp.push_u64(r.prompt_tokens)
+        sr_timings_tail(mut resp, r.prompt_tokens, r.generated_tokens, r.prompt_ns, r.decode_ns)
         resp.push("}}")
         q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
@@ -4738,6 +4793,9 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
             resp.push_u64(r.generated_tokens)
             resp.push(",\"total_tokens\":")
             resp.push_u64(r.prompt_tokens + r.generated_tokens)
+            resp.push("},\"timings\":{\"cache_n\":0,\"prompt_n\":")
+            resp.push_u64(r.prompt_tokens)
+            sr_timings_tail(mut resp, r.prompt_tokens, r.generated_tokens, r.prompt_ns, r.decode_ns)
             resp.push("}}")
             q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
             return ()
@@ -4760,6 +4818,9 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
         resp.push_u64(r.generated_tokens)
         resp.push(",\"total_tokens\":")
         resp.push_u64(r.prompt_tokens + r.generated_tokens)
+        resp.push("},\"timings\":{\"cache_n\":0,\"prompt_n\":")
+        resp.push_u64(r.prompt_tokens)
+        sr_timings_tail(mut resp, r.prompt_tokens, r.generated_tokens, r.prompt_ns, r.decode_ns)
         resp.push("}}")
         q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
