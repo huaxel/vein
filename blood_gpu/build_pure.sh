@@ -75,6 +75,28 @@ while read -r kind name; do
   esac
 done < "$here/kernels.manifest"
 
+# Shape-dispatched variants: each space that declares a dispatch table has its
+# non-default rule configurations built beside the default, named as the table
+# expects, so the host launcher can pick one per shape.
+for space in "$here"/tuning/*.space.json; do
+  [[ -f "$space" ]] || continue
+  kernel=$(basename "$space" .space.json)
+  variants=$(python3 "$here/../tools/vein_tune.py" dispatch-variants "$kernel" 2>/dev/null) || continue
+  while read -r file cfg; do
+    [[ -z "${file:-}" ]] && continue
+    name=${file%.hsaco}
+    src="$here/tuning/generated/$name"
+    if [[ ! -d "$src" ]]; then
+      echo "error: missing generated variant package $src (run vein_tune.py dispatch-variants $kernel --write)" >&2
+      exit 1
+    fi
+    ( cd "$src"
+      BLOOD_CC="$ROCM/clang" "$BLOOD" build --target amdgcn-amd-amdhsa --cpu gfx1151 \
+        --release "${name}.main" -o "$out/$file" >/dev/null )
+    HSACO+=("$out/$file"); BUILT+=("$out/$file")
+  done <<< "$variants"
+done
+
 env -u BLOOD_CC PATH="$LLVM22_CLANG:$LLVM22:$SPIRV_TOOLS:$PATH" \
   "$BLOOD" run "$here/check_spills/main.blood" -- "$ROCM/llvm-readobj" "${HSACO[@]}"
 echo "built ${BUILT[*]}"

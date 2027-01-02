@@ -20,6 +20,9 @@ Package {
         Dep { name: "blocksum_wave", source: .Path { path: "../../blood_gpu/pure/blocksum_wave" }, allow_ffi: true }
         Dep { name: "f32gemm", source: .Path { path: "../../blood_gpu/pure/f32gemm" }, allow_ffi: true }
         Dep { name: "f16gemm_wmma", source: .Path { path: "../../blood_gpu/pure/f16gemm_wmma" }, allow_ffi: true }
+        Dep { name: "f16gemm_wmma_tile_m32_tile_n32_bk1", source: .Path { path: "../../blood_gpu/tuning/generated/f16gemm_wmma_tile_m32_tile_n32_bk1" }, allow_ffi: true }
+        Dep { name: "f16gemm_wmma_tile_m64_tile_n64_bk2", source: .Path { path: "../../blood_gpu/tuning/generated/f16gemm_wmma_tile_m64_tile_n64_bk2" }, allow_ffi: true }
+        Dep { name: "f16gemm_wmma_tile_m128_tile_n64_bk2", source: .Path { path: "../../blood_gpu/tuning/generated/f16gemm_wmma_tile_m128_tile_n64_bk2" }, allow_ffi: true }
         Dep { name: "f32sum", source: .Path { path: "../../blood_gpu/pure/f32sum" }, allow_ffi: true }
         Dep { name: "i8gemm", source: .Path { path: "../../blood_gpu/pure/i8gemm" }, allow_ffi: true }
         Dep { name: "i8gemm_wmma", source: .Path { path: "../../blood_gpu/pure/i8gemm_wmma" }, allow_ffi: true }

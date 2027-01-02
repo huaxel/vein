@@ -181,7 +181,7 @@
   "verify": {
     "runners": {
       "spirv": "tools/spv_f32gemm_gate.c",
-      "amdgcn": "blood_gpu/native/f32gemm_variants.cpp"
+      "amdgcn": "blood_gpu/native/gemm_variants.cpp"
     },
     "shape_args": [
       "m",

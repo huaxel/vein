@@ -439,6 +439,171 @@ def knobs_blood(space: Space, config: Mapping[str, Any]) -> str:
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+_WHEN_KEYS = ("m_min", "m_max", "n_min", "n_max", "k_min", "k_max")
+
+
+def variant_name(space: Space, config: Mapping[str, Any]) -> str:
+    """The hsaco file name of a non-default configuration."""
+    parts = ["%s%d" % (knob.name, int(config[knob.name])) for knob in space.knobs]
+    return "%s_%s.hsaco" % (space.kernel, "_".join(parts))
+
+
+def dispatch_entries(space: Space, target_name: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The ordered dispatch rules, checked against the schema."""
+    dispatch = space.raw.get("dispatch")
+    if not dispatch:
+        return []
+    target_name = target_name or sorted(space.targets)[0]
+    rules = dispatch.get("rules") or []
+    if not rules:
+        raise SpaceError("%s: dispatch has no rules" % space.path)
+    out: List[Dict[str, Any]] = []
+    for i, rule in enumerate(rules):
+        when = rule.get("when") or {}
+        unknown = sorted(set(when) - set(_WHEN_KEYS))
+        if unknown:
+            raise SpaceError("%s: dispatch rule %d has unknown conditions %s"
+                             % (space.path, i, ", ".join(unknown)))
+        for key, value in when.items():
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise SpaceError("%s: dispatch rule %d %s must be a non-negative int"
+                                 % (space.path, i, key))
+        config = dict(rule.get("config") or {})
+        violations = space.violations(config, target_name)
+        if violations:
+            raise SpaceError("%s: dispatch rule %d uses an infeasible configuration: %s"
+                             % (space.path, i, "; ".join(v["message"] for v in violations)))
+        env = space.env(config, target_name)
+        last = i == len(rules) - 1
+        if last and (when or config != dict(space.default)):
+            raise SpaceError("%s: the last dispatch rule must be the unbounded default"
+                             % space.path)
+        if not last and not when:
+            raise SpaceError("%s: dispatch rule %d has no conditions, so later rules are dead"
+                             % (space.path, i))
+        is_default = config == dict(space.default)
+        file = "%s.hsaco" % space.kernel if is_default else variant_name(space, config)
+        symbol = space.symbol if is_default else "k_%s_kernel" % file[:-len(".hsaco")]
+        out.append({
+            "file": file,
+            "symbol": symbol,
+            "config": config,
+            "when": when,
+            "env": env,
+            "default": is_default,
+            "why": rule.get("why", ""),
+        })
+    return out
+
+
+def dispatch_variants(space: Space, target_name: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The non-default configurations the dispatch table can launch, once each."""
+    seen: Dict[str, Dict[str, Any]] = {}
+    for entry in dispatch_entries(space, target_name):
+        if entry["default"] or entry["file"] in seen:
+            continue
+        seen[entry["file"]] = entry
+    return list(seen.values())
+
+
+def variant_packages(space: Space, target_name: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The embeddable packages for the dispatch variants.
+
+    Blood embeds a kernel package by package name, so each variant is a package
+    whose name is the variant's hsaco file without the extension. The package is
+    a copy of the kernel package with its own generated knobs.blood and a package
+    file renamed to match; lint checks every file against the canonical source."""
+    out: List[Dict[str, Any]] = []
+    for entry in dispatch_variants(space, target_name):
+        name = entry["file"][:-len(".hsaco")]
+        package = ('Package {\n'
+                   '    name: "%s"\n'
+                   '    version: "0.1.0"\n'
+                   '    entry: "%s.main"\n'
+                   '    ffi: Ffi { symbols: ["k_*"] }\n'
+                   '}\n' % (name, name))
+        files = {"package.blood": package}
+        knobs = knobs_blood(space, entry["config"])
+        files["knobs.blood"] = knobs.replace("namespace %s;" % space.namespace,
+                                             "namespace %s;" % name, 1)
+        for src in space.source_files():
+            if src.name == "package.blood":
+                continue
+            text = src.read_text().replace(
+                "namespace %s;" % space.namespace, "namespace %s;" % name, 1)
+            text = text.replace('@kernel("%s")' % space.symbol,
+                                '@kernel("k_%s_kernel")' % name, 1)
+            files[src.name] = text
+        out.append({
+            "name": name,
+            "dir": "blood_gpu/tuning/generated/%s" % name,
+            "files": files,
+            "config": entry["config"],
+        })
+    return out
+
+
+def materialize_variants(space: Space, target_name: Optional[str] = None) -> List[Path]:
+    """Write the dispatch variant packages under the repository root."""
+    written: List[Path] = []
+    for pkg in variant_packages(space, target_name):
+        pkg_dir = space.root / pkg["dir"]
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        for name, text in pkg["files"].items():
+            (pkg_dir / name).write_text(text)
+        written.append(pkg_dir)
+    return written
+
+
+def dispatch_header(space: Space, target_name: Optional[str] = None) -> str:
+    """The C header a host includes to pick a variant and its launch geometry."""
+    dispatch = space.raw.get("dispatch")
+    if not dispatch:
+        raise SpaceError("%s declares no dispatch block" % space.path)
+    entries = dispatch_entries(space, target_name)
+    guard = "VEIN_BLOOD_%s_DISPATCH_H_" % space.kernel.upper()
+    table = dispatch["table"]
+    lines = [
+        "// GENERATED FILE - do not edit. tools/vein_tune.py dispatch %s" % space.kernel,
+        "// writes it from blood_gpu/tuning/%s.space.json; tools/vein_tune.py lint" % space.kernel,
+        "// fails if it drifts from the schema.",
+        "#ifndef %s" % guard,
+        "#define %s" % guard,
+        "",
+        "namespace vein_blood_%s_dispatch {" % space.kernel,
+        "",
+        "struct Variant {",
+        "  const char* file;",
+        "  const char* symbol;",
+        "  unsigned tile_m;",
+        "  unsigned tile_n;",
+        "  unsigned threads;",
+        "  int min_m, max_m, min_n, max_n, min_k, max_k;  // -1 = unbounded",
+        "};",
+        "",
+        "// Ordered: the first entry whose bounds contain (m, n, k) and whose file loaded.",
+        "static const Variant %s[] = {" % table,
+    ]
+    for entry in entries:
+        when = entry["when"]
+        bounds = [when.get("%s_%s" % (axis, side), -1)
+                  for axis in ("m", "n", "k") for side in ("min", "max")]
+        env = entry["env"]
+        lines.append('  {"%s", "%s", %du, %du, %du, %s},' % (
+            entry["file"], entry["symbol"], env["tile_m"], env["tile_n"], env["threads"],
+            ", ".join(str(b) for b in bounds)))
+    lines += [
+        "};",
+        "static const int %s_count = sizeof(%s) / sizeof(%s[0]);" % (table, table, table),
+        "",
+        "}  // namespace vein_blood_%s_dispatch" % space.kernel,
+        "",
+        "#endif  // %s" % guard,
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def specialize(space: Space, config: Mapping[str, Any], out_dir: Path) -> Path:
     """Copy the package to out_dir and write the configuration's knobs."""
     pkg = out_dir / space.kernel
@@ -569,6 +734,71 @@ def find_blood() -> str:
     raise ToolchainError("no Blood compiler found (set BLOOD_PURE or VEIN_TUNE_BLOOD)")
 
 
+_LLD_VERSION_RE = re.compile(r"LLD\s+([0-9]+)\.([0-9]+)")
+_CLANG_VERSION_RE = re.compile(r"clang version\s+([0-9]+)\.([0-9]+)")
+
+
+def _release(binary: str, pattern: "re.Pattern[str]") -> Optional[Tuple[int, int]]:
+    try:
+        res = _run([binary, "--version"], timeout=120)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    match = pattern.search(res.stdout or "")
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def _nix_lld_dir(release: Tuple[int, int]) -> Optional[str]:
+    """The Nix lld of one LLVM release, as a directory to put on PATH."""
+    for out in _nix_out("nixpkgs#llvmPackages_%d.lld^out" % release[0]):
+        bin_dir = Path(out) / "bin"
+        if (bin_dir / "ld.lld").is_file():
+            return str(bin_dir)
+    return None
+
+
+def resolve_lld_dir(clang: str, found: Optional[str]) -> str:
+    """The ld.lld directory to link with, kept on the clang's own LLVM release.
+
+    The linker runs AMDGPU code generation, so a pair from two LLVM releases compiles
+    the same source to different kernels (measured on gfx1151: 48 VGPRs with 22.1.8 and
+    32 with 23.1.7 for one f32gemm configuration). A PATH `clang` and a PATH `ld.lld`
+    are resolved separately, so they mix unless this keeps them together. Order:
+    VEIN_TUNE_LLD_DIR, an `ld.lld` beside the clang, `ld.lld` on PATH, then the Nix lld
+    of the clang's release. VEIN_TUNE_ALLOW_MIXED_LLVM=1 keeps whatever was found."""
+    explicit = os.environ.get("VEIN_TUNE_LLD_DIR")
+    if explicit:
+        return str(Path(explicit).parent if Path(explicit).name == "ld.lld" else explicit)
+    want = _release(clang, _CLANG_VERSION_RE)
+    candidates: List[str] = []
+    given = Path(found) if found else None
+    if given is not None and given.name == "ld.lld":
+        given = given.parent
+    for source in (Path(clang).parent, given):
+        if source is not None and (source / "ld.lld").is_file():
+            candidates.append(str(source))
+    for candidate in candidates:
+        got = _release(str(Path(candidate) / "ld.lld"), _LLD_VERSION_RE)
+        if want is None or got == want:
+            return candidate
+    mixed = candidates[0] if candidates else None
+    if mixed is not None and os.environ.get("VEIN_TUNE_ALLOW_MIXED_LLVM"):
+        return mixed
+    if want is not None:
+        pinned = _nix_lld_dir(want)
+        if pinned:
+            return pinned
+    if mixed is None:
+        raise ToolchainError("ld.lld not found (set VEIN_TUNE_LLD_DIR)")
+    got = _release(str(Path(mixed) / "ld.lld"), _LLD_VERSION_RE)
+    raise ToolchainError(
+        "ld.lld is LLVM %s but clang is LLVM %s; the linker decides the emitted kernel, "
+        "so this pairing compiles something the cache entry does not name. Set "
+        "VEIN_TUNE_LLD_DIR to a matching lld, remove the PATH clang so the pinned Nix "
+        "toolchain is used, or set VEIN_TUNE_ALLOW_MIXED_LLVM=1 to accept it"
+        % (".".join(map(str, got)) if got else "of unknown version",
+           ".".join(map(str, want))))
+
+
 def discover_toolchain(space: Space, target_name: str) -> Toolchain:
     target = space.target(target_name)
     tc = Toolchain(blood=find_blood(), target=target_name, triple=target["triple"],
@@ -595,11 +825,7 @@ def discover_toolchain(space: Space, target_name: str) -> Toolchain:
                 "LLVM 22 / ROCm clang)" % target_name)
         tc.clang = clang
         if not tc.lld_dir:
-            ld = _which("ld.lld") or os.environ.get("VEIN_TUNE_LLD_DIR")
-            if ld:
-                tc.lld_dir = str(Path(ld).parent if Path(ld).is_file() else ld)
-        if not tc.lld_dir:
-            raise ToolchainError("ld.lld not found (set VEIN_TUNE_LLD_DIR)")
+            tc.lld_dir = resolve_lld_dir(clang, _which("ld.lld"))
         if not tc.llvm_bin:
             ro = os.environ.get("VEIN_TUNE_READOBJ") or _which("llvm-readobj")
             if ro:
@@ -637,6 +863,9 @@ _GATE_RE = re.compile(
 )
 
 _INT_RE = re.compile(r"(?<![A-Za-z0-9_.])[0-9]+(?![A-Za-z0-9_.])")
+_HOST_GRID_DEF_RE = re.compile(r"(?:const\s+)?unsigned\s+(\w+)\s*=")
+_HOST_CEIL_RE = re.compile(r"\(\s*([a-z]+)\s*\+\s*([0-9]+)u?\s*\)\s*/\s*([0-9]+)u?")
+_HOST_LAUNCH_RE = re.compile(r"hipModuleLaunchKernel\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*1\s*,\s*([0-9]+)\s*,")
 
 
 def cache_root() -> Path:
@@ -1166,6 +1395,78 @@ def allowed_literals(space: Space) -> set:
     return {int(v) for v in space.lint.get("allow_literals", [0, 1])}
 
 
+def host_launch_findings(space: Space, target_name: str) -> List[str]:
+    """The C launcher hardcodes the launch geometry; it must match the schema default.
+
+    A kernel whose tiles became knobs keeps working only while the host that launches
+    it uses the same tile. Nothing else catches that: both halves compile, and the
+    mismatch shows up as wrong answers on a device. So the space may name its launcher
+    and this check reads the grid expressions and the thread count back out of it."""
+    host = space.raw.get("host")
+    if not host:
+        return []
+    path = space.root / host["file"]
+    if not path.is_file():
+        return ["%s: the space names this as its launcher, but it is missing" % path]
+    text = strip_comments_and_strings(path.read_text())
+    at = text.find(str(host["function"]) + "(")
+    if at < 0:
+        return ["%s: %s is gone; the space names it as the launcher of %s"
+                % (path, host["function"], space.kernel)]
+    body = text[at:text.find("\n}", at) if text.find("\n}", at) > at else len(text)]
+    launch = space.launch_for(dict(space.default), target_name)
+    findings: List[str] = []
+    dispatch = space.raw.get("dispatch")
+    if dispatch:
+        table = str(dispatch["table"])
+        header = Path(str(dispatch["header"])).name
+        if table not in text:
+            findings.append(
+                "%s: %s does not use %s from %s; the launch geometry and per-shape "
+                "choice must come from the generated dispatch table"
+                % (path, host["function"], table, dispatch["header"]))
+        if header not in path.read_text():
+            findings.append(
+                "%s: %s does not include %s; its geometry must come from the schema"
+                % (path, host["function"], header))
+        return findings
+    defined = {}
+    for line in body.splitlines():
+        if _HOST_GRID_DEF_RE.match(line.strip()) is None:
+            continue
+        ceil = _HOST_CEIL_RE.search(line)
+        if ceil is not None:
+            defined[ceil.group(1)] = (int(ceil.group(2)), int(ceil.group(3)))
+    # launch_for renders the tiles into the expression, so the axis and its tile are
+    # both visible: ceil_div(m, 64) means one workgroup covers 64 rows.
+    for axis in (0, 1):
+        expr = str(launch["grid"][axis])
+        match = re.match(r"ceil_div\((\w+),\s*([0-9]+)\)$", expr)
+        if match is None:
+            findings.append("%s: launch grid axis %d is %r, which this check cannot read"
+                            % (space.path, axis, expr))
+            continue
+        runtime, tile = match.group(1), int(match.group(2))
+        if runtime not in defined:
+            findings.append("%s: %s does not compute an axis as ceil_div(%s, %d); grid axis "
+                            "%d needs (x + %du) / %du"
+                            % (path, host["function"], runtime, tile, axis, tile - 1, tile))
+        elif defined[runtime] != (tile - 1, tile):
+            offset, divisor = defined[runtime]
+            findings.append("%s: %s divides %s by %d with offset %d, but the default tile is "
+                            "%d, so the kernel would compute the wrong tile and return wrong "
+                            "answers" % (path, host["function"], runtime, divisor, offset, tile))
+    threads = int(launch["local"][0])
+    call = _HOST_LAUNCH_RE.search(body)
+    if call is None:
+        findings.append("%s: %s does not launch through hipModuleLaunchKernel in a form "
+                        "this check can read" % (path, host["function"]))
+    elif int(call.group(1)) != threads:
+        findings.append("%s: %s launches %s threads, but the default configuration has %d"
+                        % (path, host["function"], call.group(1), threads))
+    return findings
+
+
 def lint(space: Space, target_name: Optional[str] = None) -> List[str]:
     target_name = target_name or sorted(space.targets)[0]
     findings: List[str] = []
@@ -1202,6 +1503,65 @@ def lint(space: Space, target_name: Optional[str] = None) -> List[str]:
         if not referenced:
             findings.append("knob %r (%s) is declared but never used by the kernel"
                             % (knob.name, knob.blood))
+    dispatch = space.raw.get("dispatch")
+    if dispatch:
+        header_path = space.root / dispatch["header"]
+        try:
+            expected_header = dispatch_header(space, target_name)
+        except SpaceError as exc:
+            findings.append(str(exc))
+        else:
+            if not header_path.is_file():
+                findings.append("%s: missing generated dispatch header" % header_path)
+            elif header_path.read_text() != expected_header:
+                findings.append(
+                    "%s: drifts from the schema; regenerate with "
+                    "python3 tools/vein_tune.py dispatch %s > %s"
+                    % (header_path, space.kernel, dispatch["header"]))
+        try:
+            packages = variant_packages(space, target_name)
+        except SpaceError as exc:
+            findings.append(str(exc))
+            packages = []
+        host_pkg = dispatch.get("host_package")
+        host_pkg_text = ""
+        if host_pkg:
+            host_pkg_path = space.root / host_pkg
+            if not host_pkg_path.is_file():
+                findings.append("%s: missing host package file" % host_pkg_path)
+            else:
+                host_pkg_text = host_pkg_path.read_text()
+        for pkg in packages:
+            pkg_dir = space.root / pkg["dir"]
+            expected_files = dict(pkg["files"])
+            if not pkg_dir.is_dir():
+                findings.append(
+                    "%s: missing generated variant package; regenerate with "
+                    "python3 tools/vein_tune.py dispatch-variants %s --write"
+                    % (pkg_dir, space.kernel))
+            else:
+                for name, text in expected_files.items():
+                    path = pkg_dir / name
+                    if not path.is_file():
+                        findings.append("%s: missing from generated variant package" % path)
+                    elif path.read_text() != text:
+                        findings.append(
+                            "%s: drifts from the schema or kernel source; regenerate with "
+                            "python3 tools/vein_tune.py dispatch-variants %s --write"
+                            % (path, space.kernel))
+                extra = sorted(p.name for p in pkg_dir.iterdir()
+                               if p.name not in expected_files)
+                if extra:
+                    findings.append("%s: unexpected files in generated variant package: %s"
+                                    % (pkg_dir, ", ".join(extra)))
+            if host_pkg:
+                rel = os.path.relpath(pkg_dir, (space.root / host_pkg).parent)
+                if ('name: "%s"' % pkg["name"]) not in host_pkg_text or rel not in host_pkg_text:
+                    findings.append(
+                        "%s: does not depend on generated variant package %s (%s); "
+                        "the embedded kernel table would miss it"
+                        % (host_pkg, pkg["name"], rel))
+    findings.extend(host_launch_findings(space, target_name))
     return findings
 
 
@@ -1306,10 +1666,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     sub = parser.add_subparsers(dest="verb", required=True)
 
-    for verb in ("manifest", "feasible", "lint"):
+    for verb in ("manifest", "feasible", "lint", "dispatch", "dispatch-variants"):
         p = sub.add_parser(verb)
         p.add_argument("kernel")
         p.add_argument("--target", default=None)
+        if verb == "dispatch-variants":
+            p.add_argument("--write", action="store_true",
+                           help="write the generated variant packages under the repo root")
 
     p = sub.add_parser("validate")
     p.add_argument("kernel")
@@ -1349,6 +1712,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.verb == "manifest":
             print(json.dumps(manifest(space, target), indent=2))
+            return 0
+
+        if args.verb == "dispatch":
+            sys.stdout.write(dispatch_header(space, target))
+            return 0
+
+        if args.verb == "dispatch-variants":
+            variants = dispatch_variants(space, target)
+            if getattr(args, "write", False):
+                for pkg in materialize_variants(space, target):
+                    print("wrote %s" % pkg)
+                return 0
+            if args.json:
+                print(json.dumps([{"file": v["file"], "config": v["config"]} for v in variants],
+                                 indent=2))
+            else:
+                for v in variants:
+                    print("%s %s" % (v["file"], json.dumps(v["config"], sort_keys=True)))
             return 0
 
         if args.verb == "feasible":
