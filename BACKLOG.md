@@ -157,6 +157,27 @@ scope, measurement, guardrails) is in
 [`docs/mac-experiments.md`](docs/mac-experiments.md). Keep the GPU-free
 `just ci` gate green.
 
+- **Qwen prefill reproducibility (FIXED 2027-01-01):** the router select
+  kernels (q_router_select_batch and q_router_select in
+  shaders/mac/qwen.metal) read the max out of threadgroup slot red[0]
+  with no barrier before the exp-sum phase reused that slot, so a fast
+  simdgroup could overwrite it and a slower thread normalised its routing
+  weights by a partial sum (measured 0.127-0.171 swings on one row, one
+  slot collapsing to ~1e-6); candidates were also retired through a
+  per-thread register mutated in a divergent branch. That made prefill
+  logits differ on every element at N>=128 (N=512: max 0.263, mean
+  0.042) while N=32/64, decode-only qwen gen and VEIN_PREFILL=0 were
+  reproducible. Fixed with the missing barriers, a threadgroup candidate
+  array, retiring the winner through it, and taking the winner weight
+  from the logits array. After the fix N=128/512/600 are bit-identical
+  across runs; N=512 top-1 unchanged, top-10 10/10 vs the pre-fix build
+  (logit MAE 0.034, the old run-to-run spread), greedy output identical
+  16/16. Regression gates: the model-free determinism cases in
+  tools/metal_check.m (just check-metal), including a normalized
+  descending top-k assertion that fails on the partial-sum bug. Still to
+  do: the same two-run check for Gemma-4 and on the servers (cold vs
+  cached-prefix).
+
 - **Gemma-4 pp512 gap vs oMLX:** vein paired profile improved from 478.1 to
   460.9 ms (~3.7% tps, ~1105-1110 t/s in quiet windows) vs oMLX 1051 avg
   (1167 warmed); dense/MoE kernels are near the fp16 TensorOps limit with the

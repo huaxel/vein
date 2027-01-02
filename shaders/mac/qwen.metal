@@ -1020,6 +1020,7 @@ kernel void q_router_select(
     threadgroup uint redi[8];
     threadgroup uint sel[8];
     threadgroup float selw[8];
+    threadgroup float tcand[256];
     const uint e = tid;
     float myv = e < p.n_exp ? logits[e] : -INFINITY;
     // max
@@ -1036,6 +1037,10 @@ kernel void q_router_select(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float mx = red[0];
+    // Every thread must have copied the max out of red[] before the sum phase
+    // reuses the same slot; without this a fast simdgroup overwrites red[0] under
+    // a slow one and that thread normalises by a partial sum.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float ex = e < p.n_exp ? exp(myv - mx) : 0.0f;
     float s = ex;
     #pragma unroll
@@ -1050,9 +1055,11 @@ kernel void q_router_select(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float invsum = 1.0f / red[0];
-    float cand = myv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tcand[e & 255u] = myv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint k = 0; k < p.n_used; ++k) {
-        float bv = cand;
+        float bv = tcand[e & 255u];
         uint bi = e;
         #pragma unroll
         for (uint off = 16u; off > 0u; off >>= 1u) {
@@ -1075,11 +1082,12 @@ kernel void q_router_select(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint best = redi[0];
-        if (tid == best) {
+        if (tid == 0u) {
             sel[k] = best;
-            selw[k] = exp(cand - mx) * invsum;
-            cand = -INFINITY;
+            selw[k] = exp(logits[best & 255u] - mx) * invsum;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == best) tcand[best & 255u] = -INFINITY;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) {
@@ -1733,6 +1741,11 @@ kernel void q_router_select_batch(
     threadgroup uint redi[8];
     threadgroup uint sel[8];
     threadgroup float selw[8];
+    // Candidates live in threadgroup memory so that retiring a winner is
+    // visible to every thread at the next barrier; a per-thread register
+    // mutated inside a divergent branch made the selected set and its weights
+    // vary between otherwise identical runs.
+    threadgroup float tcand[256];
     const device float* logits = logits_all + (size_t)tg * p.n_exp;
     device uint* ids = ids_all + (size_t)tg * p.n_used;
     device float* wts = wts_all + (size_t)tg * p.n_used;
@@ -1751,6 +1764,10 @@ kernel void q_router_select_batch(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float mx = red[0];
+    // Every thread must have copied the max out of red[] before the sum phase
+    // reuses the same slot; without this a fast simdgroup overwrites red[0] under
+    // a slow one and that thread normalises by a partial sum.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float ex = e < p.n_exp ? exp(myv - mx) : 0.0f;
     float s = ex;
     #pragma unroll
@@ -1765,9 +1782,11 @@ kernel void q_router_select_batch(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float invsum = 1.0f / red[0];
-    float cand = myv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tcand[e & 255u] = myv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint k = 0; k < p.n_used; ++k) {
-        float bv = cand;
+        float bv = tcand[e & 255u];
         uint bi = e;
         #pragma unroll
         for (uint off = 16u; off > 0u; off >>= 1u) {
@@ -1790,11 +1809,12 @@ kernel void q_router_select_batch(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint best = redi[0];
-        if (tid == best) {
+        if (tid == 0u) {
             sel[k] = best;
-            selw[k] = exp(cand - mx) * invsum;
-            cand = -INFINITY;
+            selw[k] = exp(logits[best & 255u] - mx) * invsum;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == best) tcand[best & 255u] = -INFINITY;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) {
