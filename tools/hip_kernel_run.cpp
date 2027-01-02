@@ -16,6 +16,7 @@
 // Build: hipcc -O2 tools/hip_kernel_run.cpp -o hip_kernel_run
 #include <hip/hip_runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -91,12 +92,19 @@ int main(int argc, char** argv) {
   hipError_t e = hipInit(0);
   if (e != hipSuccess) Fail("hipInit", e);
 
+  const auto clock_now = [] {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  const double started_module = clock_now();
   hipModule_t mod = nullptr;
   hipFunction_t fn = nullptr;
   e = hipModuleLoad(&mod, module);
   if (e != hipSuccess) Fail(module, e);
   e = hipModuleGetFunction(&fn, mod, entry);
   if (e != hipSuccess) Fail(entry, e);
+  const double module_ms = clock_now() - started_module;
 
   void* da = nullptr;
   void* dout = nullptr;
@@ -118,10 +126,12 @@ int main(int argc, char** argv) {
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, ab,
                  HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_size,
                  HIP_LAUNCH_PARAM_END};
+  const double started_launch = clock_now();
   e = hipModuleLaunchKernel(fn, gx, gy, 1, lx, 1, 1, 0, nullptr, nullptr, cfg);
   if (e != hipSuccess) Fail("launch", e);
   e = hipDeviceSynchronize();
   if (e != hipSuccess) Fail("sync", e);
+  const double dispatch_ms = clock_now() - started_launch;
   e = hipMemcpy(out_host.data(), dout, total * 4, hipMemcpyDeviceToHost);
   if (e != hipSuccess) Fail("copy output", e);
 
@@ -134,7 +144,9 @@ int main(int argc, char** argv) {
   if (std::fwrite(out_host.data(), 4, words, of) != words) Fail(argv[8]);
   std::fclose(of);
 
-  std::printf("device=\"%s\" arch=%s words=%zu guard=%zu\n", prop.name, gcn, words, guard);
+  std::printf("device=\"%s\" arch=%s words=%zu guard=%zu pipeline_ms=%.1f "
+              "dispatch_ms=%.1f\n",
+              prop.name, gcn, words, guard, module_ms, dispatch_ms);
   (void)hipFree(da);
   (void)hipFree(dout);
   (void)hipModuleUnload(mod);

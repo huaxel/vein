@@ -25,10 +25,17 @@ claims against a real device before a campaign trusts it.
 Lanes (both opt-in; nothing here runs unless asked):
 
   spv  SPIR-V on a Vulkan device, Mesa lavapipe first (CPU, no GPU lock).
+  radv the same SPIR-V modules on RADV, Mesa's Radeon driver, inside the GPU
+       lock. Opt-in with --lane radv; a mismatch here that lavapipe does not
+       show points at the driver or at SPIR-V whose meaning is not fixed.
   hip  AMDGCN on a HIP device (gfx1151 here), inside the GPU lock.
 
 A missing device, ICD, compiler or runner is reported as SKIPPED, never as a
-pass. `--self-test` proves each lane can fail: a wrong expected value, an
+pass.
+
+`--cpu N` checks the oracle itself: it reruns the same statements as a host
+program and requires the model to agree with Blood word for word, because every
+lane verdict is only as good as that model. `--self-test` proves each lane can fail: a wrong expected value, an
 unwritten output slot, a write past the end of the output and each seeded
 miscompile in FAULTS must all be caught before a campaign counts anything.
 
@@ -63,6 +70,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Sequence
 
@@ -107,6 +115,9 @@ def signed_bits(bits: int, width: int) -> int:
 
 def literal(ty: str, bits: int) -> str:
     """A Blood literal for a canonical bit pattern of type `ty`."""
+    if ty == "f32":
+        # Exact by construction: the bits are the value, no decimal parsing.
+        return f"f32.from_bits(0x{bits & F32_MASK:08x}u32)"
     width = WIDTH[ty]
     mask = MASK[width]
     bits &= mask
@@ -121,6 +132,245 @@ def literal(ty: str, bits: int) -> str:
             return f"(-{-value}{ty})"  # never let `a - -1i32` reach the parser
         return f"{value}{ty}"
     return f"{bits}{ty}"
+
+
+# ---------------------------------------------------------------------------
+# Floats
+# ---------------------------------------------------------------------------
+#
+# Rule for admitting floats: compare bit patterns, and only for operations whose
+# result the standard fixes. Inputs are finite (the patterns below), so add,
+# subtract, multiply and divide can produce an infinity - which is exact - but a
+# NaN result is refused by rejecting the case, since a NaN payload is not
+# defined. Multiply results pass through a to_bits/from_bits barrier so a fused
+# multiply-add cannot change the rounding. Integer <-> float conversions are not
+# in this slice: fptosi/fptoui behaviour on out-of-range input is exactly the
+# kind of thing the SPIR-V issue leaves open.
+
+F32_MASK = 0xFFFFFFFF
+F32_SIGN = 0x80000000
+F32_INF = 0x7F800000
+
+# Finite patterns: signed zeros, the smallest subnormals, the smallest and
+# largest normals, one, pi, and a couple of mid-range values.
+F32_EDGE_BITS = (
+    0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x007FFFFF, 0x807FFFFF,
+    0x00800000, 0x80800000, 0x3F800000, 0xBF800000, 0x3F801000, 0xBF801000,
+    0x40490FDB, 0xC0490FDB, 0x7F7FFFFF, 0xFF7FFFFF, 0x00000002, 0x4B800000,
+    0x33800000, 0x3F000000,
+)
+
+
+# Divisors whose reciprocal is not exact, so "divide as multiply by the
+# reciprocal" (a real fast-math transformation) changes the quotient.
+# The same patterns without subnormal or subnormal-adjacent values, for devices
+# that flush denormals; plus zeros, which are exact everywhere.
+# Disjoint from F32_ARITH_BITS, and free of zeros and of values so small that a
+# square underflows: an input that equals an arithmetic constant makes
+# `x - constant` exactly zero, and a zero or subnormal result is not comparable
+# on a device that need not keep the sign of a zero or the value of a denormal.
+F32_NORMAL_BITS = (0x7F7FFFFF, 0xFF7FFFFF, 0x4B800000, 0xCB800000, 0x3E4CCCCD,
+                   0xBE4CCCCD, 0x400CCCCD, 0xC00CCCCD)
+
+AWKWARD_F32 = (0x40490FDB, 0xC0490FDB, 0x40400000, 0x3F801000, 0x3EAAAAAB,
+               0x3F800001, 0x40E00000, 0x3DCCCCCD)
+
+# Scales near one for the two operations whose bits the digest keeps: they still
+# move the last bit, but leave the result normal and non-zero, so the case is
+# comparable on a device that flushes denormals and drops zero signs.
+OBSERVABLE_F32 = (0x3F800001, 0x3F801000, 0x3FC00000, 0x40490FDB, 0x40400000)
+
+# Constants that never make a result zero or subnormal on their own. A zero
+# constant in an arithmetic tree turns every product into a zero, whose sign a
+# Vulkan device need not preserve, and the case would be impossible to compare.
+# All within 0.125 .. 7, so a product of a few of them is still a normal value:
+# extremes live in the input vocabulary, where they cannot compound.
+F32_ARITH_BITS = OBSERVABLE_F32 + (0xBF800000, 0x3F000000, 0x40E00000, 0x3DCCCCCD,
+                                   0x3E800000, 0xBF000000)
+
+
+class FloatNaN(ArithmeticError):
+    """The operation would produce a NaN, which has no defined bit pattern."""
+
+
+class FloatSubnormal(ArithmeticError):
+    """A result lands in the subnormal range.
+
+    Vulkan does not require denormal preservation: a device may flush them, and
+    both devices here do (measured: a subnormal times two comes back as zero on
+    llvmpipe and RADV, while Blood's x86 build keeps it). That is a documented
+    capability difference, not a miscompile, so such cases are refused unless
+    `--float-denormals` asks for them.
+    """
+
+
+class FloatSignedZero(ArithmeticError):
+    """A float result is zero, so its sign is not guaranteed.
+
+    Blood's SPIR-V modules carry no `OpExecutionMode SignedZeroInfNanPreserve`,
+    so a Vulkan driver may assume no signed zeros. Measured: `(-2^-126) * 0.0`
+    returns `+0.0` on llvmpipe and RADV, while the same statement returns
+    `-0.0` on `gfx1151` through AMDGCN and in Blood's x86 build. The module's
+    `OpFMul` is correct, so this is a declaration the module does not make, not
+    a miscompile; such cases are refused unless `--float-signed-zeros` asks.
+    """
+
+
+# Set by the CLI: when the user asks for results a device may differ on, those
+# results are allowed through the model instead of being refused.
+FLOAT_SUBNORMALS = False
+FLOAT_SIGNED_ZEROS = False
+
+
+def f32_parts(bits: int) -> tuple[str, object]:
+    """('nan', None) | ('inf', sign) | ('num', Fraction)."""
+    bits &= F32_MASK
+    exponent = (bits >> 23) & 0xFF
+    fraction = bits & 0x7FFFFF
+    sign = -1 if bits & F32_SIGN else 1
+    if exponent == 0xFF:
+        return ("nan", None) if fraction else ("inf", sign)
+    if exponent == 0:
+        return ("num", Fraction(sign * fraction, 1 << 149))
+    return ("num", Fraction(sign * ((1 << 23) + fraction)) * Fraction(2) ** (exponent - 150))
+
+
+def round_half_even(value: Fraction) -> int:
+    quotient, remainder = divmod(value.numerator, value.denominator)
+    twice = 2 * remainder
+    if twice > value.denominator or (twice == value.denominator and quotient % 2):
+        quotient += 1
+    return quotient
+
+
+def f32_round(value: Fraction, zero_sign: int = 1) -> int:
+    """Round an exact value to binary32, ties to even, the way the hardware must."""
+    if value == 0:
+        return F32_SIGN if zero_sign < 0 else 0
+    sign = F32_SIGN if value < 0 else 0
+    magnitude = -value if value < 0 else value
+    exponent = magnitude.numerator.bit_length() - magnitude.denominator.bit_length()
+    while Fraction(2) ** exponent > magnitude:
+        exponent -= 1
+    while Fraction(2) ** (exponent + 1) <= magnitude:
+        exponent += 1
+    if exponent < -126:  # subnormal, or rounds to zero
+        mantissa = round_half_even(magnitude / Fraction(1, 1 << 149))
+        if mantissa == 0:
+            return sign
+        if mantissa >= (1 << 23):
+            return sign | (1 << 23)
+        return sign | mantissa
+    if exponent > 127:
+        return sign | F32_INF
+    mantissa = round_half_even(magnitude / Fraction(2) ** (exponent - 23))
+    if mantissa == (1 << 24):
+        mantissa >>= 1
+        exponent += 1
+        if exponent > 127:
+            return sign | F32_INF
+    return sign | ((exponent + 127) << 23) | (mantissa - (1 << 23))
+
+
+def subnormal(bits: int) -> bool:
+    """A non-zero value with a zero exponent field."""
+    return (bits & 0x7F800000) == 0 and (bits & 0x7FFFFFFF) != 0
+
+
+def check_float_mode(bits: int) -> int:
+    """Refuse a result whose bits a device is allowed to differ on."""
+    if not FLOAT_SUBNORMALS and subnormal(bits):
+        raise FloatSubnormal(hex(bits))
+    if not FLOAT_SIGNED_ZEROS and (bits & 0x7FFFFFFF) == 0:
+        raise FloatSignedZero(hex(bits))
+    return bits
+
+
+def f32_op(op: str, left: int, right: int) -> int:
+    """Exact binary32 arithmetic; raises on an undefined or device-dependent result."""
+    return check_float_mode(_f32_op(op, left, right))
+
+
+def _f32_op(op: str, left: int, right: int) -> int:
+    left_kind, left_value = f32_parts(left)
+    right_kind, right_value = f32_parts(right)
+    if left_kind == "nan" or right_kind == "nan":
+        raise FloatNaN("nan operand")
+    if op == "fsub":
+        # a - b is a + (-b), including the sign of an infinite right operand.
+        return f32_op("fadd", left, right ^ F32_SIGN)
+    if op in ("fmul", "fdiv"):
+        left_inf, right_inf = left_kind == "inf", right_kind == "inf"
+        left_zero = left_kind == "num" and left_value == 0
+        right_zero = right_kind == "num" and right_value == 0
+        sign = F32_SIGN if (left ^ right) & F32_SIGN else 0
+        if op == "fmul":
+            if (left_inf and right_zero) or (right_inf and left_zero):
+                raise FloatNaN("inf * 0")
+            if left_inf or right_inf:
+                return sign | F32_INF
+            return f32_round(left_value * right_value, -1 if sign else 1)
+        if right_inf:
+            if left_inf:
+                raise FloatNaN("inf / inf")
+            return sign  # a finite value over an infinity is a signed zero
+        if left_inf:
+            return sign | F32_INF
+        if right_zero:
+            if left_zero:
+                raise FloatNaN("0 / 0")
+            return sign | F32_INF
+        return f32_round(left_value / right_value, -1 if sign else 1)
+    # fadd
+    left_inf, right_inf = left_kind == "inf", right_kind == "inf"
+    if left_inf and right_inf:
+        if left_value != right_value:
+            raise FloatNaN("inf + -inf")
+        return left
+    if left_inf:
+        return left
+    if right_inf:
+        return right
+    total = left_value + right_value
+    if total == 0:
+        # Only two like-signed zeros keep a negative sign; x + -x is +0.
+        same_sign = not ((left ^ right) & F32_SIGN)
+        return F32_SIGN if same_sign and (left & F32_SIGN) else 0
+    return f32_round(total)
+
+
+def f32_compare(op: str, left: int, right: int) -> int:
+    """Ordered comparison of two non-NaN binary32 patterns."""
+    left_kind, left_value = f32_parts(left)
+    right_kind, right_value = f32_parts(right)
+    if left_kind == "nan" or right_kind == "nan":
+        raise FloatNaN("nan compare")
+    if op in ("lt", "le", "gt", "ge"):
+        # Rank every value as (class, value): -inf < finite < +inf.
+        def ranked(kind: str, value) -> tuple[int, Fraction]:
+            if kind == "inf":
+                return (1 if value > 0 else -1, Fraction(0))
+            return (0, value)
+
+        left_rank = ranked(left_kind, left_value)
+        right_rank = ranked(right_kind, right_value)
+        orders = {"lt": left_rank < right_rank, "le": left_rank <= right_rank,
+                  "gt": left_rank > right_rank, "ge": left_rank >= right_rank}
+        return 1 if orders[op] else 0
+    if op in ("eq", "ne"):
+        # +0 == -0, so equality cannot compare the bit patterns.
+        zeros = (0, F32_SIGN)
+        equal = left == right or (left in zeros and right in zeros)
+        return 1 if equal == (op == "eq") else 0
+    raise AssertionError(f"unknown float comparison {op}")
+
+
+def f32_negate(bits: int) -> int:
+    return (bits ^ F32_SIGN) & F32_MASK
+
+
+def f32_abs(bits: int) -> int:
+    return bits & ~F32_SIGN & F32_MASK
 
 
 class Node:
@@ -150,6 +400,8 @@ class Const(Node):
         return literal(self.ty, self.bits)
 
     def value(self, env: Env) -> int:
+        if self.ty == "f32":
+            return self.bits & F32_MASK
         return self.bits & MASK[WIDTH[self.ty]]
 
 
@@ -164,6 +416,8 @@ class Ref(Node):
         return self.name
 
     def value(self, env: Env) -> int:
+        if self.ty == "f32":
+            return env[self.name] & F32_MASK
         return env[self.name] & MASK[WIDTH[self.ty]]
 
 
@@ -186,6 +440,38 @@ class Load(Node):
 
 
 @dataclass(frozen=True)
+class FloatLoad(Node):
+    """std.gpu.ld_u32(a, index) reinterpreted as an f32."""
+
+    index: Node
+    ty: str = "f32"
+
+    def blood(self) -> str:
+        return f"f32.from_bits(std.gpu.ld_u32(a, {self.index.blood()}))"
+
+    def value(self, env: Env) -> int:
+        words = env["a"]
+        index = self.index.value(env)
+        if not 0 <= index < len(words):
+            raise AssertionError(f"model read a[{index}] outside 0..{len(words)}")
+        return words[index] & F32_MASK
+
+
+@dataclass(frozen=True)
+class Bits(Node):
+    """(x).to_bits() for an f32, seen as a u32."""
+
+    inner: Node
+    ty: str = "u32"
+
+    def blood(self) -> str:
+        return f"({self.inner.blood()}).to_bits()"
+
+    def value(self, env: Env) -> int:
+        return self.inner.value(env) & F32_MASK
+
+
+@dataclass(frozen=True)
 class Un(Node):
     """neg emits (0 - x); not emits x ^ all-ones, so both wrap by construction."""
 
@@ -194,14 +480,21 @@ class Un(Node):
     ty: str
 
     def blood(self) -> str:
+        if self.ty == "f32":
+            # Flip or clear the sign bit: 0.0f32 - 0.0f32 would lose a -0.
+            if self.op == "fneg":
+                return f"f32.from_bits((({self.inner.blood()}).to_bits() ^ 0x80000000u32))"
+            return f"f32.from_bits((({self.inner.blood()}).to_bits() & 0x7fffffffu32))"
         if self.op == "neg":
             return f"(0{self.ty} - {self.inner.blood()})"
         return f"({self.inner.blood()} ^ {literal(self.ty, MASK[WIDTH[self.ty]])})"
 
     def value(self, env: Env) -> int:
+        x = self.inner.value(env)
+        if self.ty == "f32":
+            return f32_negate(x) if self.op == "fneg" else f32_abs(x)
         width = WIDTH[self.ty]
         mask = MASK[width]
-        x = self.inner.value(env)
         if self.op == "neg":
             return (-x) & mask
         return (x ^ mask) & mask
@@ -214,7 +507,17 @@ class Bin(Node):
     right: Node
     ty: str
 
+    FLOAT_TEXT = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}
+
     def blood(self) -> str:
+        if self.op in self.FLOAT_TEXT:
+            text = (f"({self.left.blood()} {self.FLOAT_TEXT[self.op]} "
+                    f"{self.right.blood()})")
+            if self.op == "fmul":
+                # A to_bits/from_bits barrier keeps a multiply out of a
+                # following add, so fused multiply-add cannot change rounding.
+                return f"f32.from_bits(({text}).to_bits())"
+            return text
         right = self.right.blood()
         if self.op in ("shl", "shr"):
             # A shift amount at or past the operand width is poison in LLVM, so
@@ -226,6 +529,14 @@ class Bin(Node):
     def value(self, env: Env) -> int:
         a = self.left.value(env)
         b = self.right.value(env)
+        if self.left.ty == "f32":
+            try:
+                if self.op in Bin.FLOAT_TEXT:
+                    return f32_op(self.op, a, b)
+                return f32_compare(self.op, a, b)
+            except (FloatNaN, FloatSubnormal, FloatSignedZero) as exc:
+                exc.at = self.blood()  # so a refusal can name the expression
+                raise
         width = WIDTH[self.left.ty]
         mask = MASK[width]
         signed = self.left.ty in SIGNED
@@ -415,6 +726,7 @@ class Program:
     result: Node
     sabotage: str | None = None
     fault: str | None = None  # a FAULTS entry compiled in, unknown to the model
+    float_case: bool = False  # its input words are read as f32 patterns
 
     def body(self) -> list[str]:
         lines: list[str] = []
@@ -489,6 +801,54 @@ def expr(rng: random.Random, ty: str, depth: int, pool: Sequence[Node],
     if left == right:  # x - x and x ^ x fold to a constant
         right = Const(ty, rng.getrandbits(WIDTH[ty]) | 1)
     return Bin(op, left, right, ty)
+
+
+def float_leaf(rng: random.Random, pool: Sequence[Node]) -> Node:
+    typed = [node for node in pool if node.ty == "f32"]
+    if typed and rng.random() < 0.75:
+        return rng.choice(typed)
+    return Const("f32", rng.choice(F32_ARITH_BITS))
+
+
+def float_expr(rng: random.Random, depth: int, pool: Sequence[Node],
+               const_ok: bool = False) -> Node:
+    """A random f32 expression over `pool`; only right operands may be constant."""
+    if depth <= 0 or rng.random() < 0.25:
+        return float_leaf(rng, pool)
+    roll = rng.random()
+    if roll < 0.15:
+        return Un(rng.choice(("fneg", "fabs")), float_expr(rng, depth - 1, pool), "f32")
+    if roll < 0.5:
+        op = rng.choice(("fadd", "fsub"))
+    elif roll < 0.8:
+        op = "fmul"
+    else:
+        op = "fdiv"
+    left = float_expr(rng, depth - 1, pool)
+    if op == "fdiv" and rng.random() < 0.6:
+        right = Const("f32", rng.choice(AWKWARD_F32))
+    else:
+        right = (Const("f32", rng.choice(F32_ARITH_BITS))
+                 if const_ok and rng.random() < 0.5
+                 else float_expr(rng, depth - 1, pool))
+    if left == right and op in ("fsub", "fdiv"):  # x - x is 0, x / x is 1
+        right = Const("f32", rng.choice(OBSERVABLE_F32))
+
+    # x + (-x) is exactly zero, whose sign a Vulkan device need not preserve, so
+    # that shape is replaced before it can reach a comparison.
+    def negates(node: Node, other: Node) -> bool:
+        return isinstance(node, Un) and node.op == "fneg" and node.inner == other
+
+    if negates(left, right) or negates(right, left):
+        right = Const("f32", rng.choice(OBSERVABLE_F32))
+    return Bin(op, left, right, "f32")
+
+
+def float_condition(rng: random.Random, pool: Sequence[Node]) -> Node:
+    left = float_expr(rng, 1, pool)
+    right = (Const("f32", rng.choice(F32_EDGE_BITS)) if rng.random() < 0.5
+             else float_expr(rng, 1, pool))
+    return Bin(rng.choice(("lt", "le", "eq", "ne")), left, right, "bool")
 
 
 def condition(rng: random.Random, pool: Sequence[Node]) -> Node:
@@ -578,6 +938,56 @@ class Builder:
         pool.append(out)
         return [start, If(cond, then, other)]
 
+    def float_load(self, pool: list[Node]) -> Stmt:
+        index = mask_index(self.rng, self.words, Ref("gid", "u64"))
+        name = self.fresh("f")
+        pool.append(Ref(name, "f32"))
+        return Let(name, "f32", FloatLoad(index))
+
+    def float_section(self, pool: list[Node]) -> list[Stmt]:
+        """A float loop or branch whose result feeds the digest."""
+        scope = list(pool)
+        stmts = [self.float_load(scope)]
+        if self.rng.random() < 0.5:
+            acc = Ref(self.fresh("facc"), "f32")
+            counter = Ref(self.fresh("fi"), "i32")
+            bound = Bin("add", Bin("and", expr(self.rng, "i32", 1, pool),
+                                   Const("i32", MAX_TRIPS - 1), "i32"),
+                        Const("i32", 1), "i32")
+            inner = list(scope)
+            body: list[Stmt] = []
+            if self.rng.random() < 0.5:
+                body.append(self.float_load(inner))
+            body.append(Assign(acc.name, Bin(
+                self.rng.choice(("fadd", "fsub", "fmul")), acc,
+                float_expr(self.rng, 2, [*inner, acc, counter]), "f32")))
+            stmts.append(Loop(acc.name, "f32", float_expr(self.rng, 1, scope), bound,
+                              counter.name, body))
+            scope.append(acc)
+        else:
+            out = Ref(self.fresh("fb"), "f32")
+            stmts.append(Let(out.name, "f32", float_expr(self.rng, 2, scope)))
+            cond = float_condition(self.rng, scope)
+            then = [Assign(out.name, Bin("fadd", out,
+                                         float_expr(self.rng, 1, [*scope, out]), "f32"))]
+            other = [Assign(out.name, Bin("fmul", out,
+                                          float_expr(self.rng, 1, [*scope, out]), "f32"))]
+            stmts.append(If(cond, then, other))
+            scope.append(out)
+        # End with a division and a multiply whose bits go straight into the
+        # digest: a last-bit difference in either is otherwise rounded away by
+        # the arithmetic that follows it, and the section would test nothing.
+        for op, divisor in (("fdiv", self.rng.choice(OBSERVABLE_F32)),
+                            ("fmul", self.rng.choice(OBSERVABLE_F32))):
+            value = self.fresh("fx")
+            stmts.append(Let(value, "f32", Bin(op, float_expr(self.rng, 2, scope),
+                                              Const("f32", divisor), "f32")))
+            bits = self.fresh("fb")
+            stmts.append(Let(bits, "i32", low_word(Ref(value, "f32"))))
+            scope.append(Ref(bits, "i32"))
+        pool.extend(node for node in scope if node not in pool)
+        return stmts
+
     def digest(self, pool: Sequence[Node]) -> tuple[list[Stmt], Node]:
         """Fold every top-level local, all 64 bits of it, into one i32.
 
@@ -598,13 +1008,16 @@ class Builder:
 
 def low_word(node: Node) -> Node:
     """`node` as an i32, with a 64-bit value's high half folded in."""
+    if node.ty == "f32":
+        node = Bits(node)
     if WIDTH[node.ty] == 64:
         wide = Cast("u64", node)
         node = Bin("xor", wide, Bin("shr", wide, Const("u64", 32), "u64"), "u64")
     return node if node.ty == "i32" else Cast("i32", node)
 
 
-def build_program(rng: random.Random, words: int, sabotage: str | None = None) -> Program:
+def build_program(rng: random.Random, words: int, sabotage: str | None = None,
+                  allow_floats: bool = True) -> Program:
     """Loads, a wide local, then loops, branches and straight-line code."""
     build = Builder(rng, words)
     pool: list[Node] = []
@@ -626,8 +1039,12 @@ def build_program(rng: random.Random, words: int, sabotage: str | None = None) -
             name = build.fresh("x")
             stmts.append(Let(name, ty, expr(rng, ty, 3, pool)))
             pool.append(Ref(name, ty))
+    floats = rng.random() < 0.5 and allow_floats
+    if floats:
+        stmts.extend(build.float_section(pool))
     folded, result = build.digest(pool)
-    return Program(words=words, stmts=stmts + folded, result=result, sabotage=sabotage)
+    return Program(words=words, stmts=stmts + folded, result=result, sabotage=sabotage,
+                   float_case=floats)
 
 
 # ---------------------------------------------------------------------------
@@ -639,7 +1056,7 @@ UNSIGNED = {"i32": "u32", "i64": "u64"}
 # Each entry is a plausible lowering mistake. It is applied to the source that
 # gets compiled and not to the model, so the lane must report a mismatch.
 FAULTS = ("shr-logical", "cmp-unsigned", "cmp-boundary", "sext-zext", "mul-narrow",
-          "loop-short", "branch-swap")
+          "loop-short", "branch-swap", "fdiv-recip")
 
 
 def children(item: Node | Stmt) -> dict[str, object]:
@@ -670,6 +1087,11 @@ def faulty(item: Node | Stmt, fault: str) -> Node | Stmt:
         if fault == "mul-narrow" and item.op == "mul" and WIDTH[item.ty] == 64:
             return Cast(item.ty, Bin("mul", Cast("u32", item.left),
                                      Cast("u32", item.right), "u32"))
+    if fault == "fdiv-recip" and isinstance(item, Bin) and item.op == "fdiv":
+        # What "optimise division into a reciprocal multiply" costs: it rounds
+        # twice, so most quotients differ in the last bits.
+        return Bin("fmul", item.left,
+                   Bin("fdiv", Const("f32", 0x3F800000), item.right, "f32"), "f32")
     if (fault == "sext-zext" and isinstance(item, Cast) and item.inner.ty == "i32"
             and WIDTH[item.ty] == 64):
         return Cast(item.ty, Cast("u32", item.inner))
@@ -695,7 +1117,11 @@ def faulty_case(fault: str, seed: int = 425000) -> Case:
     for offset in range(200):
         case = generate_case(seed + offset, "k_fuzz_0")
         program = dataclasses.replace(case.program, fault=fault)
-        if compiled(program).expected(case.input_words) != case.expected:
+        try:
+            wrong = compiled(program).expected(case.input_words)
+        except (FloatNaN, FloatSubnormal, FloatSignedZero):
+            continue  # the fault produced an undefined value, not a wrong one
+        if wrong != case.expected:
             return dataclasses.replace(case, program=program)
     raise AssertionError(f"no generated case is sensitive to {fault}")
 
@@ -741,8 +1167,130 @@ PACKAGE_BLOOD = """Package {
 """
 
 
-def make_input(rng: random.Random, words: int) -> list[int]:
-    """Mostly random words with an edge-value tail, so interesting paths run."""
+HOST_NAMESPACE = "hostfuzz"
+
+HOST_PACKAGE = """Package {
+    name: "hostfuzz"
+    version: "0.1.0"
+    entry: "hostfuzz.main"
+}
+"""
+
+
+def device_calls(text: str, needle: str) -> list[tuple[int, int, str]]:
+    """Span of every `needle(...)` call in `text`, with the argument text."""
+    spans = []
+    at = text.find(needle)
+    while at >= 0:
+        start = at + len(needle)
+        depth, index = 1, start
+        while index < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[index], 0)
+            index += 1
+        spans.append((at, index, text[start:index - 1]))
+        at = text.find(needle, index)
+    return spans
+
+
+def host_body(text: str) -> str:
+    """The kernel body with the two device calls replaced by host vectors.
+
+    Loads become `xs[index]` and the store becomes `outv[gid] = value`, so the
+    same arithmetic runs natively with nothing device-specific left in it.
+    """
+    for start, end, inner in reversed(device_calls(text, "std.gpu.ld_u32(a, ")):
+        # The host vector holds the same words, so only the read changes: the
+        # surrounding f32.from_bits stays and reinterprets the bits as an f32.
+        text = text[:start] + "(xs[" + inner + "]).to_u32()" + text[end:]
+    for start, end, inner in reversed(device_calls(text, "std.gpu.ld_i32(a, ")):
+        text = text[:start] + "xs[" + inner + "]" + text[end:]
+    for start, end, inner in reversed(device_calls(text, "std.gpu.st_i32(out, gid, ")):
+        text = text[:start] + "outv[gid] = " + inner + text[end:]
+    return text
+
+
+def host_program(case: Case) -> str:
+    """A Blood host program computing the case's outputs without a device.
+
+    It runs the identical statements, one work item after another, over the
+    same input words, and prints one hex word per line. This is the oracle's
+    own oracle: if the model and Blood disagree here, the model is wrong and no
+    lane result can be trusted.
+    """
+    program = case.program  # the clean program: a seeded fault must not be here
+    body = host_body("\n".join([*program.body(), store_line(program)]))
+    lines = ["namespace " + HOST_NAMESPACE + ";", "",
+             "@overflow(wrap)  // the kernels wrap, so the host must too",
+             "pub fn main() needs { std.sys.Stdio } {",
+             f"    let xs: Vec<i32> = Vec.with_capacity({case.words})",
+             f"    let outv: Vec<i32> = Vec.with_capacity({case.words})"]
+    lines += [f"    xs.push({literal('i32', word)})" for word in case.input_words]
+    lines += ["    let i0: u64 = 0u64", f"    while i0 < {case.words}u64 {{",
+              "        outv.push(0i32)", "        i0 = i0 + 1u64", "    }",
+              f"    let n: i32 = {case.words}", "    let gid: u64 = 0u64",
+              f"    while gid < {case.words}u64 {{"]
+    lines += ["        " + line for line in body.splitlines()]
+    lines += ["        gid = gid + 1u64", "    }",
+              '    let text = ""', "    let i1: u64 = 0u64",
+              f"    while i1 < {case.words}u64 {{",
+              "        text.push_u64((outv[i1].to_u32()).to_u64())",
+              '        text.push("\\n")', "        i1 = i1 + 1u64", "    }",
+              "    let _w = std.sys.Stdio.write_out(text) ?? ()", "}"]
+    return "\n".join(lines) + "\n"
+
+
+def host_env(tc: Toolchain) -> dict[str, str]:
+    """A native build environment for `blood run` (`BLOOD_CC` must be clang)."""
+    env = tc.blood_env()
+    clang = tc.path("clang", "bin", "clang")
+    if clang is not None:
+        env["BLOOD_CC"] = str(clang)
+    return env
+
+
+def run_host(tc: Toolchain, work: Path, case: Case,
+             timeout: int) -> tuple[list[int] | None, str]:
+    """Run the case natively and return its words, or (None, why it failed)."""
+    directory = work / "host"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "main.blood").write_text(host_program(case))
+    (directory / "package.blood").write_text(HOST_PACKAGE)
+    try:
+        proc = subprocess.run([tc.blood, "run", "main.blood"], cwd=directory,
+                              env=host_env(tc), capture_output=True, text=True,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f"host run did not return within {timeout}s"
+    except OSError as exc:
+        return None, f"host compiler could not run: {exc}"
+    if proc.returncode != 0:
+        return None, "host run failed: " + tail(proc)
+    try:
+        return [int(word) & 0xFFFFFFFF for word in proc.stdout.split()], ""
+    except ValueError:
+        return None, "host run printed something other than words: " + \
+            proc.stdout.strip()[:200]
+
+
+def make_input(rng: random.Random, words: int, float_case: bool = False) -> list[int]:
+    """Mostly random words with an edge-value tail, so interesting paths run.
+
+    A float program reads these words as binary32 patterns, so every word is a
+    finite value there: a NaN input would have no bit-exact answer to check.
+    """
+    if float_case:
+        def finite() -> int:
+            bits = rng.getrandbits(32)
+            exponent = (bits >> 23) & 0xFF
+            if exponent == 0xFF:  # NaN or infinity
+                bits ^= 0x00800000
+            elif exponent == 0 and not FLOAT_SUBNORMALS:
+                bits |= 0x00800000  # keep it away from the flush-to-zero range
+            return bits
+
+        vocabulary = F32_EDGE_BITS if FLOAT_SUBNORMALS else F32_NORMAL_BITS
+        return [rng.choice(vocabulary) if rng.random() < 0.35 else finite()
+                for _ in range(words)]
     edges = (0, 1, 2, 3, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x55555555, 0xAAAAAAAA)
     return [rng.choice(edges) if rng.random() < 0.35 else rng.getrandbits(32)
             for _ in range(words)]
@@ -771,17 +1319,41 @@ class Case:
 def generate_case(seed: int, kernel: str, words: int | None = None,
                   sabotage: str | None = None) -> Case:
     """A case is a function of its seed alone (plus the optional overrides)."""
+    for drew in range(4):
+        # A float shape can be NaN for every input (inf - inf, inf * 0). Redraw
+        # the program only then, so the first draw still defines the seed.
+        rng = random.Random(seed if drew == 0 else seed * 31 + drew)
+        chosen = words if words is not None else rng.choice(WORD_SIZES)
+        program = build_program(rng, chosen, sabotage)
+        case = draw_case(seed, kernel, chosen, program, attempts=16)
+        if case is not None:
+            return case
+    # Every float draw produced a result a device may legally differ on (a zero,
+    # a subnormal) or an undefined one. The same seed still yields a program, but
+    # an integer one, so a corpus can never fail to build.
     rng = random.Random(seed)
     chosen = words if words is not None else rng.choice(WORD_SIZES)
-    program = build_program(rng, chosen, sabotage)
-    for attempt in range(8):
-        input_words = make_input(random.Random(seed * 7919 + 13 + attempt), chosen)
-        expected = program.expected(input_words)
-        # A result equal to the poison word would make "unwritten" ambiguous.
+    program = build_program(rng, chosen, sabotage, allow_floats=False)
+    case = draw_case(seed, kernel, chosen, program, attempts=16)
+    if case is not None:
+        return case
+    raise AssertionError(f"seed {seed}: every draw produced a poison-valued result")
+
+
+def draw_case(seed: int, kernel: str, words: int, program: Program,
+              attempts: int) -> Case | None:
+    """Find input words whose expected output is defined and not the poison word."""
+    for attempt in range(attempts):
+        input_words = make_input(random.Random(seed * 7919 + 13 + attempt), words,
+                                 program.float_case)
+        try:
+            expected = program.expected(input_words)
+        except (FloatNaN, FloatSubnormal, FloatSignedZero):
+            continue  # undefined, or a result a device may legally differ on
         if POISON not in expected:
             return Case(seed=seed, kernel=kernel, program=program,
                         input_words=input_words, expected=expected)
-    raise AssertionError(f"seed {seed}: every draw produced a poison-valued result")
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -790,6 +1362,7 @@ def generate_case(seed: int, kernel: str, words: int | None = None,
 
 NIX_ATTRS = (
     ("llvm", "nixpkgs#llvmPackages_22.llvm^out"),
+    ("clang", "nixpkgs#llvmPackages_22.clang^out"),
     ("spirv", "nixpkgs#spirv-tools^out"),
     ("rocm", "nixpkgs#rocmPackages.rocm-toolchain^out"),
     ("headers", "nixpkgs#vulkan-headers^out"),
@@ -800,7 +1373,12 @@ NIX_ATTRS = (
     ("devlibs", "nixpkgs#rocmPackages.rocm-device-libs^out"),
 )
 
-LAVAPIPE_ICD_SUFFIX = "share/vulkan/icd.d/lvp_icd.x86_64.json"
+# Vulkan lane -> (override variable, ICD file in Nix's Mesa, text its device name has)
+VULKAN_LANES = {
+    "spv": ("LAVAPIPE_ICD", "lvp_icd.x86_64.json", "llvmpipe"),
+    "radv": ("RADV_ICD", "radeon_icd.x86_64.json", "RADV"),
+}
+LANES = (*VULKAN_LANES, "hip")
 
 
 @dataclass
@@ -816,12 +1394,12 @@ class Toolchain:
         candidate = root.joinpath(*parts)
         return candidate if candidate.exists() else None
 
-    @property
-    def lavapipe_icd(self) -> Path | None:
-        override = os.environ.get("LAVAPIPE_ICD")
+    def icd(self, lane: str) -> Path | None:
+        variable, name, _ = VULKAN_LANES[lane]
+        override = os.environ.get(variable)
         if override:
             return Path(override) if Path(override).exists() else None
-        return self.path("mesa", *LAVAPIPE_ICD_SUFFIX.split("/"))
+        return self.path("mesa", "share", "vulkan", "icd.d", name)
 
     @property
     def hipcc(self) -> Path | None:
@@ -970,7 +1548,8 @@ def compile_batch(tc: Toolchain, work: Path, index: int,
     (src / "app.blood").write_text(module_blood(programs))
     (src / "package.blood").write_text(PACKAGE_BLOOD)
     built = Built(src_dir=src)
-    for lane in lanes:
+    # Every Vulkan lane runs the same module.
+    for lane in dict.fromkeys("spv" if name in VULKAN_LANES else name for name in lanes):
         if lane == "spv":
             out = src / "fuzz.spv"
             proc = subprocess.run([tc.blood, "build", "--target", "spirv-vulkan",
@@ -1058,10 +1637,11 @@ class RunResult:
     verdict: Verdict
     stdout: str = ""
     stderr: str = ""
+    phases: dict[str, float] = field(default_factory=dict)
 
 
 def run_dispatch(tc: Toolchain, lane: Lane, module: Path, case: Case, work: Path,
-                 timeout: int, gpu_lock: str) -> RunResult:
+                 timeout: int, gpu_lock: str, gpu_wait: int = 600) -> RunResult:
     assert lane.runner is not None
     in_path = work / "in.bin"
     out_path = work / "out.bin"
@@ -1071,18 +1651,23 @@ def run_dispatch(tc: Toolchain, lane: Lane, module: Path, case: Case, work: Path
             str(LOCAL_SIZE), str(case.words), str(in_path), str(out_path)]
     env = os.environ.copy()
     prefix: list[str] = []
-    if lane.name == "spv":
-        icd = tc.lavapipe_icd
+    if lane.name in VULKAN_LANES:
+        icd = tc.icd(lane.name)
         if icd is None:
-            return RunResult(Verdict(Outcome.SKIP, "no lavapipe ICD"))
-        env["VK_ICD_FILENAMES"] = str(icd)
+            return RunResult(Verdict(Outcome.SKIP, f"no Vulkan ICD for {lane.name}"))
+        env["VK_ICD_FILENAMES"] = env["VK_DRIVER_FILES"] = str(icd)
+        env["MESA_SHADER_CACHE_DISABLE"] = "true"
         loader = tc.path("loader", "lib")
         if loader is not None:
             env["LD_LIBRARY_PATH"] = os.pathsep.join(
                 [str(loader), env.get("LD_LIBRARY_PATH", "")]).strip(os.pathsep)
     else:
         env = hip_env(tc)
-        prefix = ["flock", "-x", gpu_lock, "timeout", str(timeout)]
+    if lane.name != "spv":
+        # -w bounds the wait for the lock itself: another run holding it must not
+        # hang this one, and a lock we never took is not a kernel failure.
+        prefix = ["flock", "-x", "-w", str(gpu_wait), gpu_lock,
+                  "timeout", str(timeout)]
     try:
         proc = subprocess.run(prefix + argv, capture_output=True, text=True,
                               timeout=timeout + 60, env=env)
@@ -1092,20 +1677,39 @@ def run_dispatch(tc: Toolchain, lane: Lane, module: Path, case: Case, work: Path
     if proc.returncode == 3:
         return RunResult(Verdict(Outcome.SKIP, stdout or "no usable device"), stdout)
     if proc.returncode == 124:
-        return RunResult(Verdict(Outcome.ERROR, f"dispatch timed out after {timeout}s"), stdout)
+        markers = [line.split("=", 1)[1] for line in (proc.stderr or "").splitlines()
+                   if line.startswith("phase=")]
+        where = f" during {markers[-1]}" if markers else " before any phase reported"
+        return RunResult(Verdict(Outcome.ERROR,
+                                 f"dispatch timed out after {timeout}s{where}"),
+                         stdout, proc.stderr.strip())
     guard = 0
+    phases: dict[str, float] = {}
     for token in stdout.split():
         if token.startswith("guard="):
             guard = int(token.split("=", 1)[1] or 0)
+        elif "=" in token and token.partition("=")[0].endswith("_ms"):
+            name, _, value = token.partition("=")
+            try:
+                phases[name] = float(value)
+            except ValueError:
+                pass
     match = re.search(r'device="([^"]*)"', stdout)
     if match:
         lane.device = match.group(1)
+        if lane.name in VULKAN_LANES and VULKAN_LANES[lane.name][2] not in lane.device:
+            return RunResult(Verdict(
+                Outcome.ERROR, f"lane {lane.name} ran on the wrong device: {lane.device}"), stdout)
     got = out_path.read_bytes() if out_path.exists() and out_path.stat().st_size else None
+    if got is None and proc.returncode == 1:
+        return RunResult(Verdict(Outcome.ERROR,
+                                 f"could not take the GPU lock within {gpu_wait}s"), stdout)
     if proc.returncode not in (0, 1):
         return RunResult(Verdict(Outcome.ERROR,
                                  f"runner exit {proc.returncode}: "
                                  f"{(proc.stderr or stdout).strip()[-200:]}"), stdout)
-    return RunResult(judge(case.expected, got, guard), stdout, proc.stderr.strip())
+    return RunResult(judge(case.expected, got, guard), stdout, proc.stderr.strip(),
+                     phases)
 
 
 # ---------------------------------------------------------------------------
@@ -1198,7 +1802,7 @@ def lowered_shape(tc: Toolchain, lane: str, module: Path) -> dict[str, tuple[boo
     Source that the optimizer folds away tests nothing, so this reads the module
     the device runs. Every kernel has one branch of its own, the `gid < n` guard.
     """
-    if lane == "spv":
+    if lane in VULKAN_LANES:
         tool = tc.path("spirv", "bin", "spirv-dis")
         args = ["--no-color"]
         header = r"^\s*%(k_fuzz_\d+) = OpFunction .*$"
@@ -1213,7 +1817,7 @@ def lowered_shape(tc: Toolchain, lane: str, module: Path) -> dict[str, tuple[boo
     parts = re.split(header, text, flags=re.M)
     shapes = {}
     for kernel, body in zip(parts[1::2], parts[2::2]):
-        if lane == "spv":
+        if lane in VULKAN_LANES:
             body = body.split("OpFunctionEnd")[0]
             shapes[kernel] = ("OpLoopMerge" in body, body.count("OpSelectionMerge") > 1)
             continue
@@ -1235,10 +1839,13 @@ class BatchRunner:
     work: Path
     timeout: int
     gpu_lock: str
+    gpu_wait: int = 600
     batch_size: int = 8
     counter: int = 0
     # lane -> one (kept a loop, kept a branch) pair per compiled kernel
     shapes: dict[str, list[tuple[bool, bool]]] = field(default_factory=dict)
+    # lane -> the slowest (pipeline_ms, dispatch_ms) the runner reported
+    slowest: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     def lane_by_name(self, name: str) -> Lane:
         for lane in self.lanes:
@@ -1264,7 +1871,7 @@ class BatchRunner:
                 print(f"  {label}: batch {self.counter} "
                       f"({start + len(chunk)}/{len(cases)} kernels)", flush=True)
             for lane in active:
-                if lane.name == "spv":
+                if lane.name in VULKAN_LANES:
                     module, error = built.spirv, built.spirv_error
                 else:
                     module, error = built.hsaco, built.amdgcn_error
@@ -1283,8 +1890,14 @@ class BatchRunner:
                             Verdict(Outcome.ERROR, f"{label}: compile failed: {error}")))
                         continue
                     result = run_dispatch(self.tc, lane, module, case, self.work,
-                                          self.timeout, self.gpu_lock)
+                                          self.timeout, self.gpu_lock, self.gpu_wait)
                     observations.append(Observation(case, lane.name, result.verdict))
+                    if label != "shrink" and result.phases:
+                        pair = (result.phases.get("pipeline_ms", 0.0),
+                                result.phases.get("dispatch_ms", 0.0))
+                        before = self.slowest.get(lane.name, (0.0, 0.0))
+                        self.slowest[lane.name] = (max(before[0], pair[0]),
+                                                   max(before[1], pair[1]))
         return observations
 
 
@@ -1306,10 +1919,10 @@ def smaller_nodes(node: Node):
         return
     if node.ty != "bool":
         yield Const(node.ty, 1)
-    if isinstance(node, Load):
+    if isinstance(node, (Load, FloatLoad)):
         # Any other index could leave the buffer.
         if not isinstance(node.index, (Ref, Const)):
-            yield Load(Ref("gid", "u64"))
+            yield type(node)(Ref("gid", "u64"))
         return
     for name, child in children(node).items():
         if child.ty == node.ty:
@@ -1386,7 +1999,10 @@ def reductions(case: Case) -> list[Case]:
     for option in sorted(options, key=size):
         if not in_scope([*option.stmts, Let("result", "i32", option.result)], {"gid"}):
             continue
-        expected = option.expected(case.input_words)
+        try:
+            expected = option.expected(case.input_words)
+        except (AssertionError, FloatNaN, FloatSubnormal, FloatSignedZero):
+            continue  # an out-of-bounds read or a device-dependent value
         if POISON not in expected:
             cases.append(dataclasses.replace(case, program=option, expected=expected))
     return cases
@@ -1443,7 +2059,8 @@ def save_reproducer(directory: Path, case: Case, observation: Observation,
     text.append("## Rebuild and rerun from this directory")
     text.append("")
     text.append("```sh")
-    text.append("# SPIR-V lane (Mesa lavapipe; set VK_ICD_FILENAMES to lvp_icd.x86_64.json)")
+    text.append("# SPIR-V: set VK_ICD_FILENAMES to lvp_icd.x86_64.json (lavapipe), or to\n"
+                "# radeon_icd.x86_64.json (RADV) and hold the GPU lock as below")
     text.append("blood build --target spirv-vulkan --release fuzz.main -o fuzz.spv")
     text.append(f"spv_kernel_run fuzz.spv {args}")
     text.append("# AMDGCN lane, inside the GPU lock")
@@ -1579,15 +2196,15 @@ def classify(observations: Sequence[Observation], lanes_run: int) -> list[str]:
     for observation in observations:
         if observation.verdict.failed:
             failures.setdefault(id(observation.case), []).append(observation)
-    for case_id, group in failures.items():
+    for group in failures.values():
         lanes = sorted({o.lane for o in group})
-        outcomes = {o.lane: o.verdict.outcome for o in group}
+        found = {o.lane: f"{o.verdict.outcome}, {o.verdict.detail}" for o in group}
         seed = group[0].case.seed
-        if len(lanes) > 1 and len(set(outcomes.values())) == 1:
+        if len(lanes) > 1 and len(set(found.values())) == 1:
             notes.append(
-                f"seed {seed}: every lane ({', '.join(lanes)}) disagrees the same way "
-                f"({group[0].verdict.outcome}) - suspect the model or the generator "
-                "before the backends")
+                f"seed {seed}: {', '.join(lanes)} give the same wrong result "
+                f"({found[lanes[0]]}) - the model, the generator or the compiler stages "
+                "these lanes share; run the kernel body on the CPU to tell them apart")
         elif len(lanes) == 1 and lanes_run == 1:
             notes.append(
                 f"seed {seed}: {lanes[0]} disagrees ({group[0].verdict.outcome}) and no "
@@ -1598,7 +2215,7 @@ def classify(observations: Sequence[Observation], lanes_run: int) -> list[str]:
                 f"seed {seed}: only {lanes[0]} disagrees ({group[0].verdict.outcome}) - "
                 "backend-specific, keep the reproducer")
         else:
-            notes.append(f"seed {seed}: lanes disagree differently {outcomes}")
+            notes.append(f"seed {seed}: lanes fail differently {found}")
     return notes
 
 
@@ -1611,12 +2228,12 @@ def prepare_lanes(tc: Toolchain, work: Path, wanted: Sequence[str],
                   cc: str) -> list[Lane]:
     lanes: list[Lane] = []
     for name in wanted:
-        if name == "spv":
-            lane = Lane(name="spv", target="spirv-vulkan")
+        if name in VULKAN_LANES:
+            lane = Lane(name=name, target="spirv-vulkan")
             runner, skip = build_spirv_runner(tc, work, cc)
             lane.runner, lane.skip = runner, skip
-            if lane.skip is None and tc.lavapipe_icd is None:
-                lane.skip = "no lavapipe ICD (set LAVAPIPE_ICD)"
+            if lane.skip is None and tc.icd(name) is None:
+                lane.skip = f"no Vulkan ICD (set {VULKAN_LANES[name][0]})"
             if lane.skip is None and tc.path("llvm", "bin") is None:
                 lane.skip = "no LLVM 22 from Nix for the SPIR-V build"
         elif name == "hip":
@@ -1704,6 +2321,17 @@ def self_test(tc: Toolchain, runner: BatchRunner, work: Path) -> ModeResult:
                   f"{'' if kept else '  <-- DID NOT REDUCE'}")
             print("    " + "\n    ".join([*compiled(after.program).body(),
                                          store_line(compiled(after.program))]))
+    # The oracle is a control too: a wrong model would misreport every lane.
+    probe = generate_case(424246, "k_fuzz_0")
+    words, why = run_host(tc, work, probe, 300)
+    oracle_ok = words is not None and words == probe.expected
+    ok = ok and oracle_ok
+    if oracle_ok:
+        print("  model vs Blood on the CPU: agrees")
+    else:
+        print(f"  model vs Blood on the CPU: DISAGREES "
+              f"{why or 'at slot ' + str(next(i for i, (a, b) in enumerate(zip(probe.expected, words or [])) if a != b))}"
+              "  <-- MISSED")
     coverages = []
     for lane in runner.lanes:
         row = Coverage(lane=lane.name, expected=len(checks),
@@ -1751,19 +2379,63 @@ def ops_mode(tc: Toolchain, runner: BatchRunner) -> ModeResult:
 MAX_SHRINKS = 4
 
 
+def cpu_mode(tc: Toolchain, count: int, seed: int, work: Path,
+             timeout: int) -> ModeResult:
+    """Check the model against Blood's own execution of the same program.
+
+    Every lane compares a device against this model, so a wrong model would turn
+    a correct compiler into a "finding" or hide a real one. Here the same
+    statements run natively, one work item at a time, and the model must agree
+    with them word for word.
+    """
+    cases = [generate_case(seed + i, "k_fuzz_0") for i in range(count)]
+    print(f"cpu: {count} programs from seed {seed}, the model against Blood itself")
+    row = Coverage(lane="cpu", expected=count)
+    problems: list[str] = []
+    for case in cases:
+        words, why = run_host(tc, work, case, timeout)
+        if words is None:
+            row.errors += 1
+            problems.append(f"seed {case.seed}: {why}")
+            continue
+        blob = struct.pack(f"<{len(words)}I", *words)
+        verdict = judge(case.expected, blob, 0)
+        row.compared += 1
+        if verdict.failed:
+            row.failed += 1
+            problems.append(f"seed {case.seed}: {verdict.outcome} {verdict.detail}")
+    for problem in problems[:10]:
+        print("  " + problem)
+    print_coverage([row])
+    if not row.verified:
+        if row.failed:
+            print("cpu: the model disagrees with Blood's own execution, so no lane "
+                  "result in this run can be believed")
+        else:
+            print("cpu: the model was not checked, because the host run failed")
+        return ModeResult(False, [row])
+    print(f"cpu: the model matches Blood on all {count} programs")
+    return ModeResult(True, [row])
+
+
 def campaign(tc: Toolchain, runner: BatchRunner, count: int, seed: int,
              repro_dir: Path | None) -> ModeResult:
     cases = [generate_case(seed + i, "k_fuzz_0") for i in range(count)]
     started = time.time()
     observations = runner.run_cases(cases, "campaign")
     elapsed = time.time() - started
-    print(f"campaign: {count} kernels from seed {seed} in {elapsed:.1f}s")
+    floats = sum(1 for case in cases if case.program.float_case)
+    print(f"campaign: {count} kernels from seed {seed} in {elapsed:.1f}s "
+          f"({floats} with a float section)")
     print_summary(observations)
     coverages = coverage(observations, runner.lanes, count)
     print_coverage(coverages)
     for lane in runner.lanes:
         if lane.usable and lane.device:
             print(f"  {lane.name} device: {lane.device}")
+    for name, (pipeline_ms, dispatch_ms) in runner.slowest.items():
+        print(f"  {name} slowest dispatch: driver compile {pipeline_ms:.1f} ms, "
+              f"device {dispatch_ms:.1f} ms")
     hollow = False
     for name, shapes in runner.shapes.items():
         loops, branches = (sum(shape[i] for shape in shapes) for i in range(2))
@@ -1789,7 +2461,8 @@ def campaign(tc: Toolchain, runner: BatchRunner, count: int, seed: int,
     if repro_dir is not None:
         seen = set()
         for observation in failures:
-            key = (observation.case.seed, observation.verdict.outcome)
+            key = (observation.case.seed, observation.verdict.outcome,
+                   observation.verdict.detail)
             if key in seen:
                 continue
             seen.add(key)
@@ -1820,8 +2493,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="check every operation's model semantics on each lane")
     parser.add_argument("--campaign", type=int, default=0, metavar="N",
                         help="run N generated kernels on every lane")
-    parser.add_argument("--lane", action="append", choices=("spv", "hip"),
-                        help="lane to use (repeatable; default both)")
+    parser.add_argument("--float-denormals", action="store_true",
+                        help="allow subnormal float results (a device may flush them)")
+    parser.add_argument("--float-signed-zeros", action="store_true",
+                        help="allow zero float results (a device may drop their sign)")
+    parser.add_argument("--cpu", type=int, default=0, metavar="N",
+                        help="run N programs natively and check the model against them")
+    parser.add_argument("--lane", action="append", choices=LANES,
+                        help="lane to use (repeatable; default spv and hip)")
     parser.add_argument("--seed", type=int, default=900000, help="campaign seed")
     parser.add_argument("--batch", type=int, default=8,
                         help="kernels per compiled module")
@@ -1833,7 +2512,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repro-dir", type=Path, default=None,
                         help="where to write reproducers (default: blood_gpu/fuzz-repro)")
     parser.add_argument("--gpu-lock", default=GPU_LOCK_DEFAULT,
-                        help="lock file every HIP dispatch holds")
+                        help="lock file every HIP and RADV dispatch holds")
+    parser.add_argument("--gpu-wait", type=int, default=600,
+                        help="seconds to wait for that lock before reporting an error")
     parser.add_argument("--blood", default=os.environ.get("BLOOD_FUZZ_BLOOD", BLOOD_DEFAULT),
                         help="Blood compiler")
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"),
@@ -1841,12 +2522,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
 
-    if not (args.self_test or args.ops or args.campaign):
-        parser.error("choose --self-test, --ops or --campaign N")
+    global FLOAT_SUBNORMALS, FLOAT_SIGNED_ZEROS
+    FLOAT_SUBNORMALS = bool(args.float_denormals)
+    FLOAT_SIGNED_ZEROS = bool(args.float_signed_zeros)
+    if not (args.self_test or args.ops or args.campaign or args.cpu):
+        parser.error("choose --self-test, --ops, --cpu N or --campaign N")
 
     work = args.work or Path(tempfile.mkdtemp(prefix="blood-fuzz-gpu-"))
     work.mkdir(parents=True, exist_ok=True)
-    wanted = args.lane or ["spv", "hip"]
+    wanted = list(dict.fromkeys(args.lane or ["spv", "hip"]))
 
     print(f"blood: {args.blood}")
     tc = discover_toolchain(args.blood)
@@ -1856,15 +2540,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                              env=tc.blood_env()) if Path(args.blood).exists() else None
     if version is not None and version.returncode == 0:
         print(f"compiler: {version.stdout.strip()}")
+    if args.float_denormals or args.float_signed_zeros:
+        print("floats: " + ", ".join(
+            part for part, on in (("subnormal results", args.float_denormals),
+                                  ("zero results", args.float_signed_zeros)) if on)
+              + " are in scope; a device that flushes or drops the sign will disagree")
     lanes = prepare_lanes(tc, work, wanted, args.cc)
     report_lanes(lanes)
     runner = BatchRunner(tc=tc, lanes=lanes, work=work, timeout=args.timeout,
-                         gpu_lock=args.gpu_lock, batch_size=max(1, args.batch))
+                         gpu_lock=args.gpu_lock, gpu_wait=args.gpu_wait,
+                         batch_size=max(1, args.batch))
 
     results: list[ModeResult] = []
     try:
         if args.self_test:
             results.append(self_test(tc, runner, work))
+        if args.cpu:
+            results.append(cpu_mode(tc, args.cpu, args.seed, work, args.timeout))
         if args.ops:
             results.append(ops_mode(tc, runner))
         if args.campaign:

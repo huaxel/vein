@@ -16,9 +16,12 @@ import dataclasses
 import io
 import re
 import struct
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -156,8 +159,72 @@ class ModelSemantics(unittest.TestCase):
         self.assertEqual(node.value({"a": [], "gid": 0, "n": 0, **{"v1": 33}}), 2)
 
 
+class FloatModel(unittest.TestCase):
+    """Known answers, taken from Blood's own CPU run and from IEEE-754."""
+
+    def setUp(self) -> None:
+        # The device-dependent classes are opt-in, so the arithmetic itself is
+        # exercised with them in scope.
+        patches = [mock.patch.object(fuzz, "FLOAT_SUBNORMALS", True),
+                   mock.patch.object(fuzz, "FLOAT_SIGNED_ZEROS", True)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_known_answers(self) -> None:
+        self.assertEqual(fuzz.f32_op("fdiv", 0x40400000, 0x40E00000), 0x3EDB6DB7)  # 3/7
+        self.assertEqual(fuzz.f32_op("fmul", 0x7F7FFFFF, 0x40800000), 0x7F800000)  # +inf
+        self.assertEqual(fuzz.f32_op("fdiv", 0x3F800000, 0), 0x7F800000)            # 1/0
+        self.assertEqual(fuzz.f32_op("fdiv", 0x00000001, 0x40000000), 0)           # subnormal/2
+        self.assertEqual(fuzz.f32_op("fsub", 0, 0), 0)
+        self.assertEqual(fuzz.f32_op("fadd", 0x80000000, 0x80000000), 0x80000000)  # -0 + -0
+        self.assertEqual(fuzz.f32_op("fadd", 0x3F800000, 0xBF800000), 0)           # x + -x
+
+    def test_device_dependent_results_are_refused_by_default(self) -> None:
+        for flag, op, left, right in (("FLOAT_SIGNED_ZEROS", "fmul", 0x80800000, 0),
+                                      ("FLOAT_SUBNORMALS", "fmul", 0x00000001, 0x40000000)):
+            with mock.patch.object(fuzz, flag, False):
+                with self.assertRaises((fuzz.FloatSignedZero, fuzz.FloatSubnormal)):
+                    fuzz.f32_op(op, left, right)
+
+    def test_signed_zero_and_subnormals_survive_rounding(self) -> None:
+        for pattern in fuzz.F32_EDGE_BITS:
+            kind, value = fuzz.f32_parts(pattern)
+            if kind != "num":
+                continue
+            sign = -1 if pattern & fuzz.F32_SIGN else 1
+            self.assertEqual(fuzz.f32_round(value, sign), pattern, hex(pattern))
+
+    def test_undefined_results_are_refused_not_guessed(self) -> None:
+        for op, left, right in (("fdiv", 0, 0), ("fdiv", 0x7F800000, 0x7F800000),
+                                ("fmul", 0x7F800000, 0),
+                                ("fadd", 0x7F800000, 0xFF800000)):
+            with self.assertRaises(fuzz.FloatNaN):
+                fuzz.f32_op(op, left, right)
+
+    def test_comparisons_order_signed_zero_and_infinity(self) -> None:
+        self.assertEqual(fuzz.f32_compare("eq", 0, 0x80000000), 1)   # +0 == -0
+        self.assertEqual(fuzz.f32_compare("lt", 0xFF800000, 0x7F7FFFFF), 1)
+        self.assertEqual(fuzz.f32_compare("gt", 0x7F800000, 0x7F7FFFFF), 1)
+        self.assertEqual(fuzz.f32_compare("lt", 0xBF800000, 0x3F800000), 1)
+
+    def test_every_float_program_folds_a_division_and_a_multiply(self) -> None:
+        # A device-dependent result sends the case back to an integer program, so
+        # only some seeds carry floats; scan until a few are found.
+        floats = [case for case in (fuzz.generate_case(seed, "k")
+                                   for seed in range(930500, 930900))
+                  if case.program.float_case][:5]
+        self.assertTrue(floats)
+        for case in floats:
+            module = fuzz.module_blood([("k", case.program)])
+            self.assertIn(" / ", module)
+            self.assertIn(" * ", module)
+
+
 class GeneratorInvariants(unittest.TestCase):
-    SEEDS = range(910000, 910120)
+    # Float programs evaluate through exact Fractions, so this stays a sample:
+    # enough to cover both families many times without a slow suite.
+    SEEDS = range(910000, 910048)
 
     def test_deterministic(self) -> None:
         for seed in list(self.SEEDS)[:20]:
@@ -189,12 +256,25 @@ class GeneratorInvariants(unittest.TestCase):
         self.assertEqual(module.count("@overflow(wrap)"), 4)
         self.assertEqual(module.count("pub fn k_fuzz_"), 4)
 
-    def test_no_division_or_remainder(self) -> None:
+    def test_no_integer_division_or_remainder(self) -> None:
+        """Float division is defined and allowed; integer division is not used."""
+        def walk(item):
+            if isinstance(item, list):
+                for entry in item:
+                    yield from walk(entry)
+                return
+            yield item
+            for child in fuzz.children(item).values():
+                yield from walk(child)
+
         for seed in self.SEEDS:
-            module = fuzz.module_blood(
-                [("k_fuzz_0", fuzz.generate_case(seed, "k_fuzz_0").program)])
-            for banned in (" / ", " % "):
-                self.assertNotIn(banned, module)
+            program = fuzz.generate_case(seed, "k_fuzz_0").program
+            for item in walk([program.stmts, program.result]):
+                if isinstance(item, fuzz.Bin):
+                    self.assertNotIn(item.op, ("div", "rem", "mod"))
+                    if item.op in ("fdiv", "fmul", "fadd", "fsub"):
+                        self.assertEqual(item.left.ty, "f32", item.op)
+                        self.assertEqual(item.right.ty, "f32", item.op)
 
     def test_loops_are_bounded_and_branches_present(self) -> None:
         saw_loop = saw_branch = False
@@ -206,7 +286,7 @@ class GeneratorInvariants(unittest.TestCase):
                 for line in module.splitlines():
                     if "while " in line:
                         # The bound itself is checked by Loop.run.
-                        self.assertRegex(line, r"while (i\d+) < \1_n \{")
+                        self.assertRegex(line, r"while ([a-z]+\d+) < \1_n \{")
             if " else {" in module:
                 saw_branch = True
         self.assertTrue(saw_loop, "no generated program used a loop")
@@ -230,15 +310,19 @@ class GeneratorInvariants(unittest.TestCase):
         cases = [fuzz.generate_case(seed, "k") for seed in self.SEEDS]
         # Signed-compare and shift faults need a negative operand, and the
         # boundary fault needs equal ones, so those floors are lower.
-        floors = {"shr-logical": 0.4, "cmp-unsigned": 0.5, "cmp-boundary": 0.3}
+        floors = {"shr-logical": 0.4, "cmp-unsigned": 0.5, "cmp-boundary": 0.3,
+                  "fdiv-recip": 0.4}
         for fault in fuzz.FAULTS:
             present = detected = 0
             for case in cases:
                 wrong = fuzz.compiled(dataclasses.replace(case.program, fault=fault))
                 if wrong != case.program:
                     present += 1
-                    detected += wrong.expected(case.input_words) != case.expected
-            self.assertGreater(present, 20, fault)
+                    try:
+                        detected += wrong.expected(case.input_words) != case.expected
+                    except (fuzz.FloatNaN, fuzz.FloatSubnormal, fuzz.FloatSignedZero):
+                        pass  # the fault produced an uncomparable value, not a wrong one
+            self.assertGreater(present, 8, fault)
             self.assertGreater(detected / present, floors.get(fault, 0.6), fault)
 
     def test_fault_reaches_the_source_but_not_the_model(self) -> None:
@@ -437,6 +521,142 @@ class CoverageAccounting(unittest.TestCase):
         self.assertEqual(rows[0].state, "skipped")
 
 
+class VulkanLanes(unittest.TestCase):
+    def test_lane_list_and_icd_overrides(self) -> None:
+        self.assertEqual(fuzz.LANES, ("spv", "radv", "hip"))
+        tc = fuzz.Toolchain(blood="blood")
+        with tempfile.TemporaryDirectory() as tmp:
+            icd = Path(tmp) / "radeon_icd.x86_64.json"
+            icd.write_text("{}")
+            with mock.patch.dict("os.environ", {"RADV_ICD": str(icd)}):
+                self.assertEqual(tc.icd("radv"), icd)
+            # A lane never borrows the other lane's ICD.
+            with mock.patch.dict("os.environ", {"RADV_ICD": str(Path(tmp) / "gone")}):
+                self.assertIsNone(tc.icd("radv"))
+
+    def dispatch(self, name: str, device: str):
+        """Run one dispatch against a fake runner; return its verdict and argv."""
+        case = fuzz.generate_case(930200, "k_fuzz_0")
+        seen = []
+
+        def fake(argv, **kwargs):
+            seen.append(argv)
+            Path(argv[-1]).write_bytes(struct.pack(f"<{case.words}I", *case.expected))
+            return subprocess.CompletedProcess(argv, 0, f'device="{device}" guard=0\n', "")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict("os.environ", {"LAVAPIPE_ICD": tmp, "RADV_ICD": tmp}), \
+                mock.patch.object(fuzz.subprocess, "run", fake):
+            lane = fuzz.Lane(name=name, target="spirv-vulkan", runner=Path("/bin/true"))
+            result = fuzz.run_dispatch(fuzz.Toolchain(blood="blood"), lane, Path("m.spv"),
+                                       case, Path(tmp), 5, "/tmp/some.lock", 600)
+        return result.verdict, seen[0]
+
+    def test_radv_holds_the_gpu_lock_and_lavapipe_does_not(self) -> None:
+        verdict, argv = self.dispatch("radv", "AMD Radeon (RADV GFX1151)")
+        self.assertTrue(verdict.ok)
+        self.assertEqual(argv[:8], ["flock", "-x", "-w", "600", "/tmp/some.lock",
+                                    "timeout", "5", str(Path("/bin/true"))])
+        verdict, argv = self.dispatch("spv", "llvmpipe (LLVM)")
+        self.assertTrue(verdict.ok)
+        self.assertNotIn("flock", argv)
+
+    def test_wrong_device_is_an_error(self) -> None:
+        for name, device in (("radv", "llvmpipe (LLVM)"), ("spv", "AMD Radeon (RADV)")):
+            self.assertEqual(self.dispatch(name, device)[0].outcome, fuzz.Outcome.ERROR)
+
+
+class FailureReports(unittest.TestCase):
+    def report(self, spv: str, hip: str) -> str:
+        case = fuzz.generate_case(930100, "k")
+        return "\n".join(fuzz.classify(
+            [fuzz.Observation(case, lane, fuzz.Verdict(fuzz.Outcome.MISMATCH, detail))
+             for lane, detail in (("spv", spv), ("hip", hip))], 2))
+
+    def test_same_wrong_value_points_at_shared_stages(self) -> None:
+        text = self.report("slot 0: got 1", "slot 0: got 1")
+        self.assertIn("same wrong result", text)
+        self.assertIn("compiler stages", text)
+
+    def test_different_wrong_values_are_not_merged(self) -> None:
+        self.assertIn("fail differently", self.report("slot 0: got 1", "slot 0: got 2"))
+
+    def test_each_distinct_failure_of_a_seed_is_saved(self) -> None:
+        class TwoBugs(FakeRunner):
+            def run_cases(self, cases, label, lanes=None):
+                return [fuzz.Observation(case, lane.name, fuzz.Verdict(
+                    fuzz.Outcome.MISMATCH, f"wrong on {lane.name}"))
+                    for lane in lanes or self.lanes for case in cases]
+
+        lanes = [fuzz.Lane(name=n, target="x", runner=Path("/bin/true")) for n in ("spv", "hip")]
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(io.StringIO()):
+                fuzz.campaign(fuzz.Toolchain(blood="blood"), TwoBugs(lanes, {}), 1, 5, Path(tmp))
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),
+                             ["seed5-hip", "seed5-spv"])
+
+
+class HostProgram(unittest.TestCase):
+    """The CPU cross-check must run the same statements, with nothing device-only."""
+
+    def test_no_device_calls_survive(self) -> None:
+        for seed in range(930300, 930310):
+            text = fuzz.host_program(fuzz.generate_case(seed, "k"))
+            self.assertNotIn("std.gpu", text)
+            self.assertNotIn("@kernel", text)
+
+    def test_the_store_lands_in_the_host_vector(self) -> None:
+        case = fuzz.generate_case(930311, "k")
+        text = fuzz.host_program(case)
+        self.assertEqual(text.count("outv[gid] = "), 1)
+        self.assertNotIn("st_i32", text)
+
+    def test_every_input_word_is_bound_exactly(self) -> None:
+        case = fuzz.generate_case(930312, "k")
+        text = fuzz.host_program(case)
+        pushes = [line for line in text.splitlines() if line.strip().startswith("xs.push(")]
+        self.assertEqual(len(pushes), case.words)
+        for line, word in zip(pushes, case.input_words):
+            spelling = line.strip()[len("xs.push("):-1]
+            self.assertEqual(decode_literal(spelling, "i32"), word)
+
+    def test_loads_keep_their_index_and_width(self) -> None:
+        # The index expression stays a u64 so the host vector indexes as Blood
+        # requires, and a rewritten load keeps every operand the device saw.
+        case = fuzz.generate_case(930313, "k")
+        body = fuzz.host_body("let v1: i32 = std.gpu.ld_i32(a, (gid & 3u64))")
+        self.assertEqual(body, "let v1: i32 = xs[(gid & 3u64)]")
+
+    def test_float_loads_keep_their_reinterpretation(self) -> None:
+        body = fuzz.host_body(
+            "let f1: f32 = f32.from_bits(std.gpu.ld_u32(a, (gid & 3u64)))")
+        self.assertEqual(body, "let f1: f32 = f32.from_bits((xs[(gid & 3u64)]).to_u32())")
+
+    def test_float_programs_are_generated_and_stay_finite(self) -> None:
+        cases = [fuzz.generate_case(seed, "k") for seed in range(930400, 930700)]
+        floats = [case for case in cases if case.program.float_case]
+        self.assertGreater(len(floats), 10)
+        for case in floats:
+            for word in case.input_words:
+                self.assertNotEqual((word >> 23) & 0xFF, 0xFF)  # no NaN or infinity
+            self.assertNotIn(fuzz.POISON, case.expected)
+
+    def test_nested_calls_are_rewritten_whole(self) -> None:
+        body = fuzz.host_body(
+            "let v1: i32 = std.gpu.ld_i32(a, ((x ^ 3u64) & 7u64))\n"
+            "std.gpu.st_i32(out, gid, (v1 + std.gpu.ld_i32(a, gid)))")
+        self.assertEqual(body,
+                         "let v1: i32 = xs[((x ^ 3u64) & 7u64)]\n"
+                         "outv[gid] = (v1 + xs[gid])")
+
+    def test_cpu_mode_with_every_host_run_failing_is_not_a_pass(self) -> None:
+        tc = fuzz.Toolchain(blood="/nonexistent/blood")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            result = fuzz.cpu_mode(tc, 2, 930314, Path(tmp), 5)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.coverages[0].errors, 2)
+
+
 class FakeRunner:
     """Stands in for BatchRunner so a mode can be exercised without a device."""
 
@@ -444,6 +664,7 @@ class FakeRunner:
         self.lanes = lanes
         self.batch_size = 8
         self.shapes = {}
+        self.slowest = {}
         self.outcomes = outcomes
 
     def lane_by_name(self, name: str) -> fuzz.Lane:
@@ -469,7 +690,9 @@ class ModesReportSkips(unittest.TestCase):
         lanes = lanes or [fuzz.Lane(name="hip", target="amdgcn", runner=Path("/bin/true"))]
         runner = FakeRunner(lanes, outcomes)
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with mock.patch.object(fuzz, "run_host",
+                               lambda tc, work, case, timeout: (list(case.expected), "")), \
+                contextlib.redirect_stdout(out):
             if mode == "campaign":
                 result = fuzz.campaign(fuzz.Toolchain(blood="blood"), runner, 2, 5, None)
             elif mode == "ops":
@@ -532,9 +755,11 @@ class ModesReportSkips(unittest.TestCase):
                     fuzz.Outcome.OOB, fuzz.Outcome.MISMATCH]
         runner = FakeRunner(lanes, {"hip": outcomes})
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with mock.patch.object(fuzz, "run_host",
+                               lambda tc, work, case, timeout: (list(case.expected), "")), \
+                contextlib.redirect_stdout(out):
             result = fuzz.self_test(fuzz.Toolchain(blood="blood"), runner, Path("/tmp"))
-        self.assertIn("hip verified 11/11", out.getvalue())
+        self.assertIn("hip verified 12/12", out.getvalue())
         self.assertTrue(result.ok)
 
 

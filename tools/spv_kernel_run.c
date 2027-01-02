@@ -23,10 +23,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 
 #define GUARD_WORDS 64u
 #define POISON 0x7fc0deadu
+
+// Reported separately so a slow run can be attributed to the driver's shader
+// compiler (pipeline_ms) or to the device (dispatch_ms) rather than guessed at.
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
 
 static void vk(VkResult r, const char *what) {
     if (r != VK_SUCCESS) {
@@ -214,8 +223,12 @@ int main(int argc, char **argv) {
                   .pName = entry},
         .layout = layout};
     VkPipeline pipe;
+    fprintf(stderr, "phase=create-pipeline\n");
+    fflush(stderr);
+    const double started_pipeline = now_ms();
     vk(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe),
        "vkCreateComputePipelines");
+    const double pipeline_ms = now_ms() - started_pipeline;
 
     VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
     VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -264,8 +277,12 @@ int main(int argc, char **argv) {
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                        .commandBufferCount = 1,
                        .pCommandBuffers = &cb};
+    fprintf(stderr, "phase=dispatch\n");
+    fflush(stderr);
+    const double started_dispatch = now_ms();
     vk(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit");
     vk(vkQueueWaitIdle(queue), "vkQueueWaitIdle");
+    const double dispatch_ms = now_ms() - started_dispatch;
 
     size_t guard = 0;
     for (uint32_t i = 0; i < 3; i++)
@@ -283,6 +300,7 @@ int main(int argc, char **argv) {
     }
     fclose(of);
 
-    printf("device=\"%s\" words=%zu guard=%zu\n", props.deviceName, words, guard);
+    printf("device=\"%s\" words=%zu guard=%zu pipeline_ms=%.1f dispatch_ms=%.1f\n",
+           props.deviceName, words, guard, pipeline_ms, dispatch_ms);
     return guard ? 1 : 0;
 }

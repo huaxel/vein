@@ -99,7 +99,8 @@ test-native:
 
 # R02 GPU lanes: differential-fuzz Blood compute kernels against a Python model.
 # Opt-in and GPU-scheduled: lavapipe first (CPU software Vulkan, no GPU lock), then
-# gfx1151 through HIP under the GPU lock. Controls first, then a bounded campaign.
+# gfx1151 through HIP under the GPU lock. Add --lane radv for the same SPIR-V
+# modules on Mesa's Radeon driver, which also holds the lock.
 # See docs/research-experiments.md R02 for what these prove and what they do not.
 fuzz-gpu *args:
     python3 tools/blood_fuzz_gpu.py --self-test {{args}}

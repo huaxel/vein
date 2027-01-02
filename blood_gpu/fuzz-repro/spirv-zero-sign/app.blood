@@ -1,0 +1,16 @@
+namespace fuzz;
+
+@overflow(wrap)
+@kernel("k_fuzz_0")
+pub fn k_fuzz_0(a: u64, out: u64, n: i32) {
+    std.gpu.launch_bounds(64, 1)
+    let t = std.gpu.tid().to_u64()
+    let gid = std.gpu.bid_x().to_u64() * 64u64 + t
+    if gid < n.to_u64() {
+        let f0: f32 = f32.from_bits(std.gpu.ld_u32(a, gid))
+        let r: i32 = ((f32.from_bits(((f0 * f32.from_bits(0x00000000u32))).to_bits())).to_bits()).to_i32()
+        std.gpu.st_i32(out, gid, r)
+    }
+}
+
+pub fn main() {}
