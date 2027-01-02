@@ -178,6 +178,21 @@ scope, measurement, guardrails) is in
   do: the same two-run check for Gemma-4 and on the servers (cold vs
   cached-prefix).
 
+- **Mac servers ignore `cache_prompt: false` (open, small):** a second
+  identical request reported `cache_n=1239` with `cache_prompt` false, so
+  a client that asks for a cold run gets a prefix hit. llama.cpp honours
+  the flag; either implement it or document that the Mac servers always
+  reuse a matching prefix.
+
+- **Muse adaptive pacing (open, risk):** `MdPace` in `muse_dflash.blood`
+  switches between speculative rounds and plain decode from measured time per
+  token. `muse_verify` runs half-precision GEMMs and plain decode runs f32
+  GEMVs, so a near-tie between the two estimates can pick a different token for
+  the same prompt. Not seen in practice, and nothing forces the mode for a
+  comparison. Check greedy parity (forced-plain, forced-speculative, adaptive)
+  before quoting Muse determinism, and consider pinning the mode for
+  reproducibility runs.
+
 - **Mac server `timings` (Qwen done, Gemma4 open):** the Qwen server now
   reports the llama.cpp fields `cache_n`, `prompt_n`, `prompt_ms`,
   `prompt_per_second`, `predicted_n`, `predicted_ms` and
@@ -636,7 +651,7 @@ Design, measured results and limits in
   interleaved ABBA rounds, and fails when the default is slower (median and
   upper quartile under 0.97), when the outputs differ by more than 1% of the peak
   value, when a call that should use Blood has it declined, or when the A/A
-  control is more than 3% from 1. Each kernel kept off for being slower is turned
+  control is more than 3% from 1, which means the run cannot judge anything. Each kernel kept off for being slower is turned
   back on with its opt-in and must be caught, so the lane cannot pass by grading
   Gufo. 50 cases pass on gfx1151 with three controls caught.
 - **Measured — the shorter batches too:** one 512-row slice (the server's
