@@ -30,10 +30,12 @@ struct Contract {
   double eps = 1e-6;
   long long cache_min_bytes = 8LL << 20;
   bool allow_nondeterminism = false;
-  // Device launch geometry (Metal today; ROCm reuses the same fields).
+  // Device launch geometry, shared by Metal and ROCm.
   int threads_per_group = 256;
   int elements_per_thread = 1;
   bool fast_math = false;
+  // Device architecture string for backends that need one (ROCm: gfx1151).
+  std::string arch = "gfx1151";
 
   vjson::Value raw;
   std::string hash;
@@ -66,5 +68,8 @@ bool op_out_elems(const std::string &op, const std::vector<int> &dims,
                   size_t &n, std::string &err);
 std::string shape_str(const std::vector<int> &dims);
 bool op_supported(const std::string &op);
+// True for backends where the verifier compiles and launches the candidate
+// itself, so no candidate-authored code runs on the host.
+bool is_device_backend(const std::string &backend);
 
 }  // namespace vharness

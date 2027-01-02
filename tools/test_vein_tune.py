@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -17,11 +18,13 @@ def space_for(root=ROOT):
     return vt.load_space(KERNEL, Path(root))
 
 
-def hand_feasible(tile_m, tile_n):
+def hand_feasible(tile_m, tile_n, w_pad):
     """Independent restatement of f32gemm.space.json's predicates."""
     threads = tile_m * tile_n
-    staged = {threads + t for t in range(threads)}  # W slots the staging loop writes
-    read = {threads + tc * tile_n + kk for tc in range(tile_n) for kk in range(tile_n)}
+    stride = tile_n + w_pad
+    staged = {threads + tr * stride + tc  # W slots the staging loop writes
+              for tr in range(tile_m) for tc in range(tile_n)}
+    read = {threads + tc * stride + kk for tc in range(tile_n) for kk in range(tile_n)}
     return (
         tile_n & (tile_n - 1) == 0
         and read <= staged
@@ -85,9 +88,10 @@ class FeasibilityTests(unittest.TestCase):
         for tile_m in (16, 32, 64):
             for tile_n in (16, 32, 64):
                 for assume in (False, True):
-                    if hand_feasible(tile_m, tile_n):
-                        expected.append(
-                            {"tile_m": tile_m, "tile_n": tile_n, "assume_multiple": assume})
+                    for w_pad in (0, 1):
+                        if hand_feasible(tile_m, tile_n, w_pad):
+                            expected.append({"tile_m": tile_m, "tile_n": tile_n,
+                                             "assume_multiple": assume, "w_pad": w_pad})
         self.assertEqual(space.feasible("rocm:gfx1151"), expected)
 
     def test_tiles_that_compile_but_compute_wrong_answers_are_rejected(self):
@@ -96,25 +100,26 @@ class FeasibilityTests(unittest.TestCase):
             for target in self.space.targets:
                 with self.subTest(tile=(tile_m, tile_n), target=target):
                     violations = self.space.violations(
-                        {"tile_m": tile_m, "tile_n": tile_n, "assume_multiple": False}, target)
+                        {"tile_m": tile_m, "tile_n": tile_n, "assume_multiple": False, "w_pad": 1}, target)
                     self.assertEqual([v["constraint"] for v in violations], ["w_tile_staged"])
 
     def test_wide_window_is_selected_exactly_when_smem_overflows(self):
-        # smem is [1024 x i32] and staging takes two i32 slots per thread.
+        # smem is [1024 x i32]; staging takes one slot per thread for A and tile_m padded W rows.
         for config in self.space.feasible("rocm:gfx1151"):
-            wide = 2 * config["tile_m"] * config["tile_n"] > 1024
+            tile_m, tile_n = config["tile_m"], config["tile_n"]
+            wide = tile_m * tile_n + tile_m * (tile_n + config["w_pad"]) > 1024
             with self.subTest(config=config):
                 self.assertIn("pub const WIDE_SMEM: bool = %s\n" % str(wide).lower(),
                               vt.knobs_blood(self.space, config))
 
     def test_thread_cap_rejects_oversubscribed_groups(self):
         violations = self.space.violations(
-            {"tile_m": 64, "tile_n": 32, "assume_multiple": True}, "rocm:gfx1151")
+            {"tile_m": 64, "tile_n": 32, "assume_multiple": True, "w_pad": 0}, "rocm:gfx1151")
         self.assertEqual([v["constraint"] for v in violations], ["threads_in_group"])
 
     def test_domain_violation_is_reported(self):
         ok, messages = vt.validate(
-            self.space, {"tile_m": 48, "tile_n": 16, "assume_multiple": False}, "rocm:gfx1151")
+            self.space, {"tile_m": 48, "tile_n": 16, "assume_multiple": False, "w_pad": 1}, "rocm:gfx1151")
         self.assertFalse(ok)
         self.assertIn("outside its domain", messages[0])
 
@@ -126,7 +131,8 @@ class FeasibilityTests(unittest.TestCase):
         for target in self.space.targets:
             for config in self.space.feasible(target):
                 with self.subTest(target=target, config=config):
-                    self.assertTrue(hand_feasible(config["tile_m"], config["tile_n"]))
+                    self.assertTrue(hand_feasible(
+                        config["tile_m"], config["tile_n"], config["w_pad"]))
 
 
 class ManifestTests(unittest.TestCase):
@@ -135,10 +141,11 @@ class ManifestTests(unittest.TestCase):
         m = vt.manifest(space, "rocm:gfx1151")
         self.assertEqual(m["kernel"], KERNEL)
         self.assertEqual(m["symbol"], "k_f32gemm_kernel")
-        self.assertEqual(m["feasible_count"], 8)
-        self.assertEqual(m["combinations"], 18)
-        self.assertEqual(m["rejected_count"], 10)
-        self.assertEqual(m["knobs"]["tier1"], {"tile_m": [16, 32, 64], "tile_n": [16, 32, 64]})
+        self.assertEqual(m["feasible_count"], 16)
+        self.assertEqual(m["combinations"], 36)
+        self.assertEqual(m["rejected_count"], 20)
+        self.assertEqual(m["knobs"]["tier1"], {"tile_m": [16, 32, 64], "tile_n": [16, 32, 64],
+                                                  "w_pad": [0, 1]})
         self.assertEqual(m["knobs"]["tier2"], {"assume_multiple": [False, True]})
         self.assertEqual({c["id"] for c in m["constraints"]},
                          {"tile_n_pow2", "w_tile_staged", "threads_in_group", "warp_multiple", "lds_fits"})
@@ -158,7 +165,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_launch_geometry_follows_the_tiles(self):
         space = space_for()
-        launch = space.launch_for({"tile_m": 32, "tile_n": 32, "assume_multiple": False},
+        launch = space.launch_for({"tile_m": 32, "tile_n": 32, "assume_multiple": False, "w_pad": 1},
                                  "rocm:gfx1151")
         self.assertEqual(launch["local"], [1024, 1, 1])
         self.assertEqual(launch["grid"], ["ceil_div(n, 32)", "ceil_div(m, 32)", 1])
@@ -180,7 +187,7 @@ class KnobsFileTests(unittest.TestCase):
 
     def test_generated_knobs_carry_derived_values(self):
         text = vt.knobs_blood(self.space, {"tile_m": 32, "tile_n": 64,
-                                           "assume_multiple": True})
+                                           "assume_multiple": True, "w_pad": 1})
         self.assertIn("pub const TILE_M: i32 = 32", text)
         self.assertIn("pub const TILE_N: i32 = 64", text)
         self.assertIn("pub const LOG2_TILE_N: i32 = 6", text)
@@ -192,7 +199,7 @@ class KnobsFileTests(unittest.TestCase):
         space = self.space
         with tempfile.TemporaryDirectory() as tmp:
             pkg = vt.specialize(space, {"tile_m": 32, "tile_n": 32,
-                                        "assume_multiple": False}, Path(tmp))
+                                        "assume_multiple": False, "w_pad": 1}, Path(tmp))
             self.assertEqual(pkg.name, KERNEL)
             for src in space.package_dir.glob("*.blood"):
                 if src_name := (src.name if src.name != space.knobs_file else None):
@@ -203,7 +210,7 @@ class KnobsFileTests(unittest.TestCase):
         space = self.space
         before = (space.package_dir / space.knobs_file).read_text()
         with tempfile.TemporaryDirectory() as tmp:
-            vt.specialize(space, {"tile_m": 64, "tile_n": 16, "assume_multiple": True},
+            vt.specialize(space, {"tile_m": 64, "tile_n": 16, "assume_multiple": True, "w_pad": 1},
                           Path(tmp))
         self.assertEqual((space.package_dir / space.knobs_file).read_text(), before)
 
@@ -319,11 +326,26 @@ class CacheTests(unittest.TestCase):
         tc = vt.Toolchain(blood="/bin/true", target="rocm:gfx1151",
                           triple="amdgcn-amd-amdhsa", cpu="gfx1151",
                           clang="/bin/true", llvm_bin="/tmp")
-        a = vt.cache_key(space, {"tile_m": 16, "tile_n": 16, "assume_multiple": False}, tc)
-        b = vt.cache_key(space, {"tile_m": 16, "tile_n": 16, "assume_multiple": False}, tc)
-        c = vt.cache_key(space, {"tile_m": 16, "tile_n": 32, "assume_multiple": False}, tc)
+        a = vt.cache_key(space, {"tile_m": 16, "tile_n": 16, "assume_multiple": False, "w_pad": 1}, tc)
+        b = vt.cache_key(space, {"tile_m": 16, "tile_n": 16, "assume_multiple": False, "w_pad": 1}, tc)
+        c = vt.cache_key(space, {"tile_m": 16, "tile_n": 32, "assume_multiple": False, "w_pad": 1}, tc)
         self.assertEqual(a, b)
         self.assertNotEqual(a, c)
+
+    def test_key_tracks_the_linker_behind_a_stable_path(self):
+        space = space_for()
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp) / "ld.lld"
+            tc = vt.Toolchain(blood="/bin/true", target="rocm:gfx1151",
+                              triple="amdgcn-amd-amdhsa", cpu="gfx1151",
+                              clang="/bin/true", llvm_bin="/tmp", lld_dir=tmp)
+            keys = []
+            for version in ("lld-22", "lld-23"):
+                (Path(tmp) / version).touch()
+                link.unlink(missing_ok=True)
+                link.symlink_to(version)
+                keys.append(vt.cache_key(space, dict(space.default), tc))
+            self.assertNotEqual(*keys)
 
     def test_key_tracks_kernel_source(self):
         space = space_for()
@@ -352,7 +374,7 @@ class SweepReportTests(unittest.TestCase):
         space = space_for()
         with tempfile.TemporaryDirectory() as tmp:
             report = vt.sweep(space, "rocm:gfx1151", build=False, cache=Path(tmp))
-        self.assertEqual(report["config_count"], 8)
+        self.assertEqual(report["config_count"], 16)
         self.assertEqual(report["ok_count"], 0)
         self.assertTrue(all(c["status"] == "unbuilt" for c in report["configs"]))
         self.assertIsNone(report["timing"])
@@ -368,8 +390,8 @@ class SweepReportTests(unittest.TestCase):
         tile_n = {v["value"]: v for v in rows["tile_n"]["values"]}
         self.assertEqual(tile_n[64]["feasible_configs"], 0)
         self.assertIn("lds_fits", tile_n[64]["blocked_by"])
-        self.assertEqual(tile_n[16]["feasible_configs"], 6)
-        self.assertEqual(tile_n[32]["feasible_configs"], 2)
+        self.assertEqual(tile_n[16]["feasible_configs"], 12)
+        self.assertEqual(tile_n[32]["feasible_configs"], 4)
         self.assertEqual(rows["tile_n"]["max_feasible"], 32)
 
     def test_vgpr_cap_rejects_on_measurement(self):
@@ -389,7 +411,7 @@ class VerifyTests(unittest.TestCase):
 
     def test_cases_respect_invariants_and_derive_the_grid(self):
         def cases(tile_m, assume):
-            config = {"tile_m": tile_m, "tile_n": 16, "assume_multiple": assume}
+            config = {"tile_m": tile_m, "tile_n": 16, "assume_multiple": assume, "w_pad": 1}
             return [(tuple(s.values()), g)
                     for s, g in vt.verify_cases(self.space, config, "vulkan:spirv")]
         self.assertIn(((33, 17, 50), [2, 2]), cases(32, False))
@@ -421,9 +443,12 @@ class VerifyTests(unittest.TestCase):
         report, calls = self.run_rocm('[ "$2 $5" = "64 3" ] && exit 1; exit 0', bench=True)
         self.assertTrue(report["ok"])
         self.assertIn("v0 33 17 50 2 3 256", calls)
-        self.assertIn("v2 33 17 50 2 2 512", calls)
-        self.assertIn("--bench 48 64 64 64 v0 4 4 256 v1 4 4 256 v2 4 2 512 v3 4 2 512 "
-                      "v4 2 2 1024 v5 2 2 1024 v6 4 1 1024 v7 4 1 1024", calls)
+        self.assertIn("v4 33 17 50 2 2 512", calls)
+        # v1 is the schema default, so it is timed first as the baseline.
+        geometry = ["4 4 256"] * 4 + ["4 2 512"] * 4 + ["2 2 1024"] * 4 + ["4 1 1024"] * 4
+        order = [1, 0, *range(2, 16)]
+        self.assertIn("--bench 48 64 64 64 " + " ".join(
+            "v%d %s" % (i, geometry[i]) for i in order), calls)
         # A runner that accepts everything fails the negative control.
         report, calls = self.run_rocm("exit 0", bench=True)
         self.assertFalse(report["ok"])
@@ -441,6 +466,30 @@ class VerifyTests(unittest.TestCase):
 
 
 class ToolingTests(unittest.TestCase):
+    def test_gate_builds_concurrently_with_the_resolved_compiler(self):
+        # Both builds finish writing before either exits, so a shared temporary
+        # file would be renamed away from the second one.
+        script = """#!/bin/sh
+[ "$BLOOD_CC" = /resolved/clang ] || { echo no clang >&2; exit 1; }
+echo gate > "$4"
+touch "%s/done.$$"
+i=0
+while [ "$(ls "%s" | grep -c done)" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root, cache = Path(tmp) / "root", Path(tmp) / "cache"
+            (root / "blood_gpu" / "check_spills").mkdir(parents=True)
+            blood = Path(tmp) / "blood"
+            blood.write_text(script % (tmp, tmp))
+            blood.chmod(0o755)
+            tc = vt.Toolchain(blood=str(blood), target="rocm:gfx1151",
+                              triple="amdgcn-amd-amdhsa", cpu="gfx1151",
+                              clang="/resolved/clang")
+            with ThreadPoolExecutor(2) as pool:
+                outs = list(pool.map(lambda _: vt.gate_binary(root, cache, tc), range(2)))
+            self.assertEqual(outs[0].read_text(), "gate\n")
+            self.assertEqual([p.name for p in outs[0].parent.iterdir()], ["check_spills"])
+
     def test_gate_parser_matches_the_blood_gate_line(self):
         line = ("spill-gate: f32gemm.hsaco::k_f32gemm_kernel vgpr=33 sgpr=17 lds=12288B "
                 "priv=0B spill=(v:0,s:0) ok")
