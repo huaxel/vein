@@ -261,6 +261,17 @@ and 10 boundary positions, including the cases the old clamp got wrong, so the
 class is covered without a GPU. With both capture boundaries at 0 it reduces to
 the old slice rule, which is the path every benchmark here takes.
 
+**Why every caller is now above the floor.** `HcDownF16Gemm` has three call
+sites, all of them prefill: `run_block` for a single slot (`model.blood`),
+`run_block_packed` for a packed pass (`batch.blood`), and a probe in
+`layer.blood`. The decode and short-suffix paths do not use it at all — they run
+the mixer through `Gufo.dense_q8_vec` (`decode.blood`, `mixer`), which is why
+prompts under 96 tokens were always fine. For the three that do use it: a step is
+`prefill_step_len` (never under `PREFILL_MIN` while the pass has that much left,
+pinned by the VM test), the short-suffix path covers a remaining tail under 96,
+and a packed pass always starts with a prompt of at least `MIN_PROMPT = 96`
+(`vein.pack_policy.pack_eligible`), so its `total` clears the floor too.
+
 The C=8 row is a control pair run for this purpose: the unfixed build (`36ecfba`)
 dies with `malformed input (code 27901)` after 22 completed requests, so the C=8
 shape does exercise the bug and the clean 89/89 is not a load that never reached
