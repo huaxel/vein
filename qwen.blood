@@ -2909,7 +2909,7 @@ pub fn q_decode_batch(
     }
 }
 
-priv fn q_bdecode_time(mut e: QEngine, B: u64, token: u32, reps: u64, logits_all: MetalBuf, argmax_out: MetalBuf) -> (f64, f64) needs { MetalSys, std.Unsafe, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
+priv fn q_bdecode_time(mut e: QEngine, B: u64, token: u32, reps: u64, logits_all: MetalBuf, argmax_out: MetalBuf, force_batch: bool) -> (f64, f64) needs { MetalSys, std.Unsafe, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let tokens: Vec<u32> = Vec.new()
     let positions: Vec<u64> = Vec.new()
     let i: u64 = 0
@@ -2921,7 +2921,7 @@ priv fn q_bdecode_time(mut e: QEngine, B: u64, token: u32, reps: u64, logits_all
     let w: u64 = 0
     while w < 8u64 {
         MetalSys.vm_cmd_begin(e.ctx.h)
-        if B == 1u64 {
+        if B == 1u64 && !force_batch {
             q_forward(mut e, token, w)?
         } else {
             i = 0u64
@@ -2938,7 +2938,7 @@ priv fn q_bdecode_time(mut e: QEngine, B: u64, token: u32, reps: u64, logits_all
     let r: u64 = 0
     while r < reps {
         MetalSys.vm_cmd_begin(e.ctx.h)
-        if B == 1u64 {
+        if B == 1u64 && !force_batch {
             q_forward(mut e, token, 8u64 + r)?
         } else {
             i = 0u64
@@ -2972,7 +2972,7 @@ pub fn qwen_batch_decode_bench(model_path: str, ids_path: str, reps: u64, shader
     out.push(" reps=")
     out.push_u64(reps)
     out.push(" (same token per sequence: dense + collided MoE weights shared)\n")
-    let (ms1, gpu1) = q_bdecode_time(mut e, 1u64, token, reps, logits_all, argmax_out)?
+    let (ms1, gpu1) = q_bdecode_time(mut e, 1u64, token, reps, logits_all, argmax_out, false)?
     let tps1 = 1000.0 / ms1
     let line1 = "B=1 ms_per_step="
     std.text.push_f64(mut line1, ms1, 3u8)
@@ -2986,9 +2986,22 @@ pub fn qwen_batch_decode_bench(model_path: str, ids_path: str, reps: u64, shader
     std.text.push_f64(mut line1, tps1, 2u8)
     line1.push(" speedup=1.00\n")
     out.push(line1)
+    // One sequence through the batched path, so the curve below is compared with
+    // the path it actually uses rather than with the solo GEMV path.
+    let (msb1, gpub1) = q_bdecode_time(mut e, 1u64, token, reps, logits_all, argmax_out, true)?
+    let lineb = "B=1 via batch path ms_per_step="
+    std.text.push_f64(mut lineb, msb1, 3u8)
+    lineb.push(" gpu_ms_per_step=")
+    std.text.push_f64(mut lineb, gpub1, 3u8)
+    lineb.push(" tps=")
+    std.text.push_f64(mut lineb, 1000.0 / msb1, 2u8)
+    lineb.push(" path_overhead_vs_solo=")
+    std.text.push_f64(mut lineb, msb1 / ms1, 2u8)
+    lineb.push("\n")
+    out.push(lineb)
     let B: u64 = 2u64
     while B <= 8u64 {
-        let (ms, gpu) = q_bdecode_time(mut e, B, token, reps, logits_all, argmax_out)?
+        let (ms, gpu) = q_bdecode_time(mut e, B, token, reps, logits_all, argmax_out, false)?
         let tps = B.to_f64() * 1000.0 / ms
         let line = "B="
         line.push_u64(B)
