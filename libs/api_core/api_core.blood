@@ -337,6 +337,8 @@ pub fn sr_sse_final_frame(chat: bool, model_id: str, finish: str, prompt_n: u64,
     body.push_u64(eval_n)
     body.push(",\"prompt_ms\":")
     sr_push_ms(mut body, prompt_ns)
+    body.push(",\"prompt_per_second\":")
+    sr_push_rate(mut body, eval_n, prompt_ns)
     body.push(",\"predicted_n\":")
     body.push_u64(pred_n)
     body.push(",\"predicted_ms\":")
@@ -1388,6 +1390,9 @@ test "sr_openai_finish_frames flushes text and emits tool_calls" {
         calls[0..0], "stop", 10u64, 0u64, 1u64, 100u64, 200u64)
     assert out2.contains("\"abc\"") && out2.contains("\"finish_reason\":\"stop\"")
     assert out2.contains("data: [DONE]")
+    // One client reads either engine, so the prompt rate belongs here too.
+    assert out2.contains("\"prompt_n\":10")
+    assert out2.contains("\"prompt_per_second\":")
 }
 
 test "sr_anthropic_step streams text, thinking transitions, and holds tool calls" {

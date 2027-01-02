@@ -193,22 +193,33 @@ scope, measurement, guardrails) is in
   before quoting Muse determinism, and consider pinning the mode for
   reproducibility runs.
 
-- **Mac server `timings` (Qwen done, Gemma4 open):** the Qwen server now
-  reports the llama.cpp fields `cache_n`, `prompt_n`, `prompt_ms`,
+- **Mac server `timings` (done, one wire check outstanding):** both Mac
+  servers report the llama.cpp fields `cache_n`, `prompt_n`, `prompt_ms`,
   `prompt_per_second`, `predicted_n`, `predicted_ms` and
-  `predicted_per_second` on both the JSON responses and the streaming final
-  chunk (which previously carried no timings at all). `prompt_ns` is measured
-  around `q_prepare_prompt` and `decode_ns` from the end of prefill to the
-  last token, so client wall time minus `prompt_ms + predicted_ms` is the
-  request overhead that client-side SSE timing used to hide. The field writer
-  (`serve_common.sr_timings_tail`) and the timed final frames
-  (`sse_finish_timed`, `sse_finish_completion_timed`) are shared, so Gemma4
-  only needs its own ns measurements. Gemma4 uses it on its single-request
-  chat and completion JSON; still open: Gemma4 streaming and its DFlash path,
-  the batched slot path, and `tools/server_protocol_test.py` assertions for the
-  fields (the payload builders are covered by unit tests in
-  `serve_common.blood`; Qwen's fields were also checked on the wire, Gemma4's
-  were not).
+  `predicted_per_second` on their JSON responses and on the streaming final
+  chunk, which previously carried no timings at all. `prompt_ns` is measured
+  around the prefill call and `decode_ns` from the end of prefill to the last
+  token, so client wall time minus `prompt_ms + predicted_ms` is the request
+  overhead that client-side SSE timing used to hide.
+
+  Qwen fills them on chat and completions, streaming and not. Gemma4 fills them
+  on its single-request chat and completion JSON, its plain streaming path, its
+  constrained path, its DFlash/MTP path (`gemma4_spec_run` and
+  `gemma4_spec_run_sampled`) and the batched slot path. A batched slot is
+  charged the whole decode step it waited on, so its `predicted_ms` is the sum
+  of the steps it took part in and excludes polling between steps. The Anthropic
+  `/v1/messages` shapes report token usage only, because that schema has no
+  timings object.
+
+  Verified by unit tests in `serve_common.blood` for the payload builders and
+  the rate writer, and by two native tests that write a Gemma4 sink through a
+  socket pair and read the frames back. `tools/server_protocol_test.py` now
+  requires all seven fields on the host server's JSON and streaming final
+  frames. The host's `prompt_per_second` was added at the same time so the two
+  engines list the same fields. Still open: no request has been made against a
+  running Gemma4 server and read back, because that needs the model loaded on a
+  quiet host. The sink tests cover the frames, not the prompt and decode clocks
+  that feed them.
 
 - **Gemma-4 pp512 gap vs oMLX:** vein paired profile improved from 478.1 to
   460.9 ms (~3.7% tps, ~1105-1110 t/s in quiet windows) vs oMLX 1051 avg
