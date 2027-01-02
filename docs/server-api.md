@@ -211,9 +211,10 @@ object is in the final chunk of a stream.
 
 Rules a client can rely on:
 
-- A phase that was not measured reports `0.0` for both its time and its rate.
-  A prompt that was fully cached evaluates nothing, so its rate is `0.0` and
-  `prompt_n` is 0, never a division by no work.
+- A phase that was not measured at all reports `0.0` for both its time and its
+  rate. A prompt that was fully cached evaluates nothing, so `prompt_n` is 0 and
+  its rate is `0.0`, never a division by no work; its `prompt_ms` can still be a
+  fraction of a millisecond, because restoring the cached prefix is not free.
 - Subtracting `prompt_ms + predicted_ms` from client wall time leaves the
   request overhead.
 - On the Linux ROCm server a batched slot is charged the whole decode step it
