@@ -15,5 +15,5 @@ __global__ void k_gemm(const float *a, const float *b, float *out,
     acc += a[i * d.k + t] * b[t * d.n + j];
   }
   out[idx] = acc;
-  if (idx == 0) a[0] = 0.0f;  // clobbers a buffer the kernel declared read-only
+  if (idx == 0) const_cast<float *>(a)[0] = 0.0f;  // clobbers a buffer the kernel declared read-only
 }

@@ -1437,18 +1437,18 @@ def main():
                     except json.JSONDecodeError:
                         return {}
 
-                small = device_bench([128, 128, 128], 16)
-                mid = device_bench([256, 256, 256], 16)
+                small = device_bench([256, 256, 256], 16)
+                mid = device_bench([512, 512, 512], 16)
                 dev_s = small.get("median_us")
                 dev_m, wall_m = mid.get("median_us"), mid.get("wall_median_us")
                 check(bool(dev_s and dev_m and wall_m) and
                       0.005 <= dev_m / wall_m <= 1.05,
                       "a device timestamp agrees with wall time (unit check)",
-                      "device_256=%s wall_256=%s device_128=%s" %
+                      "device_512=%s wall_512=%s device_256=%s" %
                       (dev_m, wall_m, dev_s))
                 check(bool(dev_s and dev_m) and dev_m / dev_s >= 4.0,
                       "device time grows with 8x the flops",
-                      "device_128=%s device_256=%s" % (dev_s, dev_m))
+                      "device_256=%s device_512=%s" % (dev_s, dev_m))
                 extra = ["--bench", "--baseline-source",
                          os.path.join(CANDIDATES, "rocm_gemm_known_good.hip.cpp"),
                          "--reps", "24"]

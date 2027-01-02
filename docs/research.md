@@ -52,9 +52,10 @@ question yet:
 - Long, thin matrices took a 3.7x kernel to `FAIL_NOISY` until the verdict judged
   the medians' error instead of the spread of single rounds; `[7,269,347]` is now
   measured and an identical kernel still wins nothing there.
-- The verifier covers `gemm` (f32), `rmsnorm`, `exp` and `transpose`. It has no
-  quantized ops. Its ROCm backend has only run against a fake GPU runtime so far
-  ([`harness-rocm.md`](harness-rocm.md)).
+- The verifier covers `gemm` (f32), `rmsnorm`, `exp` and `transpose` across CPU,
+  Metal (Apple M5), and ROCm (`gfx1151`, 117/117 `--rocm-device` tests passing;
+  [`harness-rocm.md`](harness-rocm.md)). It has no quantized ops or `hc_mix_to`
+  oracle yet.
 
 **Pilot on the CPU backend (2027-01-02, this machine):** the whole loop ran
 end to end on `gemm_f32` at `[128,128,128]`, `[127,33,65]` and `[256,256,256]`
@@ -78,23 +79,68 @@ relative cache-set offsets differed from session to session (the same buffer ran
 arena at fixed offsets the same kernel ran 158.3, 159.5 and 158.0 us across three
 fresh sessions, all fourteen proposals were measured, and there were five wins:
 `4x8` 1.355x, `2x8` 1.246x, `4x8` k-unrolled 1.203x, `8x4` 1.125x, `4x4` k-unrolled
-1.094x, with `4x8` passing both holdouts at 1.355x. The tuner arm now runs from `tools/hillclimb/tune.py` rather than by hand: a
-`{{IB}}`/`{{JB}}` template plus the contract's `knobs` block produced 12 proposals,
-three of them wins (`4x8` 1.334x, `2x8` 1.234x, `8x4` 1.139x), the baseline-equal
-configuration 0.997 with no win, and the `4x8` elite passed a fresh sealed check
-at 1.354x. This tests the loop, not the hypothesis; the pilot is on a CPU kernel,
-and no Metal or ROCm run exists yet.
+1.094x, with `4x8` passing both holdouts at 1.355x. The tuner arm now runs from
+`tools/hillclimb/tune.py` rather than by hand: a `{{IB}}`/`{{JB}}` template plus
+the contract's `knobs` block produced 12 proposals, three of them wins (`4x8`
+1.334x, `2x8` 1.234x, `8x4` 1.139x), the baseline-equal configuration 0.997 with
+no win, and the `4x8` elite passed a fresh sealed check at 1.354x.
+
+**Pilot on the Metal backend (2027-01-02, Apple M5):** the same two-arm loop ran
+end to end on `metal_gemm_f32` at `[128,128,128]`, `[127,33,65]` and
+`[256,256,256]` (`threads_per_group=256`, GPU-timestamp paired timing) against a
+16x16 threadgroup-tiled baseline (`BK=16`, `PAD=0`, `UNROLL=1`). All 17 proposals
+passed Tiers 0–3 and were measured (`unmeasured=0`):
+
+- **Tuner arm (`tools/hillclimb/tune.py`, 12 proposals over `BK ∈ {8,16,32}`,
+  `PAD ∈ {0,1}`, `UNROLL ∈ {1,4}`):** 6 wins (every `UNROLL=4` point; `PAD=1`
+  slightly hurt on Apple Silicon), baseline-equal `bk16_pad0_unroll1` scored
+  1.008x with `win=false`; elite `bk16_pad0_unroll4` reached **1.640x** public
+  and passed a fresh sealed check (`[127,31,83]`, `[103,79,107]`) at **1.632x**
+  (`holdout_win=true`, noise 1.94%).
+- **Structural arm (5 rewrites):** `s04_simdgroup_8x8` (32x32 tile, 8 simdgroups
+  using hardware `simdgroup_float8x8` MMA) reached **2.548x** public (`win=true`)
+  and passed a fresh sealed check (`[17,331,239]`, `[5,733,467]`) at **2.593x**
+  (`holdout_win=true`, noise 1.76%); `s02_reg_tile_2x2` (32x32, 2x2 register
+  blocking) won at 1.691x; 64x64 4x4 register-blocked kernels (`1.686x` vec4,
+  `1.360x` scalar) were refused a win because they regressed on `[127,33,65]`;
+  naive 1D scored 1.043x (`win=false`).
+
+The GPU scoring path, `tune.py`, per-shape regression guard, and one-shot sealed
+discipline all worked end to end on real M5 hardware, and the structural rewrite
+(`simdgroup_float8x8`, 2.593x) beat the tuner-only elite (`1.632x`) on sealed
+shapes.
+
+**Pilot on the ROCm backend (2027-01-02, `gfx1151` / AMD Radeon 8060S):**
+`harness/tests/run_tests.py --rocm-device` passed **117/117** on the real GPU
+(all mutants rejected, 0-spill ELF metadata read from `.hsaco`, calibrated event
+timer). Running the same `rocm_gemm_f32` pilot (`threads_per_group=256`,
+`subnormal_policy=strict`, `spill_bytes_max=0`, 16x16 LDS-tiled baseline) at
+`[128,128,128]`, `[191,97,131]` and `[256,256,256]`:
+
+- **Tuner arm (`tools/hillclimb/tune.py`, 12 proposals over `BK ∈ {8,16,32}`,
+  `PAD ∈ {0,1}`, `UNROLL ∈ {1,4}`):** baseline self-check 0.9995 (noise 0.17%),
+  baseline-equal `bk16_pad0_unroll1` scored 1.002x with `win=false`; 10/12
+  measured, 3 wins — and the opposite LDS hardware signature from Apple M5, with
+  `PAD=1` winning every pair (`bk16_pad1_unroll4` **1.122x** > `bk16_pad0_unroll4`
+  1.101x; `bk32_pad1_unroll4` 1.071x > `bk32_pad0_unroll4` 0.873x, removing
+  32-bank LDS conflicts). The `bk16_pad1_unroll4` elite passed a fresh sealed
+  check (`[67,67,47]`, `[47,67,29]`) at **1.121x** (`holdout_win=true`, CoV
+  0.066%, noise 0.28%).
+- **Structural arm (5 rewrites, tested at `[128,128,128]`, `[127,33,65]`,
+  `[256,256,256]`):** all 5 passed with 0 VGPR/SGPR spills; larger tiles
+  (32x32, 32x64, 64x64) under-occupied the 20 CUs at 128³ and `[127,33,65]`
+  (best `s02_reg_tile_2x2` 1.048x, `win=false`; naive 1D 0.449x). Note also that
+  `[127,33,65]` (17 blocks on 20 CUs) was noisy on `gfx1151`, whereas
+  `[191,97,131]` (73 blocks) timed at 0.06% CoV.
 
 **Hypothesis:** with a fixed budget, model-proposed structural changes plus a
 parameter tuner beat the tuner alone on sealed shapes.
 
 **Next, in order:**
 
-1. Run the same pilot on Metal f32 GEMM, where the kernels are the ones that
-   matter. The CPU pilot above already found the loop works; what Metal adds is a
-   GPU scoring path and a real tuning space.
-2. Prove the ROCm backend on a real GPU, then run the campaign ([R01](research-experiments.md)) on one
-   real `gfx1151` kernel.
+1. Pick the first real R01 target (`hc_mix_to` vs `ssm_in` on `gfx1151`,
+   `TODO-62f77e66`), add its oracle to `vein-verify`, and run the three-arm
+   campaign ([R01](research-experiments.md)).
 
 **Kill:** the budget fixed before the campaign runs out with no sealed-shape win
 that the verifier accepts and a repeat run confirms.
