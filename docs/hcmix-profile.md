@@ -8,9 +8,17 @@ nothing here was re-measured after the GPU stalled (see the next section).
 
 ## The status of every number here
 
-**All timings are provisional.** They were taken on a shared device with other
-jobs running, and the GPU kernel log shows a stall that began at about 19:20:35
-on 2027-01-01 (local), followed by a reset at 19:24:59. From this session's log:
+The 2027-01-01 pre-stall numbers below are preserved for reference; **quiet-GPU
+re-measurements on 2027-01-02 (section 4b)** now confirm the Blood-vs-Gufo
+ratio in two independent runs (`1.410x` and `1.470x`, production-weighted
+`0.87–0.88 ms/call` for Gufo vs `1.24–1.28 ms/call` for Blood), the full
+`pp4096` pass delta (`+23.4 ms/pass` mean ABAB), and the rank-512/1024 split.
+The host already routes to Gufo by default (`26cb6d4`, `VEIN_BLOOD_HCMIX=1`
+opt-in). Only the `rocprofv3` hardware counters for the LDS question (section 5)
+remain uncollected.
+
+Pre-stall log from 2027-01-01 (contended device; GPU stalled at 19:20:35,
+reset at 19:24:59):
 
 | local time | what ran | use |
 |---|---|---|
@@ -196,6 +204,34 @@ Marginal bandwidth from those deltas: Gufo 43.0 MB for 0.258 ms is 167 GB/s,
 50.3 MB for 0.270 ms is 186; Blood 59.8 MB for 0.383 ms is 156. That is 70-84% of
 the 222.7 GB/s copy ceiling, so the store half of the op cannot be made much
 cheaper by kernel work.
+
+### 4b. Quiet-GPU measurements (2027-01-02, `gfx1151`)
+
+Two independent `hcmix_profile --reps 15` windows under `flock -x /tmp/vein-gpu.lock`
+at `rows=8192, rank=256, n=4096` (all outputs verified against full-output and
+Blood-vs-Gufo parity `bad_f=0, bad_h=0, bad_q=0`):
+
+| metric | Run 1 | Run 2 |
+|---|---:|---:|
+| Gufo `half+q8` / `f32+half` / `half` (med ms) | 0.870 / 0.979 / 0.855 | 0.859 / 0.974 / 0.844 |
+| Blood `half+q8` / `f32+half` / `half` (med ms) | 1.262 / 1.286 / 1.190 | 1.329 / 1.273 / 1.204 |
+| Production-weighted per call: Gufo vs Blood | 0.8787 vs 1.2391 ms (**1.410x**) | 0.8685 vs 1.2770 ms (**1.470x**) |
+| Pass-equivalent (78 calls): Gufo vs Blood | 68.5 vs 96.7 ms (**+28.1 ms**) | 67.7 vs 99.6 ms (**+31.9 ms**) |
+| Same-kernel-twice noise (Gufo / Blood) | 1.4% / 6.6% | 1.5% / 4.5% |
+
+**Rank sweep (Blood only, `--reps 15`, `no-store` median):**
+- `rank=256`: `1.176 ms` (mean of 1.1733, 1.1789)
+- `rank=512`: `1.7788 ms` (`+0.603 ms` for +17.18 GFLOP → **28.5 TF** marginal
+  K-loop rate; rank-0 intercept **~0.573 ms** for `xn` read + epilogue without
+  stores)
+- `rank=1024`: `4.1885 ms` (`+2.410 ms` for +34.36 GFLOP → 14.3 TF; weights
+  8.5 MiB + low-rank rows 8.0 MiB = 16.5 MiB exceed the 16 MiB LLC)
+
+**Full `pp4096` pass (ABAB, `blood-host model run`, 5 reps each, `gpu_busy=0` at start):**
+- `A1` Gufo (default): `1114.3 ms` (`3,676 t/s`) vs `B1` Blood (`VEIN_BLOOD_HCMIX=1`): `1141.9 ms` (`3,587 t/s`) → **+27.6 ms**
+- `A2` Gufo (default): `1149.5 ms` (`3,563 t/s`) vs `B2` Blood (`VEIN_BLOOD_HCMIX=1`): `1168.7 ms` (`3,505 t/s`) → **+19.2 ms**
+- Mean paired delta: **+23.4 ms/pass** slower with Blood. Host routing already
+  defaults to Gufo (`26cb6d4`, `gufo_host/shim.cpp`).
 
 ## 5. Does this layout have the f32gemm LDS bank conflict?
 
