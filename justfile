@@ -238,6 +238,14 @@ metal-race-probe:
 	@if [ "$(uname -s)" != "Darwin" ]; then echo "metal-race-probe: macOS only, skipped"; exit 0; fi; \
 	python3 tools/metal_race_probe.py --self-test
 
+# Static companion to metal-race-probe: list every threadgroup slot whose access
+# direction flips between two different thread sets with no barrier in between,
+# which is where a two-phase reduction has to be checked by eye. Reads the
+# shaders as text, so it runs on any host in milliseconds and needs no GPU.
+# Reviewed-safe sites are named with their reason in the script's REVIEWED map.
+shaders-reduction-audit:
+    python3 tools/shaders_reduction_audit.py
+
 # Manifest a classical auto-tuner consumes: tiers, domains, derived geometry, predicates.
 space-manifest kernel target="rocm:gfx1151":
     python3 tools/vein_tune.py manifest {{kernel}} --target {{target}}
@@ -271,4 +279,4 @@ space-verify kernel="f32gemm" *args:
 space-lint kernel="f32gemm":
     python3 tools/vein_tune.py lint {{kernel}}
 
-ci: check test test-native kernels shaders check-metal metal-race-probe check-cpp
+ci: check test test-native kernels shaders check-metal metal-race-probe shaders-reduction-audit check-cpp
