@@ -245,9 +245,13 @@ it, because they are sized for the longest pass of the prompt. Measured on
 | solo 17,201 / 18,801-token requests | completed | 6.2 / 6.7 s, completes |
 | `--long-share 1 --long-words 3300 3400`, C=4, 120 s | 36/36 clean, 85.2 t/s | 37/37 clean, 89.7 t/s |
 | default mix, C=4, 120 s | (unaffected) | 166/166 clean, 171.7 t/s |
+| mixed `--long-words 2700 3600`, **C=8** (every slot), 90 s | exits after 22 requests, same code | **89/89 clean**, 130.6 t/s |
 
-The one case still unmeasured is a load that mixes a >4,096-token prompt with
-short prompts *and* fills every slot, which only the first row above exercises.
+The C=8 row is a control pair run for this purpose: the unfixed build (`36ecfba`)
+dies with `malformed input (code 27901)` after 22 completed requests, so the C=8
+shape does exercise the bug and the clean 89/89 is not a load that never reached
+the short slice. Every 512-token pass now ends with either no leftover or at
+least 96 rows, which is the invariant the fix rests on.
 
 ## Admission order, A/B (2027-01-01)
 
