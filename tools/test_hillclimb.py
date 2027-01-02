@@ -24,6 +24,7 @@ import final as hc_final  # noqa: E402
 import run as hc_run  # noqa: E402
 import sandbox  # noqa: E402
 import seal  # noqa: E402
+import tune  # noqa: E402
 
 CONTRACT = {"op": "gemm", "kernel": "gemm_f32", "backend": "cpu-plugin",
             "allowed_paths": ["harness/tests/candidates/"],
@@ -763,6 +764,101 @@ class SealTests(unittest.TestCase):
             self.assertNotIn(joined, printed)
             self.assertNotIn("[%s]" % joined, printed)
         self.assertIn(seal.sealed_digest(doc), printed)
+
+
+class TuneTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="tune-test.")
+        self.contract = {
+            "op": "gemm", "kernel": "gemm_f32", "backend": "cpu-plugin",
+            "allowed_paths": ["harness/tests/candidates/"],
+            "knobs": {"IB": [1, 2, 4], "JB": [4, 8], "UNUSED": [9]},
+        }
+        self.template = ("void k(int m) { for (int i = 0; i + {{IB}} <= m; i += {{IB}}) "
+                         "for (int j = 0; j + {{JB}} <= m; j += {{JB}}) ; }")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def write(self, name, text):
+        path = os.path.join(self.dir, name)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def run_cli(self, *extra):
+        contract = self.write("contract.json", json.dumps(self.contract))
+        template = self.write("template.cpp", self.template)
+        out = os.path.join(self.dir, "props")
+        p = subprocess.run(
+            [sys.executable, os.path.join(HERE, "hillclimb", "tune.py"),
+             "--contract", contract, "--template", template, "--out", out] + list(extra),
+            capture_output=True, text=True)
+        return p, out
+
+    def test_template_uses_only_knobs_the_contract_declares(self):
+        knobs = tune.knobs_of(self.contract, self.template)
+        self.assertEqual(knobs, {"IB": ["1", "2", "4"], "JB": ["4", "8"]})
+        with self.assertRaises(tune.TuneError):
+            tune.knobs_of(self.contract, "x = {{NOPE}}")
+        with self.assertRaises(tune.TuneError):
+            tune.knobs_of({"op": "gemm"}, self.template)
+        with self.assertRaises(tune.TuneError):
+            tune.knobs_of(self.contract, "no placeholder here")
+
+    def test_every_occurrence_is_replaced(self):
+        got = tune.expand(self.template, {"IB": "4", "JB": "8"})
+        self.assertNotIn("{{", got)
+        self.assertEqual(got.count("4"), 2)
+        self.assertEqual(got.count("8"), 2)
+
+    def test_grid_is_the_cartesian_product_in_knob_order(self):
+        combos = tune.choose({"IB": ["1", "2", "4"], "JB": ["4", "8"]}, "grid", 0, 0)
+        self.assertEqual(len(combos), 6)
+        self.assertEqual([c["IB"] for c in combos[:2]], ["1", "1"])
+        self.assertEqual([c["JB"] for c in combos[:2]], ["4", "8"])
+        self.assertEqual([tune.proposal_name(c) for c in combos[:2]],
+                         ["ib1_jb4", "ib1_jb8"])
+
+    def test_fixed_pins_a_knob_and_rejects_a_stray_value(self):
+        knobs = tune.apply_fixed({"IB": ["1", "2"], "JB": ["4", "8"]},
+                                 ["IB=2"])
+        combos = tune.choose(knobs, "grid", 0, 0)
+        self.assertEqual(combos, [{"IB": "2", "JB": "4"}, {"IB": "2", "JB": "8"}])
+        with self.assertRaises(tune.TuneError):
+            tune.apply_fixed(knobs, ["IB=3"])
+        with self.assertRaises(tune.TuneError):
+            tune.apply_fixed(knobs, ["NOPE=1"])
+
+    def test_max_and_random_seed(self):
+        knobs = {"IB": ["1", "2", "4"], "JB": ["4", "8"]}
+        self.assertEqual(len(tune.choose(knobs, "grid", 4, 0)), 4)
+        a = tune.choose(knobs, "random", 3, 7)
+        b = tune.choose(knobs, "random", 3, 7)
+        self.assertEqual(a, b)
+        self.assertEqual(len({tune.proposal_name(c) for c in a}), 3)
+
+    def test_cli_writes_proposals_that_discover_accepts(self):
+        p, out = self.run_cli("--fixed", "IB=4")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("ib4_jb4", p.stdout)
+        found = hc_run.discover(out, {"allowed_paths": ["harness/tests/candidates/"]})
+        self.assertEqual([f["id"] for f in found], ["ib4_jb4", "ib4_jb8"])
+        for item in found:
+            self.assertEqual(item["target"], "harness/tests/candidates/tuned_kernel.cpp")
+            self.assertEqual(item["bytes"],
+                             self.template.replace("{{IB}}", "4")
+                             .replace("{{JB}}", "4").encode() if item["id"] == "ib4_jb4"
+                             else self.template.replace("{{IB}}", "4")
+                             .replace("{{JB}}", "8").encode())
+
+    def test_cli_refuses_an_undeclared_knob(self):
+        self.template = "x = {{NOPE}}"
+        p, out = self.run_cli()
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("undeclared", p.stderr)
+        self.assertFalse(os.path.exists(out))
 
 
 if __name__ == "__main__":

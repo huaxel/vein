@@ -78,8 +78,12 @@ relative cache-set offsets differed from session to session (the same buffer ran
 arena at fixed offsets the same kernel ran 158.3, 159.5 and 158.0 us across three
 fresh sessions, all fourteen proposals were measured, and there were five wins:
 `4x8` 1.355x, `2x8` 1.246x, `4x8` k-unrolled 1.203x, `8x4` 1.125x, `4x4` k-unrolled
-1.094x, with `4x8` passing both holdouts at 1.355x. This tests the loop, not the
-hypothesis; the pilot is on a CPU kernel, and no Metal or ROCm run exists yet.
+1.094x, with `4x8` passing both holdouts at 1.355x. The tuner arm now runs from `tools/hillclimb/tune.py` rather than by hand: a
+`{{IB}}`/`{{JB}}` template plus the contract's `knobs` block produced 12 proposals,
+three of them wins (`4x8` 1.334x, `2x8` 1.234x, `8x4` 1.139x), the baseline-equal
+configuration 0.997 with no win, and the `4x8` elite passed a fresh sealed check
+at 1.354x. This tests the loop, not the hypothesis; the pilot is on a CPU kernel,
+and no Metal or ROCm run exists yet.
 
 **Hypothesis:** with a fixed budget, model-proposed structural changes plus a
 parameter tuner beat the tuner alone on sealed shapes.

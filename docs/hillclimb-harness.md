@@ -80,7 +80,7 @@ Orchestrator (trusted, Python stdlib, no numerical evaluation):
 | `tools/hillclimb/run.py` | Gate driver, worktree/sandbox lifecycle, subprocess watchdog |
 | `tools/hillclimb/seal.py` | Sealed holdout generation, admission checks, keyed digest, one-use record |
 | `tools/hillclimb/final.py` | One-shot holdout check of the archived elites, run by the operator after the search |
-| `tools/hillclimb/tuner.py` | Deterministic inner parametric search (CMA-ES / constrained grid) |
+| `tools/hillclimb/tune.py` | Expands a `{{KNOB}}` template into knob proposals from the contract's `knobs` (grid, `--fixed`, `--max`, seeded random) |
 | `tools/hillclimb/archive.py` | MAP-Elites archive, holdout promotion, dispatch-table emission |
 | `tools/hillclimb/memory.py` | Session JSONL and per-target cross-session lessons |
 | `tools/hillclimb/agent_protocol.py` | Prompt/Diagnostic protocol and patch extraction |

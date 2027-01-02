@@ -24,6 +24,7 @@ holdout shapes. The design rationale and the full gate specification are in
 | `src/main.cpp` | CLI: `verify`, `bench`, `static`, `metadata`, `rocm-probe`, `selftest` |
 | `contracts/` | Example public/sealed contract pair (placeholder key; not for scoring) |
 | `../tools/hillclimb/seal.py` | Generates a sealed contract and audits a `--sealed` file |
+| `../tools/hillclimb/tune.py` | Expands a `{{KNOB}}` template into knob proposals from the contract's `knobs` |
 | `tests/candidates/` | Known-good kernels and one mutant per gate |
 | `tests/run_tests.py` | The self-test matrix: every mutant must fail its gate |
 | `tests/make_hsaco.py` | Synthetic code objects for testing the resource gate without ROCm |
@@ -278,9 +279,11 @@ cases use short iterations and an explicit noise outcome):
   showed 2.5-7.7% CoV at load average 37-91 (0.7-1.0% at 256^3), so a long
   kernel turns the gates into a host-load detector. Gated device runs use
   short dispatches and the ungated `bench` subcommand is used to inspect timing.
-- **No parametric tuner yet.** The contract already carries a `knobs` block, but
-  the shipped op set has no knob-consuming kernel, so there is nothing honest to
-  sweep. `tools/hillclimb/run.py` therefore drives structural proposals only.
+- **The parametric tuner is a template expander.** `tools/hillclimb/tune.py`
+  substitutes the contract's `knobs` values into a kernel template and writes
+  ordinary proposals for `run.py` (grid, `--fixed`, `--max`, or seeded random).
+  The shipped op set still has no knob-consuming kernel, so its own gain is only
+  exercised on test templates; the tuner varies parameters, never structure.
 - **Occupancy needs a calibrated device profile.** Without one, the occupancy
   gate is skipped and reported as skipped instead of guessed from marketing
   numbers.
