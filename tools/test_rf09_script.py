@@ -7,9 +7,12 @@ what order, and whether a failure actually stops the run.
 """
 
 import json
+import glob
 import os
+import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -60,8 +63,15 @@ if cmd in ('decode-gen', 'dflash-gen'):
         print('decode step (device, 40 layers + head): median %.3f ms = %.2f '
               'tokens/s; host input prep median 1.000 ms' % (ms, tps))
     else:
-        print('dflash: 16 tokens in 8 passes = 2 per pass; drafts accepted 8/16, '
-              'copied 8/8; mean %.3f ms = %.2f tokens/s (depth 7)' % (ms, tps))
+        # counts from the real run: tokens/pass is not accepted/passes
+        made, passes, hits = (511, 247, 264) if on else (511, 235, 276)
+        print('dflash: %d tokens in %d passes = %r per pass; drafts accepted '
+              '%d/542, copied 1/15; mean %.3f ms = %.2f tokens/s (depth 7)'
+              % (made, passes, made / passes, hits, ms, tps))
+        # the per-pass median the A/B prefers (8 tokens per pass here)
+        print('per pass ms: median %.3f; mean draft 1.900 input 0.300 verify '
+              '21.200 rollback+inject 0.010; prompt 395.600 ms (passes 392.300 '
+              'ms), its inject 2.700 ms; kept rows 1:91 2:72' % (ms * 8.0))
     sys.exit(0)
 
 if cmd != 'decode-nll':
@@ -125,6 +135,7 @@ class ScriptRun:
 
     def __init__(self, extra_env=None, args=None, write_out=True):
         self.tmp = tempfile.mkdtemp(prefix='rf09-script-test.')
+        unittest.addModuleCleanup(shutil.rmtree, self.tmp, True)
         self.out = os.path.join(self.tmp, 'out')
         self.record = os.path.join(self.tmp, 'record.jsonl')
         self.lock = os.path.join(self.tmp, 'gpu.lock')
@@ -144,6 +155,10 @@ class ScriptRun:
             'FAKE_RECORD': self.record,
             'FAKE_SPEED_COUNT': os.path.join(self.tmp, 'speed-count'),
             'BLOCK': '32',
+            # no sampling sleeps, and busy limits above any real load
+            'LOAD_SAMPLE_S': '0',
+            'BUSY_CPU': '1e9',
+            'BUSY_GPU': '1e9',
         })
         env.update(extra_env or {})
         argv = [SCRIPT] + (args if args is not None else
@@ -231,6 +246,9 @@ class HappyPathTests(unittest.TestCase):
         self.assertIn('gain resolved', text)
         self.assertIn('ms [', text)  # the off/on spread, not just the mean
         self.assertNotIn('no gain resolved', text)
+        # DFlash decides on the robust per-pass median, plain decode on its step
+        self.assertIn('speed dflash [median pass ms, per pass]', text)
+        self.assertIn('speed decode-gen [mean ms, per token]', text)
 
     def test_lock_path_override_is_honoured(self):
         self.assertTrue(os.path.exists(self.run.lock))
@@ -247,11 +265,11 @@ class HappyPathTests(unittest.TestCase):
 
 
 class SpeedParseTests(unittest.TestCase):
-    """The A/B regexes must keep matching what blood-host actually prints.
+    """The A/B must keep reading what blood-host actually prints.
 
-    If a host print is reworded the parse silently finds nothing, speed_ab says
-    "could not read ms" and the early-exit logic degrades to "no measurement".
-    These assertions make that drift a test failure instead.
+    If a host print is reworded, tools/speed_ab.py finds nothing and the A/B
+    silently degrades to "no measurement", which the script then reports as no
+    speed gain. These assertions make that drift a test failure instead.
     """
 
     def test_host_sources_still_print_the_parsed_fields(self):
@@ -263,29 +281,58 @@ class SpeedParseTests(unittest.TestCase):
             'decode step (device, 40 layers + head): median $ms ms = $tps '
             'tokens/s', decode)
         self.assertIn('mean $ms ms = $tps tokens/s', dflash)
+        self.assertIn('in $passes passes = $per per pass;', dflash)
+        self.assertIn('per pass ms: median $pm;', dflash)
 
-    def test_script_expressions_parse_rendered_host_lines(self):
-        import re
-        with open(SCRIPT) as f:
-            script = f.read()
-        exprs = re.findall(r"'(/\^[^']+)'", script)
-        self.assertEqual(len(exprs), 2, exprs)
+    def test_helper_expressions_parse_rendered_host_lines(self):
+        sys.path.insert(0, os.path.join(ROOT, 'tools'))
+        import speed_ab
         decode_line = ('decode step (device, 40 layers + head): median 15.070 ms '
                        '= 66.36 tokens/s; host input prep median 1.235 ms')
-        dflash_line = ('dflash: 16 tokens in 8 passes = 2 per pass; drafts '
-                       'accepted 8/16, copied 8/8; mean 25.300 ms = 59.10 '
-                       'tokens/s (depth 7)')
-        out = {}
-        for expr in exprs:
-            for line in (decode_line, dflash_line):
-                proc = subprocess.run(['sed', '-nE', expr],
-                                      input=line + '\n', capture_output=True,
-                                      text=True)
-                if proc.stdout.strip():
-                    out.setdefault(line.split()[0], []).append(
-                        proc.stdout.strip())
-        self.assertEqual(out.get('decode'), ['15.070'])
-        self.assertEqual(out.get('dflash:'), ['25.300'])
+        dflash_line = ('dflash: 511 tokens in 235 passes = 2.1744 per pass; '
+                       'drafts accepted 276/542, copied 1/15; mean 10.797 ms = '
+                       '92.61 tokens/s (depth 7)' + chr(10) +
+                       'per pass ms: median 23.500; '
+                       'mean draft 1.934 input 0.296 verify 21.235 rollback+inject '
+                       '0.010; prompt 395.603 ms')
+        self.assertAlmostEqual(speed_ab.last(speed_ab.MS['decode-gen'],
+                                            decode_line), 15.070)
+        self.assertAlmostEqual(speed_ab.last(speed_ab.MS['dflash'],
+                                            dflash_line), 10.797)
+        self.assertAlmostEqual(speed_ab.last(speed_ab.PER_PASS,
+                                            dflash_line), 2.1744)
+        self.assertAlmostEqual(speed_ab.last(speed_ab.PASS_MEDIAN,
+                                            dflash_line), 23.500)
+        # accepted drafts per pass: 276 accepted over 235 passes
+        self.assertAlmostEqual(speed_ab.accepted_per_pass(dflash_line), 1.17447,
+                               places=4)
+        self.assertIsNone(speed_ab.accepted_per_pass(decode_line))
+
+    def test_basis_prefers_the_pass_median_for_dflash(self):
+        import speed_ab
+        means = {'off': [10.0], 'on': [12.0]}
+        medians = {'off': [23.0, 23.1], 'on': [27.0, 27.2]}
+        series, label = speed_ab.choose_basis('dflash', means, medians)
+        self.assertEqual(series, medians)
+        self.assertIn('median pass ms', label)
+        # one side without a median would compare unlike numbers: use the mean
+        partial = {'off': [23.0], 'on': [None]}
+        series, label = speed_ab.choose_basis('dflash', means, partial)
+        self.assertEqual(series, means)
+        self.assertIn('mean ms', label)
+        # decode-gen has no per-pass timing at all
+        series, label = speed_ab.choose_basis(
+            'decode-gen', means, {'off': [None], 'on': [None]})
+        self.assertEqual(series, means)
+
+    def test_rank_test_needs_separation(self):
+        import speed_ab
+        self.assertTrue(speed_ab.resolved([15.0, 15.2], [13.0, 13.1]))
+        # overlapping spreads are not a gain, however the means fall
+        self.assertFalse(speed_ab.resolved([15.0, 16.0], [14.9, 16.1]))
+        # two runs per side cannot reach alpha, so every run must separate
+        self.assertAlmostEqual(speed_ab.rank_p([15.0, 15.0], [13.0, 15.0]),
+                               0.5)
 
 
 class AbortTests(unittest.TestCase):
@@ -320,6 +367,15 @@ class AbortTests(unittest.TestCase):
         self.assertIn('### plumbing-control', text)
         self.assertNotIn('### rf09-q4mask3', text)
 
+    def test_dflash_per_pass_lines_are_reported(self):
+        run = ScriptRun()
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        log = run.read('out/run.log')
+        self.assertIn('dflash tokens/pass: off 2.17 2.17, on 2.07 2.07 '
+                      '(this prompt only)', log)
+        self.assertIn('dflash accepted/pass: off 1.17 1.17, on 1.07 1.07 '
+                      '(this prompt only)', log)
+
     def test_overlapping_runs_do_not_resolve_a_gain(self):
         """Repeats differ by more than the effect: that is not evidence."""
         run = ScriptRun({'FAKE_SPEED_NOISY': '1'})
@@ -328,6 +384,43 @@ class AbortTests(unittest.TestCase):
         # both A/Bs unresolved, so the run ends before the arms
         self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
         self.assertEqual(run.arms(), [])
+
+    def test_rounds_repeat_the_interleaving(self):
+        run = ScriptRun({'SPEED_ROUNDS': '2'})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        labels = sorted(os.path.basename(p)[len('speed-dflash-'):-4]
+                        for p in glob.glob(run.path('out/speed-dflash-*.log')))
+        self.assertEqual(labels, ['off-1', 'off-2', 'off-3', 'off-4',
+                                  'on-1', 'on-2', 'on-3', 'on-4'])
+        self.assertIn('4 runs per side', run.read('out/run.log'))
+
+    def test_rounds_out_of_range_are_refused(self):
+        run = ScriptRun({'SPEED_ROUNDS': '9'})
+        self.assertEqual(run.returncode, 2)
+        self.assertIn('must be 1 to 5', run.read('out/run.log'))
+
+    def test_speed_only_stops_before_the_arms(self):
+        run = ScriptRun({'SPEED_ONLY': '1'})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.arms(), [])
+        self.assertIn('SPEED_ONLY=1', run.read('out/run.log'))
+
+    def test_each_speed_run_records_machine_load(self):
+        run = ScriptRun()
+        text = run.read('out/run.log')
+        self.assertIn('machine load: quiet', text)
+        with open(run.path('out/speed-dflash-off-1.load.json')) as f:
+            load = json.load(f)
+        self.assertIs(load['busy'], False)
+
+    def test_busy_machine_makes_no_gain_inconclusive(self):
+        """No gain on a busy machine is not evidence of no gain."""
+        run = ScriptRun({'BUSY_CPU': '-1', 'FAKE_SPEED_GAIN': '0'})
+        self.assertEqual(run.returncode, 6, run.stdout + run.stderr)
+        self.assertEqual(run.arms(), [])
+        log = run.read('out/run.log')
+        self.assertIn('not evidence of no gain', log)
+        self.assertIn('load not quiet in', log)
 
     def test_no_speed_gain_stops_the_experiment(self):
         run = ScriptRun({'FAKE_SPEED_GAIN': '0'})
@@ -344,7 +437,7 @@ class AbortTests(unittest.TestCase):
     def test_usage_exit_without_arguments(self):
         run = ScriptRun(args=[])
         self.assertEqual(run.returncode, 2)
-        self.assertIn('speed A/B first', run.stderr)
+        self.assertIn('Speed A/B', run.stderr)
 
     def test_long_quality_run_keeps_speed_runs_within_the_graph_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -367,6 +460,7 @@ class AbortTests(unittest.TestCase):
 
     def test_k_smaller_than_two_blocks_is_refused(self):
         out = tempfile.mkdtemp(prefix='rf09-script-k.')
+        self.addCleanup(shutil.rmtree, out, True)
         run = ScriptRun(args=[out, 's1', 's2', 't', 'd', '128', '32', '8'])
         self.assertEqual(run.returncode, 2)
         with open(os.path.join(out, 'run.log')) as f:

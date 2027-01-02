@@ -193,6 +193,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     let step_ns: u64 = 0
     let after_ns: u64 = 0
     let hist: Vec<u64> = Vec.new()
+    let pass_ns: Vec<u64> = Vec.new()
     let hi: u64 = 0
     while hi < ROWS {
         hist.push(0u64)
@@ -374,6 +375,7 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
         input_ns += a2 - a1
         step_ns += a3 - a2
         after_ns += a4 - a3
+        pass_ns.push(a4 - a0)
     }
     sync()?
     let total = std.sys.Clock.now() - t0
@@ -397,8 +399,9 @@ pub fn run_dflash_gen(path0: str, path1: str, dflash_path: str, tokens_path: str
     let im = input_ns.to_f64() / f
     let sm = step_ns.to_f64() / f
     let am = after_ns.to_f64() / f
+    let pm = median(pass_ns) / 1.0e6
     o.push("trim=$trim prefix=$prefix fixed_w=$fixed_w pol=$policy_cal\ndflash: $made tokens in $passes passes = $per per pass; drafts accepted $accepted/$drafted, copied $copy_ok/$copies; mean $ms ms = $tps tokens/s (depth $depth)\n")
-    o.push("per pass ms: draft $dm input $im verify $sm rollback+inject $am; prompt $prompt_ms ms (passes $dev_ms ms), its inject $inj_ms ms; kept rows")
+    o.push("per pass ms: median $pm; mean draft $dm input $im verify $sm rollback+inject $am; prompt $prompt_ms ms (passes $dev_ms ms), its inject $inj_ms ms; kept rows")
     let hk: u64 = 0
     while hk < ROWS {
         if hist[hk] != 0 {

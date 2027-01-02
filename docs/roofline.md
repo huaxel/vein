@@ -533,9 +533,23 @@ over blocks of 128 positions; the tolerance of 0.01 was chosen beforehand.
 | mask 3 (`ssm_in` + `qkv`) | -0.0006 (se 0.0024) | +0.0034, pass | 95.9% | 0.020 |
 | mask 63 (all groups) | +0.0157 (se 0.0035) | +0.0215, fail | 94.0% | 0.042 |
 
-Speed over 512 tokens, off/on/on/off: plain decode 61.7 -> 69.8 t/s (+13%).
-DFlash 92.6, 84.5, 92.3, 87.1 t/s: no gain resolved, and accepted tokens per
-pass fell from 2.17 to 2.07 on this one prompt. Mask 3 is therefore a candidate
-for plain `B = 1` decode only. The default is still Q8. Other languages, needle
-questions, chat prompts and contexts past 9k tokens were not tested. The host
+Speed over 512 tokens, off/on/on/off: plain decode median step 16.19 -> 14.33 ms
+(61.7 -> 69.8 t/s, +13%). DFlash 92.6, 84.5, 92.3, 87.1 t/s: no gain resolved,
+and emitted tokens per pass fell from 2.17 to 2.07 on this one prompt. That
+DFlash line is the weakest number here: each side repeated identical passes
+(235 and 247 passes, same tokens), yet per-pass time ran 23.5 and 25.0 ms off
+against 24.5 and 22.4 ms on, so the repeats moved further than the setting did,
+and nothing recorded machine load during that run. The A/B now requires every
+switch-on run to be faster than every switch-off run (`tools/speed_ab.py`, exact
+one-sided rank test, `SPEED_ROUNDS` rounds of off/on/on/off), decides DFlash on
+its **per-pass median** (a mean over passes carries every slow pass, and falls
+back to the mean when the host does not print the median), prints tokens and
+accepted drafts per pass beside it, and exits `6`
+(inconclusive, not "no gain") when a run overlapped other CPU or GPU work. Two
+runs per side cannot reach p <= 0.05 (best case 0.167), which the verdict says
+out loud.
+
+Mask 3 is therefore a candidate for plain `B = 1` decode only. The default is
+still Q8. Other languages, needle questions, chat prompts and contexts past 9k
+tokens were not tested. The host
 ran with Blood `w8a8_hcdown` disabled by a kernel ABI mismatch.

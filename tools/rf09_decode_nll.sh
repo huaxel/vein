@@ -11,10 +11,15 @@
 # Order, and why:
 #   1. Speed A/B, interleaved off/on/on/off, for dflash-gen and decode-gen.
 #      A gain counts only when every switch-on run is faster than every
-#      switch-off run: repeats of one configuration differ by several percent on
-#      this host, so an overlapping shift is reported as "no gain resolved".
+#      switch-off run (with more rounds, an exact one-sided rank test at 0.05):
+#      repeats of one configuration differ by several percent on this host, so
+#      an overlapping shift is reported as "no gain resolved". Each run records
+#      the machine load it saw, and an unresolved A/B on a busy machine exits 6
+#      rather than claiming no gain.
 #      RF-09 exists for decode speed; if neither A/B resolves a gain the run
-#      stops here (exit 3) and the quality arms are never paid for.
+#      stops here (exit 3) and the quality arms are never paid for. DFlash also
+#      reports emitted tokens per pass, which separates draft acceptance from
+#      pass time.
 #   2. Quality arms, written to OUT_DIR/<name> by "blood-host decode-nll":
 #        base      no switches
 #        base2     no switches, run again            (identical-run control)
@@ -40,14 +45,17 @@
 # BLOCK (positions per block, 32; K must be at least 2 * BLOCK), DEPTH (7),
 # MAX_NLL_DELTA (0.01), SPEED_ABORT (1: stop when no speed gain is measured),
 # SPEED_K (tokens per speed run, default min(K, 512); decode-gen replays a graph,
-# which needs N + SPEED_K <= 2048).
+# which needs N + SPEED_K <= 2048), SPEED_ROUNDS (off/on/on/off rounds per A/B,
+# 1 to 5, default 1), SPEED_ONLY (1: stop after the speed A/Bs, for repeating
+# them with other TOKENS files), BUSY_CPU, BUSY_GPU (see tools/speed_ab.py).
 #
 # Output: OUT_DIR/run.log (everything), OUT_DIR/pairs.txt (the verdicts),
-# OUT_DIR/speed-<label>.log (one per speed run).
+# OUT_DIR/speed-<label>.log and .load.json (one each per speed run).
 #
 # Exit: 0 controls held and q4mask3 passed, 1 an arm, speed run or control failed,
 # 2 usage, 3 no speed gain (ended early), 4 q4mask3 failed the gate, 5 the
-# known-bad arm passed it, so the verdict is not trustworthy.
+# known-bad arm passed it, so the verdict is not trustworthy, 6 no speed gain but
+# the machine was busy or its load unknown, so the speed result is inconclusive.
 set -uo pipefail
 
 GPU_TIMEOUT=${GPU_TIMEOUT:-1800}
@@ -56,9 +64,12 @@ BLOCK=${BLOCK:-32}
 DEPTH=${DEPTH:-7}
 MAX_NLL_DELTA=${MAX_NLL_DELTA:-0.01}
 SPEED_ABORT=${SPEED_ABORT:-1}
+SPEED_ROUNDS=${SPEED_ROUNDS:-1}
+SPEED_ONLY=${SPEED_ONLY:-0}
+TOOLS=$(dirname "$0")
 
 if [ "$#" -lt 7 ]; then
-  sed -n '2,47p' "$0" >&2
+  sed -n '2,/^set /{/^#/p}' "$0" >&2
   exit 2
 fi
 HOST=${HOST:?set HOST to the blood-host binary gufo_host/build.sh prints}
@@ -89,6 +100,11 @@ if [ "$((N + SPEED_K))" -gt 2048 ]; then
   exit 2
 fi
 
+case $SPEED_ROUNDS in
+  [1-5]) ;;
+  *) say "SPEED_ROUNDS=$SPEED_ROUNDS must be 1 to 5."; exit 2 ;;
+esac
+
 # One model call under the shared GPU lock: gpu_run [ENV=VAL ...] -- COMMAND...
 # "env" cannot run a shell function, so the command itself is built here.
 gpu_run() {
@@ -115,60 +131,42 @@ speed() { # speed LABEL [ENV=VAL ...] -- COMMAND...
   [ "$#" -gt 0 ] && shift
   local log="$OUT/speed-$label.log"
   : >"$log"
+  rm -f "$OUT/speed-$label.load.json"
   say "== speed $label ${envs[*]:-<no switches>}"
-  if ! gpu_run ${envs[@]+"${envs[@]}"} -- "$@" 2>&1 | tee -a "$LOG" "$log"; then
+  if ! gpu_run ${envs[@]+"${envs[@]}"} -- \
+      python3 "$TOOLS/speed_ab.py" run "$OUT/speed-$label.load.json" -- "$@" 2>&1 | tee -a "$LOG" "$log"; then
     die "speed run '$label' failed; the A/B is unusable."
   fi
 }
 
-speed_ms() { # speed_ms FILE SED-EXPR
-  sed -nE "$2" "$1" | tail -1
-}
-
 measured=0
 gained=0
+inconclusive=0
 
-speed_ab() { # speed_ab NAME OFF1 ON1 ON2 OFF2 EXPR
-  # Two runs per side. A gain is resolved only when every switch-on run is
-  # faster than every switch-off run: repeats of one configuration differ by
-  # several percent on this host, so a mean shift inside that spread is not
-  # evidence. The real DFlash A/B (92.6 / 84.5 / 92.3 / 87.1 tokens/s) is the
-  # case this rule exists for: overlapping runs, no gain resolved.
-  local name=$1 off1=$2 on1=$3 on2=$4 off2=$5 expr=$6
-  local o1 o2 n1 n2 verdict rc
-  o1=$(speed_ms "$OUT/speed-$off1.log" "$expr")
-  o2=$(speed_ms "$OUT/speed-$off2.log" "$expr")
-  n1=$(speed_ms "$OUT/speed-$on1.log" "$expr")
-  n2=$(speed_ms "$OUT/speed-$on2.log" "$expr")
-  if [ -z "$o1" ] || [ -z "$o2" ] || [ -z "$n1" ] || [ -z "$n2" ]; then
-    say "speed $name: could not read ms from all four runs; see $OUT/speed-$name-*.log"
-    return 2
-  fi
-  verdict=$(awk -v a="$o1" -v b="$o2" -v c="$n1" -v d="$n2" -v k="$name" 'BEGIN {
-    o1 = (a < b) ? a : b; o2 = (a < b) ? b : a
-    n1 = (c < d) ? c : d; n2 = (c < d) ? d : c
-    om = (o1 + o2) / 2; nm = (n1 + n2) / 2
-    state = (n2 < o1) ? "gain resolved" : "NO gain resolved (runs overlap)"
-    printf "%s: off %.2f ms [%.2f-%.2f], on %.2f ms [%.2f-%.2f], mean %+.1f%%: %s",
-           k, om, o1, o2, nm, n1, n2, (nm / om - 1) * 100, state }')
-  if awk -v a="$n1" -v b="$n2" -v c="$o1" -v d="$o2" 'BEGIN {
-      n1 = (a < b) ? a : b; n2 = (a < b) ? b : a
-      o1 = (c < d) ? c : d
-      exit !(n2 < o1) }'; then
-    rc=0
-  else
-    rc=1
-  fi
-  say "speed $verdict"
-  measured=$((measured + 1))
-  if [ "$rc" -eq 0 ]; then gained=$((gained + 1)); fi
-  return "$rc"
+ab() { # ab NAME COMMAND...: SPEED_ROUNDS rounds of off/on/on/off, then compare
+  local name=$1 round i verdict rc; shift
+  for ((round = 0; round < SPEED_ROUNDS; round++)); do
+    i=$((2 * round + 1))
+    speed "$name-off-$i" -- "$@"
+    speed "$name-on-$i" VEIN_Q4_DENSE=1 -- "$@"
+    speed "$name-on-$((i + 1))" VEIN_Q4_DENSE=1 -- "$@"
+    speed "$name-off-$((i + 1))" -- "$@"
+  done
+  verdict=$(python3 "$TOOLS/speed_ab.py" compare "$name" "$OUT" "$SPEED_ROUNDS" 2>&1)
+  rc=$?
+  say "$verdict"
+  case $rc in
+    0) measured=$((measured + 1)); gained=$((gained + 1)) ;;
+    1) measured=$((measured + 1)) ;;
+    3) measured=$((measured + 1)); inconclusive=$((inconclusive + 1)) ;;
+    *) die "speed comparison '$name' could not be evaluated (exit $rc)." ;;
+  esac
 }
 
 pair() { # pair LABEL REF CAND
   local label=$1 ref=$2 cand=$3
   local body rc
-  body=$(python3 "$(dirname "$0")/decode_nll.py" pair \
+  body=$(python3 "$TOOLS/decode_nll.py" pair \
             --ref "$ref" --cand "$cand" --block "$BLOCK" \
             --max-nll-delta "$MAX_NLL_DELTA" 2>&1)
   rc=$?
@@ -191,28 +189,26 @@ say "lock: $LOCK  nll tolerance: $MAX_NLL_DELTA (chosen, not a measured floor)"
 
 # 1. Speed A/B first, interleaved off/on/on/off, so a switch with no speed left
 #    in it ends the experiment before any quality arm runs.
-speed dflash-off-1 -- "$HOST" dflash-gen "$SHARD1" "$SHARD2" "$DFLASH" "$TOKENS" "$N" "$SPEED_K" "$DEPTH"
-speed dflash-on-1 VEIN_Q4_DENSE=1 -- "$HOST" dflash-gen "$SHARD1" "$SHARD2" "$DFLASH" "$TOKENS" "$N" "$SPEED_K" "$DEPTH"
-speed dflash-on-2 VEIN_Q4_DENSE=1 -- "$HOST" dflash-gen "$SHARD1" "$SHARD2" "$DFLASH" "$TOKENS" "$N" "$SPEED_K" "$DEPTH"
-speed dflash-off-2 -- "$HOST" dflash-gen "$SHARD1" "$SHARD2" "$DFLASH" "$TOKENS" "$N" "$SPEED_K" "$DEPTH"
-speed_ab dflash dflash-off-1 dflash-on-1 dflash-on-2 dflash-off-2 \
-  '/^dflash: /s/.*mean ([0-9]+(\.[0-9]+)?) ms.*/\1/p'
+ab dflash "$HOST" dflash-gen "$SHARD1" "$SHARD2" "$DFLASH" "$TOKENS" "$N" "$SPEED_K" "$DEPTH"
+ab decode-gen "$HOST" decode-gen "$SHARD1" "$SHARD2" "$TOKENS" "$N" "$SPEED_K" 1 1
 
-speed decode-gen-off-1 -- "$HOST" decode-gen "$SHARD1" "$SHARD2" "$TOKENS" "$N" "$SPEED_K" 1 1
-speed decode-gen-on-1 VEIN_Q4_DENSE=1 -- "$HOST" decode-gen "$SHARD1" "$SHARD2" "$TOKENS" "$N" "$SPEED_K" 1 1
-speed decode-gen-on-2 VEIN_Q4_DENSE=1 -- "$HOST" decode-gen "$SHARD1" "$SHARD2" "$TOKENS" "$N" "$SPEED_K" 1 1
-speed decode-gen-off-2 -- "$HOST" decode-gen "$SHARD1" "$SHARD2" "$TOKENS" "$N" "$SPEED_K" 1 1
-# "[^;]*" keeps the match on the step median, not the prep median later in
-# the same line (a greedy ".*" picks the last "median").
-speed_ab decode-gen decode-gen-off-1 decode-gen-on-1 decode-gen-on-2 decode-gen-off-2 \
-  '/^decode step /s/^[^;]*median ([0-9]+(\.[0-9]+)?) ms = .*/\1/p'
+if [ "$SPEED_ONLY" = "1" ]; then
+  say "SPEED_ONLY=1: stopping before the quality arms."
+  exit 0
+fi
 
-if [ "$measured" -gt 0 ] && [ "$gained" -eq 0 ]; then
-  say "STOP: no gain resolved with the switch on in $measured A/B comparison(s)."
-  say "      RF-09 exists for decode speed; with none, the quality arms are moot."
-  if [ "$SPEED_ABORT" = "1" ]; then
-    exit 3
+if [ "$gained" -eq 0 ]; then
+  if [ "$inconclusive" -gt 0 ]; then
+    say "STOP: no gain resolved, but the machine was not known to be quiet in"
+    say "      $inconclusive of $measured A/B comparison(s), so this is not evidence of no gain."
+    say "      Rerun on a quiet machine, or raise SPEED_ROUNDS."
+    stop=6
+  else
+    say "STOP: no gain resolved with the switch on in $measured A/B comparison(s)."
+    say "      RF-09 exists for decode speed; with none, the quality arms are moot."
+    stop=3
   fi
+  if [ "$SPEED_ABORT" = "1" ]; then exit "$stop"; fi
   say "      SPEED_ABORT=0: running the quality arms anyway."
 fi
 
