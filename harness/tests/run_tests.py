@@ -527,6 +527,23 @@ def main():
               "benchmark rotates a cache-cold ring of distinct inputs",
               json.dumps(slow_stats)[:300])
 
+        # The usage offers --source, so bench has to build it the way verify
+        # does. Before this an empty --artifact fell back to the contract path and
+        # dlopen called the contract JSON an invalid ELF file.
+        p = r.run(["bench", "--contract", r.write(bench_contract),
+                   "--source", os.path.join(CANDIDATES, "bench_slow.cpp"),
+                   "--reps", "32"])
+        built = json.loads(p.stdout) if p.stdout.strip() else {}
+        built_timing = built.get("timing") or {}
+        check(p.returncode == 0 and (built_timing.get("median_us") or 0) > 0 and
+              built_timing.get("slots_verified") is True,
+              "bench builds a --source candidate instead of loading the contract",
+              "code=%s out=%s err=%s" % (p.returncode, p.stdout[:200],
+                                         p.stderr[-200:]))
+        p = r.run(["bench", "--contract", r.write(bench_contract)])
+        check(p.returncode == 2 and "artifact" in p.stderr,
+              "bench without --artifact or --source is a usage error",
+              "code=%s err=%s" % (p.returncode, p.stderr[-160:]))
         p = r.run(["bench", "--contract", r.write(bench_contract),
                    "--artifact", arts["fast"], "--reps", "64"])
         fast_stats = json.loads(p.stdout) if p.stdout.strip() else {}

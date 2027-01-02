@@ -524,7 +524,7 @@ int cmd_metadata(const Args &args) {
   return emit(out, args, kExitPass);
 }
 
-int cmd_bench(const Args &args) {
+int cmd_bench(const Args &args, const std::string &include_dir) {
   Contract c;
   std::string err;
   if (!load_contract(args.get("contract"), c, err) || !validate_contract(c, err)) {
@@ -564,6 +564,48 @@ int cmd_bench(const Args &args) {
     }
   } else {
     c.artifact = args.get("artifact");
+    WorkDir built;
+    if (c.artifact.empty()) {
+      // The usage offers --source here, so build it the way verify does. Without
+      // this an empty artifact fell back to the contract path, and dlopen
+      // reported the contract JSON as an invalid ELF file.
+      if (!args.has("source") || include_dir.empty()) {
+        std::fprintf(stderr, "vein-verify bench: give --artifact or --source\n");
+        return kExitUsage;
+      }
+      const std::string source = args.get("source");
+      std::string text;
+      if (!read_text(source, text)) {
+        std::fprintf(stderr, "vein-verify bench: cannot read source %s\n",
+                     source.c_str());
+        return kExitUsage;
+      }
+      const StaticGateResult src_gate = gate_source(c, text);
+      if (!src_gate.ok) {
+        for (const std::string &why : src_gate.reasons)
+          std::fprintf(stderr, "vein-verify bench: %s\n", why.c_str());
+        return kExitGateFail;
+      }
+      built.owned = true;
+      built.path = args.get("work-dir", "");
+      if (built.path.empty()) built.path = make_temp_dir();
+      if (built.path.empty()) {
+        std::fprintf(stderr, "vein-verify bench: cannot create work directory\n");
+        return kExitHarness;
+      }
+#if defined(__APPLE__)
+      c.artifact = built.path + "/candidate.dylib";
+#else
+      c.artifact = built.path + "/candidate.so";
+#endif
+      const CompileResult comp =
+          compile_candidate(c, source, c.artifact, include_dir, 120);
+      if (!comp.ok) {
+        std::fprintf(stderr, "vein-verify bench: compile failed: %s\n",
+                     comp.error.c_str());
+        return kExitGateFail;
+      }
+    }
     Candidate cand;
     if (!cand.load(c, err)) {
       std::fprintf(stderr, "vein-verify bench: %s\n", err.c_str());
@@ -876,7 +918,7 @@ int run_command(int argc, char **argv) {
   if (cmd == "help" || cmd == "--help" || cmd == "-h") { usage(); return kExitPass; }
   if (!args.has("contract")) { usage(); return kExitUsage; }
   if (cmd == "static") return cmd_static(args, include_dir);
-  if (cmd == "bench") return cmd_bench(args);
+  if (cmd == "bench") return cmd_bench(args, include_dir);
   if (cmd == "verify") {
     if (!args.has("source") || include_dir.empty()) {
       std::fprintf(stderr, "vein-verify: missing --source or candidate ABI header\n");

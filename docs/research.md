@@ -56,12 +56,29 @@ question yet:
   quantized ops. Its ROCm backend has only run against a fake GPU runtime so far
   ([`harness-rocm.md`](harness-rocm.md)).
 
+**Pilot on the CPU backend (2027-01-02, this machine):** the whole loop ran
+end to end on `gemm_f32` at `[128,128,128]`, `[127,33,65]` and `[256,256,256]`
+against a hand-written 4x4 kernel as the baseline. Fourteen proposals in two arms,
+the tuner arm being one template at nine `i`/`j` block settings and the structural
+arm five rewrites (i-j-t, i-t-j, a 16-block k loop, and two k-unrolled 4x4/4x8
+kernels). Every kernel sums k in the same order, so all of them are bit-identical
+and only the structure differs. Results: `4x8` 1.384x, `4x8` k-unrolled 1.209x,
+`8x4` 1.149x, `4x4` k-unrolled 1.100x as the four public wins; the proposal equal
+to the baseline scored 0.997 and was correctly refused a win; the slowest, `1x1`,
+scored 0.143. `seal.py` then drew holdouts `[109,61,47]` and `[41,61,23]`, and the
+one-shot `final.py` check passed the elite on both, at 1.386x. Two sweep points
+(`1x8`, `2x8`) came back `FAIL_NOISY` rather than being scored: their own timing is
+bimodal, which the verdict is right to refuse. This tests the loop, not the
+hypothesis; the pilot is on a CPU kernel, and no Metal or ROCm run exists yet.
+
 **Hypothesis:** with a fixed budget, model-proposed structural changes plus a
 parameter tuner beat the tuner alone on sealed shapes.
 
 **Next, in order:**
 
-1. Run a small pilot on Metal f32 GEMM. This tests the loop, not the hypothesis.
+1. Run the same pilot on Metal f32 GEMM, where the kernels are the ones that
+   matter. The CPU pilot above already found the loop works; what Metal adds is a
+   GPU scoring path and a real tuning space.
 2. Prove the ROCm backend on a real GPU, then run the campaign ([R01](research-experiments.md)) on one
    real `gfx1151` kernel.
 
