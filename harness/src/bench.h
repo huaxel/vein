@@ -100,7 +100,9 @@ struct PairVerdict {
   double speedup = 0;      // geomean over shapes, median over sessions
   double speedup_low = 0;  // geomean over shapes in the worst session
   double noise_pct = 0;    // largest baseline-vs-itself difference in a session
-  double median_se_pct = 0;  // worst session's standard error of its medians
+  // Worst session's standard error of its medians, in percent: the same scale as
+  // the max_median_se_pct gate, so the two can be compared directly.
+  double median_se_pct = 0;
   double worst_shape_speedup = 0;
   bool win = false;  // worst session beats the noise and no shape is slower
 };

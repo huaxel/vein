@@ -414,7 +414,9 @@ PairVerdict judge_pair(const std::vector<ShapeTiming> &shapes) {
   v.speedup = std::exp(median(overall));
   v.speedup_low = std::exp(low);
   v.noise_pct = 100.0 * (std::exp(noise) - 1.0);
-  v.median_se_pct = 100.0 * (std::exp(se_bar) - 1.0);
+  // Straight percent, not the ratio form noise_pct uses: this is the number the
+  // 1% session gate applies, so a reader can compare them directly.
+  v.median_se_pct = 100.0 * se_bar;
   v.worst_shape_speedup = std::exp(worst);
   v.win = low > std::max(std::max(noise, se_bar), std::log1p(kMinWinPct / 100.0)) &&
           !regressed;
