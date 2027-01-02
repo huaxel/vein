@@ -3311,10 +3311,14 @@ priv fn m_prefill_step(
     let cur = base + rel
     let end0 = cur + plen
     let end = end0
-    if ksn > 0u64 && !slots[si].sys_captured && ksn > cur && ksn < end {
+    // A capture boundary may only split the pass where the split itself is above
+    // the 96-row floor the mixer-down kernel implements. A shorter prefix is not
+    // worth a snapshot anyway, and splitting there killed the server with
+    // `malformed input (code 27901)`: skip the capture and run past it.
+    if ksn > 0u64 && !slots[si].sys_captured && ksn > cur && ksn < end && ksn - cur >= PREFILL_MIN {
         end = ksn
     }
-    if kun > 0u64 && !slots[si].usr_captured && kun > cur && kun < end {
+    if kun > 0u64 && !slots[si].usr_captured && kun > cur && kun < end && kun - cur >= PREFILL_MIN {
         end = kun
     }
     if end < end0 {
