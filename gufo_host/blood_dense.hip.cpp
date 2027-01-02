@@ -185,7 +185,8 @@ bool EnsureW8A8HcDownInit() {
     return false;
   }
   const int ksize = vein_blood::KernelKernargSize(dir, "w8a8_hcdown_wmma.hsaco");
-  if (ksize != 36) {
+  // The compiler adds 260 bytes of hidden arguments to this kernel; HIP fills them.
+  if (ksize != 36 && ksize != 36 + 260) {
     if (ksize >= 0) {
       std::fprintf(stderr,
                    "blood_w8a8_hcdown: w8a8_hcdown_wmma.hsaco has kernarg size %d, expected 36 "

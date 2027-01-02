@@ -1159,7 +1159,11 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let mb_shed = e.cfg.n_embd * (e.cfg.n_ff_shexp / 32u64)
     let pmshed = q_params([mb_shed.to_u32(), (e.cfg.n_ff_shexp / 32u64).to_u32()])
     q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [m_shexp_down.offset, m_d_shexp_down], ((mb_shed + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pmshed[..])?
-    // Repack routed IQ3_S/IQ4_XS expert weights in place (aligned per-row layout).
+    // Repack routed IQ4_XS expert weights in place (aligned per-row layout).
+    // q_repack_tensor returns immediately for any other type, so IQ3_S (type 21)
+    // and Q6_K experts keep the GGUF layout and the MoE kernels decode them
+    // through the KIND switch. In Qwen3.6-35B-A3B-UD-IQ4_XS the gate/up experts
+    // are IQ3_S, so this repack covers the down projections only.
     let repack_max: u64 = 0u64
     let rmi: u64 = 0u64
     while rmi < e.cfg.n_layer {
@@ -2905,7 +2909,7 @@ pub fn q_decode_batch(
     }
 }
 
-priv fn q_bdecode_time(mut e: QEngine, B: u64, token: u32, reps: u64, logits_all: MetalBuf, argmax_out: MetalBuf) -> (f64, f64) needs { MetalSys, std.Unsafe, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
+priv fn q_bdecode_time(mut e: QEngine, B: u64, token: u32, reps: u64, logits_all: MetalBuf, argmax_out: MetalBuf, force_batch: bool) -> (f64, f64) needs { MetalSys, std.Unsafe, std.sys.Clock, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let tokens: Vec<u32> = Vec.new()
     let positions: Vec<u64> = Vec.new()
     let i: u64 = 0
@@ -2917,7 +2921,7 @@ priv fn q_bdecode_time(mut e: QEngine, B: u64, token: u32, reps: u64, logits_all
     let w: u64 = 0
     while w < 8u64 {
         MetalSys.vm_cmd_begin(e.ctx.h)
-        if B == 1u64 {
+        if B == 1u64 && !force_batch {
             q_forward(mut e, token, w)?
         } else {
             i = 0u64
@@ -2934,7 +2938,7 @@ priv fn q_bdecode_time(mut e: QEngine, B: u64, token: u32, reps: u64, logits_all
     let r: u64 = 0
     while r < reps {
         MetalSys.vm_cmd_begin(e.ctx.h)
-        if B == 1u64 {
+        if B == 1u64 && !force_batch {
             q_forward(mut e, token, 8u64 + r)?
         } else {
             i = 0u64
@@ -2968,7 +2972,7 @@ pub fn qwen_batch_decode_bench(model_path: str, ids_path: str, reps: u64, shader
     out.push(" reps=")
     out.push_u64(reps)
     out.push(" (same token per sequence: dense + collided MoE weights shared)\n")
-    let (ms1, gpu1) = q_bdecode_time(mut e, 1u64, token, reps, logits_all, argmax_out)?
+    let (ms1, gpu1) = q_bdecode_time(mut e, 1u64, token, reps, logits_all, argmax_out, false)?
     let tps1 = 1000.0 / ms1
     let line1 = "B=1 ms_per_step="
     std.text.push_f64(mut line1, ms1, 3u8)
@@ -2982,9 +2986,22 @@ pub fn qwen_batch_decode_bench(model_path: str, ids_path: str, reps: u64, shader
     std.text.push_f64(mut line1, tps1, 2u8)
     line1.push(" speedup=1.00\n")
     out.push(line1)
+    // One sequence through the batched path, so the curve below is compared with
+    // the path it actually uses rather than with the solo GEMV path.
+    let (msb1, gpub1) = q_bdecode_time(mut e, 1u64, token, reps, logits_all, argmax_out, true)?
+    let lineb = "B=1 via batch path ms_per_step="
+    std.text.push_f64(mut lineb, msb1, 3u8)
+    lineb.push(" gpu_ms_per_step=")
+    std.text.push_f64(mut lineb, gpub1, 3u8)
+    lineb.push(" tps=")
+    std.text.push_f64(mut lineb, 1000.0 / msb1, 2u8)
+    lineb.push(" path_overhead_vs_solo=")
+    std.text.push_f64(mut lineb, msb1 / ms1, 2u8)
+    lineb.push("\n")
+    out.push(lineb)
     let B: u64 = 2u64
     while B <= 8u64 {
-        let (ms, gpu) = q_bdecode_time(mut e, B, token, reps, logits_all, argmax_out)?
+        let (ms, gpu) = q_bdecode_time(mut e, B, token, reps, logits_all, argmax_out, false)?
         let tps = B.to_f64() * 1000.0 / ms
         let line = "B="
         line.push_u64(B)
@@ -3506,6 +3523,10 @@ pub struct QGenResult {
     pub tokens: Vec<u32>,
     pub stats: str,
     pub finish: str,
+    /// Wall time spent in prompt (batched prefill) evaluation, ns.
+    pub prompt_ns: u64,
+    /// Wall time from the end of prefill through the last decoded token, ns.
+    pub decode_ns: u64,
 }
 
 /// Generate `n_gen` tokens (including the first) from `ids` at position 0,
@@ -3515,7 +3536,10 @@ pub fn qwen_generate(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, 
     if ids.len() == 0u64 { fail std.Malformed { at: 52_466u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_467u64 } }
     let out_ids: Vec<u32> = Vec.new()
+    let pf_t0 = std.sys.Clock.now()
     q_prepare_prompt(mut e, ids[..])?
+    let prompt_ns = std.sys.Clock.now() - pf_t0
+    let dc_t0 = std.sys.Clock.now()
     let pos0 = ids.len()
     // first argmax needs its own command buffer
     MetalSys.vm_cmd_begin(e.ctx.h)
@@ -3647,7 +3671,8 @@ pub fn qwen_generate(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos: bool, 
         stats.push_u64(st_first)
         stats.push("\n")
     }
-    QGenResult { tokens: out_ids, stats: stats, finish: if stop_hit { "stop" } else { "length" } }
+    let decode_ns = std.sys.Clock.now() - dc_t0
+    QGenResult { tokens: out_ids, stats: stats, finish: if stop_hit { "stop" } else { "length" }, prompt_ns: prompt_ns, decode_ns: decode_ns }
 }
 
 pub fn qwen_gen(model_path: str, ids_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
@@ -3683,7 +3708,7 @@ pub fn qwen_generate_text(mut e: QEngine, st: u64, text: str, n_gen: u64) -> QGe
         }
     }
     let out = std.text.from_utf8_lossy(mut_bytes[..])
-    QGenText { text: out, prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats, finish: r.finish }
+    QGenText { text: out, prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats, finish: r.finish, prompt_ns: r.prompt_ns, decode_ns: r.decode_ns }
 }
 
 /// Tokenize `text`, generate up to `n_gen` tokens up to EOS (greedy), and
@@ -3845,7 +3870,10 @@ pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos
     if ids.len() == 0u64 { fail std.Malformed { at: 52_468u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_469u64 } }
     let out_ids: Vec<u32> = Vec.new()
+    let pf_t0 = std.sys.Clock.now()
     q_prepare_prompt(mut e, ids[..])?
+    let prompt_ns = std.sys.Clock.now() - pf_t0
+    let dc_t0 = std.sys.Clock.now()
     let pos0 = ids.len()
     let mut_work = lbs.work_new()
     defer lbs.work_free(move mut_work)
@@ -3991,7 +4019,8 @@ pub fn qwen_generate_sampled(mut e: QEngine, ids: [u32], n_gen: u64, stop_at_eos
         stats.push_u64(st_ver_ns)
         stats.push("\n")
     }
-    QGenResult { tokens: out_ids, stats: stats, finish: if stop_hit { "stop" } else { "length" } }
+    let decode_ns = std.sys.Clock.now() - dc_t0
+    QGenResult { tokens: out_ids, stats: stats, finish: if stop_hit { "stop" } else { "length" }, prompt_ns: prompt_ns, decode_ns: decode_ns }
 }
 
 /// Plain greedy-decode path with temperature/top-k/top-p/min-p sampling.
@@ -4009,10 +4038,13 @@ pub fn qwen_generate_text_sampled(mut e: QEngine, st: u64, text: str, n_gen: u64
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
-    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats, finish: r.finish }
+    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: gen_n, stats: r.stats, finish: r.finish, prompt_ns: r.prompt_ns, decode_ns: r.decode_ns }
 }
 
 pub struct QStreamSink {
+    pub cache_n: u64 = 0,
+    pub prompt_ns: u64 = 0,
+    pub decode_ns: u64 = 0,
     pub anthropic: bool,
     pub completion: bool,
     pub model: str,
@@ -4159,7 +4191,6 @@ fn q_stream_completion_advance(mut sink: QStreamSink) -> str {
 }
 
 fn q_stream_completion_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
-    let _ = n_gen
     if sink.dead { return "" }
     let out = ""
     if sink.bytes.len() > sink.from {
@@ -4167,7 +4198,8 @@ fn q_stream_completion_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
         out.push(sse_frame(sse_completion_chunk(sink.model, txt)))
         sink.from = sink.bytes.len()
     }
-    out.push(sse_frame(sse_completion_stop(sink.model)))
+    let reason = if sink.stopped { "stop" } else if sink.generated >= n_gen { "length" } else { "stop" }
+    out.push(sse_frame(sse_finish_completion_timed_payload(sink.model, reason, sink.prompt_n, sink.cache_n, sink.generated, sink.prompt_ns, sink.decode_ns)))
     out.push("data: [DONE]\n\n")
     out
 }
@@ -4201,7 +4233,7 @@ fn q_stream_oai_finish_frames(mut sink: QStreamSink, n_gen: u64) -> str {
     let finish = if calls.len() > 0u64 { "tool_calls" } else if sink.stopped { "stop" } else if sink.generated >= n_gen { "length" } else { "stop" }
     vein.api_core.sr_openai_finish_frames(
         true, sink.model, sink.bytes[..], sink.from, sink.in_think, sink.thinking_open,
-        sink.has_tools, rest, calls[..], finish, sink.prompt_n, 0u64, sink.generated, 0u64, 0u64)
+        sink.has_tools, rest, calls[..], finish, sink.prompt_n, sink.cache_n, sink.generated, sink.prompt_ns, sink.decode_ns)
 }
 
 fn q_stream_emit(st: u64, tok: u32, fd: std.os.Fd, mut sink: QStreamSink) -> () needs { std.Unsafe, std.sys.Net, lbt.CAlloc } fails { std.sys.IoError } {
@@ -4290,13 +4322,16 @@ fn q_stream_finish(st: u64, n_gen: u64, fd: std.os.Fd, mut sink: QStreamSink) ->
 }
 
 /// Streaming MTP/decode: emits one SSE content event per generated token delta.
-pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample, fd: std.os.Fd, mut sink: QStreamSink) -> (u64, u64, bool) needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: GenSample, fd: std.os.Fd, mut sink: QStreamSink) -> (u64, u64, bool, u64, u64) needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let (bos, eos, add_bos, add_eos) = lbt.special_ids(st)
     let stop_id = eos.to_u32()
     let ids = lbt.tokenize_text(st, text[..], false, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 52_300u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 52_472u64 } }
+    let pf_t0 = std.sys.Clock.now()
     q_prepare_prompt(mut e, ids[..])?
+    let prompt_ns = std.sys.Clock.now() - pf_t0
+    let dc_t0 = std.sys.Clock.now()
     let pos0 = ids.len()
     if sp.temperature > 0.0f32 {
         let mut_work = lbs.work_new()
@@ -4415,8 +4450,11 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
                 if mut_id == stop_id { stop_hit = true }
             }
         }
+        sink.cache_n = e.cache_reused
+        sink.prompt_ns = prompt_ns
+        sink.decode_ns = std.sys.Clock.now() - dc_t0
         q_stream_finish(st, n_gen, fd, mut sink)?
-        return (ids.len(), generated, sink.dead)
+        return (ids.len(), generated, sink.dead, prompt_ns, sink.decode_ns)
     }
     MetalSys.vm_cmd_begin(e.ctx.h)
     q_argmax(mut e)?
@@ -4508,8 +4546,11 @@ pub fn qwen_stream_generate(mut e: QEngine, st: u64, text: str, n_gen: u64, sp: 
             pos += 1u64
         }
     }
+    sink.cache_n = e.cache_reused
+    sink.prompt_ns = prompt_ns
+    sink.decode_ns = std.sys.Clock.now() - dc_t0
     q_stream_finish(st, n_gen, fd, mut sink)?
-    (ids.len(), generated, sink.dead)
+    (ids.len(), generated, sink.dead, prompt_ns, sink.decode_ns)
 }
 
 pub fn qwen_serve(model_path: str, port: u64, shader_path: str, max_ctx: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
@@ -4710,10 +4751,12 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         dead: false,
                 hold: q_stream_hold(stops[..], if has_tools { 11u64 } else { 4u64 }),
             }
-            let (p_tok, g_tok, dead) = qwen_stream_generate(mut e, st, prompt, n_gen, sp, fd, mut sink)?
+            let (p_tok, g_tok, dead, pf_ns, dc_ns) = qwen_stream_generate(mut e, st, prompt, n_gen, sp, fd, mut sink)?
             let _ = p_tok
             let _ = g_tok
             let _ = dead
+            let _ = pf_ns
+            let _ = dc_ns
             return ()
         }
         let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)? } else { qwen_generate_text(mut e, st, prompt, n_gen)? }
@@ -4765,11 +4808,10 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         dead: false,
                 hold: q_stream_hold(stops[..], if has_tools { 11u64 } else { 4u64 }),
             }
-            let (p_tok, g_tok, dead) = qwen_stream_generate(mut e, st, text, n_gen, sp, fd, mut sink)?
-            let _ = p_tok
+            let (p_tok, g_tok, dead, pf_ns, dc_ns) = qwen_stream_generate(mut e, st, text, n_gen, sp, fd, mut sink)?
             if !has_tools && stops.len() == 0u64 && !dead {
                 let finish = if g_tok >= n_gen { "length" } else { "stop" }
-                sse_finish(fd, "qwen3.6-35b-a3b", finish)?
+                sse_finish_timed(fd, "qwen3.6-35b-a3b", finish, p_tok, e.cache_reused, g_tok, pf_ns, dc_ns)?
             }
             return ()
         }
@@ -4806,6 +4848,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         resp.push_u64(e.cache_reused)
         resp.push(",\"prompt_n\":")
         resp.push_u64(r.prompt_tokens - e.cache_reused)
+        sr_timings_tail(mut resp, r.prompt_tokens - e.cache_reused, r.generated_tokens, r.prompt_ns, r.decode_ns)
         resp.push("}}")
         q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
@@ -4842,10 +4885,14 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
                 dead: false,
                 hold: q_stream_hold(stops[..], 4u64),
             }
-            let (p_tok, g_tok, dead) = qwen_stream_generate(mut e, st, prompt, n_gen, sp, fd, mut sink)?
+            let (p_tok, g_tok, dead, pf_ns, dc_ns) = qwen_stream_generate(mut e, st, prompt, n_gen, sp, fd, mut sink)?
+            // The completion terminator (with usage and timings) is emitted inside
+            // q_stream_finish, which owns the tx buffer at that point.
             let _ = p_tok
             let _ = g_tok
             let _ = dead
+            let _ = pf_ns
+            let _ = dc_ns
             return ()
         }
         let r = if sp.temperature > 0.0f32 { qwen_generate_text_sampled(mut e, st, prompt, n_gen, sp)? } else { qwen_generate_text(mut e, st, prompt, n_gen)? }
@@ -4864,6 +4911,7 @@ priv fn q_handle_request(fd: std.os.Fd, mut e: QEngine, st: u64, chat_tmpl: str,
         resp.push_u64(e.cache_reused)
         resp.push(",\"prompt_n\":")
         resp.push_u64(r.prompt_tokens - e.cache_reused)
+        sr_timings_tail(mut resp, r.prompt_tokens - e.cache_reused, r.generated_tokens, r.prompt_ns, r.decode_ns)
         resp.push("}}")
         q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()

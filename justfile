@@ -23,7 +23,7 @@ check:
     for space in blood_gpu/tuning/*.space.json; do python3 tools/vein_tune.py lint "$(basename "$space" .space.json)"; done
     harness/build.sh
     python3 harness/tests/run_tests.py
-    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh blood_gpu/toolchain.sh shaders/build.sh harness/build.sh
+    bash -n gufo_host/build.sh gufo_host/build-reference.sh gufo_host/check.sh gufo_host/check-cpp.sh blood_gpu/build.sh blood_gpu/build_pure.sh blood_gpu/verify_pure.sh blood_gpu/verify_routes.sh blood_gpu/verify_routes_remote.sh blood_gpu/verify_radv.sh blood_gpu/toolchain.sh shaders/build.sh harness/build.sh
     git diff --check
 
 # Build the trusted verification harness (native, GPU-free).
@@ -96,7 +96,9 @@ quant-equiv:
     Z3_BIN="$z3" python3 tools/quant_equiv.py --z3 "$z3" --self-test && \
     Z3_BIN="$z3" python3 tools/quant_crosscheck.py --z3 "$z3" --self-test --sweep 8 $ggml && \
     Z3_BIN="$z3" python3 tools/quant_dot.py --z3 "$z3" --self-test && \
-    Z3_BIN="$z3" python3 tools/quant_fuzz.py --z3 "$z3" --self-test $ggml
+    Z3_BIN="$z3" python3 tools/quant_fuzz.py --z3 "$z3" --self-test $ggml && \
+    Z3_BIN="$z3" python3 tools/quant_gpu_ref.py --z3 "$z3" --self-test --blocks 16 && \
+    Z3_BIN="$z3" python3 tools/quant_metal_ref.py --z3 "$z3" --self-test
 
 # GPU-free C++/HIP syntax check for standalone shims/kernels, plus the Gufo-
 # dependent host shims when a Gufo checkout is available.
@@ -182,6 +184,64 @@ kernels-legacy:
 kernels-verify:
     out=$(mktemp -d -t vein-kernels-verify.XXXXXX) && trap 'rm -rf "$out"' EXIT && blood_gpu/build_pure.sh "$out" >/dev/null && blood_gpu/verify_pure.sh "$out"
 
+# Verify the pure-Blood kernels on a remote gfx1151 host (default: fram).
+# rsyncs the tree, builds the kernels there, then runs the HIP verify modes on
+# the real GPU. The host needs a GPU-capable Blood (blood-pr) and Nix.
+kernels-verify-remote host="fram":
+    rsync -a --exclude=.git ./ "{{host}}:vein/"
+    ssh "{{host}}" 'cd vein && export PATH="$HOME/.blood/bin:$PATH" && blood_gpu/build_pure.sh "$HOME/vein-kernels" >/dev/null && blood_gpu/verify_pure.sh "$HOME/vein-kernels"'
+
+# Run every shipped variant of shaders/routed_q4k.comp on a remote GPU against
+# synthetic expert tensors: realistic weights (all must pass) and the boundary
+# corpus whose scales overflow the kernel's f16 staging (must report non-finite).
+routed-probe-remote host="fram":
+    out=$(mktemp -d -t vein-routed.XXXXXX) \
+    && trap 'rm -rf "$out"' EXIT \
+    && python3 tools/synth_routed_gguf.py --out "$out/m64.gguf" --m 64 --corpus realistic >/dev/null \
+    && python3 tools/synth_routed_gguf.py --out "$out/m128.gguf" --m 128 --corpus realistic >/dev/null \
+    && python3 tools/synth_routed_gguf.py --out "$out/m256.gguf" --m 256 --corpus realistic >/dev/null \
+    && python3 tools/synth_routed_gguf.py --out "$out/fuzz.gguf" --m 64 --corpus fuzz >/dev/null \
+    && rsync -a --exclude=.git ./ "{{host}}:vein/" \
+    && scp -q "$out/m64.gguf" "{{host}}:/tmp/vein-m64.gguf" \
+    && scp -q "$out/m128.gguf" "{{host}}:/tmp/vein-m128.gguf" \
+    && scp -q "$out/m256.gguf" "{{host}}:/tmp/vein-m256.gguf" \
+    && scp -q "$out/fuzz.gguf" "{{host}}:/tmp/vein-fuzz.gguf" \
+    && ssh "{{host}}" 'cd vein && export PATH=$HOME/.blood/bin:$PATH; \
+      cc=$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang; \
+      lib=$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib; \
+      icd=$(nix build --no-link --print-out-paths "nixpkgs#mesa^out")/share/vulkan/icd.d/radeon_icd.x86_64.json; \
+      BLOOD_CC=$cc LIBRARY_PATH=$lib blood build --release -o $HOME/vein-radv/vein >/dev/null; \
+      probe() { VK_ICD_FILENAMES=$icd $HOME/vein-radv/vein routed-probe "$@" 2>/dev/null | grep check:; }; \
+      echo "== v1 BM=64 realistic"; probe /tmp/vein-m64.gguf blk.0.ffn_gate_exps.weight 64 2 2 1 64; \
+      echo "== v2 BM=64 realistic";  probe /tmp/vein-m64.gguf blk.0.ffn_gate_exps.weight 64 2 2 2 64; \
+      echo "== v2 BM=128 realistic"; probe /tmp/vein-m128.gguf blk.0.ffn_gate_exps.weight 64 2 2 2 128; \
+      echo "== v2 BM=256 realistic"; probe /tmp/vein-m256.gguf blk.0.ffn_gate_exps.weight 64 2 2 2 256; \
+      echo "== v1 BM=64 boundary corpus (scales 1008x f16 max, expected to fail)"; \
+      probe /tmp/vein-fuzz.gguf blk.0.ffn_gate_exps.weight 64 2 2 1 64 || true'
+
+# Sweep the routed kernel across the widths vein runs (K = 256..8192) and
+# require every one to pass the derived gate: the hardware version of the
+# link-5 headroom claim.
+routed-widths-remote host="fram":
+    rsync -a --exclude=.git ./ "{{host}}:vein/"
+    ssh "{{host}}" 'cd vein && export PATH=$HOME/.blood/bin:$PATH; \
+      icd=$(nix build --no-link --print-out-paths "nixpkgs#mesa^out")/share/vulkan/icd.d/radeon_icd.x86_64.json; \
+      test -x $HOME/vein-radv/vein || { echo "no runner: run just routed-probe-remote first" >&2; exit 2; }; \
+      fail=0; \
+      for k in 256 512 1024 2048 4096 5632 8192; do \
+        python3 tools/synth_routed_gguf.py --out /tmp/vein-w$k.gguf --k $k --corpus realistic >/dev/null; \
+        line=$(VK_ICD_FILENAMES=$icd $HOME/vein-radv/vein routed-probe /tmp/vein-w$k.gguf blk.0.ffn_gate_exps.weight 64 2 2 1 64 2>/dev/null | grep "check:"); \
+        echo "k=$k $line"; \
+        case "$line" in *PASS*) ;; *) fail=1;; esac; \
+      done; \
+      test $fail -eq 0 && echo "all widths pass the derived gate"'
+
+# Run the cooperative (Vulkan SPIR-V) kernels on a remote GPU through RADV,
+# i.e. the Vulkan lowering on hardware rather than on lavapipe.
+kernels-verify-vulkan-remote host="fram":
+    rsync -a --exclude=.git ./ "{{host}}:vein/"
+    ssh "{{host}}" 'cd vein && export PATH="$HOME/.blood/bin:$PATH" && blood_gpu/verify_radv.sh "$HOME/vein-radv"'
+
 # Rebuild every checked-in GLSL compute shader and fail if any checked-in SPIR-V drifted.
 shaders:
     out=$(mktemp -d -t vein-shaders.XXXXXX) && trap 'rm -rf "$out"' EXIT && shaders/build.sh "$out" >/dev/null && for f in shaders/*.spv; do cmp -s "$f" "$out/${f##*/}" || { echo "shader out of sync: $f (rebuild with shaders/build.sh)" >&2; exit 1; }; done
@@ -196,7 +256,26 @@ check-metal:
 	out=$(mktemp -d -t vein-metal.XXXXXX) && trap 'rm -rf "$out"' EXIT && \
 	xcrun clang -fobjc-arc -O1 -Wno-gnu-folding-constant -framework Foundation -framework Metal tools/metal_check.m -o "$out/metal-check" && \
 	"$out/metal-check" shaders/mac && \
-	xcrun -sdk macosx metal -fno-fast-math -c shaders/mac/muse.metal -o "$out/muse.air"
+	xcrun -sdk macosx metal -fno-fast-math -c shaders/mac/muse.metal -o "$out/muse.air" && \
+	xcrun -sdk macosx metal -fno-fast-math -c shaders/mac/muse_dflash.metal -o "$out/muse_dflash.air"
+
+# macOS: prove the threadgroup reductions are invariant to simdgroup skew.
+# Runs every two-phase reduction (the Gemma-4 and Qwen router top-k kernels) with
+# the odd simdgroups delayed after each barrier, and requires the result not to
+# move. --self-test also deletes a real barrier and requires the probe to catch
+# it, which is what makes a pass meaningful: an ordinary parity run cannot see a
+# missing barrier at all. No model file needed.
+metal-race-probe:
+	@if [ "$(uname -s)" != "Darwin" ]; then echo "metal-race-probe: macOS only, skipped"; exit 0; fi; \
+	python3 tools/metal_race_probe.py --self-test
+
+# Static companion to metal-race-probe: list every threadgroup slot whose access
+# direction flips between two different thread sets with no barrier in between,
+# which is where a two-phase reduction has to be checked by eye. Reads the
+# shaders as text, so it runs on any host in milliseconds and needs no GPU.
+# Reviewed-safe sites are named with their reason in the script's REVIEWED map.
+shaders-reduction-audit:
+    python3 tools/shaders_reduction_audit.py
 
 # Manifest a classical auto-tuner consumes: tiers, domains, derived geometry, predicates.
 space-manifest kernel target="rocm:gfx1151":
@@ -209,6 +288,18 @@ space-feasible kernel target="rocm:gfx1151":
 space-sweep kernel *args:
     python3 tools/vein_tune.py sweep {{kernel}} {{args}}
 
+# Fail when the host routes a call to a Blood kernel that is slower than the Gufo
+# kernel it replaces, and prove each switched-off kernel would be caught.
+# Needs an idle gfx1151 GPU, the pure-Blood kernels and gufo_host/build.sh output.
+routes-verify kernels host:
+    blood_gpu/verify_routes.sh {{kernels}} {{host}}
+
+# Copy the tree to a temp directory on the host and build both sides in it, so the
+# host's own checkouts and kernel directories are left alone.
+# The same check on a remote gfx1151 host (default: fram):
+routes-verify-remote host="fram":
+    blood_gpu/verify_routes_remote.sh {{host}}
+
 # Run every feasible SPIR-V variant on a Vulkan device and compare bit for bit with
 # the CPU (macOS: Mesa KosmicKrisp from Nix; elsewhere set VK_DRIVER_FILES to choose).
 # On a gfx1151 host: just space-verify f32gemm --target rocm:gfx1151 --bench
@@ -219,4 +310,4 @@ space-verify kernel="f32gemm" *args:
 space-lint kernel="f32gemm":
     python3 tools/vein_tune.py lint {{kernel}}
 
-ci: check test test-native kernels shaders check-metal check-cpp
+ci: check test test-native kernels shaders check-metal metal-race-probe shaders-reduction-audit check-cpp

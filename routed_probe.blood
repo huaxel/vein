@@ -26,6 +26,10 @@ pub struct RoutedReport {
     pub tflops: Vec<f64>,
     pub checked: u64,
     pub failed: u64,
+    /// Sampled outputs that were not finite. A NaN never exceeds the running
+    /// max below, so without this counter a run can fail while reporting a
+    /// reassuring max |err|/sum|wx|.
+    pub nonfinite: u64,
     pub max_err_over_mag: f64,
     pub w_bytes: f64,
     pub x_bytes: f64,
@@ -157,6 +161,7 @@ pub fn run_routed_probe(gguf: str, tensor_name: str, tokens: u64, top_k: u64, se
     let y = std.ffi.Ptr<f32>.from_raw(yb.mapped)
     let checked: u64 = 0
     let failed: u64 = 0
+    let nonfinite: u64 = 0
     let worst = 0.0
     let vs = seed ^ 0xC4ECu64
     while checked < 512 {
@@ -171,6 +176,10 @@ pub fn run_routed_probe(gguf: str, tensor_name: str, tokens: u64, top_k: u64, se
         let e = routes.tile_expert[c / tile].to_u64()
         let (reference, mag) = vein.gguf_quant.q4k_row_dot_abs(weights, e * expert_stride + feat * row_stride, x_bits, tok.to_u64() * k, k)?
         let gpu = y.read_at(c * m + feat).to_f64()
+        // f32 range check, spelled out because std has no is_finite here.
+        if !(gpu == gpu) || gpu > 3.4028235e38 || gpu < -3.4028235e38 {
+            nonfinite += 1
+        }
         if !vein.gguf_quant.routed_ok(gpu, reference, mag) {
             failed += 1
         }
@@ -207,6 +216,7 @@ pub fn run_routed_probe(gguf: str, tensor_name: str, tokens: u64, top_k: u64, se
         tflops: tf,
         checked,
         failed,
+        nonfinite,
         max_err_over_mag: worst,
         w_bytes,
         x_bytes,
@@ -278,6 +288,10 @@ pub fn routed_report_text(r: RoutedReport) -> str {
     out.push_u64(r.checked)
     out.push(" within tolerance, max |err|/sum|wx| = ")
     std.text.push_f64(mut out, r.max_err_over_mag, 8u8)
+    if r.nonfinite > 0u64 {
+        out.push(", non-finite ")
+        out.push_u64(r.nonfinite)
+    }
     out.push(if r.failed == 0 { " PASS\n" } else { " FAIL\n" })
     out
 }

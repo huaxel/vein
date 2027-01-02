@@ -187,6 +187,70 @@ scope, measurement, guardrails) is in
 [`docs/mac-experiments.md`](docs/mac-experiments.md). Keep the GPU-free
 `just ci` gate green.
 
+- **Qwen prefill reproducibility (FIXED 2027-01-01):** the router select
+  kernels (q_router_select_batch and q_router_select in
+  shaders/mac/qwen.metal) read the max out of threadgroup slot red[0]
+  with no barrier before the exp-sum phase reused that slot, so a fast
+  simdgroup could overwrite it and a slower thread normalised its routing
+  weights by a partial sum (measured 0.127-0.171 swings on one row, one
+  slot collapsing to ~1e-6); candidates were also retired through a
+  per-thread register mutated in a divergent branch. That made prefill
+  logits differ on every element at N>=128 (N=512: max 0.263, mean
+  0.042) while N=32/64, decode-only qwen gen and VEIN_PREFILL=0 were
+  reproducible. Fixed with the missing barriers, a threadgroup candidate
+  array, retiring the winner through it, and taking the winner weight
+  from the logits array. After the fix N=128/512/600 are bit-identical
+  across runs; N=512 top-1 unchanged, top-10 10/10 vs the pre-fix build
+  (logit MAE 0.034, the old run-to-run spread), greedy output identical
+  16/16. Regression gates: the model-free determinism cases in
+  tools/metal_check.m (just check-metal), including a normalized
+  descending top-k assertion that fails on the partial-sum bug. Still to
+  do: the same two-run check for Gemma-4 and on the servers (cold vs
+  cached-prefix).
+
+- **Mac servers ignore `cache_prompt: false` (open, small):** a second
+  identical request reported `cache_n=1239` with `cache_prompt` false, so
+  a client that asks for a cold run gets a prefix hit. llama.cpp honours
+  the flag; either implement it or document that the Mac servers always
+  reuse a matching prefix.
+
+- **Muse adaptive pacing (open, risk):** `MdPace` in `muse_dflash.blood`
+  switches between speculative rounds and plain decode from measured time per
+  token. `muse_verify` runs half-precision GEMMs and plain decode runs f32
+  GEMVs, so a near-tie between the two estimates can pick a different token for
+  the same prompt. Not seen in practice, and nothing forces the mode for a
+  comparison. Check greedy parity (forced-plain, forced-speculative, adaptive)
+  before quoting Muse determinism, and consider pinning the mode for
+  reproducibility runs.
+
+- **Mac server `timings` (done, one wire check outstanding):** both Mac
+  servers report the llama.cpp fields `cache_n`, `prompt_n`, `prompt_ms`,
+  `prompt_per_second`, `predicted_n`, `predicted_ms` and
+  `predicted_per_second` on their JSON responses and on the streaming final
+  chunk, which previously carried no timings at all. `prompt_ns` is measured
+  around the prefill call and `decode_ns` from the end of prefill to the last
+  token, so client wall time minus `prompt_ms + predicted_ms` is the request
+  overhead that client-side SSE timing used to hide.
+
+  Qwen fills them on chat and completions, streaming and not. Gemma4 fills them
+  on its single-request chat and completion JSON, its plain streaming path, its
+  constrained path, its DFlash/MTP path (`gemma4_spec_run` and
+  `gemma4_spec_run_sampled`) and the batched slot path. A batched slot is
+  charged the whole decode step it waited on, so its `predicted_ms` is the sum
+  of the steps it took part in and excludes polling between steps. The Anthropic
+  `/v1/messages` shapes report token usage only, because that schema has no
+  timings object.
+
+  Verified by unit tests in `serve_common.blood` for the payload builders and
+  the rate writer, and by two native tests that write a Gemma4 sink through a
+  socket pair and read the frames back. `tools/server_protocol_test.py` now
+  requires all seven fields on the host server's JSON and streaming final
+  frames. The host's `prompt_per_second` was added at the same time so the two
+  engines list the same fields. Still open: no request has been made against a
+  running Gemma4 server and read back, because that needs the model loaded on a
+  quiet host. The sink tests cover the frames, not the prompt and decode clocks
+  that feed them.
+
 - **Gemma-4 pp512 gap vs oMLX:** vein paired profile improved from 478.1 to
   460.9 ms (~3.7% tps, ~1105-1110 t/s in quiet windows) vs oMLX 1051 avg
   (1167 warmed); dense/MoE kernels are near the fp16 TensorOps limit with the
@@ -631,6 +695,11 @@ Design, measured results and limits in
   Padding the staged W rows by one slot (`w_pad`, on by default) avoids a
   shared-memory bank conflict and makes the default 3.4-3.8x faster at the two larger
   bench shapes. `f32gemm` is a probe, so this does not change model speed.
+- **Measured — keep 16x16:** all 8 configurations are bit-exact on gfx1151, and
+  every larger tile is slower at all three bench shapes. The earlier 4x reading for
+  32x32 was the unpadded kernel; with `w_pad=1` it is 0.78 at 64x64x64 and 0.95-0.99
+  at the two larger shapes, still behind the padded 16x16 default. More tile sizes
+  for this kernel are not worth pursuing without a structural change.
 - **Repeated 2027-01-01 on a quiet host** (`llama-server` gone, GTT 1.0 GB, load
   1.1-2.0): every `f32gemm` and `f16gemm_wmma` ratio reproduced within its `A/A` spread,
   no disagreement over 0.03. The box still ran `tts-server`, so an isolated machine is
@@ -639,8 +708,8 @@ Design, measured results and limits in
   kernel (`w_pad=1`) and the rest of the table pass on the M5 over Vulkan: all 16
   feasible configurations, 80 shape cases, the short-grid control caught (run from
   a copy of this worktree with `python3 tools/vein_tune.py verify f32gemm`).
-- **Open — promotion check:** have `vein-verify` refuse a tuned variant that has not
-  passed `space-verify` on its target.
+- **Open — promotion gate:** have `vein-verify` refuse a tuned variant that has not
+  passed `just space-verify <kernel> --target rocm:gfx1151`.
 - **Fixed 2027-01-01 — toolchain mix.** `vein_tune.py` paired a PATH `clang` with
   whatever `ld.lld` was on PATH, and the linker decides the emitted kernel (49 VGPRs
   with LLD 22.1.8, 33 with 23.1.7 for one configuration). Discovery now keeps the linker
@@ -683,9 +752,39 @@ Design, measured results and limits in
   model-level speedup has not been measured here because the 34 GB Qwen4 weights
   do not fit in GTT. The SPIR-V target also needs a runner before the space
   claims it.
-- **Open — production adoption:** the remaining weight-bearing kernels
-  (`bf16gemm_wmma`, `w8a8gemm_wmma`) still need their tier-1 knobs; they need WMMA
-  fragment shaping per tile, not just index arithmetic.
+- **Open — production adoption:** start with `hcmix_to`. `bf16gemm_wmma` is not
+  launched by the host. Blood's `hcmix_to` takes 1.4-1.8x Gufo's time, so the host
+  defaults to Gufo (table in `gufo_host/README.md`). A 64-hidden tile with Gufo's
+  prefetch and launch order was bit-identical and 11-18% faster, still 1.3-1.6x
+  Gufo's time. Cheaper division, LDS bank-free strides, two K blocks per barrier
+  and larger token groups did not help; LDS-only fences gave 1-3%.
+  The tier-1 knobs for `bf16gemm_wmma` and `w8a8gemm_wmma` are still missing.
+- **Measured — dense routing reverted:** Blood `w8a8gemm_wmma`
+  (`gk_dense_q8`) and Blood `q8f16reg_wmma` (`gk_dense_f16`) had been on by default
+  since the 2026-12-30 merges. Timed through `gk_*` on Qwen4 shapes, they spend
+  0.54-1.07 of Gufo's time depending on batch and shape, worst at 128-1,024
+  tokens. Both now use Gufo by default (`VEIN_BLOOD_W8A8`,
+  `VEIN_BLOOD_DENSEF16` opt in); only the padded `mix_out` dense_f16 path from
+  1,024 tokens stays on Blood, where it is 1.09-1.14x. Table in
+  `gufo_host/README.md`, "Blood or Gufo per call".
+- **Landed 2027-01-01 — route speed check:** `just routes-verify`
+  (`blood_gpu/verify_routes.sh`, `blood_gpu/native/route_bench.cpp`) times every
+  `gk_*` call the host can route twice, against the Gufo function behind it, in
+  interleaved ABBA rounds, and fails when the default is slower (median and
+  upper quartile under 0.97), when the outputs differ by more than 1% of the peak
+  value, when a call that should use Blood has it declined, or when the A/A
+  control is more than 3% from 1, which means the run cannot judge anything. Each kernel kept off for being slower is turned
+  back on with its opt-in and must be caught, so the lane cannot pass by grading
+  Gufo. 50 cases pass on gfx1151 with three controls caught.
+- **Measured — the shorter batches too:** one 512-row slice (the server's
+  `PREFILL_SLICE`) takes 188.9 ms with Gufo answering against 189.3 ms with Blood
+  everywhere, a 1,024-row pass 332.9 against 327.0 ms, and a 4,096-token prefill
+  1,150.4 against 1,156.7 ms (medians of three alternating runs each; single-run
+  spread 3% at 4,096 tokens). Only the 512-row pass separates, and by 0.2%. The
+  logits hash was identical either way. So this is a guard against a slower
+  default, not a speedup: the affected calls are 10-20% slower on Blood at short
+  batches, but at these sizes they are a minority of the pass and both kernels
+  are bound by reading the weights.
 - **Open — Metal and SPIR-V tiers:** Blood has no Metal/AIR backend, so Metal
   needs generated MSL with `[[function_constant]]` declarations; the SPIR-V path
   re-specializes per config today and has no `OpSpecConstant` plumbing. The

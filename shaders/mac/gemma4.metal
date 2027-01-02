@@ -166,6 +166,8 @@ kernel void attention_decode(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float new_m = max(m_run, red[0]);
+        // The sum phase below reuses red[]; finish reading the max first.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         float sum = 0.0f;
         for (uint j = tid; j < tile_n; j += 256u) {
             const float e = exp(scores[j] - new_m);
@@ -1329,6 +1331,11 @@ kernel void router_select(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     mx = redv[0];
+    // Every thread must have copied the max out of redv[0] before the sum phase
+    // writes partial sums into the same slot, or a simdgroup that runs ahead
+    // makes the others exponentiate against a partial sum. The Qwen router had
+    // this exact shape and produced different prefill logits on every run.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     const float e = (tid < p.n_expert) ? exp(v - mx) : 0.0f;
     float sum = simd_sum(e);
     if (lane == 0u) redv[sg] = sum;
@@ -1340,6 +1347,9 @@ kernel void router_select(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float invsum = 1.0f / redv[0];
+    // Same hazard as above: the top-k loop below writes redv[sg], so no thread
+    // may still be reading redv[0].
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float val = (tid < p.n_expert) ? e * invsum : -INFINITY;
     uint idx = tid;
     const uint top_k = p.top_k;
@@ -1372,6 +1382,8 @@ kernel void router_select(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (idx == redi[0]) val = -INFINITY;
+        // The next iteration writes redi[sg]; finish reading redi[0] first.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) {
         float wsum = 0.0f;

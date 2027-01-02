@@ -443,6 +443,583 @@ static int check_qwen_gemv(id<MTLLibrary> lib, id<MTLCommandQueue> q, char *err,
     return 0;
 }
 
+struct QGemmDetParams { uint32_t M, N, K, row_stride; };
+
+// Every prefill layer runs this batched Q4_0 projection, so it has to be a pure
+// function of its inputs: two dispatches of the same buffers must agree bit for
+// bit, and so must a repeat encoded into one command buffer the way a layer's
+// dispatches are.
+static int check_qwen_gemm_determinism(id<MTLLibrary> lib, id<MTLCommandQueue> q,
+                                      char *err, size_t errlen) {
+    id<MTLComputePipelineState> p = make_pipe(lib, @"q_gemm_q4_tensor", err, errlen);
+    if (!p) return 1;
+    const uint32_t shapes[3][2] = { { 512u, 1024u }, { 4096u, 2048u }, { 8192u, 2816u } };
+    for (int si = 0; si < 3; ++si) {
+    const uint32_t M = shapes[si][0], K = shapes[si][1], T = 128;
+    const uint32_t nb = K / 32u, rs = nb * 18u;
+    id<MTLBuffer> W = buf((size_t)M * rs);
+    id<MTLBuffer> X = buf((size_t)T * K * 2);
+    id<MTLBuffer> Y1 = buf((size_t)T * M * 4);
+    id<MTLBuffer> Y2 = buf((size_t)T * M * 4);
+    if (!W || !X || !Y1 || !Y2) { snprintf(err, errlen, "allocation failed"); return 1; }
+    uint8_t *w = W.contents;
+    srand(7);
+    for (uint32_t r = 0; r < M; ++r) {
+        uint8_t *row = w + (size_t)r * rs;
+        for (uint32_t b = 0; b < nb; ++b) {
+            uint8_t *qs = row + (size_t)b * 16u;
+            for (uint32_t i = 0; i < 16u; ++i) qs[i] = (uint8_t)rand();
+            __fp16 d = (__fp16)(0.002f * (1 + rand() % 10));
+            memcpy(row + (size_t)nb * 16u + (size_t)b * 2u, &d, 2);
+        }
+    }
+    __fp16 *xh = X.contents;
+    for (size_t i = 0; i < (size_t)T * K; ++i)
+        xh[i] = (__fp16)(((int)(rand() % 2001) - 1000) / 1000.0f);
+    struct QGemmDetParams pp = { M, T, K, rs };
+    const uint32_t gx = (M + 63u) / 64u;
+    const size_t bytes = (size_t)T * M * 4;
+    float *ref = malloc(bytes);
+    if (!ref) { snprintf(err, errlen, "allocation failed"); return 1; }
+    dispatch3d(q, p, @[W, X, Y1], &pp, sizeof(pp), gx, 1, 1, 128, err, errlen);
+    if (err[0]) { free(ref); return 1; }
+    memcpy(ref, Y1.contents, bytes);
+    dispatch3d(q, p, @[W, X, Y2], &pp, sizeof(pp), gx, 1, 1, 128, err, errlen);
+    if (err[0]) { free(ref); return 1; }
+    uint32_t dirty = 0;
+    const float *y2 = Y2.contents;
+    for (size_t i = 0; i < (size_t)T * M; ++i) if (memcmp(&ref[i], &y2[i], 4)) ++dirty;
+    if (dirty) {
+        snprintf(err, errlen,
+                 "q_gemm_q4_tensor is not reproducible: %u of %zu outputs differ "
+                 "between two identical dispatches", dirty, (size_t)T * M);
+        free(ref);
+        return 1;
+    }
+    // Repeat inside one command buffer, as a layer's dispatches are encoded.
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:p];
+    [enc setBuffer:W offset:0 atIndex:0];
+    [enc setBuffer:X offset:0 atIndex:1];
+    [enc setBuffer:Y1 offset:0 atIndex:2];
+    [enc setBytes:&pp length:sizeof(pp) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    dirty = 0;
+    const float *y1 = Y1.contents;
+    for (size_t i = 0; i < (size_t)T * M; ++i) if (memcmp(&ref[i], &y1[i], 4)) ++dirty;
+    if (dirty) {
+        snprintf(err, errlen,
+                 "q_gemm_q4_tensor is not reproducible within one command "
+                 "buffer at M=%u K=%u: %u of %zu outputs differ", M, K, dirty,
+                 (size_t)T * M);
+        free(ref);
+        return 1;
+    }
+    free(ref);
+    }
+    return 0;
+}
+
+// Dispatch the same buffers twice and require bit-identical output. Grouped
+// kernels on this GPU must be a pure function of their inputs: the engine runs
+// them in one command buffer per chunk, and a threadgroup-order dependence
+// makes prefill logits irreproducible.
+static int check_twice(id<MTLCommandQueue> q, id<MTLComputePipelineState> p,
+                       NSArray<id<MTLBuffer>> *bufs, void *params, size_t plen,
+                       uint32_t gx, uint32_t gy, uint32_t tx, int out_index,
+                       size_t out_bytes, const char *what, char *err, size_t errlen) {
+    id<MTLBuffer> out = bufs[out_index];
+    dispatch3d(q, p, bufs, params, plen, gx, gy, 1, tx, err, errlen);
+    if (err[0]) return 1;
+    void *ref = malloc(out_bytes);
+    if (!ref) { snprintf(err, errlen, "allocation failed"); return 1; }
+    memcpy(ref, out.contents, out_bytes);
+    dispatch3d(q, p, bufs, params, plen, gx, gy, 1, tx, err, errlen);
+    if (err[0]) { free(ref); return 1; }
+    const unsigned char *got = out.contents;
+    const unsigned char *want = ref;
+    size_t bad = 0;
+    for (size_t i = 0; i < out_bytes; i += 4)
+        if (memcmp(want + i, got + i, 4)) ++bad;
+    free(ref);
+    if (bad) {
+        snprintf(err, errlen, "%s is not reproducible: %zu of %zu floats differ "
+                 "between two identical dispatches", what, bad, out_bytes / 4);
+        return 1;
+    }
+    return 0;
+}
+
+// Gemma-4 router: 128 experts, one per thread across four simdgroups, top-k by
+// warp reduction. Every thread reads redv[0] to get the max before the exp-sum
+// phase reuses that slot, so the two phases need a barrier between them — the
+// same shape that made Qwen prefill differ on every logit on 2027-01-01.
+static int check_gemma4_router(id<MTLLibrary> lib, id<MTLCommandQueue> q,
+                               char *err, size_t errlen) {
+    id<MTLComputePipelineState> p = make_pipe(lib, @"router_select", err, errlen);
+    if (!p) return 1;
+    const uint32_t E = 128, K = 4;
+    id<MTLBuffer> lg = buf((size_t)E * 4);
+    id<MTLBuffer> ids = buf((size_t)K * 4);
+    id<MTLBuffer> wts = buf((size_t)K * 4);
+    if (!lg || !ids || !wts) { snprintf(err, errlen, "allocation failed"); return 1; }
+    srand(43);
+    float *lp = lg.contents;
+    for (uint32_t i = 0; i < E; ++i) lp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+    // A near-tie makes the retirement order and the top-k weights observable.
+    lp[7] = 0.5f;
+    lp[19] = 0.5f;
+    struct { uint32_t n_expert, top_k, pad0, pad1; } pp = { E, K, 0, 0 };
+    NSArray *bufs = @[ lg, ids, wts ];
+    if (check_twice(q, p, bufs, &pp, sizeof(pp), 1, 1, 128, 2, (size_t)K * 4,
+                    "gemma4 router_select weights", err, errlen)) return 1;
+    if (check_twice(q, p, bufs, &pp, sizeof(pp), 1, 1, 128, 1, (size_t)K * 4,
+                    "gemma4 router_select ids", err, errlen)) return 1;
+    // Weights must be a normalized descending top-k, with distinct experts.
+    {
+        const float *gw = wts.contents;
+        float sum = 0.0f;
+        for (uint32_t k = 0; k < K; ++k) {
+            sum += gw[k];
+            if (k && gw[k] > gw[k - 1] + 1e-6f) {
+                snprintf(err, errlen, "gemma4 router_select weights are not descending");
+                return 1;
+            }
+        }
+        if (fabsf(sum - 1.0f) > 1e-4f) {
+            snprintf(err, errlen, "gemma4 router_select weights sum to %.6g", sum);
+            return 1;
+        }
+    }
+    {
+        const uint32_t *gi = ids.contents;
+        for (uint32_t a = 0; a < K; ++a)
+            for (uint32_t b = a + 1; b < K; ++b)
+                if (gi[a] == gi[b]) {
+                    snprintf(err, errlen, "gemma4 router_select picked expert %u twice", gi[a]);
+                    return 1;
+                }
+        for (uint32_t k = 0; k < K; ++k)
+            if (gi[k] >= E) {
+                snprintf(err, errlen, "gemma4 router_select picked expert %u of %u", gi[k], E);
+                return 1;
+            }
+    }
+    return 0;
+}
+
+static int check_qwen_batch_determinism(id<MTLLibrary> lib, id<MTLCommandQueue> q,
+                                        char *err, size_t errlen) {
+    // GDN recurrence: 32 value heads sharing 16 key heads, T=128 rows.
+    {
+        id<MTLComputePipelineState> p = make_pipe(lib, @"q_gdn_step_batch", err, errlen);
+        if (!p) return 1;
+        const uint32_t HV = 32, HK = 16, HD = 128, T = 128;
+        const uint32_t qk_dim = HK * HD, vdim = HV * HD;
+        id<MTLBuffer> qn = buf((size_t)T * qk_dim * 4);
+        id<MTLBuffer> kn = buf((size_t)T * qk_dim * 4);
+        id<MTLBuffer> v = buf((size_t)T * vdim * 4);
+        id<MTLBuffer> beta = buf((size_t)T * HV * 4);
+        id<MTLBuffer> gate = buf((size_t)T * HV * 4);
+        id<MTLBuffer> sin = buf((size_t)HV * HD * HD * 2);
+        id<MTLBuffer> out = buf((size_t)T * vdim * 4);
+        id<MTLBuffer> sout = buf((size_t)HV * HD * HD * 2);
+        if (!qn || !kn || !v || !beta || !gate || !sin || !out || !sout) {
+            snprintf(err, errlen, "allocation failed"); return 1;
+        }
+        srand(11);
+        float *qnp = qn.contents, *knp = kn.contents, *vp = v.contents;
+        for (size_t i = 0; i < (size_t)T * qk_dim; ++i) {
+            qnp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+            knp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        }
+        for (size_t i = 0; i < (size_t)T * vdim; ++i) vp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        float *bp = beta.contents, *gp = gate.contents;
+        for (size_t i = 0; i < (size_t)T * HV; ++i) {
+            bp[i] = 0.5f + 0.001f * (rand() % 100);
+            gp[i] = -0.05f * (rand() % 100);
+        }
+        __fp16 *sp = sin.contents;
+        for (size_t i = 0; i < (size_t)HV * HD * HD; ++i)
+            sp[i] = (__fp16)(((int)(rand() % 201) - 100) / 1000.0f);
+        struct { uint32_t n_v_heads, n_k_heads, head_dim; float scale; uint32_t T,
+                 qk_dim, v_stride, out_stride, snap_layer, snap_tstride,
+                 snap_lstride, snap_on; } pp =
+            { HV, HK, HD, 0.088388347f, T, qk_dim, vdim, vdim, 0, 0, 0, 0 };
+        NSArray *bufs = @[ qn, kn, v, beta, gate, sin, out, sout ];
+        if (check_twice(q, p, bufs, &pp, sizeof(pp), HV, 1, 512, 6,
+                        (size_t)T * vdim * 4, "q_gdn_step_batch", err, errlen)) return 1;
+        if (check_twice(q, p, bufs, &pp, sizeof(pp), HV, 1, 512, 7,
+                        (size_t)HV * HD * HD * 2, "q_gdn_step_batch state", err, errlen)) return 1;
+    }
+    // Per-head L2 normalization over a q/k/v projection.
+    {
+        id<MTLComputePipelineState> p = make_pipe(lib, @"q_l2_heads_batch", err, errlen);
+        if (!p) return 1;
+        const uint32_t HK = 16, HD = 128, T = 128;
+        const uint32_t qk_dim = HK * HD;
+        const uint32_t stride = (qk_dim * 2 + HK * HD * 2);
+        id<MTLBuffer> qkv = buf((size_t)T * stride * 4);
+        id<MTLBuffer> qn = buf((size_t)T * qk_dim * 4);
+        id<MTLBuffer> kn = buf((size_t)T * qk_dim * 4);
+        if (!qkv || !qn || !kn) { snprintf(err, errlen, "allocation failed"); return 1; }
+        srand(13);
+        float *xp = qkv.contents;
+        for (size_t i = 0; i < (size_t)T * stride; ++i) xp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        struct { uint32_t n_heads, head_dim; float eps; uint32_t T, qkv_stride, qk_dim; } pp =
+            { HK, HD, 1e-6f, T, stride, qk_dim };
+        NSArray *bufs = @[ qkv, qn, kn ];
+        if (check_twice(q, p, bufs, &pp, sizeof(pp), HK, T, 128, 1,
+                        (size_t)T * qk_dim * 4, "q_l2_heads_batch", err, errlen)) return 1;
+    }
+    // Residual add + RMSNorm + half copy: in-place on x, so restore it between
+    // passes like the finish epilogue.
+    {
+        id<MTLComputePipelineState> p = make_pipe(lib, @"q_rmsnorm_add_batch_h", err, errlen);
+        if (!p) return 1;
+        const uint32_t N = 2048, T = 128;
+        id<MTLBuffer> x = buf((size_t)T * N * 4);
+        id<MTLBuffer> res = buf((size_t)T * N * 4);
+        id<MTLBuffer> w = buf((size_t)N * 4);
+        id<MTLBuffer> yn = buf((size_t)T * N * 4);
+        id<MTLBuffer> yh = buf((size_t)T * N * 2);
+        if (!x || !res || !w || !yn || !yh) { snprintf(err, errlen, "allocation failed"); return 1; }
+        srand(31);
+        float *xp = x.contents, *rp = res.contents, *wp = w.contents;
+        for (size_t i = 0; i < (size_t)T * N; ++i) {
+            xp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+            rp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        }
+        for (size_t i = 0; i < (size_t)N; ++i) wp[i] = 0.5f + 0.001f * (rand() % 100);
+        struct { uint32_t n; float eps; uint32_t pad; } pp = { N, 1e-6f, 0 };
+        NSArray *bufs = @[ x, res, w, yn, yh ];
+        const size_t xbytes = (size_t)T * N * 4;
+        float *pristine = malloc(xbytes), *snap = malloc(xbytes);
+        if (!pristine || !snap) { free(pristine); free(snap); snprintf(err, errlen, "allocation failed"); return 1; }
+        memcpy(pristine, x.contents, xbytes);
+        dispatch3d(q, p, bufs, &pp, sizeof(pp), T, 1, 1, 256, err, errlen);
+        if (err[0]) { free(pristine); free(snap); return 1; }
+        memcpy(snap, yn.contents, xbytes);
+        memcpy(x.contents, pristine, xbytes);
+        dispatch3d(q, p, bufs, &pp, sizeof(pp), T, 1, 1, 256, err, errlen);
+        if (err[0]) { free(pristine); free(snap); return 1; }
+        size_t bad = 0;
+        for (size_t i = 0; i < (size_t)T * N; ++i)
+            if (memcmp(&snap[i], &((const float *)yn.contents)[i], 4)) ++bad;
+        free(pristine); free(snap);
+        if (bad) {
+            snprintf(err, errlen, "q_rmsnorm_add_batch_h is not reproducible: %zu of "
+                     "%zu floats differ", bad, (size_t)T * N);
+            return 1;
+        }
+    }
+    // Router half-precision projection (TensorOps).
+    {
+        id<MTLComputePipelineState> p = make_pipe(lib, @"q_gemm_half_tensor", err, errlen);
+        if (!p) return 1;
+        const uint32_t M = 256, K = 2048, T = 128;
+        id<MTLBuffer> W = buf((size_t)M * K * 2);
+        id<MTLBuffer> X = buf((size_t)T * K * 2);
+        id<MTLBuffer> Y = buf((size_t)T * M * 4);
+        if (!W || !X || !Y) { snprintf(err, errlen, "allocation failed"); return 1; }
+        srand(37);
+        __fp16 *wp = W.contents, *xph = X.contents;
+        for (size_t i = 0; i < (size_t)M * K; ++i) wp[i] = (__fp16)(((int)(rand() % 2001) - 1000) / 1000.0f);
+        for (size_t i = 0; i < (size_t)T * K; ++i) xph[i] = (__fp16)(((int)(rand() % 2001) - 1000) / 1000.0f);
+        struct { uint32_t M, N, K, row_stride; } pp = { M, T, K, K };
+        NSArray *bufs = @[ W, X, Y ];
+        if (check_twice(q, p, bufs, &pp, sizeof(pp), (M + 63u) / 64u,
+                        (T + 127u) / 128u, 128, 2, (size_t)T * M * 4,
+                        "q_gemm_half_tensor", err, errlen)) return 1;
+    }
+    // Router top-k selection over 256 experts.
+    {
+        id<MTLComputePipelineState> p = make_pipe(lib, @"q_router_select_batch", err, errlen);
+        if (!p) return 1;
+        const uint32_t E = 256, K = 8, T = 128;
+        id<MTLBuffer> lg = buf((size_t)T * E * 4);
+        id<MTLBuffer> ids = buf((size_t)T * K * 4);
+        id<MTLBuffer> wts = buf((size_t)T * K * 4);
+        if (!lg || !ids || !wts) { snprintf(err, errlen, "allocation failed"); return 1; }
+        srand(41);
+        float *lp = lg.contents;
+        for (size_t i = 0; i < (size_t)T * E; ++i) lp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        struct { uint32_t n_exp, n_used, pad0, pad1; } pp = { E, K, 0, 0 };
+        NSArray *bufs = @[ lg, ids, wts ];
+        if (check_twice(q, p, bufs, &pp, sizeof(pp), T, 1, 256, 1,
+                        (size_t)T * K * 4, "q_router_select_batch ids", err, errlen)) return 1;
+        // The weights must be a normalized, descending top-k: a partial-sum
+        // normalisation (the old missing-barrier bug) breaks the sum.
+        {
+            const float *gw = wts.contents;
+            for (uint32_t row = 0; row < T; ++row) {
+                float sum = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) {
+                    sum += gw[row * K + k];
+                    if (k && gw[row * K + k] > gw[row * K + k - 1] + 1e-6f) {
+                        snprintf(err, errlen, "q_router_select_batch weights are not descending in row %u", row);
+                        return 1;
+                    }
+                }
+                if (fabsf(sum - 1.0f) > 1e-4f) {
+                    snprintf(err, errlen, "q_router_select_batch weights sum to %.6g in row %u", sum, row);
+                    return 1;
+                }
+            }
+        }
+        // A repeated expert in one row means the winner's logit was not retired.
+        {
+            const uint32_t *got = ids.contents;
+            for (uint32_t row = 0; row < T; ++row) {
+                for (uint32_t a = 0; a < K; ++a) {
+                    for (uint32_t b = a + 1; b < K; ++b) {
+                        if (got[row * K + a] == got[row * K + b]) {
+                            snprintf(err, errlen, "q_router_select_batch picked expert "
+                                     "%u twice in row %u", got[row * K + a], row);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Compare the weights directly so a mismatch shows which rows moved.
+        dispatch3d(q, p, bufs, &pp, sizeof(pp), T, 1, 1, 256, err, errlen);
+        if (err[0]) return 1;
+        float *first = malloc((size_t)T * K * 4);
+        if (!first) { snprintf(err, errlen, "allocation failed"); return 1; }
+        memcpy(first, wts.contents, (size_t)T * K * 4);
+        dispatch3d(q, p, bufs, &pp, sizeof(pp), T, 1, 1, 256, err, errlen);
+        if (err[0]) { free(first); return 1; }
+        const float *second = wts.contents;
+        size_t bad = 0;
+        for (size_t i = 0; i < (size_t)T * K; ++i) {
+            if (memcmp(&first[i], &second[i], 4)) {
+                if (bad < 4)
+                    fprintf(stderr, "router wts[%zu] (row %zu k %zu): %.9g vs %.9g\n",
+                            i, i / K, i % K, first[i], second[i]);
+                ++bad;
+            }
+        }
+        free(first);
+        if (bad) {
+            snprintf(err, errlen, "q_router_select_batch wts is not reproducible: "
+                     "%zu of %zu floats differ", bad, (size_t)T * K);
+            return 1;
+        }
+    }
+    // Causal conv + SiLU over a chunk, with the ring state the engine keeps per
+    // layer (in and out in separate buffers, as q_prefill dispatches it).
+    {
+        id<MTLComputePipelineState> p = make_pipe(lib, @"q_conv_silu_batch", err, errlen);
+        if (!p) return 1;
+        const uint32_t N = 8192, T = 128;
+        id<MTLBuffer> proj = buf((size_t)T * N * 4);
+        id<MTLBuffer> sin = buf((size_t)3 * N * 4);
+        id<MTLBuffer> cw = buf((size_t)N * 4 * 4);
+        id<MTLBuffer> out = buf((size_t)T * N * 4);
+        id<MTLBuffer> sout = buf((size_t)3 * N * 4);
+        if (!proj || !sin || !cw || !out || !sout) { snprintf(err, errlen, "allocation failed"); return 1; }
+        srand(29);
+        float *pp2 = proj.contents, *sp = sin.contents, *wp = cw.contents;
+        for (size_t i = 0; i < (size_t)T * N; ++i) pp2[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        for (size_t i = 0; i < (size_t)3 * N; ++i) sp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        for (size_t i = 0; i < (size_t)N * 4; ++i) wp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        struct { uint32_t n, T, snap_layer, snap_tstride, snap_lstride, snap_on,
+                 pad0, pad1; } pp = { N, T, 0, 0, 0, 1, 0, 0 };
+        NSArray *bufs = @[ proj, sin, cw, out, sout ];
+        if (check_twice(q, p, bufs, &pp, sizeof(pp), (N + 255u) / 256u, 1, 256, 3,
+                        (size_t)T * N * 4, "q_conv_silu_batch", err, errlen)) return 1;
+        if (check_twice(q, p, bufs, &pp, sizeof(pp), (N + 255u) / 256u, 1, 256, 4,
+                        (size_t)3 * N * 4, "q_conv_silu_batch state", err, errlen)) return 1;
+    }
+    // RMSNorm with the half copy that every prefill GEMM consumes.
+    {
+        id<MTLComputePipelineState> p = make_pipe(lib, @"q_rmsnorm_batch_h", err, errlen);
+        if (!p) return 1;
+        const uint32_t N = 2048, T = 128;
+        id<MTLBuffer> x = buf((size_t)T * N * 4);
+        id<MTLBuffer> w = buf((size_t)N * 4);
+        id<MTLBuffer> y = buf((size_t)T * N * 4);
+        id<MTLBuffer> yh = buf((size_t)T * N * 2);
+        if (!x || !w || !y || !yh) { snprintf(err, errlen, "allocation failed"); return 1; }
+        srand(19);
+        float *xp = x.contents, *wp = w.contents;
+        for (size_t i = 0; i < (size_t)T * N; ++i) xp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        for (size_t i = 0; i < (size_t)N; ++i) wp[i] = 0.5f + 0.001f * (rand() % 100);
+        struct { uint32_t n; float eps; uint32_t pad; } pp = { N, 1e-6f, 0 };
+        NSArray *bufs = @[ x, w, y, yh ];
+        if (check_twice(q, p, bufs, &pp, sizeof(pp), T, 1, 256, 2,
+                        (size_t)T * N * 4, "q_rmsnorm_batch_h float", err, errlen)) return 1;
+        if (check_twice(q, p, bufs, &pp, sizeof(pp), T, 1, 256, 3,
+                        (size_t)T * N * 2, "q_rmsnorm_batch_h half", err, errlen)) return 1;
+    }
+    // Fused MoE combine + residual + next norm epilogue.
+    {
+        id<MTLComputePipelineState> p = make_pipe(lib, @"q_finish_ffn_batch", err, errlen);
+        if (!p) return 1;
+        const uint32_t N = 2048, T = 128;
+        id<MTLBuffer> gw = buf((size_t)N * 4);
+        id<MTLBuffer> pn = buf((size_t)T * N * 4);
+        id<MTLBuffer> mo = buf((size_t)T * N * 4);
+        id<MTLBuffer> sx = buf((size_t)T * N * 4);
+        id<MTLBuffer> xx = buf((size_t)T * N * 4);
+        if (!gw || !pn || !mo || !sx || !xx) { snprintf(err, errlen, "allocation failed"); return 1; }
+        srand(23);
+        float *a = gw.contents, *b = pn.contents, *c = mo.contents, *d = sx.contents, *e2 = xx.contents;
+        for (size_t i = 0; i < (size_t)N; ++i) a[i] = 0.5f + 0.001f * (rand() % 100);
+        for (size_t i = 0; i < (size_t)T * N; ++i) {
+            b[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+            c[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+            d[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+            e2[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        }
+        struct { uint32_t n, T, pad0, pad1; } pp = { N, T, 0, 0 };
+        NSArray *bufs = @[ gw, pn, mo, sx, xx ];
+        // x is an in-place accumulator here, so restore it between dispatches
+        // instead of running the second pass on the first pass's output.
+        const size_t xbytes = (size_t)T * N * 4;
+        float *pristine = malloc(xbytes);
+        float *snap = malloc(xbytes);
+        if (!pristine || !snap) { free(pristine); free(snap); snprintf(err, errlen, "allocation failed"); return 1; }
+        memcpy(pristine, xx.contents, xbytes);
+        dispatch3d(q, p, bufs, &pp, sizeof(pp), T, 1, 1, 256, err, errlen);
+        if (err[0]) { free(pristine); free(snap); return 1; }
+        memcpy(snap, xx.contents, xbytes);
+        memcpy(xx.contents, pristine, xbytes);
+        dispatch3d(q, p, bufs, &pp, sizeof(pp), T, 1, 1, 256, err, errlen);
+        if (err[0]) { free(pristine); free(snap); return 1; }
+        size_t bad = 0;
+        const float *got = xx.contents;
+        for (size_t i = 0; i < (size_t)T * N; ++i) if (memcmp(&snap[i], &got[i], 4)) ++bad;
+        free(pristine); free(snap);
+        if (bad) {
+            snprintf(err, errlen, "q_finish_ffn_batch is not reproducible: %zu of %zu "
+                     "floats differ", bad, (size_t)T * N);
+            return 1;
+        }
+    }
+    // F32 projection used for alpha/beta.
+    {
+        id<MTLComputePipelineState> p = make_pipe(lib, @"q_gemm_f32_batch", err, errlen);
+        if (!p) return 1;
+        const uint32_t M = 64, K = 2048, T = 128;
+        id<MTLBuffer> W = buf((size_t)M * K * 4);
+        id<MTLBuffer> X = buf((size_t)T * K * 4);
+        id<MTLBuffer> Y = buf((size_t)T * M * 4);
+        if (!W || !X || !Y) { snprintf(err, errlen, "allocation failed"); return 1; }
+        srand(17);
+        float *wp = W.contents, *xp = X.contents;
+        for (size_t i = 0; i < (size_t)M * K; ++i) wp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        for (size_t i = 0; i < (size_t)T * K; ++i) xp[i] = ((int)(rand() % 2001) - 1000) / 1000.0f;
+        struct { uint32_t M, K, T, pad; } pp = { M, K, T, 0 };
+        NSArray *bufs = @[ W, X, Y ];
+        if (check_twice(q, p, bufs, &pp, sizeof(pp), (M + 3u) / 4u, (T + 31u) / 32u,
+                        128, 2, (size_t)T * M * 4, "q_gemm_f32_batch", err, errlen)) return 1;
+    }
+    return 0;
+}
+
+// CPU softmax + top-k with the tie-break both router kernels use (larger value
+// wins, smaller index wins a tie), with the chosen weights renormalised. The
+// selection is done on the logits: softmax is monotone in the logit, so rounding
+// in the kernel's exp cannot reorder two distinct logits.
+static void cpu_router_topk(const float* logits, uint32_t n, uint32_t k,
+                            uint32_t* ids, float* wts) {
+    double p[256];
+    double mx = -INFINITY;
+    for (uint32_t i = 0; i < n; ++i)
+        if ((double)logits[i] > mx) mx = (double)logits[i];
+    double sum = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        p[i] = exp((double)logits[i] - mx);
+        sum += p[i];
+    }
+    for (uint32_t j = 0; j < k; ++j) {
+        uint32_t bi = 0;
+        bool found = false;
+        for (uint32_t i = 0; i < n; ++i) {
+            bool taken = false;
+            for (uint32_t t = 0; t < j; ++t)
+                if (ids[t] == i) { taken = true; break; }
+            if (taken) continue;
+            if (!found || logits[i] > logits[bi]) { bi = i; found = true; }
+        }
+        ids[j] = bi;
+        wts[j] = (float)p[bi];
+    }
+    double wsum = 0.0;
+    for (uint32_t j = 0; j < k; ++j) wsum += (double)wts[j];
+    for (uint32_t j = 0; j < k; ++j) wts[j] = (float)((double)wts[j] / wsum);
+}
+
+// Both routers select top-k weights through a two-phase threadgroup reduction
+// that reuses one threadgroup slot for the maximum and then for the sums. Without
+// a barrier between the phases a thread reads a partial maximum and normalises by
+// a partial sum, which is how Qwen prefill came to differ on every logit. The
+// wrong value depends on threadgroup scheduling, so one dispatch can come out
+// right: compare many dispatches against a CPU softmax top-k and require the
+// selected ids to match and the weights to agree within float slop.
+static int check_router_topk(id<MTLLibrary> lib, id<MTLCommandQueue> q,
+                             NSString* kernel, const char* what, uint32_t rows,
+                             uint32_t n_exp, uint32_t k, uint32_t threads,
+                             uint32_t reps, char* err, size_t errlen) {
+    if (n_exp > 256u || rows > 256u || k > 8u) {
+        snprintf(err, errlen, "%s: %u rows, %u experts, k %u exceeds the harness",
+                 what, rows, n_exp, k);
+        return 1;
+    }
+    id<MTLComputePipelineState> ps = make_pipe(lib, kernel, err, errlen);
+    if (!ps) return 1;
+    id<MTLBuffer> lg = buf((size_t)rows * n_exp * 4);
+    id<MTLBuffer> ids = buf((size_t)rows * k * 4);
+    id<MTLBuffer> wts = buf((size_t)rows * k * 4);
+    if (!lg || !ids || !wts) { snprintf(err, errlen, "allocation failed"); return 1; }
+    srand(101 + rows + n_exp);
+    float* lp = lg.contents;
+    for (size_t i = 0; i < (size_t)rows * n_exp; ++i)
+        lp[i] = (float)((int)(rand() % 20001) - 10000) / 1000.0f;
+    uint32_t ref_ids[256 * 8];
+    float ref_wts[256 * 8];
+    for (uint32_t r = 0; r < rows; ++r)
+        cpu_router_topk(lp + (size_t)r * n_exp, n_exp, k,
+                        ref_ids + (size_t)r * k, ref_wts + (size_t)r * k);
+    struct { uint32_t n_exp, k, pad0, pad1; } pp = { n_exp, k, 0, 0 };
+    NSArray* bufs = @[ lg, ids, wts ];
+    for (uint32_t it = 0; it < reps; ++it) {
+        dispatch3d(q, ps, bufs, &pp, sizeof(pp), rows, 1, 1, threads, err, errlen);
+        if (err[0]) return 1;
+        const uint32_t* got_ids = ids.contents;
+        const float* got_wts = wts.contents;
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t j = 0; j < k; ++j) {
+                const size_t i = (size_t)r * k + j;
+                if (got_ids[i] != ref_ids[i]) {
+                    snprintf(err, errlen,
+                             "%s picked expert %u at row %u k %u where the softmax "
+                             "top-k has %u (repeat %u)", what, got_ids[i], r, j,
+                             ref_ids[i], it);
+                    return 1;
+                }
+                if (!(fabsf(got_wts[i] - ref_wts[i]) <= 1e-4f)) {
+                    snprintf(err, errlen,
+                             "%s weight %.7g at row %u k %u against softmax top-k "
+                             "%.7g (repeat %u)", what, (double)got_wts[i], r, j,
+                             (double)ref_wts[i], it);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static int check_qwen_skinny(id<MTLLibrary> lib, id<MTLCommandQueue> q, char *err, size_t errlen) {
     id<MTLComputePipelineState> p_q4 = make_pipe(lib, @"q_gemm_q4_skinny", err, errlen);
     id<MTLComputePipelineState> p_half = make_pipe(lib, @"q_gemm_half_skinny", err, errlen);
@@ -1051,6 +1628,59 @@ int main(int argc, char **argv) {
             return 1;
         }
         printf("ok: Qwen IQ4_XS/Q6_K GEMV kernels (r4 and original) match the CPU reference\n");
+        err[0] = 0;
+        if (check_qwen_gemm_determinism(qw, q, err, sizeof(err)) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        printf("ok: Qwen dense Q4 prefill GEMM is reproducible across dispatches\n");
+        err[0] = 0;
+        if (check_qwen_batch_determinism(qw, q, err, sizeof(err)) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        printf("ok: Qwen conv, GDN step, L2, norm, finish and f32 batch kernels are reproducible\n");
+        err[0] = 0;
+        if (check_gemma4_router(g4, q, err, sizeof(err)) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        printf("ok: Gemma-4 router selection is reproducible and normalized\n");
+        err[0] = 0;
+        // router_select computes one row per dispatch: it takes no row index and
+        // gemma4.blood dispatches it with a 1,1,1 grid, so a 4-threadgroup grid
+        // leaves rows 1..3 untouched and compares zeros. Measured directly: with
+        // grid 4 the ids beyond row 0 stay zero while the same logits at offset 0
+        // give row 1 its real top-k. The 24 repeats are what the coverage here is.
+        if (check_router_topk(g4, q, @"router_select", "gemma4 router_select",
+                              1u, 128u, 4u, 128u, 24u, err, sizeof(err)) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        err[0] = 0;
+        if (check_router_topk(qw, q, @"q_router_select", "q_router_select",
+                              1u, 256u, 8u, 256u, 24u, err, sizeof(err)) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        err[0] = 0;
+        if (check_router_topk(qw, q, @"q_router_select_batch",
+                              "q_router_select_batch", 32u, 256u, 8u, 256u, 24u,
+                              err, sizeof(err)) != 0) {
+            fprintf(stderr, "metal-check: %s\n", err);
+            return 1;
+        }
+        // A pass here means the reduction arithmetic is right. It does NOT mean the
+        // threadgroup barriers in the two-phase reduction are unnecessary: without
+        // any skew the simdgroups stay in step and the race cannot show. Measured
+        // by generating two copies of router_select that differ only by those
+        // barriers and burning busy cycles in simdgroups 1..3 before the max is
+        // read: at zero skew both agree with the CPU reference, and at 4,000 cycles
+        // and above the copy without the barriers returns ids 39 66 63 112 against
+        // the correct 26 39 66 63 while the copy with them stays exact, up to
+        // 4,000,000 cycles. So removing a barrier has to be argued from the memory
+        // model, not inferred from this check going green.
+        printf("ok: router top-k matches a CPU softmax top-k over 24 dispatches\n");
         err[0] = 0;
         if (check_qwen_skinny(qw, q, err, sizeof(err)) != 0) {
             fprintf(stderr, "metal-check: %s\n", err);

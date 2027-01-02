@@ -1550,6 +1550,7 @@ def run_campaign(
         "elapsed_s": 0.0,
     }
     seen_sigs: set[str] = set()
+    duplicates: list[dict] = []
     findings: list[Finding] = []
 
     if out_dir is not None:
@@ -1603,6 +1604,8 @@ def run_campaign(
         sig = failure_signature(kind, by_rule if kind == "accepted_unsound" else fail_out)
         if sig in seen_sigs:
             tally(c, "duplicate_findings")
+            # A shared message is not a shared cause, so keep the seed to look at.
+            duplicates.append({"seed": c.seed, "family": c.family, "signature": sig})
             continue
         seen_sigs.add(sig)
         tally(c, "findings")
@@ -1645,6 +1648,7 @@ def run_campaign(
             )
 
     stats["elapsed_s"] = round(time.monotonic() - t0, 2)
+    stats["duplicate_summaries"] = duplicates
     stats["finding_summaries"] = [
         {
             "signature": f.signature,

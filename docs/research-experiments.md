@@ -26,8 +26,8 @@ and what to run next.
 | ID | Experiment | Scope | Effort | Impact | Depends on | Status |
 |---|---|---|---:|---|---|---|
 | R01 | Automated kernel search campaign (`gfx1151`) | `tools/hillclimb/`, `harness/`, `blood_gpu/` | L | G3: does search beat hand-tuning? | ROCm launch and an oracle for the op in `vein-verify` | IN PROGRESS (the ROCm backend is merged but has only run against a fake HIP runtime; the first real GPU launch waits on a reboot) |
-| R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; four false refusals found, no unsoundness or miscompilation; first GPU slice: model-verified integer kernels 284/284 ops and 200/200 kernels on lavapipe, 50/50 on gfx1151, no compiler bug; floats since: 90/90 kernels on three lanes, ~1 in 4 carries one; next: services and maps) |
-| R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0) plus the row-dot reference budget | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/quant_fuzz.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; local only | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls, boundary-dense corpus over 153,600 values with 4/4 reach controls; `just quant-equiv`; one encoder bug found and fixed) |
+| R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; nine false refusals found, no unsoundness or miscompilation; first GPU slice: model-verified integer kernels 284/284 ops on lavapipe, RADV and gfx1151, 200/200 kernels on lavapipe and RADV, 50/50 on gfx1151, no compiler bug; floats since: 90/90 kernels on three lanes, ~1 in 4 carries one; next: services, maps and `break`/`continue`) |
+| R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0), the row-dot reference budget, and the gfx1151 lowering | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/quant_fuzz.py`, `tools/quant_gpu_ref.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; `fram` (gfx1151) for the lowering lane | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls, boundary-dense corpus over 153,600 values with 4/4 reach controls, gfx1151 lowering 74/74 checks with 49,152 oracle weights equal to the model; `just quant-equiv`, `just kernels-verify-remote`; one encoder bug found and fixed) |
 
 ---
 
@@ -101,7 +101,7 @@ effects, and LLVM/GPU lowering).
 duplicates of already-known limitations after narrowing the grammar and
 deduplication signature.
 
-**Status (2027-01-01, release `v0.0.30 #76630ce8`, macOS arm64):** four kinds of valid program refused by the ownership checker, no invalid
+**Status (2027-01-01, release `v0.0.30 #76630ce8`, macOS arm64):** nine kinds of valid program refused by the ownership checker, no invalid
 program accepted, no miscompilation.
 
 - **Typed generator** (`tools/blood_fuzz_typed.py`, `--families typed`): invents
@@ -110,7 +110,11 @@ program accepted, no miscompilation.
   Functions and closures can fail, with `?`, `??`, `catch`, `try`, `defer` and
   `errdefer`; closures can change what they capture. Generic structs, enums and
   functions are used at random types, and arena slices hold elements that own
-  memory, are cut into sub-slices, and are read during cleanup.
+  memory, are cut into sub-slices, and are read during cleanup. Structs and enums
+  hold `view` and slice fields, which are replaced, rewritten directly or through
+  a `mut` call, copied out, and read during cleanup. Structs also hold fixed-size
+  arrays, whose elements and ranges are viewed, and `mut` calls store a view of one
+  struct in another.
   A Python model computes the expected result without Blood. About 40% of
   programs get one deliberate violation, which must be refused with the
   diagnostic of the rule it breaks. There are twelve kinds: use after move, move
@@ -125,14 +129,16 @@ program accepted, no miscompilation.
   unchanged (`compiler/codegen/sanitizer.blood`).
 - **Controls:** `--self-test` feeds each lane a wrong value and both ASan lanes a
   use-after-free read by Blood code. Run it after every toolchain change.
-- **Typed campaign:** 1,500 programs from seed 800000. 839 valid programs
-  agreed on every lane (449 of them without the VM) and 661 of 661 violations
-  were refused for the right rule. On `v0.0.29`, 1,500 programs from seed 700000
-  were also clean, and 150 of each violation kind were refused for the right rule.
+- **Typed campaign:** 1,500 programs from seed 900000. 916 valid programs agreed on
+  every lane (456 of them without the VM), 583 of 583 violations were refused for
+  the right rule, and one valid program was refused (false refusal 8). Separately,
+  150 each of the three view violations were refused for the right rule.
 - **False refusals:** found in earlier runs; reproducers and upstream links are in
-  `upstream/issues/08-ownership-false-refusals.md`. The generator avoids the
-  first three so they cannot hide other findings; `known_bugs=True` brings back
-  the first two. The fourth (seed 5066) is rare and can still appear.
+  `upstream/issues/08-ownership-false-refusals.md`. The generator avoids 1 to 3,
+  5 to 7 and 9 so they cannot hide other findings; `known_bugs=True` brings back all of
+  those but 3. 4 (seed 5066) and 8 (seed 900666) are rare and can still appear.
+- **Shared messages:** findings with the same message are counted as duplicates, but
+  7 and 8 share one and differ in cause. `duplicate_summaries` lists their seeds.
 - **Cleanup sensitivity:** a unit test checks that results change if `defer`
   runs in the wrong order or is skipped on failure, or if `errdefer` never or
   always runs.
@@ -144,9 +150,12 @@ program accepted, no miscompilation.
   violations were refused.
 - **Disk:** each run uses its own compiler cache, emptied every 60 batches and
   deleted at the end. It peaked at 3.5 GB with ten programs per batch.
-- **View-holder gap:** no generated struct or enum has a slice or `view` field, so
-  the generator cannot reach holes like the one `v0.0.30` closed in `fd5c117b8`
-  (rebinding a local while a view points into its inline storage).
+- **Sensitivity to `fd5c117b8`** (the ownership hole closed in `v0.0.30`): the
+  compiler built from the commit before it accepts and runs 72 of 100 programs that
+  replace a struct after a `mut` call stored a view of it elsewhere, while that view
+  is still read. The compiler built from the fix refuses all 100 for the right rule.
+  The accepted programs compute the expected value, and ASan reports nothing on the
+  one checked, so this shows a broken ownership rule, not memory corruption.
 - **Arena blind spot:** ASan does not report a read of arena memory after its
   `provide` block ends; a C helper that kept the pointer read it unnoticed in
   both ASan lanes. For arena slices only a wrong value or a wrong verdict can
@@ -154,10 +163,8 @@ program accepted, no miscompilation.
 - **Limits:** the typed family has no services, maps, trait-bound generics beyond
   `std.Clone`, or `break`/`continue`, and one error type. Twelve violation kinds do not
   cover the ownership rules, so this is not evidence that the checker is sound.
-- **Next:** add `view` and slice fields first, then services, maps and
-  `break`/`continue` to the typed generator, then floats and other kernel shapes
-  to the GPU generator.
-
+- **Next:** add services, maps and `break`/`continue` to the typed generator, then
+  other kernel shapes to the GPU generator.
 **GPU lanes (`tools/blood_fuzz_gpu.py`, 2027-01-01, `blood 0.0.28 #27e34842`,
 GPU fork `v0.0.28-gpu.1` of `huaxel/blood:feat/cli-cpu-flag` — the pinned fork,
 not upstream `dev` — on `fram`/`gfx1151`):** the first GPU slice of the oracle
@@ -318,7 +325,7 @@ DIR/blood build --std-store DIR/std-store
 # Then, from vein:
 python3 tools/blood_fuzz.py --blood-bin DIR/blood --self-test
 python3 tools/blood_fuzz.py --blood-bin DIR/blood --families typed --count 1500 \
-  --batch-size 10 --seed 800000 --timeout 300 --out-dir OUT
+  --batch-size 10 --seed 900000 --timeout 300 --out-dir OUT
 # GPU lanes (opt-in; needs a GPU-capable compiler, Nix and, for HIP, the GPU lock):
 python3 tools/blood_fuzz_gpu.py --self-test            # device controls, both lanes
 python3 tools/blood_fuzz_gpu.py --ops                 # model semantics vs each device
@@ -412,6 +419,61 @@ difference 0, worst ggml difference 0.250 of the derived float32 bound, 4/4
 controls caught. No new disagreement found, so this stage buys coverage; what
 stays proved is still the SMT side.
 
+**Seventh stage (the lowering, on gfx1151):** with `fram` back, the AMDGPU code
+objects were run on the hardware vein targets. `just kernels-verify-remote`
+rsyncs the tree, builds the pure-Blood kernels there, and
+`blood_gpu/verify_pure.sh` compares each code object's output with a
+double-precision dequant reference inside `blood_gpu/native/run_native.cpp`:
+74 checks pass, 0 fail (and the lane now fails on a Gufo fallback, after the Q5_K
+gate layer was found to have been graded as a fallback all along — the chain
+passes with the same `ulp_diffs=8` once the real kernel is mapped), including q4kgemm (max_err 5.44e-05 against mag
+2.04e+03), q6kgemm (2.11e-04 of 7.09e+03) and the f16 variants. Because the
+reference is the oracle, `tools/quant_gpu_ref.py` transcribes it and its
+xorshift corpus, reproduces the `max_mag` fingerprint the hardware printed on
+both shapes (2.04e+03 and 7.09e+03), and shows all 49,152 reference weights
+equal the proved model exactly, with one caught model mutation per format. So
+the chain is closed on hardware: code object output ≡ harness reference ≡
+proved model ≡ ggml. The Vulkan lowering has its own hardware run:
+`just kernels-verify-vulkan-remote` puts the cooperative SPIR-V kernels through
+RADV on the same gfx1151 (12/12 pass), so the SPIR-V path is checked on a GPU
+instead of only on lavapipe. Two boundaries: the quant kernels are `wmma`
+kernels that exist only in the AMDGCN lowering, so the dequant itself has no
+SPIR-V form to compare, and the check is a tolerance comparison over the shapes
+that script lists.
+
+**Eighth stage (the derived gate, on a real kernel):** link 5 derived
+`routed_ok`'s constant from a precision model but never ran the kernel it grades
+here. `tools/synth_routed_gguf.py` writes a GGUF with one synthetic 3-D Q4_K
+expert tensor, so `just routed-probe-remote` can run `shaders/routed_q4k.comp`
+on gfx1151 without a model download. At K=2048 the kernel spends 2.2% of the
+derived budget (worst |err|/Σ|wx| = 4.25e-5 against 1.95e-3), 512/512 samples.
+The domain edge showed up in the same run: with the largest finite binary16 in
+the scale field, dequantised weights reach 6.6e7, 1008x the f16 maximum, the
+`shared float16_t` staging overflows and 458 of 512 outputs are NaN. That is
+outside the derivation's premise (f16 rounding, not f16 range) and real scales
+sit near 1e-3, so it is a boundary rather than a regression. It also exposed a
+reporting bug, now fixed: NaN never exceeds a running maximum, so the failing run
+printed a reassuring 7.55e-5 beside FAIL. `routed_probe.blood` now counts
+non-finite sampled outputs. The sweep was then run at every width vein uses
+(`just routed-widths-remote`): K = 256, 512, 1024, 2048, 4096, 5632, 8192 all
+pass (and all four shipped variants — v1 BM=64, v2 BM=64/128/256 — pass at
+3.31e-5 to 4.25e-5, while the boundary corpus fails both versions, so the f16
+limit is the staging rather than a variant), at 9.52e-5 down to 1.76e-5 of `mag`, i.e. 20x to 111x inside the gate. The
+measured error falls as 1/sqrt(K) (5.4x over the range against 5.66x predicted)
+while the derived bound rises, so the worst-case margin (3.88x down to 2.00x) and
+the real margin (20x up to 111x) move in opposite directions.
+
+**Ninth stage (the Metal oracle):** Metal parity numbers come from
+`just check-metal`, which grades the shipped `q_gemv_*` kernels against
+references inside `tools/metal_check.m`. `tools/quant_metal_ref.py` transcribes
+`ref_q6k_row` (half/quarter/lane addressing, a third formulation) and shows all
+7,424 weights over 29 blocks equal the proved model, with directed extremes and a
+caught mutation. So the Metal parity suite's oracle is the same arithmetic as the
+proof. Two limits: the transcription is anchored by agreement with the model
+rather than by reproducing a printed number, so a change to `ref_q6k_row` would
+drift instead of failing, and `ref_iq4xs_row` has no proved counterpart because
+link 1 covers Q4_K/Q5_K/Q6_K/Q8_0 only.
+
 **Kill (if revisited):** a format whose scale/accumulation path cannot be
 expressed exactly in the scaled integer domain (e.g. row-dot accumulation,
 which is tolerance-gated instead).
@@ -419,8 +481,8 @@ which is tolerance-gated instead).
 **Status (2027-01-01):** DONE. Chain: shipped code ≡ model (executed), model ≡
 layout spec (proved), spec ≡ upstream ggml (anchored), row dot inside a derived
 budget (exact arithmetic), kernel gate derived from the shader's accuracy model,
-and a boundary-dense corpus that states what it reaches beyond the fixed one.
-GPU lowering is out of scope and stays with R02.
+a boundary-dense corpus that states what it reaches beyond the fixed one, and the
+gfx1151 lowering checked on hardware against an oracle anchored to the proof.
 `just check` runs the plumbing tests only; `just quant-equiv` runs every stage
 with controls and needs z3, plus `libggml-base` for the anchor (skipped
 automatically when absent).

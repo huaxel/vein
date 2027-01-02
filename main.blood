@@ -234,7 +234,7 @@ priv fn cli_usage() -> str {
     let u = "usage: vein COMMAND [ARGS]\n"
     u.push("  gemma4 <logits|prefill|prefill-bench|profile|prefill-debug|prefill-profile|gen|bench|bench-kernels|format|text|chat|spec|spec-text|spec-chat|serve> ...\n")
     u.push("  qwen <logits|gen|bench|profile|debug|text|chat|prefill-bench|prefill-profile|serve> ...\n")
-    u.push("  muse <logits|gen|bench|text|chat|prefill-bench> ...\n")
+    u.push("  muse <logits|gen|bench|text|chat|prefill-bench|spec|spec-text|spec-chat|serve> ...\n")
     u.push("  metal-probe <info|gemv|gemv-repacked> ...\n")
     u.push("  tokenize|detokenize|chat-format|geom|tensors|q4k-check|prefill-geom|roofline|vk-probe|coop-probe|doctor ...\n")
     u.push("  vein EXP_DIR [REPO_ROOT]   rebuild the phase-0 ledger\n")
@@ -287,6 +287,11 @@ priv fn muse_usage() -> str {
     u.push("  text MODEL PROMPT_FILE N [shader] [max_ctx]\n")
     u.push("  chat MODEL REQUEST.json N [shader] [max_ctx]\n")
     u.push("  prefill-bench MODEL IDS.u32 [max_ctx] [shader] [reps]\n")
+    u.push("  spec MODEL DRAFT IDS.u32 N [n_draft=15] [shader] [dshader] [max_ctx=8192]\n")
+    u.push("  spec-text MODEL DRAFT PROMPT_FILE N [n_draft=15] [shader] [dshader] [max_ctx=8192]\n")
+    u.push("  spec-chat MODEL DRAFT REQUEST.json N [n_draft=15] [shader] [dshader] [max_ctx=8192]\n")
+    u.push("  format REQUEST.json\n")
+    u.push("  serve MODEL DRAFT [port=8080] [max_ctx=8192] [shader] [dshader] [n_draft=15]\n")
     u
 }
 
@@ -1015,6 +1020,47 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 std.sys.Stdio.write_out(res)?
                 return 0u8
             }
+            if what == "batch-bench" && args.len() >= 4 {
+                let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal" }
+                let reps = if args.len() >= 6 { arg_u64(args[..], 5u64, 32u64)? } else { 32u64 }
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { gemma4_batch_decode_bench(args[2].clone(), args[3].clone(), reps, shader)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("vein: gemma4 failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "batch-check" && args.len() >= 4 {
+                let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal" }
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { gemma4_batch_decode_check(args[2].clone(), args[3].clone(), shader)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("vein: gemma4 failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
             if what == "prefill-debug" && args.len() >= 5 {
                 let shader = if args.len() >= 6 { args[5].clone() } else { "shaders/mac/gemma4.metal" }
                 let max_layers = if args.len() >= 7 { arg_u64(args[..], 6u64, 0u64)? } else { 0u64 }
@@ -1396,6 +1442,47 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 std.sys.Stdio.write_out(res)?
                 return 0u8
             }
+            if what == "batch-bench" && args.len() >= 4 {
+                let sh = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/qwen.metal" }
+                let reps = if args.len() >= 6 { arg_u64(args[..], 5u64, 32u64)? } else { 32u64 }
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { qwen_batch_decode_bench(args[2].clone(), args[3].clone(), reps, sh)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("vein: qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "batch-check" && args.len() >= 4 {
+                let sh = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/qwen.metal" }
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { qwen_batch_decode_check(args[2].clone(), args[3].clone(), sh)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("vein: qwen failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("qwen failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
             if what == "profile" && args.len() >= 3 {
                 let sh = if args.len() >= 4 { args[3].clone() } else { "shaders/mac/qwen.metal" }
                 let ctx = if args.len() >= 5 { arg_u64(args[..], 4u64, 512u64)? } else { 512u64 }
@@ -1585,6 +1672,114 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     _ => ?,
                 }
                 std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "spec" && args.len() >= 6 {
+                let n_gen = arg_u64(args[..], 5u64, 16u64)?
+                let nd = if args.len() >= 7 { arg_u64(args[..], 6u64, 15u64)? } else { 15u64 }
+                let sh = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/muse.metal" }
+                let ds = if args.len() >= 9 { args[8].clone() } else { "shaders/mac/muse_dflash.metal" }
+                let ctx = if args.len() >= 10 { arg_u64(args[..], 9u64, 8192u64)? } else { 8192u64 }
+                let res = try {
+                    provide { MetalSys, std.Unsafe, std.sys.Net.Live, lbt.CAlloc } {
+                        muse_spec_run_tokens(args[2].clone(), args[3].clone(), args[4].clone(), n_gen, nd, sh, ds, ctx)?
+                    }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("vein: muse spec failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("muse spec failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "spec-text" && args.len() >= 6 {
+                let n_gen = arg_u64(args[..], 5u64, 128u64)?
+                let nd = if args.len() >= 7 { arg_u64(args[..], 6u64, 15u64)? } else { 15u64 }
+                let sh = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/muse.metal" }
+                let ds = if args.len() >= 9 { args[8].clone() } else { "shaders/mac/muse_dflash.metal" }
+                let ctx = if args.len() >= 10 { arg_u64(args[..], 9u64, 8192u64)? } else { 8192u64 }
+                let res = try {
+                    provide { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net.Live } {
+                        muse_spec_text(args[2].clone(), args[3].clone(), args[4].clone(), n_gen, nd, sh, ds, ctx)?
+                    }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("vein: muse spec failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("muse spec failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "spec-chat" && args.len() >= 6 {
+                let n_gen = arg_u64(args[..], 5u64, 128u64)?
+                let nd = if args.len() >= 7 { arg_u64(args[..], 6u64, 15u64)? } else { 15u64 }
+                let sh = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/muse.metal" }
+                let ds = if args.len() >= 9 { args[8].clone() } else { "shaders/mac/muse_dflash.metal" }
+                let ctx = if args.len() >= 10 { arg_u64(args[..], 9u64, 8192u64)? } else { 8192u64 }
+                let res = try {
+                    provide { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net.Live } {
+                        muse_spec_chat(args[2].clone(), args[3].clone(), args[4].clone(), n_gen, nd, sh, ds, ctx)?
+                    }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("vein: muse spec failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("muse spec failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "format" && args.len() >= 3 {
+                let body = std.sys.Fs.read(args[2].clone())?
+                let root = std.json.Value.parse_bytes(body[..]) catch { std.json.Bad { .. } => fail std.Malformed { at: 70_120u64 } }
+                let text = vein.chat_template.chat_muse_atem_request(root)?
+                std.sys.Stdio.write_out(text)?
+                return 0u8
+            }
+            if what == "serve" && args.len() >= 5 {
+                let port = arg_u16(args[..], 4u64, 8080u16)?.to_u64()
+                let ctx = if args.len() >= 6 { arg_u64(args[..], 5u64, 8192u64)? } else { 8192u64 }
+                let sh = if args.len() >= 7 { args[6].clone() } else { "shaders/mac/muse.metal" }
+                let ds = if args.len() >= 8 { args[7].clone() } else { "shaders/mac/muse_dflash.metal" }
+                let nd = if args.len() >= 9 { arg_u64(args[..], 8u64, 15u64)? } else { 15u64 }
+                let _res = try {
+                    provide { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net.Live } { muse_serve(args[2].clone(), args[3].clone(), port, sh, ds, ctx, nd)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("vein: muse serve failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("muse serve failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
+                    _ => ?,
+                }
                 return 0u8
             }
             let msg = "unknown or incomplete muse command: "

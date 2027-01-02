@@ -412,6 +412,9 @@ just check-metal           # macOS: compile every Metal shader and check grouped
 just test-native           # native tokenizer and sampler tests (CAlloc + host linker)
 just kernels               # build pure-Blood gfx1151 HSACO + coop SPIR-V
 just kernels-verify        # verify pure-Blood kernels on gfx1151
+just kernels-verify-remote # same, on a remote gfx1151 host (rsync + build + verify)
+just kernels-verify-vulkan-remote # coop SPIR-V kernels on a remote GPU through RADV
+just routed-probe-remote   # routed Q4_K shader on a remote GPU, synthetic expert tensor
 just test-lavapipe         # optional pure-Blood SPIR-V kernels on Mesa lavapipe
 # same kernels on RADV: LAVAPIPE_ICD=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vulkan/icd.d/radeon_icd.x86_64.json just test-lavapipe
 just test-server           # optional live HTTP/SSE server tests with Blood FFN + dense kernels

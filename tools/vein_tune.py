@@ -39,6 +39,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -638,11 +639,20 @@ def _nix_out(*attrs: str) -> List[str]:
     nix = _which("nix")
     if not nix:
         return []
+    # A missing package downloads here, which can take minutes.
+    slow = threading.Timer(5, lambda: print(
+        "vein-tune: waiting for nix to provide %s" % " ".join(attrs), file=sys.stderr, flush=True))
+    slow.daemon = True
+    slow.start()
     try:
         res = _run([nix, "build", "--no-link", "--print-out-paths", *attrs], timeout=900)
-    except (subprocess.SubprocessError, OSError):
+    except (subprocess.SubprocessError, OSError) as exc:
+        print("vein-tune: nix build failed: %s" % exc, file=sys.stderr)
         return []
+    finally:
+        slow.cancel()
     if res.returncode != 0:
+        print("vein-tune: nix build failed: %s" % res.stderr.strip()[-400:], file=sys.stderr)
         return []
     return [line.strip() for line in res.stdout.splitlines() if line.strip().startswith("/nix/store")]
 

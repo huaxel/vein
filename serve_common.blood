@@ -9,6 +9,12 @@ pub struct QGenText {
     /// OpenAI finish reason: "stop" for a stop token, "length" for a token or
     /// context limit.
     pub finish: str,
+    /// Wall time spent in prompt evaluation, ns. Servers that do not measure
+    /// it leave it 0 and report no rate.
+    pub prompt_ns: u64 = 0,
+    /// Wall time from the end of prompt evaluation through the last decoded
+    /// token, ns.
+    pub decode_ns: u64 = 0,
 }
 
 // ---- local OpenAI-compatible HTTP server -----------------------------------
@@ -543,6 +549,78 @@ pub fn q_send_raw_str(fd: std.os.Fd, data: str) -> () needs { std.sys.Net } fail
     std.sys.Net.send(fd, b)?
 }
 
+/// llama.cpp-compatible timing fields, appended to a `timings` object whose
+/// `cache_n` and `prompt_n` the caller has already written. Rates are skipped
+/// when the matching phase was not measured.
+pub fn sr_timings_tail(mut out: str, prompt_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) {
+    out.push(",\"prompt_ms\":")
+    vein.api_core.sr_push_ms(mut out, prompt_ns)
+    out.push(",\"prompt_per_second\":")
+    vein.api_core.sr_push_rate(mut out, prompt_n, prompt_ns)
+    out.push(",\"predicted_n\":")
+    out.push_u64(pred_n)
+    out.push(",\"predicted_ms\":")
+    vein.api_core.sr_push_ms(mut out, decode_ns)
+    out.push(",\"predicted_per_second\":")
+    vein.api_core.sr_push_rate(mut out, pred_n, decode_ns)
+}
+
+/// Final chat-completion chunk carrying usage and timings. The id matches the
+/// deltas this server already streamed, and the timings use the llama.cpp
+/// field names so one client can read either engine.
+pub fn sse_finish_timed_payload(model: str, reason: str, prompt_tokens: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) -> str {
+    let ev = "{\"id\":\"chatcmpl-vein\",\"object\":\"chat.completion.chunk\",\"model\":"
+    ev.push(vein.ledger.jstr(model))
+    ev.push(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
+    ev.push(vein.ledger.jstr(reason))
+    ev.push("}],\"usage\":{\"prompt_tokens\":")
+    ev.push_u64(prompt_tokens)
+    ev.push(",\"completion_tokens\":")
+    ev.push_u64(pred_n)
+    ev.push(",\"total_tokens\":")
+    ev.push_u64(prompt_tokens + pred_n)
+    ev.push("},\"timings\":{\"cache_n\":")
+    ev.push_u64(cache_n)
+    ev.push(",\"prompt_n\":")
+    ev.push_u64(prompt_tokens - cache_n)
+    sr_timings_tail(mut ev, prompt_tokens - cache_n, pred_n, prompt_ns, decode_ns)
+    ev.push("}}")
+    ev
+}
+
+/// Send the chat final chunk plus `[DONE]`.
+pub fn sse_finish_timed(fd: std.os.Fd, model: str, reason: str, prompt_tokens: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    sse_send(fd, sse_finish_timed_payload(model, reason, prompt_tokens, cache_n, pred_n, prompt_ns, decode_ns))?
+    sse_send(fd, "[DONE]")?
+}
+
+/// Final text-completion chunk carrying usage and timings.
+pub fn sse_finish_completion_timed_payload(model: str, reason: str, prompt_tokens: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) -> str {
+    let ev = "{\"id\":\"cmpl-vein\",\"object\":\"text_completion\",\"model\":"
+    ev.push(vein.ledger.jstr(model))
+    ev.push(",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":")
+    ev.push(vein.ledger.jstr(reason))
+    ev.push(",\"logprobs\":null}],\"usage\":{\"prompt_tokens\":")
+    ev.push_u64(prompt_tokens)
+    ev.push(",\"completion_tokens\":")
+    ev.push_u64(pred_n)
+    ev.push(",\"total_tokens\":")
+    ev.push_u64(prompt_tokens + pred_n)
+    ev.push("},\"timings\":{\"cache_n\":")
+    ev.push_u64(cache_n)
+    ev.push(",\"prompt_n\":")
+    ev.push_u64(prompt_tokens - cache_n)
+    sr_timings_tail(mut ev, prompt_tokens - cache_n, pred_n, prompt_ns, decode_ns)
+    ev.push("}}")
+    ev
+}
+
+/// Send the text-completion final chunk plus `[DONE]`.
+pub fn sse_finish_completion_timed(fd: std.os.Fd, model: str, reason: str, prompt_tokens: u64, cache_n: u64, pred_n: u64, prompt_ns: u64, decode_ns: u64) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    sse_send(fd, sse_finish_completion_timed_payload(model, reason, prompt_tokens, cache_n, pred_n, prompt_ns, decode_ns))?
+    sse_send(fd, "[DONE]")?
+}
+
 pub fn sse_send(fd: std.os.Fd, data: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     let out = "data: "
     out.push(data)
@@ -715,6 +793,12 @@ pub struct G4StreamSink {
     pub think_sent: u64,
     pub text_sent: u64,
     pub n_gen: u64,
+    /// Prefix tokens matched in the prompt cache, and the two wall-clock phases
+    /// the final chunk reports. A path that does not measure them leaves them 0
+    /// and the chunk carries no rate.
+    pub cache_n: u64,
+    pub prompt_ns: u64,
+    pub decode_ns: u64,
 }
 
 pub fn g4_stream_new(stops: [str], opts: G4StreamOpts) -> G4StreamSink {
@@ -734,6 +818,7 @@ pub fn g4_stream_new(stops: [str], opts: G4StreamOpts) -> G4StreamSink {
         has_tools: opts.has_tools, prompt_n: opts.prompt_n,
         st: vein.api_core.AnthStream { open: false, kind: 0u64, idx: 0u64 },
         dead: false, stop_seq: "", think_sent: 0u64, text_sent: 0u64, n_gen: 0u64,
+        cache_n: 0u64, prompt_ns: 0u64, decode_ns: 0u64,
     }
 }
 
@@ -964,11 +1049,14 @@ pub fn g4_stream_finish(
             sse_emit_text(fd, model, txt)?
         }
     }
+    // The final chunk carries usage and the llama.cpp timing fields, so a client
+    // reading this server can subtract prompt and decode time from its own wall
+    // clock. Rates stay 0 on a path that did not measure its phases.
+    let finish = if sink.stopped { "stop" } else if sink.generated >= sink.n_gen { "length" } else { "stop" }
     if sink.completion {
-        sse_finish_completion(fd, model)?
+        sse_finish_completion_timed(fd, model, finish, sink.prompt_n, sink.cache_n, sink.generated, sink.prompt_ns, sink.decode_ns)?
     } else {
-        let finish = if sink.stopped { "stop" } else if sink.generated >= sink.n_gen { "length" } else { "stop" }
-        sse_finish(fd, model, finish)?
+        sse_finish_timed(fd, model, finish, sink.prompt_n, sink.cache_n, sink.generated, sink.prompt_ns, sink.decode_ns)?
     }
 }
 
@@ -1898,4 +1986,120 @@ test "Mac constraint wait token and marker transitions refresh allowed ids" {
     assert c.wait_kind == 0u8 && c.allowed_n > 0u64
     q_constraint_advance(mut c, 98u32, b"a")
     assert c.allowed_n > 0u64
+}
+
+test "sse_finish_timed_payload reports usage and llama.cpp timings" {
+    let f = sse_finish_timed_payload("qwen3.6-35b-a3b", "stop", 10u64, 4u64, 3u64, 1_000_000u64, 2_000_000u64)
+    assert f.contains("\"object\":\"chat.completion.chunk\"")
+    assert f.contains("\"finish_reason\":\"stop\"")
+    assert f.contains("\"prompt_tokens\":10")
+    assert f.contains("\"completion_tokens\":3")
+    assert f.contains("\"total_tokens\":13")
+    // prompt_n counts only the tokens that were actually evaluated
+    assert f.contains("\"cache_n\":4")
+    assert f.contains("\"prompt_n\":6")
+    assert f.contains("\"prompt_ms\":1.0")
+    assert f.contains("\"prompt_per_second\":6000.0")
+    assert f.contains("\"predicted_n\":3")
+    assert f.contains("\"predicted_ms\":2.0")
+    assert f.contains("\"predicted_per_second\":1500.0")
+}
+
+test "sse_finish_completion_timed_payload reports zero rates when unmeasured" {
+    let f = sse_finish_completion_timed_payload("qwen3.6-35b-a3b", "length", 6u64, 0u64, 2u64, 0u64, 0u64)
+    assert f.contains("\"object\":\"text_completion\"")
+    assert f.contains("\"prompt_n\":6")
+    assert f.contains("\"prompt_ms\":0.0")
+    assert f.contains("\"predicted_per_second\":0.0")
+}
+
+test "sr_timings_tail divides each phase by its own clock and token count" {
+    // 6 evaluated prompt tokens in 1 ms, 3 predicted in 2 ms.
+    let out = ""
+    sr_timings_tail(mut out, 6u64, 3u64, 1_000_000u64, 2_000_000u64)
+    assert out == ",\"prompt_ms\":1.0,\"prompt_per_second\":6000.0,\"predicted_n\":3,\"predicted_ms\":2.0,\"predicted_per_second\":1500.0"
+}
+
+test "sr_timings_tail reports no rate for a phase it did not time" {
+    // A path that leaves the clock out must not claim a rate it never measured.
+    let out = ""
+    sr_timings_tail(mut out, 6u64, 3u64, 0u64, 0u64)
+    assert out.contains("\"prompt_ms\":0.0")
+    assert out.contains("\"prompt_per_second\":0.0")
+    assert out.contains("\"predicted_n\":3")
+    assert out.contains("\"predicted_ms\":0.0")
+    assert out.contains("\"predicted_per_second\":0.0")
+}
+
+test "g4_stream_new starts with no timing and no cached prefix" {
+    let stops: Vec<str> = Vec.new()
+    let sink = g4_stream_new(stops[..], g4_opts_chat())
+    assert sink.cache_n == 0u64 && sink.prompt_ns == 0u64 && sink.decode_ns == 0u64
+}
+
+/// Fill a chat sink with the numbers a real run would set and return the bytes
+/// `g4_stream_finish` writes for it.
+priv fn g4_finish_bytes_for_test(stops: [str], opts: G4StreamOpts) -> str
+    needs { std.os.Libc, std.sys.Net }
+    fails { std.sys.IoError, std.os.Errno } {
+    let (writer, reader) = std.os.unix_pair()?
+    defer std.sys.Net.close_quiet(move reader)
+    let sink = g4_stream_new(stops, opts)
+    sink.prompt_n = 12u64
+    sink.cache_n = 4u64
+    sink.generated = 3u64
+    sink.n_gen = 3u64
+    sink.prompt_ns = 1_000_000u64
+    sink.decode_ns = 2_000_000u64
+    let ok = try {
+        g4_stream_finish(writer, "gemma-4-26b-a4b", mut sink)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    // The reader only sees EOF once the writing end is closed.
+    std.sys.Net.close_quiet(move writer)
+    assert ok
+    let rx = std.bytes.Bytes.new()
+    let n = 1u64
+    while n > 0u64 {
+        n = try {
+            std.sys.Net.recv(reader, mut rx)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+    }
+    std.text.from_utf8_lossy(rx.view_of())
+}
+
+@tag("native")
+test "gemma4 stream finish puts usage and timings in the final chat chunk" {
+    provide { std.os.Libc, std.sys.Net.Live } {
+        let stops: Vec<str> = Vec.new()
+        let text = g4_finish_bytes_for_test(stops[..], g4_opts_chat())?
+        assert text.contains("\"object\":\"chat.completion.chunk\"")
+        assert text.contains("\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}")
+        // 12 prompt tokens, 4 of them a cached prefix, 1 ms; then 3 in 2 ms.
+        assert text.contains("\"cache_n\":4")
+        assert text.contains("\"prompt_n\":8")
+        assert text.contains("\"prompt_ms\":1.0")
+        assert text.contains("\"prompt_per_second\":8000.0")
+        assert text.contains("\"predicted_n\":3")
+        assert text.contains("\"predicted_ms\":2.0")
+        assert text.contains("\"predicted_per_second\":1500.0")
+        assert text.ends_with("data: [DONE]\n\n")
+    }
+}
+
+@tag("native")
+test "gemma4 stream finish puts usage and timings in the final completion chunk" {
+    provide { std.os.Libc, std.sys.Net.Live } {
+        let stops: Vec<str> = Vec.new()
+        let text = g4_finish_bytes_for_test(stops[..], g4_opts_completion())?
+        assert text.contains("\"object\":\"text_completion\"")
+        assert text.contains("\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}")
+        assert text.contains("\"prompt_per_second\":8000.0")
+        assert text.contains("\"predicted_per_second\":1500.0")
+        assert text.ends_with("data: [DONE]\n\n")
+    }
 }

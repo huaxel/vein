@@ -77,10 +77,30 @@ run q6kf16gemm_wmma_h.hsaco q6kf16hwmma 128 128 256
 mapped=$(mktemp -d -t vein-ffn-mapped.XXXXXX)
 fallback=$(mktemp -d -t vein-kernel-fallback.XXXXXX)
 trap 'rm -rf "$mapped" "$fallback"' EXIT
-for k in q4kf16_moe_gate_up_swiglu_h q5kf16_moe_wmma_h q6kf16_moe_wmma_h; do
+# Every kernel gufo_host/blood_ffn.hip.cpp can load, not a subset: three of
+# these used to be absent from the mapped directory, so the Q5_K gate layers
+# silently fell back to Gufo and were never executed by this lane.
+for k in q4kf16_moe_gate_up_swiglu_h q4kf16_moe_gate_up_panel_h \
+  q5kf16_moe_wmma_h q5kf16_moe_panel_h \
+  q5kf16_moe_gate_up_swiglu_h q5kf16_moe_gate_up_panel_h \
+  q6kf16_moe_wmma_h q6kf16_moe_panel_h; do
+  if [ ! -f "$out/$k.hsaco" ]; then
+    echo "error: missing $out/$k.hsaco (the FFN chain loads every kernel listed here)" >&2
+    exit 2
+  fi
   ln -s "$out/$k.hsaco" "$mapped/$k.hsaco"
 done
-"$out/ffn_host_test" "$mapped" "$out"
+# The FFN host warns and falls back to Gufo when a kernel is missing or has the
+# wrong kernarg size. That yields a passing line grading the fallback rather
+# than the kernel this lane is supposed to verify, which is how the Q5_K gate
+# layer went unverified here, so any fallback is a lane failure.
+ffn_out=$("$out/ffn_host_test" "$mapped" "$out" 2>&1)
+printf '%s\n' "$ffn_out"
+if printf '%s' "$ffn_out" | grep -q 'fall back\|absent'; then
+  echo "error: the FFN chain fell back instead of running a mapped kernel" >&2
+  printf '%s\n' "$ffn_out" | grep 'fall back\|absent' >&2
+  exit 1
+fi
 # Default lookup: no VEIN_BLOOD_*_DIR, kernels/ beside the executable.
 ln -s "$out" "$fallback/kernels"
 cp "$out/dense_host_test" "$out/ffn_host_test" "$fallback/"

@@ -384,6 +384,8 @@ priv fn m_send_final(
         body.push_u64(eval_n)
         body.push(",\"prompt_ms\":")
         vein.api_core.sr_push_ms(mut body, prompt_ns)
+        body.push(",\"prompt_per_second\":")
+        vein.api_core.sr_push_rate(mut body, eval_n, prompt_ns)
         body.push(",\"predicted_n\":")
         body.push_u64(n_comp)
         body.push(",\"predicted_ms\":")

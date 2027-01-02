@@ -315,4 +315,88 @@ limit, so a faster kernel has little left to gain. Speculative decoding is the
 next lever. Under heavier load vein fell further behind (about 4.7 against 5.9
 t/s in one window), and the cause is not known.
 
-Not supported: mixed-quant GGUFs, DFlash2, vision and serving.
+Not supported: mixed-quant GGUFs, vision and serving.
+
+## Speculative decoding (E58)
+
+`vein muse spec`, `spec-text` and `spec-chat` draft with the official DFlash2
+model. Output is greedy and matched plain decode token for token on six prompts
+of 128 tokens and on a 2,600-token prompt that crosses the sliding window.
+
+Tokens per second against llama.cpp with the same files, 15 drafts and 128
+tokens. Two alternating runs each on a busy M5 Air, so compare columns, not
+absolute values:
+
+| Prompt | vein | llama.cpp DFlash2 | Accepted per round (vein) |
+|---|---:|---:|---:|
+| Code | 20.5, 14.3 | 10.8, 14.4 | 7.8 |
+| Maths | 14.3, 16.7 | 8.4, 12.1 | 6.9 |
+| Prose | 6.7, 6.5 | 3.0, 4.3 | 2.3 |
+| List | 6.3, 6.5 | 3.4, 4.1 | 2.2 |
+| Non-English | 4.9, 5.1 | 3.5, 4.0 | 1.4 |
+| Chat | 5.3, 5.5 | 4.5, 4.6 | 1.5 |
+
+Plain llama.cpp decode measured 5.3 in the same window. On a quiet host plain
+vein decode is about 7.8 and code reached 34. Whether drafting pays depends on
+acceptance: it clearly helps code and maths, and gains little or nothing on
+non-English text and chat.
+
+### Adaptive fallback to plain decode
+
+`muse spec`, `spec-text` and `spec-chat` time each speculative round (draft,
+injection and verify) and switch to plain decode when drafting is not paying.
+After six speculative rounds they decode eight plain steps and compare the two
+rates measured back to back, so a slow stretch of host load slows both sides
+instead of looking like drafting lost. Drafting pauses only after two checks
+in a row show it at least a quarter slower than plain decode, and a prompt
+clearly ahead (1.5x plain) stops checking. A pause lasts 32 plain steps,
+doubling to 64 and 128 after repeated failures, then drafting is retried. The
+draft model still sees the plainly decoded tokens, so it resumes without a
+gap.
+
+Output is greedy and the same either way; the fallback only changes speed. On
+a busy M5 Air (plain decode 3.1-4.7 t/s against 7.8 on a quiet host) drafting
+won on every prompt, so the fallback mostly stayed on drafting and landed
+within about 13% of always drafting, far above plain decode. Two alternating
+runs each, 256 tokens, 15 drafts:
+
+| Prompt | Plain | Always draft | With fallback | Rounds / plain steps |
+|---|---:|---:|---:|---|
+| Code | 4.1, 4.5 | 14.3, 17.8 | 15.0, 16.3 | 32/8, 32/8 |
+| Maths | 3.9, 4.5 | 15.6, 16.5 | 14.8, 17.7 | 28/8, 28/8 |
+| Prose | 3.3, 4.0 | 8.2, 8.7 | 8.9, 9.9 | 35/40, 49/8 |
+| List | 4.0, 4.4 | 8.4, 9.1 | 7.4, 7.7 | 51/16, 44/40 |
+| Non-English | 3.1, 4.7 | 7.4, 7.0 | 6.9, 6.6 | 41/64, 40/72 |
+| Chat | 4.1, 3.6 | 5.7, 6.2 | 6.8, 5.6 | 78/8, 78/8 |
+
+Output matched plain decode token for token on all six prompts and on the
+2,600-token prompt (17.1 t/s, 17 rounds, 8 plain steps). The pause rule is
+unit tested for the quiet-host case: 2 tokens per 450 ms against 128 ms per
+plain token pauses, while 8 tokens per 250 ms stays on without probing.
+
+A verify round reads all the weights once. It takes about 190-220 ms of GPU
+time against 127 ms for a plain token, and depends little on the draft count,
+so fewer drafts do not help.
+
+## Local server
+
+`vein muse serve MODEL DRAFT [port=8080] [max_ctx=8192] [shader] [dshader] [n_draft=15]`
+serves the model over HTTP with the same speculative loop and fallback.
+Routes: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`
+(and `/chat/completions`), `POST /v1/completions` (and `/completion`).
+Requests are handled one at a time and generation is greedy: sampling
+parameters are accepted and ignored, and stop strings are not applied
+(generation ends at end-of-text or end-of-turn, capped by `max_tokens`,
+default 128, max 512).
+
+Chat requests render the Atem template with `add_generation_prompt` defaulting
+to true when the client omits it, as the Qwen and Gemma templates do. Streaming
+chat filters the Atem sections so only the user-facing answer is sent as
+content deltas; reasoning and commentary sections are dropped. The filter is a
+fixed-buffer state machine covered by a unit test.
+
+Checked on one resident server: `health` and `models` answer; an unknown path
+returns 404; malformed JSON and an over-long prompt return 400; a chat reply
+was `Hello` with finish `stop`; streamed deltas concatenated to the same text;
+a second request on the same process returned the same answer; completion and
+streamed completion agreed.

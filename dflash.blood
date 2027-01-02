@@ -744,7 +744,7 @@ pub fn gemma4_spec_run(
     stream: bool,
     fd: std.os.Fd,
     model: str,
-) -> QGenText needs { MetalSys, std.Unsafe, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail } {
+) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Clock, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail } {
     if ids.len() == 0u64 { fail std.Malformed { at: 50_300u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 50_361u64 } }
     let max_ctx = e.max_ctx
@@ -762,6 +762,7 @@ pub fn gemma4_spec_run(
     defer metal_buf_free(dummy_argmax)
     let dummy_logits = metal_buf_new(e.ctx, 64u64)?
     defer metal_buf_free(dummy_logits)
+    let pf_t0 = std.sys.Clock.now()
     if n_prompt > 0u64 {
         MetalSys.vm_cmd_begin(e.ctx.h)
         g4_batch(mut e, ids[..], n_prompt, 0u64, d.cfg.taps[..], feats_prompt, dummy_logits, dummy_argmax, false)?
@@ -780,6 +781,8 @@ pub fn gemma4_spec_run(
             off += chunk
         }
     }
+    let prompt_ns = std.sys.Clock.now() - pf_t0
+    let dc_t0 = std.sys.Clock.now()
     let feats_v = metal_buf_new(e.ctx, n_block * feat_row_bytes)?
     defer metal_buf_free(feats_v)
     let logits_v = metal_buf_new(e.ctx, 16u64 * e.cfg.n_vocab * 4u64)?
@@ -792,6 +795,7 @@ pub fn gemma4_spec_run(
     let out_ids: Vec<u32> = Vec.new()
     let sink = g4_stream_new(stops, opts)
     sink.n_gen = n_gen
+    sink.prompt_n = ids.len()
     let id_last0: u32 = ids[n_prompt]
     let id_last = id_last0
     let pos = n_prompt
@@ -884,9 +888,12 @@ pub fn gemma4_spec_run(
             if d4_stop_token(id) || sink.stopped { stop_hit = true }
         }
     }
+    let decode_ns = std.sys.Clock.now() - dc_t0
     if stream {
+        sink.prompt_ns = prompt_ns
+        sink.decode_ns = decode_ns
         g4_stream_finish(fd, model, mut sink)?
-        return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" } }
+        return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" }, prompt_ns: prompt_ns, decode_ns: decode_ns }
     }
     let mut_bytes: Vec<u8> = Vec.new()
     for tok in out_ids {
@@ -894,7 +901,7 @@ pub fn gemma4_spec_run(
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
-    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" } }
+    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: "", finish: if stop_hit { "stop" } else { "length" }, prompt_ns: prompt_ns, decode_ns: decode_ns }
 }
 
 pub fn gemma4_spec_run_sampled(
@@ -910,7 +917,7 @@ pub fn gemma4_spec_run_sampled(
     stream: bool,
     fd: std.os.Fd,
     model: str,
-) -> QGenText needs { MetalSys, std.Unsafe, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Net, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     if ids.len() == 0u64 { fail std.Malformed { at: 50_350u64 } }
     if ids.len() >= e.max_ctx { fail std.Malformed { at: 50_362u64 } }
     let max_ctx = e.max_ctx
@@ -928,6 +935,7 @@ pub fn gemma4_spec_run_sampled(
     defer metal_buf_free(dummy_argmax)
     let dummy_logits = metal_buf_new(e.ctx, 64u64)?
     defer metal_buf_free(dummy_logits)
+    let pf_t0 = std.sys.Clock.now()
     if n_prompt > 0u64 {
         MetalSys.vm_cmd_begin(e.ctx.h)
         g4_batch(mut e, ids[..], n_prompt, 0u64, d.cfg.taps[..], feats_prompt, dummy_logits, dummy_argmax, false)?
@@ -946,6 +954,8 @@ pub fn gemma4_spec_run_sampled(
             off += chunk
         }
     }
+    let prompt_ns = std.sys.Clock.now() - pf_t0
+    let dc_t0 = std.sys.Clock.now()
     let feats_v = metal_buf_new(e.ctx, n_block * feat_row_bytes)?
     defer metal_buf_free(feats_v)
     let logits_v = metal_buf_new(e.ctx, 16u64 * e.cfg.n_vocab * 4u64)?
@@ -958,6 +968,7 @@ pub fn gemma4_spec_run_sampled(
     let out_ids: Vec<u32> = Vec.new()
     let sink = g4_stream_new(stops, opts)
     sink.n_gen = n_gen
+    sink.prompt_n = ids.len()
     let mut_work = lbs.work_new()
     defer lbs.work_free(move mut_work)
     let rng = lbs.rng_new(sp.seed)?
@@ -1087,9 +1098,12 @@ pub fn gemma4_spec_run_sampled(
         stats.push_u64(total_accepted)
         stats.push("\n")
     }
+    let decode_ns = std.sys.Clock.now() - dc_t0
     if stream {
+        sink.prompt_ns = prompt_ns
+        sink.decode_ns = decode_ns
         g4_stream_finish(fd, model, mut sink)?
-        return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: stats, finish: if stop_hit { "stop" } else { "length" } }
+        return QGenText { text: "", prompt_tokens: ids.len(), generated_tokens: generated, stats: stats, finish: if stop_hit { "stop" } else { "length" }, prompt_ns: prompt_ns, decode_ns: decode_ns }
     }
     let mut_bytes: Vec<u8> = Vec.new()
     for tok in out_ids {
@@ -1097,10 +1111,10 @@ pub fn gemma4_spec_run_sampled(
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
-    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: stats, finish: if stop_hit { "stop" } else { "length" } }
+    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: ids.len(), generated_tokens: generated, stats: stats, finish: if stop_hit { "stop" } else { "length" }, prompt_ns: prompt_ns, decode_ns: decode_ns }
 }
 
-pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64, n_draft: u64, add_special: bool, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64, n_draft: u64, add_special: bool, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { std.sys.Clock, MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 50_310u64 } }
@@ -1118,7 +1132,7 @@ pub fn gemma4_spec_text(model_path: str, draft_path: str, text: str, n_gen: u64,
     out
 }
 
-pub fn gemma4_spec_chat(model_path: str, draft_path: str, request_path: str, n_gen: u64, n_draft: u64, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+pub fn gemma4_spec_chat(model_path: str, draft_path: str, request_path: str, n_gen: u64, n_draft: u64, max_ctx: u64, shader_path: str, dshader_path: str) -> str needs { std.sys.Clock, MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, std.sys.Net } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let body = std.sys.Fs.read(request_path)?
     let text = vein.chat_template.chat_gemma4_json(body[..])?
     gemma4_spec_text(model_path, draft_path, text, n_gen, n_draft, false, max_ctx, shader_path, dshader_path)?

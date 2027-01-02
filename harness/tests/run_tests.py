@@ -1011,8 +1011,32 @@ def main():
                 except json.JSONDecodeError:
                     return {}
 
-            small = device_bench([128, 128, 128], 16)
-            mid = device_bench([256, 256, 256], 16)
+            # Contention on a shared host only ever adds device time, so the
+            # fastest attempt is the best estimate of the true cost. Repeat the
+            # pair until the ratio holds or the attempts run out: this removes
+            # the false reds this check produced while another process held the
+            # GPU (3.13x, 1.46x and 0.8x at load 5-32) without weakening it,
+            # because a unit error is off by about 1000x on every attempt.
+            tries = max(1, int(os.environ.get("VEIN_TIMING_TRIES", "6")))
+            small, mid = {}, {}
+            # 512^3 is 64x the flops of 128^3, so the true ratio is about 24x
+            # and a contended measurement still clears 4. The old pair (256^3,
+            # 8x flops) had a true ratio near 3 on this GPU because per-launch
+            # overhead dominates a 128^3 launch, which is why it failed on load
+            # rather than on a real defect.
+            for attempt in range(tries):
+                bs = device_bench([128, 128, 128], 16)
+                bm = device_bench([512, 512, 512], 16)
+                if bs.get("median_us") and (not small or bs["median_us"] < small["median_us"]):
+                    small = bs
+                if bm.get("median_us") and (not mid or bm["median_us"] < mid["median_us"]):
+                    mid = bm
+                if not (small and mid):
+                    continue
+                if mid["median_us"] / small["median_us"] >= 4.0:
+                    break
+            if tries > 1:
+                print("      device timing: %d attempt(s)" % (attempt + 1))
             gpu_s = small.get("median_us")
             gpu_m, wall_m = mid.get("median_us"), mid.get("wall_median_us")
             # A unit error shows up as ~1/1000 of the wall clock, so the floor
@@ -1020,10 +1044,10 @@ def main():
             check(bool(gpu_s and gpu_m and wall_m) and
                   0.005 <= gpu_m / wall_m <= 1.05,
                   "device timestamp agrees with wall clock (unit check)",
-                  "gpu_256=%s wall_256=%s gpu_128=%s" % (gpu_m, wall_m, gpu_s))
+                  "gpu_512=%s wall_512=%s gpu_128=%s" % (gpu_m, wall_m, gpu_s))
             check(bool(gpu_s and gpu_m) and gpu_m / gpu_s >= 4.0,
-                  "device time scales with work (256^3 vs 128^3, 8x flops)",
-                  "gpu_128=%s gpu_256=%s" % (gpu_s, gpu_m))
+                  "device time scales with work (512^3 vs 128^3, 64x flops)",
+                  "gpu_128=%s gpu_512=%s" % (gpu_s, gpu_m))
 
             # The search loop with a GPU kernel as the candidate: the orchestrator
             # is backend-agnostic and the verifier still owns the oracle.

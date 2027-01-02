@@ -254,6 +254,99 @@ kernel void muse_gemm_tensor_q4k(
     ct_c.store(tD);
 }
 
+// Up to 16 tokens: 32 rows per threadgroup, blocks split across the four
+// simdgroups. Each simdgroup decodes and multiplies its own blocks, so it only
+// synchronises with itself until the partial sums are added at the end.
+kernel void muse_gemm_q4k_skinny(
+    device const uchar* W [[buffer(0)]],
+    device const half* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MuseGemmParams& p [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint m0 = tg.x * 32u;
+    const uint nblocks = p.K >> 8;
+    const uint n_rem = min(16u, p.N);
+    const uint m_rem = min(32u, p.M - m0);
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    threadgroup half sa[4 * 2 * 32 * 40];
+    threadgroup float red[4 * 16 * 32];
+    threadgroup half* lo = sa + (size_t)sg * (2u * 32u * 40u);
+    threadgroup half* hi = lo + 32u * 40u;
+    auto tA0 = metal::tensor((device half*)X, extents_t(32, 16), strides_t{1, (int)p.K});
+    auto tB0 = metal::tensor(lo, extents_t(32, 32), strides_t{1, 40});
+    auto ct_c = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
+    for (uint i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0.0f;
+
+    const bool live = lane < m_rem;
+    threadgroup half* rlo = lo + lane * 40u;
+    threadgroup half* rhi = hi + lane * 40u;
+    if (!live) {
+        for (uint j = 0; j < 32u; ++j) { rlo[j] = 0.0h; rhi[j] = 0.0h; }
+    }
+    const device uchar* wrow = W + (size_t)(m0 + (live ? lane : 0u)) * p.row_stride;
+    for (uint b = sg; b < nblocks; b += 4u) {
+        const device uchar* block = wrow + (size_t)b * 144u;
+        const uint4 hdr = *(const device uint4*)block;
+        const float2 dd = float2(as_type<half2>(hdr.x));
+        // hdr.y, hdr.z, hdr.w hold the 12 bytes of 6-bit scales and mins.
+        const uint4 sc_lo = (uint4(hdr.y) >> uint4(0u, 8u, 16u, 24u)) & 63u;
+        const uint4 mn_lo = (uint4(hdr.z) >> uint4(0u, 8u, 16u, 24u)) & 63u;
+        const uint4 tail = (uint4(hdr.w) >> uint4(0u, 8u, 16u, 24u)) & 255u;
+        const uint4 sc_hi = (tail & 15u) | (((uint4(hdr.y) >> uint4(6u, 14u, 22u, 30u)) & 3u) << 4u);
+        const uint4 mn_hi = (tail >> 4u) | (((uint4(hdr.z) >> uint4(6u, 14u, 22u, 30u)) & 3u) << 4u);
+        #pragma unroll
+        for (uint q = 0; q < 4u; ++q) {
+            if (live) {
+                const uint4 sc = q < 2u ? sc_lo : sc_hi;
+                const uint4 mn = q < 2u ? mn_lo : mn_hi;
+                const uint j = (q & 1u) * 2u;
+                const float2 sd = dd.x * float2(sc[j], sc[j + 1u]);
+                const float2 sm = dd.y * float2(mn[j], mn[j + 1u]);
+                const device uint4* qp = (const device uint4*)(block + 16u + q * 32u);
+                const uint4 w[2] = { qp[0], qp[1] };
+                #pragma unroll
+                for (uint i = 0; i < 8u; ++i) {
+                    const uint4 by = (uint4(w[i >> 2u][i & 3u]) >> uint4(0u, 8u, 16u, 24u)) & 255u;
+                    *(threadgroup half4*)(rlo + i * 4u) = half4(sd.x * float4(by & 15u) - sm.x);
+                    *(threadgroup half4*)(rhi + i * 4u) = half4(sd.y * float4(by >> 4u) - sm.y);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const device half* xp = X + (size_t)b * 256u + q * 64u;
+            auto tAl = metal::tensor((device half*)xp, extents_t(32, n_rem), strides_t{1, (int)p.K});
+            auto tAh = metal::tensor((device half*)(xp + 32u), extents_t(32, n_rem), strides_t{1, (int)p.K});
+            auto tBl = metal::tensor(lo, extents_t(32, 32), strides_t{1, 40});
+            auto tBh = metal::tensor(hi, extents_t(32, 32), strides_t{1, 40});
+            op.run(tAl, tBl, ct_c);
+            op.run(tAh, tBh, ct_c);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    threadgroup float* red_sg = red + (size_t)sg * (16u * 32u);
+    for (uint i = 0; i < ct_c.get_capacity(); ++i) {
+        if (ct_c.is_valid_element(i)) {
+            auto idx = ct_c.get_multidimensional_index(i);
+            red_sg[idx[1] * 32u + idx[0]] = ct_c[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n_rem * 32u; i += 128u) {
+        const uint m = i & 31u;
+        if (m < m_rem) {
+            Y[(size_t)(i >> 5u) * p.M + m0 + m] = red[i] + red[512u + i] + red[1024u + i] + red[1536u + i];
+        }
+    }
+}
+
 // ---- embeddings -----------------------------------------------------------
 
 struct MuseEmbedParams { uint n_embd; uint row_stride; uint pad0; uint pad1; };
@@ -1013,4 +1106,55 @@ kernel void muse_argmax_final(
         }
         out[0] = bi;
     }
+}
+
+// ---- target feature taps + batched argmax for speculative verify -----------
+
+struct MuseTapCopyParams { uint n_embd; uint n_taps; uint tap_slot; uint pad; };
+
+kernel void muse_tap_copy(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant MuseTapCopyParams& p [[buffer(2)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint row = tg.x;
+    const size_t so = (size_t)row * p.n_embd;
+    const size_t doff = ((size_t)row * p.n_taps + p.tap_slot) * p.n_embd;
+    for (uint d = tid; d < p.n_embd; d += 256u) {
+        dst[doff + d] = src[so + d];
+    }
+}
+
+kernel void muse_argmax_rows(
+    device const float* logits [[buffer(0)]],
+    device uint* out [[buffer(1)]],
+    constant MuseArgmaxParams& p [[buffer(2)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint row = tg.x;
+    const device float* s = logits + (size_t)row * p.n;
+    float best = -INFINITY;
+    uint bi = 0u;
+    for (uint i = tid; i < p.n; i += 1024u) {
+        const float v = s[i];
+        if (v > best || (v == best && i < bi)) { best = v; bi = i; }
+    }
+    threadgroup float bv[1024];
+    threadgroup uint bid[1024];
+    bv[tid] = best;
+    bid[tid] = bi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 512u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            if (bv[tid + stride] > bv[tid] || (bv[tid + stride] == bv[tid] && bid[tid + stride] < bid[tid])) {
+                bv[tid] = bv[tid + stride];
+                bid[tid] = bid[tid + stride];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) out[row] = bid[0];
 }

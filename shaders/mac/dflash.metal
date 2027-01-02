@@ -346,6 +346,8 @@ kernel void d4_attn(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float new_m = max(m_run, red[0]);
+        // The sum phase below reuses red[]; finish reading the max first.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         float sum = 0.0f;
         for (uint j = tid; j < tile_n; j += 256u) {
             const float e = exp(scores[j] - new_m);

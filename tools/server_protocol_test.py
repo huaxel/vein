@@ -148,6 +148,30 @@ class ServerProtocolTest(unittest.TestCase):
         body, headers = json_request(obj)
         return self.request('POST', path, body, headers, timeout=timeout)
 
+    def assert_timings(self, obj):
+        """Check the llama.cpp timing object a client needs to split its wall time.
+
+        Every field must be present and the counts must agree with usage, so a
+        server that reports its speed without saying what it measured fails here.
+        """
+        timings = obj['timings']
+        for key in ('cache_n', 'prompt_n', 'prompt_ms', 'prompt_per_second',
+                    'predicted_n', 'predicted_ms', 'predicted_per_second'):
+            self.assertIn(key, timings)
+        self.assertEqual(timings['prompt_n'],
+                         obj['usage']['prompt_tokens'] - timings['cache_n'])
+        self.assertGreaterEqual(timings['prompt_n'], 0)
+        self.assertGreater(timings['predicted_n'], 0)
+        self.assertGreater(timings['predicted_ms'], 0)
+        self.assertGreater(timings['predicted_per_second'], 0)
+        if timings['prompt_n'] == 0:
+            # A fully cached prompt evaluated nothing, so its rate is reported as
+            # 0 instead of dividing by a clock that measured no work.
+            self.assertEqual(timings['prompt_per_second'], 0)
+        else:
+            self.assertGreater(timings['prompt_ms'], 0)
+            self.assertGreater(timings['prompt_per_second'], 0)
+
     def host_header(self):
         return f'127.0.0.1:{self.port}'.encode()
 
@@ -406,6 +430,7 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertEqual(plain['usage']['completion_tokens'],
                          plain['timings']['predicted_n'])
         self.assertGreater(plain['usage']['completion_tokens'], 0)
+        self.assert_timings(plain)
 
         req['stream'] = True
         st, ctype, body = self.post_json('/v1/completions', req)
@@ -433,6 +458,7 @@ class ServerProtocolTest(unittest.TestCase):
         self.assertIn('timings', final)
         self.assertEqual(final['usage']['completion_tokens'],
                          plain['usage']['completion_tokens'])
+        self.assert_timings(final)
 
     def test_linux_route_aliases(self):
         req = {'prompt': 'Say hello', 'max_tokens': 2, 'temperature': 0}

@@ -68,6 +68,8 @@ are treated as ledger paths.
 | `prefill` | `MODEL TOKENIZER TOKENS FILE [SHADER=...] [MAX_CTX=512] [MAX_LAYERS=0]` |
 | `prefill-bench` | `MODEL TOKENIZER FILE [SHADER=...] [MAX_LAYERS=0] [REPS=10]` |
 | `prefill-profile` | `MODEL TOKENIZER FILE [SHADER=...] [MAX_LAYERS=0]` |
+| `batch-bench` | `MODEL TOKENIZER [SHADER=...] [REPS=32]` (aggregate decode t/s at B=1,2,4,8) |
+| `batch-check` | `MODEL TOKENIZER [SHADER=...]` (B=1,2,4,8 logits and greedy against solo) |
 | `prefill-debug` | `MODEL TOKENIZER TOKENS FILE [SHADER=...] [MAX_LAYERS=0]` |
 | `gen` | `MODEL TOKENIZER N_GEN=16 [SHADER=...]` |
 | `spec` | `MODEL TOKENIZER DRAFT N_GEN=16 [N_DRAFT=3] [SHADER=...] [DSHADER=shaders/mac/dflash.metal]` |
@@ -90,6 +92,8 @@ are treated as ledger paths.
 | `bench` | `MODEL [REPS=32] [SHADER=...] [CTX=512]` |
 | `prefill-bench` | `MODEL TOKENIZER FILE [REPS=4] [SHADER=...] [CTX=512]` |
 | `prefill-profile` | `MODEL TOKENIZER FILE [SHADER=...] [CTX=512]` |
+| `batch-bench` | `MODEL TOKENIZER [SHADER=...] [REPS=32]` (aggregate decode t/s at B=1,2,4,8) |
+| `batch-check` | `MODEL TOKENIZER [SHADER=...]` (B=1,2,4,8 logits and greedy against solo) |
 | `profile` | `MODEL [SHADER=...] [CTX=512]` |
 | `debug` | `MODEL TOKENIZER TOKENS LAYER [SHADER=...] [CTX=512]` |
 
@@ -105,6 +109,11 @@ Muse Glimmer 1.5, all-Q4_K GGUF only. Token files are little-endian `u32` IDs.
 | `text` | `MODEL PROMPT_FILE N_GEN [SHADER=...] [CTX=512]` |
 | `chat` | `MODEL REQUEST_FILE N_GEN [SHADER=...] [CTX=512]` |
 | `prefill-bench` | `MODEL IDS [CTX=512] [SHADER=...] [REPS=4]` |
+| `spec` | `MODEL DRAFT IDS N [N_DRAFT=15] [SHADER=...] [DSHADER=shaders/mac/muse_dflash.metal] [CTX=8192]` |
+| `spec-text` | `MODEL DRAFT PROMPT_FILE N [N_DRAFT=15] [SHADER=...] [DSHADER=...] [CTX=8192]` |
+| `spec-chat` | `MODEL DRAFT REQUEST_FILE N [N_DRAFT=15] [SHADER=...] [DSHADER=...] [CTX=8192]` |
+| `format` | `REQUEST_FILE` (rendered Atem chat prompt) |
+| `serve` | `MODEL DRAFT [PORT=8080] [CTX=8192] [SHADER=...] [DSHADER=...] [N_DRAFT=15]` |
 
 ### `vein metal-probe COMMAND ...` (macOS)
 
