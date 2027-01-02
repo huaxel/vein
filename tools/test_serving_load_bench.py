@@ -183,6 +183,7 @@ def config(**overrides):
         'concurrency': 1, 'requests': 1, 'duration': 0, 'seed': 7,
         'salt': 'test-salt', 'cache_prompt': False, 'temperature': 0.0,
         'timeout': 30.0, 'warmup': 0, 'stall_ms': 50.0, 'step_merge_ms': 5.0,
+        'max_consecutive_failures': 10,
         'plan': {'short_words': (8, 9), 'long_words': (20, 21),
                  'short_out': (4, 5), 'long_out': (8, 9), 'long_share': 0.5},
     }
@@ -271,6 +272,47 @@ class SpeculativePassTests(unittest.TestCase):
         # A chain of close frames must not merge separate passes.
         self.assertEqual(bench.step_starts([0.0, 0.0015, 0.003], 2.0),
                          [0.0, 0.003])
+
+
+class FailureStreakTests(unittest.TestCase):
+    def test_run_stops_after_a_streak_of_failures(self):
+        """A refused or dead server answers instantly; the loop must not spin."""
+        with FakeServer([{'kind': 'http_error', 'status': 503}]) as fake:
+            summary, records = bench.run(
+                '127.0.0.1', fake.port,
+                config(concurrency=2, requests=500,
+                       max_consecutive_failures=5))
+        self.assertEqual(summary['stopped_early'],
+                         {'reason': 'failures', 'consecutive_failures': 5})
+        self.assertLessEqual(summary['requests_total'], 5 + 2 - 1)
+        self.assertEqual(summary['statuses']['ok'], 0)
+        self.assertEqual(len(records), summary['requests_total'])
+
+    def test_a_clean_request_breaks_the_failure_streak(self):
+        behaviours = [{'kind': 'http_error', 'status': 503},
+                      {'kind': 'http_error', 'status': 503},
+                      {'frames': 2, 'frame_ms': 1.0, 'usage_completion': 2}]
+        with FakeServer(behaviours) as fake:
+            summary, _ = bench.run(
+                '127.0.0.1', fake.port,
+                config(concurrency=1, requests=6, max_consecutive_failures=3))
+        self.assertIsNone(summary['stopped_early'])
+        self.assertEqual(summary['requests_total'], 6)
+        self.assertEqual(summary['statuses']['ok'], 4)
+        self.assertEqual(summary['statuses']['http_error'], 2)
+
+    def test_streak_guard_reports_itself_in_the_warning(self):
+        with FakeServer([{'kind': 'http_error', 'status': 503}]) as fake:
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                code = bench.main(['--port', str(fake.port),
+                                   '--requests', '50', '--concurrency', '1',
+                                   '--duration', '0',
+                                   '--max-consecutive-failures', '3'])
+        self.assertEqual(code, 1)
+        self.assertIn('stopped early after 3 consecutive failures',
+                      err.getvalue())
 
 
 class FailureAccountingTests(unittest.TestCase):

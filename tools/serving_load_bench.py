@@ -36,6 +36,10 @@ import time
 
 ENDPOINT = '/v1/completions'
 DEFAULT_STEP_MERGE_MS = 5.0
+# A dead or refusing server answers in well under a millisecond, so a closed loop
+# would issue thousands of doomed requests and bury the totals. Stop after this
+# many consecutive failures; 0 disables the guard.
+DEFAULT_MAX_CONSECUTIVE_FAILURES = 10
 WORDS = (
     'harbor', 'ledger', 'lantern', 'meadow', 'quartz', 'ripple', 'tundra',
     'velvet', 'willow', 'cobalt', 'dapple', 'ember', 'fathom', 'glacier',
@@ -73,6 +77,9 @@ LIMITS = (
     'arrive within step_merge_ms and is the figure to read for stalls. Requests '
     'whose usage tokens differ from their delta count are counted in '
     'token_count_mismatch_requests.',
+    'A run stops issuing new requests after max_consecutive_failures in a row ',
+    'and reports stopped_early, because a refused connection returns at once ',
+    'and would otherwise fill the run with thousands of failed requests.',
     'Prefill interference is only measured if the server really prefills: '
     'prefill_cache_hits and prefill_short_requests count requests whose '
     'timings claimed a reused prefix or skipped prompt tokens.',
@@ -515,7 +522,8 @@ def summarize(records, config):
             'steady_tokens': round(steady_tokens, 1),
             'steady_requests': sum(
                 1 for rec in records
-                if steady_start is not None and rec['t_send'] >= steady_start
+                if rec['status'] == 'ok' and steady_start is not None
+                and rec['t_send'] >= steady_start
                 and rec['t_end'] <= last_send),
         },
         'ttft_ms': stats(ttft),
@@ -535,14 +543,19 @@ def summarize(records, config):
 class Shared:
     """Admission state shared by the worker threads."""
 
-    def __init__(self):
+    def __init__(self, max_consecutive_failures=0):
         self.lock = threading.Lock()
         self.next_index = 0
         self.issued = 0
         self.records = []
+        self.max_consecutive_failures = max_consecutive_failures
+        self.failure_streak = 0
+        self.stopped_early = None
 
     def claim(self, deadline, max_requests):
         with self.lock:
+            if self.stopped_early is not None:
+                return None
             if time.perf_counter() >= deadline or self.issued >= max_requests:
                 return None
             index = self.next_index
@@ -553,6 +566,13 @@ class Shared:
     def finish(self, record):
         with self.lock:
             self.records.append(record)
+            if record['status'] == 'ok':
+                self.failure_streak = 0
+            else:
+                self.failure_streak += 1
+                limit = self.max_consecutive_failures
+                if limit > 0 and self.failure_streak >= limit:
+                    self.stopped_early = ('failures', limit)
 
 
 def failed_record(index, item, exc):
@@ -577,7 +597,7 @@ def run(host, port, config):
     cfg = dict(config)
     cfg['plan'] = plan_config(config.get('plan'))
     plan = cfg['plan']
-    shared = Shared()
+    shared = Shared(cfg.get('max_consecutive_failures') or 0)
     for i in range(cfg.get('warmup') or 0):
         finalize_record(stream_request(
             host, port, plan_item(cfg['seed'], -1 - i, plan), cfg['salt'],
@@ -609,6 +629,10 @@ def run(host, port, config):
         thread.join()
     records = sorted(shared.records, key=lambda rec: rec['index'])
     summary = summarize(records, cfg)
+    summary['stopped_early'] = (
+        None if shared.stopped_early is None
+        else {'reason': shared.stopped_early[0],
+              'consecutive_failures': shared.stopped_early[1]})
     summary['host'] = host
     summary['port'] = port
     summary['requests_limit'] = cfg.get('requests')
@@ -642,7 +666,11 @@ def format_text(summary):
         + summary['host'] + ':' + str(summary['port']) + summary['endpoint']
         + ' concurrency=' + str(summary['concurrency'])
         + ' seed=' + str(summary['seed']),
-        f"  requests {summary['requests_total']} ({statuses})",
+        f"  requests {summary['requests_total']} ({statuses})"
+        + ("" if not summary['stopped_early'] else
+           ' stopped early after '
+           + str(summary['stopped_early']['consecutive_failures'])
+           + ' consecutive failures'),
         f"  wall {windows['wall_s']:.2f} s, initial burst"
         f" {fmt(windows['burst_s'])} s excluded, steady window"
         f" {windows['steady_s']:.2f} s, tail {windows['tail_s']:.2f} s",
@@ -744,6 +772,10 @@ def main(argv=None):
                         help='per-request socket timeout in seconds')
     parser.add_argument('--warmup', type=int, default=0,
                         help='sequential untimed requests before measuring')
+    parser.add_argument('--max-consecutive-failures', type=int,
+                        default=DEFAULT_MAX_CONSECUTIVE_FAILURES,
+                        help='stop issuing requests after N consecutive'
+                             ' failures (0 = never stop)')
     parser.add_argument('--stall-ms', type=float, default=50.0,
                         help='gap length that counts as a stall (default: 50)')
     parser.add_argument('--step-merge-ms', type=float,
@@ -783,6 +815,7 @@ def main(argv=None):
         'timeout': args.timeout,
         'warmup': args.warmup,
         'stall_ms': args.stall_ms,
+        'max_consecutive_failures': args.max_consecutive_failures,
         'step_merge_ms': args.step_merge_ms,
         'plan': plan,
     }
@@ -813,6 +846,10 @@ def main(argv=None):
         problems.append(str(bad) + ' of '
                         + plural(summary['requests_total'], 'request')
                         + ' did not complete cleanly (' + seen + ')')
+    if summary['stopped_early']:
+        problems.append('the run stopped early after '
+                        + plural(summary['stopped_early']['consecutive_failures'],
+                                 'consecutive failure'))
     if not summary['cache_prompt'] and summary['prefill_cache_hits'] > 0:
         problems.append(plural(summary['prefill_cache_hits'], 'request')
                         + ' reused a server-side prompt prefix instead of'

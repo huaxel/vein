@@ -52,6 +52,11 @@ mean the run skipped the prefill interference it is meant to measure, so
 both are counted in `prefill_cache_hits` / `prefill_short_requests` and
 treated as non-comparable too (`--cache-prompt` opts out of that check).
 
+A dead or refusing server answers in well under a millisecond, so a closed loop
+would issue thousands of doomed requests and bury the totals. The run stops
+issuing after `--max-consecutive-failures` in a row (default 10) and reports
+`stopped_early`; requests already issued still finish or fail normally.
+
 Any request that did not finish cleanly makes the figures non-comparable:
 the tool prints `N of M requests did not complete cleanly (...)`, says the
 throughput and latency figures cannot be read, and exits 1. The JSON is
@@ -134,10 +139,12 @@ already holds it):
     bench c8 --concurrency 8                          # all 8 slots
     bench c4-no-long --concurrency 4 --long-share 0   # baseline for stalls
     bench c4-long-only --concurrency 4 --long-share 1 --long-out 16 32
-    bench c4-chunked --concurrency 4 --long-words 4500 6000
+    bench c4-chunked --concurrency 4 --long-share 1 --long-words 3300 3400
 
-The last run sends prompts above 4,096 tokens, which take the chunked prefill
-path; the others stay on the packed path. Check `prompt_tokens` in the records
+The last run sends only prompts above 4,096 tokens (about 5,400 here), which
+take the chunked prefill path; the others stay on the packed path. Keep it
+long-only: the same lengths mixed with short prompts kill the server, see the
+measured notes below. Check `prompt_tokens` in the records
 file to confirm the lengths. Pass `-` in place of the DFlash2 path to measure
 without speculation. Prompts are random words, so speculative acceptance, and
 with it throughput, may differ from real text.
@@ -181,3 +188,42 @@ pending. Prompts above 4,096 tokens follow the same rule, so the chunked run
 above may show long waits too. No scheduler fix has been tested.
 The host ran with Blood `w8a8_hcdown` disabled by a kernel ABI
 mismatch.
+
+## Mixed long-prompt load crashes the server (2027-01-01)
+
+Runs on `2e41301` (the commit before the admission-order fix), Qwen4-35B-A3B
+Q4_K_XL with DFlash2, `--warmup 2 --seed 7`, prompt cache off:
+
+| Load | Result |
+|---|---|
+| `--long-share 1 --long-words 3300 3400`, C=4, 120 s | 36/36 clean, prompts 5,417-5,624 tokens, `steady_tps` 85.2 |
+| the same shape, C=1 / 2 / 4, 30 s each | 13 / 14 / 16 clean requests, server alive (too short to read a rate) |
+| mixed, every prompt at most 3,986 tokens, C=4, 60 s | 64/64 clean |
+| mixed, `--long-words 2700 3600`, C=4, 90 s | exits about 25 s in with `blood-host: malformed input (code 27901)`; 27 requests finish (largest 5,954 tokens), then disconnects |
+| mixed, `--long-words 2700 3600`, C=2, 60 s | exits about 39 s in, same 27 then disconnects |
+| mixed, C=2, DFlash2 disabled (`-` in its place) | exits about 39 s in, same |
+| one solo request, 18,690 prompt tokens | finished in 8.0 s |
+| one solo request, 20,400 prompt tokens | same `malformed input` exit |
+
+The trigger is a prompt above 4,096 tokens, which takes the chunked per-slot
+prefill path, together with shorter prompts that use the packed path. Prompts
+above 4,096 tokens on their own are fine even for 36 requests over 120 s, since
+no pass can pack them, and speculation is not involved. A prompt near 20k
+tokens also triggers it alone. `--seed 7` reproduces the crash
+at the same request every time. It reproduced on both sides of the admission
+change, so it is older than that change. Cause unknown, and this work changed
+no scheduler code.
+
+## Admission order, A/B (2027-01-01)
+
+`2e41301` before against `32b0feb` after (waiting prompts admitted longest wait
+first), C=8, default mix, 120 s each. Three identical solo prompts answered
+byte-identically on both.
+
+| Version | `steady_tps` | TTFT p95, prompts under 96 tokens | TTFT max | most later requests served ahead of one |
+|---|---:|---:|---:|---:|
+| before | 196.70 | 5,761 ms | 6,908 ms | 11 |
+| after | 196.80 | 1,676 ms | 1,947 ms | 1 |
+
+Throughput is unchanged and the worst first-token wait for short prompts falls
+3.5x. One run per version, so only a difference this large means anything.

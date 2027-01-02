@@ -149,6 +149,36 @@ wrapper count keeps growing.
   uncaptured boundaries still need a normal prefill. Verified live on a
   246-token completion with a 243-token shared prefix (extension `cache_n=240`,
   `prompt_n=6`).
+### 12a. Server dies on mixed long-prompt load
+
+`serve` exits with `blood-host: malformed input (code 27901)` under mixed load
+when some prompts are above 4,096 tokens. Reproduced 2027-01-01 on
+`gfx1151` with Qwen4-35B-A3B Q4_K_XL + DFlash2, on both `2e41301` and `32b0feb`:
+
+    python3 tools/serving_load_bench.py --port 18480 --concurrency 4 \
+      --warmup 2 --duration 90 --seed 7 --long-words 2700 3600
+
+27 requests finish (largest prompt 5,954 tokens), then the process exits. The
+condition is a prompt above 4,096 tokens, which takes the chunked per-slot
+prefill path, together with shorter prompts that use the packed path. Each
+control below ran on `2e41301`; only the named variable differs:
+
+| Load | Result |
+|---|---|
+| mixed, every prompt at most 3,986 tokens (all packable), C=4, 60 s | 64/64 clean |
+| mixed, up to 5,953 tokens, C=4, 90 s | exits about 25 s in, 27 ok then disconnects |
+| mixed, up to 5,953 tokens, C=2, 60 s | exits about 39 s in, same 27 ok |
+| mixed, up to 5,953 tokens, C=2, **no DFlash2**, 60 s | exits about 39 s in, same |
+| only prompts above 4,096 tokens (5,417-5,624), C=4, 120 s | 36/36 clean, 85.2 tok/s; nothing can pack here |
+| the same, C=1/2/4 for 30 s each | 13/14/16 clean, too short to read a rate |
+| one solo prompt of 18,690 tokens | 8.0 s, clean |
+| one solo prompt of 20,400 tokens | same `malformed input` exit |
+
+So speculation is not involved, concurrency 2 is enough, and a very long prompt
+alone can also trigger it. `--seed 7` reproduces the crash at the same request
+each time. Cause unknown; the benchmark work changed no scheduler code. See
+`docs/serving-bench.md`.
+
 ### 13. macOS Metal engine follow-ups
 
 Open items from the Mac engine work; measurements and architecture are in
@@ -301,7 +331,9 @@ is a proposal, not a measured claim; pick them by expected value and keep
   decode-pass gap p50/p95/max, counting completion tokens from the streamed
   `usage.completion_tokens` with a named delta-count fallback so failures
   and truncated streams stay in the totals; such a request makes the tool
-  call the figures non-comparable and exit 1. It also splits decode gaps
+  call the figures non-comparable, and it stops after 10 consecutive failures
+  so a dead server cannot bury the totals in thousands of requests. A run with
+  figures that are not comparable exits 1. It also splits decode gaps
   that overlap another request client-side prefill window from all other
   gaps. The opt-in server trace is still open: the client shows that a stall
   coincided with a waiting prompt, not which work caused it. Fake-server
