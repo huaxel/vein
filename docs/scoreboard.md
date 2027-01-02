@@ -316,6 +316,12 @@ llama.cpp Vulkan baseline, so it is not promoted. Details are in
 
 ## Running the HTTP head-to-head
 
+Every measured request carries `cache_prompt: false`, so a repeated prompt is
+prefilled again instead of hitting a prefix. That only became true on
+2027-01-02, when both Mac engines started honouring the flag; before that the
+harness asked for a cold run and got a warm one. `tools/wire_timings.py --cold`
+re-checks the behaviour on a running server.
+
 `tools/scoreboard_http.py` starts each server in its own process group, waits
 for `/v1/models`, warms with a 4-token request, sends the fixed prompt with
 `temperature=0`, records the server's `timings`, output hash, wall time, and

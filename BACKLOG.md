@@ -208,11 +208,26 @@ scope, measurement, guardrails) is in
   do: the same two-run check for Gemma-4 and on the servers (cold vs
   cached-prefix).
 
-- **Mac servers ignore `cache_prompt: false` (open, small):** a second
-  identical request reported `cache_n=1239` with `cache_prompt` false, so
-  a client that asks for a cold run gets a prefix hit. llama.cpp honours
-  the flag; either implement it or document that the Mac servers always
-  reuse a matching prefix.
+- **Mac servers ignore `cache_prompt: false` (FIXED 2027-01-02):** a second
+  identical request reported `cache_n=1239` with `cache_prompt` false, so a
+  client that asks for a cold run got a prefix hit. Both Mac engines now carry
+  the flag on the engine and the prefill skips the cache restore when it is
+  false, so the prompt is evaluated in full. The cache is still populated by a
+  cold request, which matches llama.cpp: the flag controls whether a matching
+  prefix is used, not whether one is saved.
+
+  Verified on both servers with `python3 tools/wire_timings.py --port N --cold`:
+  two `cache_prompt: false` requests report `cache_n` 0 with the same
+  `prompt_n`, two default requests reuse the prefix, and all four return the
+  same text. The same tool against the pre-fix binary fails on the second cold
+  run ("reused 6 cached prompt tokens"), so the check can see the bug.
+
+  One difference from llama.cpp is worth knowing when reading a cached-run row:
+  llama.cpp reuses all but the last prompt token (`cache_n` 1 of 6, `prompt_n`
+  5) because it does not cache the final logits, while vein reuses the whole
+  prompt and reuses cached logits (`cache_n` 6, `prompt_n` 0). A vein
+  cached-prefix number is therefore cheaper than a llama.cpp one by one token
+  of prefill.
 
 - **Muse adaptive pacing (open, risk):** `MdPace` in `muse_dflash.blood`
   switches between speculative rounds and plain decode from measured time per

@@ -89,6 +89,49 @@ class CheckTimingsTest(unittest.TestCase):
             self.assertIn(field, str(ctx.exception))
 
 
+def cold(prompt_n=6, cache_n=0, text='Paris'):
+    timings = good(cache_n=cache_n, prompt_n=prompt_n,
+                   prompt_ms=1.0, prompt_per_second=6000.0)['timings']
+    return (timings, text)
+
+
+class ColdSequenceTest(unittest.TestCase):
+    def test_accepts_a_honoured_flag_with_a_warm_repeat(self):
+        colds = [cold(), cold()]
+        warms = [cold(prompt_n=0, cache_n=6), cold(prompt_n=0, cache_n=6)]
+        self.assertEqual(wire_timings.check_cold_sequence(colds, warms), 6)
+
+    def test_rejects_a_second_cold_run_that_reused_a_prefix(self):
+        # This is the bug the check exists for: the flag is ignored.
+        colds = [cold(), cold(prompt_n=0, cache_n=6)]
+        warms = [cold(prompt_n=0, cache_n=6), cold(prompt_n=0, cache_n=6)]
+        with self.assertRaises(wire_timings.CheckFailed) as ctx:
+            wire_timings.check_cold_sequence(colds, warms)
+        self.assertIn('cold run 2 reused', str(ctx.exception))
+
+    def test_rejects_cold_runs_that_evaluated_different_counts(self):
+        colds = [cold(), cold(prompt_n=4)]
+        warms = [cold(prompt_n=0, cache_n=6), cold(prompt_n=0, cache_n=6)]
+        with self.assertRaises(wire_timings.CheckFailed) as ctx:
+            wire_timings.check_cold_sequence(colds, warms)
+        self.assertIn('different counts', str(ctx.exception))
+
+    def test_rejects_a_server_that_never_reuses_a_prefix(self):
+        # Without a prefix cache the check cannot tell a cold run from a warm one.
+        colds = [cold(), cold()]
+        warms = [cold(prompt_n=6), cold(prompt_n=6)]
+        with self.assertRaises(wire_timings.CheckFailed) as ctx:
+            wire_timings.check_cold_sequence(colds, warms)
+        self.assertIn('no prompt cache', str(ctx.exception))
+
+    def test_rejects_text_that_changes_between_runs(self):
+        colds = [cold(), cold(text='Lyon')]
+        warms = [cold(prompt_n=0, cache_n=6), cold(prompt_n=0, cache_n=6)]
+        with self.assertRaises(wire_timings.CheckFailed) as ctx:
+            wire_timings.check_cold_sequence(colds, warms)
+        self.assertIn('different text', str(ctx.exception))
+
+
 class FinalFrameTest(unittest.TestCase):
     def test_finds_the_chunk_with_a_finish_reason(self):
         delta = {'choices': [{'delta': {'content': 'hi'},

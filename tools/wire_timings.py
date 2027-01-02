@@ -18,10 +18,17 @@ The count cross-check is conditional because llama.cpp 1.2.0 leaves `usage` out
 of a streamed chat final chunk (it includes it on text completions). vein sends
 both on every final chunk. Run this against either engine and the rules hold.
 
+`--cold` sends one prompt twice with `cache_prompt: false` and then twice
+with the default, so a server that ignores the flag is caught: both cold runs
+must report `cache_n` 0 and the same `prompt_n`, and the second default run
+must reuse a prefix. That behaviour is what makes a cold-versus-warm
+measurement mean anything.
+
 Point it at vein or at any other engine on the same machine:
 
     python3 tools/wire_timings.py --port 18471
     python3 tools/wire_timings.py --port 8080 --concurrent 3 --max-tokens 16
+    python3 tools/wire_timings.py --port 8080 --cold
 
 `--concurrent N` fires N requests at once, which is how a batched server is
 made to put them in different slots. Exit codes: 0 when every case passes, 1 on
@@ -170,6 +177,58 @@ def check_timings(obj):
     return timings
 
 
+def check_cold_sequence(cold, warm):
+    """Check what `cache_prompt: false` did, given two cold and two default runs.
+
+    `cold` and `warm` are lists of `(timings, text)`. Kept separate from the
+    sockets so the rules can be tested without a server.
+    """
+    if len(cold) != 2 or len(warm) != 2:
+        raise CheckFailed('need two cold and two default runs')
+    for i, (timings, _) in enumerate(cold):
+        if timings['cache_n'] != 0:
+            raise CheckFailed('cold run %d reused %r cached prompt tokens'
+                              % (i + 1, timings['cache_n']))
+        if timings['prompt_n'] <= 0:
+            raise CheckFailed('cold run %d evaluated %r prompt tokens'
+                              % (i + 1, timings['prompt_n']))
+    if cold[0][0]['prompt_n'] != cold[1][0]['prompt_n']:
+        raise CheckFailed('the two cold runs evaluated different counts: %r vs %r'
+                          % (cold[0][0]['prompt_n'], cold[1][0]['prompt_n']))
+    if warm[1][0]['cache_n'] <= 0:
+        raise CheckFailed('a repeated default request reused no prefix, so the '
+                          'server has no prompt cache to ask for a cold run')
+    texts = {cold[0][1], cold[1][1], warm[1][1]}
+    if len(texts) != 1:
+        raise CheckFailed('the same prompt produced different text: %r' % texts)
+    return warm[1][0]['cache_n']
+
+
+def completion(port, cache_prompt, max_tokens):
+    """One completion request, returning `(timings, text)`."""
+    body = {'prompt': PROMPT, 'max_tokens': max_tokens, 'temperature': 0}
+    if cache_prompt is not None:
+        body['cache_prompt'] = cache_prompt
+    status, raw = post(port, '/v1/completions', body)
+    if status != 200:
+        raise Unreachable('completion: HTTP %d: %r' % (status, raw[:200]))
+    obj = final_frame(raw, False)
+    return check_timings(obj), obj['choices'][0].get('text', '')
+
+
+def run_cold(port, max_tokens):
+    cold = [completion(port, False, max_tokens) for _ in range(2)]
+    warm = [completion(port, None, max_tokens) for _ in range(2)]
+    reused = check_cold_sequence(cold, warm)
+    print('ok  cold x2   cache_n 0 0  prompt_n %d %d'
+          % (cold[0][0]['prompt_n'], cold[1][0]['prompt_n']))
+    print('ok  default x2 cache_n %d %d  prompt_n %d %d'
+          % (warm[0][0]['cache_n'], warm[1][0]['cache_n'],
+             warm[0][0]['prompt_n'], warm[1][0]['prompt_n']))
+    print('cache_prompt: false is honoured, and a warm repeat reuses %d tokens'
+          % reused)
+
+
 def run_case(port, tag, kind, max_tokens):
     """Send one request and return the timings it reported."""
     if kind == 'chat-stream':
@@ -217,6 +276,8 @@ def main(argv=None):
     ap.add_argument('--max-tokens', type=int, default=8)
     ap.add_argument('--concurrent', type=int, default=0,
                     help='fire N requests at once instead of the case list')
+    ap.add_argument('--cold', action='store_true',
+                    help='check that cache_prompt: false forces a cold run')
     ap.add_argument('--wait', type=float, default=180.0,
                     help='seconds to wait for /health')
     args = ap.parse_args(argv)
@@ -224,6 +285,10 @@ def main(argv=None):
     try:
         took = wait_healthy(args.port, args.wait)
         print('healthy after %.1f s' % took)
+
+        if args.cold:
+            run_cold(args.port, args.max_tokens)
+            return 0
 
         if args.concurrent > 0:
             kinds = ['chat-stream', 'chat-json', 'completion-stream']
