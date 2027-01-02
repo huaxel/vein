@@ -18,6 +18,10 @@ pub const PREFILL_SLICE: u64 = 512
 /// `pass_end`, stopping first at a capture boundary the caller still needs
 /// (`cap_sys` / `cap_usr`, 0 when none).
 ///
+/// A boundary more than a slice ahead is not honoured here either — the step runs
+/// to the slice end and the capture is skipped, as before; one exactly a slice
+/// ahead is honoured, which the old inline clamp dropped.
+///
 /// The step never ends under PREFILL_MIN rows while the pass has more left: the
 /// prefill kernels work in whole 64-row tiles and refuse a batch below that
 /// floor (HcDownF16Gemm returns false, which the host turns into a fatal

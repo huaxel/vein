@@ -3306,9 +3306,11 @@ priv fn m_prefill_step(
     let ksn = slots[si].sys_capture_n
     let kun = slots[si].usr_capture_n
     let cur = base + rel
-    let cap_sys = if !slots[si].sys_captured { ksn } else { 0u64 }
-    let cap_usr = if !slots[si].usr_captured { kun } else { 0u64 }
-    plen = prefill_step_len(cur, cur + plen, cap_sys, cap_usr)
+    // Boundary positions, 0 when that capture already happened; the step rule
+    // only stops at one that clears the row floor and fits inside a slice.
+    let capture_sys_at = if !slots[si].sys_captured { ksn } else { 0u64 }
+    let capture_usr_at = if !slots[si].usr_captured { kun } else { 0u64 }
+    plen = prefill_step_len(cur, cur + plen, capture_sys_at, capture_usr_at)
     let pb = pbuf
     pb.d2_feats = if slots[si].pf_use_d2 { slots[si].pf_feats } else { 0u64 }
     prefill_pass(pb, ws[..], st_slice, src, ub[..], base + rel, plen, 0, 0)?
