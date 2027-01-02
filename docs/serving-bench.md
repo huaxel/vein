@@ -249,17 +249,21 @@ tokens, 32-33 of them under 96):
 | short only | before | 169.53 | 553 / 812 / 1047 | 352 (n=1) | 352 ms | 0 |
 | short only | after | 176.57 | 513 / 794 / 962 | 443 (n=1) | 443 ms | 0 |
 | sub-96 mix, two runs | before | 162.63 / 158.11 | 555/849/1750 · 574/847/1763 | 1,045 / 825 ms | 1,750 / 1,763 ms | 2 / 3 |
-| sub-96 mix, one run | after | 165.31 | 548 / 821 / 951 | 739 ms | 786 ms | 0 |
+| sub-96 mix, three runs | after | 165.31 / 156.32 / 158.07 | 548/821/951 · 575/870/1218 · 556/849/1120 | 739 / 666 / 577 ms | 786 / 750 / 636 ms | 0 / 0 / 0 |
 
-- **The worst wait for a prompt under 96 tokens falls 2.2x**, 1.75-1.76 s to 0.79 s,
-the 95th percentile 825-1,045 ms to 739 ms, and no later request is served ahead of
-an older short one (2-3 before). Throughput is 165.3 t/s against 158.1-162.6, so the
-cost is not measurable.
+- **The worst wait for a prompt under 96 tokens falls 2.3-2.8x**: 1.75-1.76 s before,
+636-786 ms after, and the 95th percentile of that class 825-1,045 ms to 577-739 ms.
+No later request is served ahead of an older short one on any after run (2-3 were
+before).
+- **No throughput cost is measurable.** The after side's three runs spread 156.3-165.3
+t/s and the before side's two 158.1-162.6, so the ranges overlap; the earlier single
+after run at 165.3 t/s was the top of that spread, not a speedup.
 - **Where nothing falls outside the packable band the change is neutral**, as
 intended: on the default mix the two sides' TTFT ranges overlap
 (p95 1,263-1,370 against 1,337-1,626; max 1,514-2,368 against 1,950-2,976) and
 throughput is 166.1-167.6 against 169.3-172.1.
 - Three identical greedy prompts answered byte-identically on both sides and
 within each side.
-- Limits: the after side has one run on the sub-96 mix, and the box carried other
-sessions' builds, so the throughput gap is not claimed as a speedup.
+- Limits: the last two after runs were taken with `halo-box` running but no model
+loaded (GTT 0.9 GiB), so a loaded model on the same box is unmeasured; the box also
+carried other sessions' builds throughout.
