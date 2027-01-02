@@ -1159,7 +1159,11 @@ pub fn q_load(model_path: str, shader_path: str, max_ctx: u64) -> QEngine needs 
     let mb_shed = e.cfg.n_embd * (e.cfg.n_ff_shexp / 32u64)
     let pmshed = q_params([mb_shed.to_u32(), (e.cfg.n_ff_shexp / 32u64).to_u32()])
     q_dispatch(mut e, e.p_q8_to_q4, [e.wbuf.h, e.dense_q4.h], [m_shexp_down.offset, m_d_shexp_down], ((mb_shed + 255u64) / 256u64).to_u32(), 1u32, 1u32, 256u32, 1u32, 1u32, pmshed[..])?
-    // Repack routed IQ3_S/IQ4_XS expert weights in place (aligned per-row layout).
+    // Repack routed IQ4_XS expert weights in place (aligned per-row layout).
+    // q_repack_tensor returns immediately for any other type, so IQ3_S (type 21)
+    // and Q6_K experts keep the GGUF layout and the MoE kernels decode them
+    // through the KIND switch. In Qwen3.6-35B-A3B-UD-IQ4_XS the gate/up experts
+    // are IQ3_S, so this repack covers the down projections only.
     let repack_max: u64 = 0u64
     let rmi: u64 = 0u64
     while rmi < e.cfg.n_layer {
