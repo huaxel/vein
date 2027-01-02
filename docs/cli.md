@@ -68,6 +68,8 @@ are treated as ledger paths.
 | `prefill` | `MODEL TOKENIZER TOKENS FILE [SHADER=...] [MAX_CTX=512] [MAX_LAYERS=0]` |
 | `prefill-bench` | `MODEL TOKENIZER FILE [SHADER=...] [MAX_LAYERS=0] [REPS=10]` |
 | `prefill-profile` | `MODEL TOKENIZER FILE [SHADER=...] [MAX_LAYERS=0]` |
+| `batch-bench` | `MODEL TOKENIZER [SHADER=...] [REPS=32]` (aggregate decode t/s at B=1,2,4,8) |
+| `batch-check` | `MODEL TOKENIZER [SHADER=...]` (B=1,2,4,8 logits and greedy against solo) |
 | `prefill-debug` | `MODEL TOKENIZER TOKENS FILE [SHADER=...] [MAX_LAYERS=0]` |
 | `gen` | `MODEL TOKENIZER N_GEN=16 [SHADER=...]` |
 | `spec` | `MODEL TOKENIZER DRAFT N_GEN=16 [N_DRAFT=3] [SHADER=...] [DSHADER=shaders/mac/dflash.metal]` |
@@ -90,6 +92,8 @@ are treated as ledger paths.
 | `bench` | `MODEL [REPS=32] [SHADER=...] [CTX=512]` |
 | `prefill-bench` | `MODEL TOKENIZER FILE [REPS=4] [SHADER=...] [CTX=512]` |
 | `prefill-profile` | `MODEL TOKENIZER FILE [SHADER=...] [CTX=512]` |
+| `batch-bench` | `MODEL TOKENIZER [SHADER=...] [REPS=32]` (aggregate decode t/s at B=1,2,4,8) |
+| `batch-check` | `MODEL TOKENIZER [SHADER=...]` (B=1,2,4,8 logits and greedy against solo) |
 | `profile` | `MODEL [SHADER=...] [CTX=512]` |
 | `debug` | `MODEL TOKENIZER TOKENS LAYER [SHADER=...] [CTX=512]` |
 
