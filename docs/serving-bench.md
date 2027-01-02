@@ -188,7 +188,8 @@ another packed pass whenever a packable prompt was pending, and prompts outside
 run above may show long waits for the same reason.
 
 Admission now takes the longest-waiting prompt first (`vein.pack_policy.admit`).
-VM tests cover the rule; its effect on these numbers has not been measured.
+VM tests cover the rule, and the A/B below measures it at C=8; C=4 and the older
+runs above are unmeasured on that side.
 The host ran with Blood `w8a8_hcdown` disabled by a kernel ABI
 mismatch.
 
