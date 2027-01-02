@@ -71,11 +71,22 @@ class CheckTimingsTest(unittest.TestCase):
             wire_timings.check_timings({'usage': {'prompt_tokens': 1,
                                                   'completion_tokens': 1}})
 
-    def test_rejects_usage_without_both_counts(self):
-        with self.assertRaises(wire_timings.CheckFailed) as ctx:
-            wire_timings.check_timings({'usage': {'prompt_tokens': 1},
-                                        'timings': good()['timings']})
-        self.assertIn('usage', str(ctx.exception))
+    def test_accepts_a_chunk_without_usage(self):
+        # llama.cpp's streamed chat final chunk carries timings and no usage,
+        # so the cross-check must not be required.
+        obj = {'timings': good()['timings']}
+        self.assertEqual(wire_timings.check_timings(obj)['predicted_n'], 3)
+
+    def test_skips_the_cross_check_when_usage_is_partial(self):
+        obj = {'usage': {'prompt_tokens': 1}, 'timings': good()['timings']}
+        self.assertEqual(wire_timings.check_timings(obj)['prompt_n'], 6)
+
+    def test_rejects_a_count_that_is_not_a_token_count(self):
+        for field, value in (('prompt_n', -1), ('predicted_n', '3'),
+                             ('cache_n', 1.5)):
+            with self.assertRaises(wire_timings.CheckFailed) as ctx:
+                wire_timings.check_timings(good(**{field: value}))
+            self.assertIn(field, str(ctx.exception))
 
 
 class FinalFrameTest(unittest.TestCase):

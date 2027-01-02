@@ -8,10 +8,15 @@ running and asserts the contract:
 
 * all seven fields are present (`cache_n`, `prompt_n`, `prompt_ms`,
   `prompt_per_second`, `predicted_n`, `predicted_ms`, `predicted_per_second`),
-* `prompt_n` equals `prompt_tokens - cache_n`,
-* `predicted_n` equals the completion count,
+* every count is a non-negative integer,
 * a phase that did work reports a positive time and rate, and a path that
-  evaluated nothing reports a rate of 0 rather than dividing by no work.
+  evaluated nothing reports a rate of 0 rather than dividing by no work,
+* when the response also reports `usage`, `prompt_n` equals
+  `prompt_tokens - cache_n` and `predicted_n` equals the completion count.
+
+The count cross-check is conditional because llama.cpp 1.2.0 leaves `usage` out
+of a streamed chat final chunk (it includes it on text completions). vein sends
+both on every final chunk. Run this against either engine and the rules hold.
 
 Point it at vein or at any other engine on the same machine:
 
@@ -51,7 +56,11 @@ PROMPT = 'The capital of France is'
 
 
 class CheckFailed(Exception):
-    pass
+    """A rule about the timing object was broken."""
+
+
+class Unreachable(Exception):
+    """The check could not run: no health answer, or a request failed."""
 
 
 def post(port, path, obj, timeout=600):
@@ -68,7 +77,7 @@ def post(port, path, obj, timeout=600):
 
 
 def wait_healthy(port, limit=180.0):
-    """Return the seconds it took /health to answer, or raise CheckFailed."""
+    """Return the seconds it took /health to answer, or raise Unreachable."""
     start = time.time()
     while time.time() - start < limit:
         try:
@@ -84,8 +93,8 @@ def wait_healthy(port, limit=180.0):
         except OSError:
             pass
         time.sleep(1.0)
-    raise CheckFailed('no healthy /health on port %d within %.0f s'
-                      % (port, limit))
+    raise Unreachable('no healthy /health on port %d within %.0f s'
+                     % (port, limit))
 
 
 def final_frame(body, stream):
@@ -126,20 +135,27 @@ def check_timings(obj):
     missing = [key for key in FIELDS if key not in timings]
     if missing:
         raise CheckFailed('timings is missing %s: %s' % (missing, timings))
+    for field in ('cache_n', 'prompt_n', 'predicted_n'):
+        if not isinstance(timings[field], int) or timings[field] < 0:
+            raise CheckFailed('%s is not a token count: %r'
+                              % (field, timings[field]))
+    # llama.cpp leaves `usage` out of a streamed chat final chunk and puts it in a
+    # text-completion chunk, so the cross-check runs only when it is there. The
+    # counts are still derivable from the timing object itself.
     usage = obj.get('usage') or {}
     prompt_tokens = usage.get('prompt_tokens')
     completion_tokens = usage.get('completion_tokens')
-    if prompt_tokens is None or completion_tokens is None:
-        raise CheckFailed('usage does not report both token counts: %s' % usage)
-    # prompt_n is the work the server actually did, so a cached prefix is
-    # subtracted rather than counted twice.
-    if timings['prompt_n'] != prompt_tokens - timings['cache_n']:
-        raise CheckFailed('prompt_n %r does not equal prompt_tokens %r minus '
-                          'cache_n %r' % (timings['prompt_n'], prompt_tokens,
-                                          timings['cache_n']))
-    if timings['predicted_n'] != completion_tokens:
-        raise CheckFailed('predicted_n %r does not equal completion_tokens %r'
-                          % (timings['predicted_n'], completion_tokens))
+    if prompt_tokens is not None and completion_tokens is not None:
+        # prompt_n is the work the server actually did, so a cached prefix is
+        # subtracted rather than counted twice.
+        if timings['prompt_n'] != prompt_tokens - timings['cache_n']:
+            raise CheckFailed('prompt_n %r does not equal prompt_tokens %r '
+                              'minus cache_n %r'
+                              % (timings['prompt_n'], prompt_tokens,
+                                 timings['cache_n']))
+        if timings['predicted_n'] != completion_tokens:
+            raise CheckFailed('predicted_n %r does not equal completion_tokens '
+                              '%r' % (timings['predicted_n'], completion_tokens))
     if timings['predicted_n'] > 0:
         if timings['predicted_ms'] <= 0 or timings['predicted_per_second'] <= 0:
             raise CheckFailed('decode reported no time for %r tokens: %s'
@@ -180,7 +196,7 @@ def run_case(port, tag, kind, max_tokens):
 
     status, raw = post(port, path, body)
     if status != 200:
-        raise CheckFailed('%s: HTTP %d: %r' % (tag, status, raw[:200]))
+        raise Unreachable('%s: HTTP %d: %r' % (tag, status, raw[:200]))
     try:
         return check_timings(final_frame(raw, stream))
     except CheckFailed as exc:
@@ -219,7 +235,7 @@ def main(argv=None):
                 try:
                     results[tag] = run_case(args.port, tag, kind,
                                             args.max_tokens)
-                except CheckFailed as exc:
+                except (CheckFailed, Unreachable) as exc:
                     results[tag] = exc
 
             threads = [threading.Thread(target=one, args=job) for job in jobs]
@@ -228,9 +244,9 @@ def main(argv=None):
             for thread in threads:
                 thread.join()
             failures = [v for v in results.values()
-                        if isinstance(v, CheckFailed)]
+                        if isinstance(v, (CheckFailed, Unreachable))]
             for tag, value in results.items():
-                if not isinstance(value, CheckFailed):
+                if not isinstance(value, (CheckFailed, Unreachable)):
                     print(format_row(tag, value))
             if failures:
                 for exc in failures:
@@ -249,9 +265,12 @@ def main(argv=None):
         for tag, kind in cases:
             print(format_row(tag, run_case(args.port, tag, kind,
                                            args.max_tokens)))
-    except CheckFailed as exc:
+    except Unreachable as exc:
         print('FAIL %s' % exc, file=sys.stderr)
         return 2
+    except CheckFailed as exc:
+        print('FAIL %s' % exc, file=sys.stderr)
+        return 1
     print('every case reported the seven timing fields')
     return 0
 

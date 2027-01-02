@@ -257,9 +257,18 @@ scope, measurement, guardrails) is in
   A repeated prompt correctly reported `prompt_n` 0 and a rate of 0.0. The
   check is repeatable: `python3 tools/wire_timings.py --port N` sends the same
   requests to any running server and `--concurrent N` does it with N in flight.
-  Still unmeasured: no request has been timed against llama.cpp on the same
-  host, so only the presence and arithmetic of the fields is checked, not their
-  accuracy against another engine.
+
+  The same tool runs clean against llama.cpp 1.2.0 (build 13368) on the same
+  GGUF, so the field list and its arithmetic match the reference engine rather
+  than only our own idea of it. That comparison found one real shape difference:
+  llama.cpp puts `usage` and `timings` in the text-completion final chunk but
+  leaves `usage` out of the streamed chat chunk, so the tool cross-checks the
+  counts only when `usage` is present. vein sends both on every final chunk,
+  which is a superset a llama.cpp client can read.
+
+  Still unmeasured: no request has been timed against llama.cpp in an
+  interleaved comparison on a quiet host, so the fields are known to be present,
+  consistent and positive, not known to be accurate to the millisecond.
 
 - **Gemma-4 pp512 gap vs oMLX:** vein paired profile improved from 478.1 to
   460.9 ms (~3.7% tps, ~1105-1110 t/s in quiet windows) vs oMLX 1051 avg
