@@ -39,11 +39,30 @@ harness-test: harness
 metal-probe: harness
     harness/bin/vein-verify metal-probe
 
+# Generate a sealed holdout contract for a public one. Writes mode 0600 outside
+# every git checkout; the driver refuses a contract in a checkout, readable by
+# group or others, or carrying the example key. Prints no shapes and no key.
+# Example: just hillclimb-seal --contract harness/contracts/gemm_f32.public.json \
+#   --out ~/.vein-sealed/gemm_f32.sealed.json
+hillclimb-seal *args:
+    python3 tools/hillclimb/seal.py {{args}}
+
 # Drive candidate proposals through the verifier and archive verified winners.
 # Example: just hillclimb --contract harness/contracts/gemm_f32.public.json \
-#   --sealed harness/contracts/gemm_f32.sealed.json --proposals P --state S --bench
+#   --proposals P --state S \
+#   --bench --baseline harness/tests/candidates/known_good.cpp
+# The search never uses the sealed contract; run.py refuses --sealed.
 hillclimb *args:
     python3 tools/hillclimb/run.py {{args}}
+
+# One-shot holdout check of the archived elites, run after the search stops.
+# It uses the sealed contract up (records that beside it) and writes its report
+# beside the contract, not in the search state directory.
+# Example: just hillclimb-final --state S --contract harness/contracts/gemm_f32.public.json \
+#   --sealed ~/.vein-sealed/gemm_f32.sealed.json \
+#   --baseline harness/tests/candidates/known_good.cpp
+hillclimb-final *args:
+    python3 tools/hillclimb/final.py {{args}}
 
 # Paired ABBA A/B benchmark runner; pass tools/bench_ab.py arguments after `--`.
 bench-ab *args:
@@ -96,6 +115,17 @@ test-native:
     cc=${BLOOD_CC:-$(nix build --no-link --print-out-paths "nixpkgs#llvmPackages_22.clang^out")/bin/clang}; \
     lib=${LIBRARY_PATH:-$(nix build --no-link --print-out-paths "nixpkgs#vulkan-loader^out")/lib}; \
     BLOOD_CC="$cc" LIBRARY_PATH="$lib" PATH="$HOME/.blood/bin:$PATH" blood test --engine native --tag native
+
+# R02 GPU lanes: differential-fuzz Blood compute kernels against a Python model.
+# Opt-in and GPU-scheduled: lavapipe first (CPU software Vulkan, no GPU lock), then
+# gfx1151 through HIP under the GPU lock. Controls first, then a bounded campaign.
+# See docs/research-experiments.md R02 for what these prove and what they do not.
+fuzz-gpu *args:
+    python3 tools/blood_fuzz_gpu.py --self-test {{args}}
+
+# The same tool with an explicit mode; pass --ops, --campaign N, --lane spv|hip.
+fuzz-gpu-run *args:
+    python3 tools/blood_fuzz_gpu.py {{args}}
 
 # Optional: run pure-Blood SPIR-V kernels on Mesa lavapipe (software Vulkan).
 test-lavapipe:

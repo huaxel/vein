@@ -17,7 +17,7 @@ HINTS = {
     "holdout": "Sealed holdout shapes failed. The kernel is specialized to the "
                "public tuning shapes.",
     "static": "Static gate rejected the candidate before any GPU launch.",
-    "noisy": "Timing was not stable enough to promote (CoV above 2% after retries).",
+    "noisy": "Timing was not stable enough to compare (spread above 2% after retries).",
 }
 
 
@@ -65,6 +65,10 @@ def summarize(report):
         "median_us": timing.get("median_us"),
         "cov_pct": timing.get("cov_pct"),
         "speedup_vs_baseline": timing.get("speedup_vs_baseline"),
+        "speedup_low": timing.get("speedup_low"),
+        "worst_shape_speedup": timing.get("worst_shape_speedup"),
+        "noise_pct": timing.get("noise_pct"),
+        "win": timing.get("win"),
         "max_ulp_error": margins.get("max_ulp_error"),
         "max_condition_scaled_err": margins.get("max_condition_scaled_err"),
     }

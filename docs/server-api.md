@@ -84,6 +84,28 @@ older than an hour are removed. A trailing
 FNV-1a checksum is verified before a snapshot is loaded; invalid files are
 removed so they cannot shadow valid snapshots.
 
+### Prefill and decode interleaving (Linux ROCm)
+
+While requests are decoding, a packed prefill of new prompts advances
+`VEIN_PACK_LAYERS` of the model's 40 layers per scheduler tick (default 4,
+clamped to 1..40; invalid values mean 4). Larger values shorten the wait for a
+new prompt's first token and lengthen the token gaps of requests already
+decoding.
+
+Measured on `gfx1151` on 2027-01-01 with Qwen4-35B-A3B Q4_K_XL and DFlash2: 90 s
+of continuous mixed load (about 140- and 1,750-token prompts) at 4 / 8 requests
+in flight. Setting 1 was run twice; the others once.
+
+| Layers per tick | Tokens/s | Short-prompt first token, p50 | p95 gap between decode bursts |
+|---:|---:|---:|---:|
+| 1 | 149-154 / 174-176 | 1.21-1.27 / 2.15-2.20 s | 48-52 / 65-66 ms |
+| 2 | 165 / 188 | 0.73 / 1.53 s | 61 / 98 ms |
+| 4 | 172 / 200 | 0.42 / 1.00 s | 88 / 132 ms |
+| 8 | 175 / 204 | 0.28 / 0.45 s | 123 / 184 ms |
+
+Greedy output for four prompts was identical at every setting, alone and under
+load.
+
 ### Shorter shared prefixes (Linux ROCm)
 
 For cache-enabled chat requests, the server also captures the recurrent state

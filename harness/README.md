@@ -19,8 +19,11 @@ holdout shapes. The design rationale and the full gate specification are in
 | `src/static_gate.cpp` | Compile-flag allowlist, source scan, register/LDS/occupancy budgets |
 | `src/amdgpu_meta.cpp` | ELF64 `NT_AMDGPU_METADATA` + msgpack parser for real `.hsaco` files |
 | `src/bench.cpp` | Cache-cold ring buffer, GPU-free timing, IQR median/p95/CoV, post-timing slot checks |
-| `src/main.cpp` | CLI: `verify`, `bench`, `static`, `metadata`, `selftest` |
-| `contracts/` | Example public/sealed contract pair |
+| `src/rocm_backend.cpp` | ROCm compile, argument check, GPU lock, launch and watchdog |
+| `src/hip_fake.cpp` | Test-only HIP runtime that runs no GPU code |
+| `src/main.cpp` | CLI: `verify`, `bench`, `static`, `metadata`, `rocm-probe`, `selftest` |
+| `contracts/` | Example public/sealed contract pair (placeholder key; not for scoring) |
+| `../tools/hillclimb/seal.py` | Generates a sealed contract and audits a `--sealed` file |
 | `tests/candidates/` | Known-good kernels and one mutant per gate |
 | `tests/run_tests.py` | The self-test matrix: every mutant must fail its gate |
 | `tests/make_hsaco.py` | Synthetic code objects for testing the resource gate without ROCm |
@@ -30,11 +33,12 @@ holdout shapes. The design rationale and the full gate specification are in
 ```sh
 harness/build.sh                       # -> harness/bin/vein-verify
 harness/bin/vein-verify selftest       # SHA-256/HMAC vectors, ULP math, JSON
-python3 harness/tests/run_tests.py     # 70 gate self-tests (device cases skip without Metal)
+python3 harness/tests/run_tests.py     # gate self-tests (device cases skip without Metal)
 ```
 
 ```sh
 # Adversarial verification of one candidate source (compiles, verifies, returns JSON).
+# The checked-in pair is an example: its sealed key is public.
 harness/bin/vein-verify verify \
   --contract harness/contracts/gemm_f32.public.json \
   --sealed   harness/contracts/gemm_f32.sealed.json \
@@ -92,22 +96,84 @@ feedback (self-tests assert it stays under 4 KiB).
    determinism with shifted base addresses. Outputs are pre-poisoned with a NaN
    payload and wrapped in `0xA5` guard bands, and read-only inputs are hashed
    before and after the call.
-5. **Cache-cold timing.** A rotating ring of per-slot inputs (each slot has
-   different values) is timed with warmup and reports a 10-90 percentile trimmed
-   median, p95 and CoV; a `CoV > 2%` candidate is reported as `FAIL_NOISY` with
-   `correctness: PASS` and `timing.status: NOISY`, so the agent learns the kernel
-   is right but unmeasurable instead of "fixing" correct code. After timing,
-   every slot's output is re-checked against the oracle, so cached or hardcoded
-   results fail. The CPU-plugin backend times thread CPU time (preemption is not
-   kernel behaviour); the Metal backend times
-   `commandBuffer.GPUStartTime/GPUEndTime` and names the clock `gpu_timestamp`
-   in `timing.clock`. A pair is only as good as its weaker side: if the candidate
-   measures but the baseline does not, the verdict is `FAIL_NOISY` carrying the
-   candidate's own medians, never a PASS with a missing speedup.
-   `timing.ring_met_target` says whether the ring reached the requested bust
-   size, which a small operand set cannot.
+5. **Cache-cold, paired timing.** Each kernel runs over a rotating ring of slots
+   with different inputs. With a baseline, every round times the candidate and two
+   copies of the baseline in rotating order, on each tuning shape and then each
+   sealed shape. Five sessions with fresh buffers each give one speedup, plus one
+   baseline-vs-itself ratio that shows what noise alone produces. `timing.win` is
+   true only when the worst session beats the largest such ratio, the error of its
+   own medians, a fixed 0.5%, and is slower on no shape, on the tuning shapes and
+   again on the sealed ones. Precision is measured on the medians, not on the
+   individual rounds: a long thin shape whose rounds spread 3% still reports a 3.7x
+   speedup, and a blurry session makes a claim harder to support instead of
+   vanishing. A session whose medians cannot be pinned down to 1% is retried with
+   twice the rounds, up to eight attempts for each session still needed, because
+   round-to-round error averages down; if too few remain, the verdict is
+   `FAIL_NOISY` with `correctness: PASS` and no speedup, so the agent learns the
+   kernel is right but unmeasurable. Without a baseline, only the first tuning
+   shape is timed and no speedup is reported.
+   After timing, every slot is re-checked against the oracle, and wrong output is
+   a correctness failure. The CPU-plugin backend times thread CPU time (preemption
+   is not kernel behaviour); the Metal backend times
+   `commandBuffer.GPUStartTime/GPUEndTime`. `timing.clock` names the clock, and
+   `timing.ring_met_target` says whether the ring reached the requested bust size,
+   which a small operand set cannot.
 6. **Holdout promotion.** Holdout shapes run only inside the verifier and report
    pass/fail without dimensions or values.
+
+## Scoring in the search driver
+
+`tools/hillclimb/run.py --bench` requires `--baseline SOURCE`. The driver verifies
+the baseline like any candidate and proposes it against itself; the run stops if
+it is wrong or beats itself. Each correct candidate is then scored by its speedup.
+
+- A candidate without a measured speedup gets no score, can't replace an elite and
+  is timed again on the next run.
+- A measured candidate replaces an elite only if its worst session beats the
+  elite's score. Only elites with a `win` enter the dispatch table.
+- Scores only compare within one contract, one baseline and one sealed contract:
+  a different holdout asks a different question. Use a new `--state` directory
+  when any of the three changes, and see the next section.
+
+## Sealed contracts
+
+The holdout is checked once, after the search stops. Until then nothing about it
+reaches the search loop: `run.py` has no `--sealed` flag, and its scores,
+feedback, lessons and archive entries are public-shape facts.
+
+```sh
+# after the search, once per sealed contract
+python3 tools/hillclimb/seal.py --contract harness/contracts/gemm_f32.public.json \
+  --out ~/.vein-sealed/gemm_f32.sealed.json \
+  --baseline harness/tests/candidates/known_good.cpp
+python3 tools/hillclimb/final.py --state S --contract harness/contracts/gemm_f32.public.json \
+  --sealed ~/.vein-sealed/gemm_f32.sealed.json \
+  --baseline harness/tests/candidates/known_good.cpp
+```
+
+- **Generation.** `seal.py` draws prime shapes for the op, writes outside every
+  git checkout (mode `0600` in a `0700` directory, never overwriting) and prints
+  only the path, a digest and the shape count. With `--baseline` it redraws any
+  shape too noisy to time; without it, a final check may end as unmeasured.
+- **Admission.** Both tools refuse a sealed file inside a git checkout, reachable
+  by group or others, or carrying a placeholder key.
+- **Final check.** `final.py` verifies each archived elite with `--sealed` and a
+  fresh timing against the baseline, and reports which pass and win. Its
+  `dispatch` block is the only routing table this design produces; the search
+  report lists `final_candidates` and no table.
+- **One use.** The first final check records that beside the contract
+  (`<sealed>.used.json`, mode `0600`) with the contract, baseline and elite set,
+  and a later run with different inputs is refused. An exact re-run continues.
+  A renamed copy of the contract is not detected, so don't copy it.
+  The report lands at `<sealed>.final.json`, not in the search state.
+- **Elites keep their source.** The archive stores each winner under its SHA-256
+  and verifies the hash on read, so a tampered source is reported, not verified.
+
+What this does **not** prevent: code running as the same user can read the
+sealed file, and a candidate sees the sealed dimensions while the final check
+runs (the CPU backend runs it in the verifier's process). Use a separate UID or
+a container against hostile code. Design reasoning is in
+[`docs/hillclimb-harness.md`](../docs/hillclimb-harness.md) section 3.
 
 ## Tolerance model
 
@@ -124,7 +190,7 @@ demonstrates.
 
 ## Evidence
 
-`python3 harness/tests/run_tests.py` currently reports **70 passed, 0 failed**
+`python3 harness/tests/run_tests.py` passes on a host without Metal or a GPU
 (it also passes with the host at load average 25-90, which is why the timing
 cases use short iterations and an explicit noise outcome):
 
@@ -148,6 +214,12 @@ cases use short iterations and an explicit noise outcome):
   a faster kernel from a slower one, reports a paired speedup when the host is
   measurable, and rejects a deliberately jittery kernel as `FAIL_NOISY` while
   still reporting it as numerically correct;
+- a 5% speedup is a win; an identical kernel, a 5% slowdown and a kernel that is
+  only fast on the public shape are not; a kernel that starts returning stale
+  output after 200 calls fails correctness;
+- outside the test suite, on a 32-thread x86 host with small f32 GEMMs, an
+  identical kernel won 0 of 400 comparisons (100 of them with 48 busy loops
+  running) and a speedup of about 2% won 30 of 30 under that load;
 - on a Metal host a device kernel passes every tier and every dispatch is
   audited from the GPU's own buffers: a device fp16 accumulator, a skipped edge
   tile, an out-of-bounds write, and input corruption fail with `numeric`,
@@ -162,33 +234,48 @@ cases use short iterations and an explicit noise outcome):
   timestamp bucket rotates the seed;
 - the orchestrator isolates proposals in git worktrees, refuses targets outside
   `allowed_paths`, archives the verified candidate, emits a dispatch table that
-  contains only measured elites, keeps diagnostics under 4 KiB, and skips
-  repeated proposals from session memory.
+  contains only elites that beat the baseline, keeps diagnostics under 4 KiB, and skips
+  repeated proposals from session memory;
+- the search driver refuses `--sealed` outright, and the search promotes a
+  kernel that only fits the public shapes; the one-shot final check then rejects
+  that elite, passes a verified kernel, reports a sealed win for a faster one,
+  writes its report and a `0600` use record beside the sealed contract, refuses
+  a second check with different inputs and continues an exact re-run.
 
 ## Known limitations
 
+- **Paired timing has not run on Metal yet.** The Metal path shares the pairing
+  code, but the numbers above are for the CPU backend only.
+- **Speedups depend on machine load.** One kernel measured 2.76x on an idle host
+  and 2.40x on a loaded one. Each win is judged against a baseline timed in the
+  same rounds, but ranking two elites from different runs assumes similar load.
+- **Many proposals raise the odds of a lucky win.** Re-run a winner before relying
+  on it.
 - **Timing is measured with the candidate in this process.** Correctness is
   isolated (see gate 3) and cannot be forged, but the CPU-plugin benchmark and
   its post-timing slot checks run in the verifier's own process, so a candidate
-  that deliberately corrupts memory could distort *its own* timing number. That
+  that deliberately corrupts memory could distort its own timing or the baseline's. That
   cannot produce a verified-but-wrong kernel; it can only mis-rank a candidate
   that already passed. Device backends avoid this by timing GPU work through
   device timestamps.
+- **Sealed privacy stops at the account boundary.** A process running as the
+  same user can read the sealed file, and the timed pass runs candidate code in
+  the verifier's own process, so a hostile candidate can read its own arguments.
+  The driver's checks stop commits, loose permissions and plumbing mistakes; they
+  are not an OS sandbox.
 - **The worker inherits the parent's permissions.** It is a separate address
   space, not an OS sandbox: no syscall filtering, no UID change. Running
   deliberately hostile code still belongs in a container or a separate user.
 - **Computed step is not free.** One fork per verification run plus one socket
   round trip per case costs tens of microseconds per case on this host, which is
   fine for verification and the reason the timed pass stays in-process.
-- **Metal is the only device backend.** Candidates declaring `backend: "metal"`
-  run on the GPU; ROCm candidates still go through the CPU-plugin path and their
-  device timestamps are the ELF-metadata gate only. Neither backend has a counter
-  or roofline pass: `ProfileReport` and `roofline` return
-  `telemetry_degraded: true` with null fields. `MTLCounterSampleBuffer` per-PC
-  counters and `rocprofv3 --pmc/--att` are the next stage.
+- **ROCm has not run on a real GPU yet.** Its tests use a fake HIP runtime, which
+  checks the launch protocol, not GPU results. A kernel with the right arguments can
+  still write to a bad address and hang the machine, so review each kernel first. See
+  [`docs/harness-rocm.md`](../docs/harness-rocm.md).
 - **Device timing still needs a quiet device.** The same 512^3 GEMM dispatch
   showed 2.5-7.7% CoV at load average 37-91 (0.7-1.0% at 256^3), so a long
-  kernel turns the 2% gate into a host-load detector. Gated device runs use
+  kernel turns the gates into a host-load detector. Gated device runs use
   short dispatches and the ungated `bench` subcommand is used to inspect timing.
 - **No parametric tuner yet.** The contract already carries a `knobs` block, but
   the shipped op set has no knob-consuming kernel, so there is nothing honest to

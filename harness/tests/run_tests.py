@@ -105,10 +105,190 @@ GEMM_SHAPES = [[64, 64, 64], [127, 33, 65]]
 GEMM_CONTRACT = contract("gemm", GEMM_SHAPES, "reduction")
 
 
+def build_fake_hip(work):
+    """Compile the test-only stand-in for libamdhip64.
+
+    run_tests.py points VEIN_HIP_RUNTIME at the result, so every ROCm case below
+    exercises the real runner without launching anything on a GPU. Returns
+    (library, log) or (None, None) when no C++ compiler is available.
+    """
+    src = os.path.join(ROOT, "src", "hip_fake.cpp")
+    out_dir = os.path.join(work, "fakehip")
+    os.makedirs(out_dir, exist_ok=True)
+    lib = os.path.join(out_dir, "libamdhip64.so")
+    cc = os.environ.get("CC") or "cc"
+    try:
+        p = subprocess.run([cc, "-std=c++17", "-O1", "-fPIC", "-shared",
+                            "-o", lib, src],
+                           capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("      info  fake HIP runtime not built: %s" % exc)
+        return None, None
+    if p.returncode != 0:
+        print("      info  fake HIP runtime not built: " + p.stderr[-300:])
+        return None, None
+    return lib, os.path.join(out_dir, "calls.log")
+
+
+def fake_calls(log_path):
+    """The fake runtime records one line per call; empty when it wrote nothing."""
+    try:
+        with open(log_path) as f:
+            return [line.strip() for line in f if line.strip()]
+    except OSError:
+        return []
+
+
+def fake_tail(log_path, n=6):
+    lines = fake_calls(log_path)
+    return " | ".join(lines[-n:]) if lines else "no fake-runtime log"
+
+
+def last_launch_untouched(log_path):
+    """True when nothing was freed, unloaded or destroyed after the last launch.
+
+    That is the rule the runner has to keep once a kernel may still be writing:
+    no free, no module unload, no stream or event destroy.
+    """
+    lines = fake_calls(log_path)
+    last = -1
+    for i, line in enumerate(lines):
+        if line.startswith("launch"):
+            last = i
+    if last < 0:
+        return False
+    banned = ("free", "module_unload", "stream_destroy", "event_destroy")
+    return not any(line.startswith(banned) for line in lines[last + 1:])
+
+
+def constants_case(r, info, work):
+    """Compare the HIP constants the backend runs on with its own header.
+
+    The verifier copies hipErrorNotReady and four attribute numbers because it
+    includes no HIP header; 1 and 600 are hipErrorInvalidValue and
+    hipErrorNotReady, so a copy that drifts is a real bug. This reads the
+    numbers back from the header the toolchain ships.
+    """
+    tc = info.get("toolchain") or {}
+    include = tc.get("include") or ""
+    constants = info.get("constants") or {}
+    if not include or not constants:
+        print("      skip  HIP constants: no header to compare against")
+        return
+    d = os.path.join(work, "hipconst")
+    os.makedirs(d, exist_ok=True)
+    src = os.path.join(d, "c.c")
+    with open(src, "w") as f:
+        f.write("#include <stdio.h>\n"
+                "#define __HIP_PLATFORM_AMD__ 1\n"
+                "#include <hip/hip_runtime_api.h>\n"
+                "int main(void) {\n"
+                "  printf(\"%d %d %d %d %d\\n\",\n"
+                "         (int)hipErrorNotReady,\n"
+                "         (int)hipDeviceAttributeMaxThreadsPerBlock,\n"
+                "         (int)hipDeviceAttributeMultiprocessorCount,\n"
+                "         (int)hipDeviceAttributeMaxSharedMemoryPerBlock,\n"
+                "         (int)hipDeviceAttributeWarpSize);\n"
+                "  return 0;\n"
+                "}\n")
+    exe = os.path.join(d, "c")
+    cc = os.environ.get("CC") or "cc"
+    p = subprocess.run([cc, "-isystem", include, src, "-o", exe],
+                       capture_output=True, text=True, timeout=120)
+    if p.returncode != 0:
+        print("      skip  HIP constants: header did not compile: " + p.stderr[-200:])
+        return
+    q = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+    try:
+        want = [int(x) for x in q.stdout.split()]
+    except ValueError:
+        print("      skip  HIP constants: probe printed " + q.stdout[:100])
+        return
+    have = [constants.get("not_ready"),
+            constants.get("attr_max_threads_per_group"),
+            constants.get("attr_cu_count"),
+            constants.get("attr_max_shared_per_group"),
+            constants.get("attr_wave_size")]
+    check(want == have,
+          "the HIP constants the backend uses match the HIP header",
+          "header=%s backend=%s" % (want, have))
+
+
+def rocm_evidence(r, cdoc, self_runs, slow_runs):
+    """Paired ROCm comparisons against itself and against a slower copy.
+
+    Every round reports one speedup and one win bit; two copies of the same kernel
+    that report a win are false wins, and a copy that is genuinely slower that is
+    not caught is a miss. Prints one JSON line with the counts and the measured
+    speedups so the numbers can be quoted verbatim.
+    """
+    base = os.path.join(CANDIDATES, "rocm_gemm_known_good.hip.cpp")
+
+    def compare(source, reps=24):
+        extra = ["--bench", "--baseline-source", base, "--reps", str(reps)]
+        code, rep, err = r.verify(cdoc, source, extra=extra, tier=0)
+        return rep.get("status") or "", rep.get("timing") or {}, err
+
+    def run(label, source, rounds):
+        wins = measured = noisy = failed = 0
+        speedups = []
+        for _ in range(rounds):
+            status, t, err = compare(source)
+            if status in ("FAIL_NOISY",) or t.get("status") == "NOISY":
+                noisy += 1
+                continue
+            if status not in ("PASS_CORRECTNESS", "FAIL_CORRECTNESS"):
+                failed += 1
+                continue
+            if t.get("speedup_vs_baseline") is None:
+                noisy += 1
+                continue
+            measured += 1
+            speedups.append(float(t["speedup_vs_baseline"]))
+            if t.get("win"):
+                wins += 1
+        speedups.sort()
+        summary = {
+            "arm": label,
+            "rounds": rounds,
+            "measured": measured,
+            "wins": wins,
+            "too_noisy": noisy,
+            "harness_failures": failed,
+        }
+        if speedups:
+            summary["speedup_median"] = round(speedups[len(speedups) // 2], 4)
+            summary["speedup_min"] = round(speedups[0], 4)
+            summary["speedup_max"] = round(speedups[-1], 4)
+        print("      info  " + json.dumps(summary))
+        return summary
+
+    self_summary = run("same kernel vs itself", "rocm_gemm_known_good.hip.cpp",
+                       self_runs)
+    slow_summary = run("known 2x-flop copy", "rocm_gemm_slow.hip.cpp", slow_runs)
+    _ = slow_summary
+    check(self_summary["measured"] == self_runs and self_summary["wins"] == 0,
+          "ROCm self-comparison produces no false win",
+          json.dumps(self_summary))
+    check(slow_summary["measured"] > 0 and slow_summary["wins"] == 0,
+          "ROCm known slowdown is caught in every measured round",
+          json.dumps(slow_summary))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--verifier", default=os.path.join(ROOT, "bin", "vein-verify"))
     ap.add_argument("--keep", action="store_true")
+    # The only way to reach a real GPU from this file. Off by default so that
+    # running the checks never launches a kernel on a live machine.
+    ap.add_argument("--rocm-device", action="store_true",
+                    help="also run the ROCm cases on the real device")
+    # Opt-in ROCm evidence run: dozens of compile-and-verify rounds.
+    ap.add_argument("--rocm-evidence", type=int, default=0,
+                    help="self-comparisons of a ROCm kernel (50 for the shipped "
+                         "evidence)")
+    ap.add_argument("--rocm-evidence-slow", type=int, default=0,
+                    help="comparisons against the known-slower copy (20)")
     args = ap.parse_args()
     verifier = os.path.abspath(args.verifier)
     if not os.path.exists(verifier):
@@ -322,7 +502,8 @@ def main():
 
         # Build both artifacts so the same binaries feed the A/B comparisons.
         arts = {}
-        for name, src in (("slow", "bench_slow.cpp"), ("fast", "bench_fast.cpp")):
+        for name, src in (("slow", "bench_slow.cpp"), ("slow5", "bench_slow5.cpp"),
+                          ("fast", "bench_fast.cpp")):
             d = os.path.join(work, name + "-build")
             os.makedirs(d, exist_ok=True)
             code_b, rep_b, err_b = r.verify(bench_contract, src,
@@ -375,6 +556,75 @@ def main():
                   "code=%s status=%s speedup=%s err=%s" %
                   (code, rep.get("status"), speedup, err[-300:]))
 
+        # Paired verdicts. A noisy host may refuse to compare, but it must never
+        # call a win that is not there.
+        sealed_path = r.write({"holdout": [[61, 67, 59]], "jitter_shapes": True,
+                               "keys": {"verify_key": "test"}})
+        pair_contract = dict(bench_contract)
+
+        def pair(src, base):
+            for _ in range(3):
+                _, rep, _ = r.verify(pair_contract, src, tier=0,
+                                     extra=["--bench", "--reps", "64", "--sealed",
+                                            sealed_path, "--baseline-artifact",
+                                            arts[base]])
+                if (rep.get("timing") or {}).get("status") != "NOISY":
+                    break
+            return rep, rep.get("timing") or {}
+
+        for name, src, base, win, holdout_win in (
+                ("a kernel does not beat an identical baseline",
+                 "bench_slow.cpp", "slow", False, False),
+                ("a 5% speedup is a win", "bench_slow.cpp", "slow5", True, True),
+                ("a 5% slowdown is not a win", "bench_slow5.cpp", "slow", False, False),
+                ("a speedup on public shapes only is not a win",
+                 "mut_public_fast.cpp", "slow", False, False)):
+            rep, t = pair(src, base)
+            if t.get("status") == "NOISY":
+                check("win" not in t, name + " (host too noisy to compare)")
+            else:
+                check(t.get("win") is win and t.get("holdout_win") is holdout_win,
+                      name, json.dumps(t)[:400])
+                if src == "mut_public_fast.cpp":
+                    check(t.get("speedup_low", 0) > 1.5 and "61" not in
+                          json.dumps([t.get("detail"), rep.get("failure")]),
+                          "the sealed shapes alone deny that win", json.dumps(t)[:400])
+        # A thin shape has few lines per round and its rounds spread about 3%,
+        # which used to discard every session: a 3.7x kernel read as NOISY. The
+        # verdict now judges the medians' error, which that much spread still
+        # pins down, so the speedup has to be reported.
+        thin = dict(bench_contract)
+        thin["shapes"] = dict(bench_contract["shapes"], tuning=[[7, 269, 347]])
+        code, rep, err = r.verify(thin, "bench_fast.cpp",
+                                 extra=["--bench", "--reps", "64",
+                                        "--baseline-artifact", arts["slow"]])
+        t = rep.get("timing") or {}
+        if t.get("status") == "NOISY":
+            print("      info  host too noisy for a thin shape (SE %.2f%%, noise "
+                  "%.3f%%)" % (t.get("median_se_pct", -1), t.get("noise_pct", -1)))
+            check("win" not in t, "an unmeasurable thin shape still claims no win")
+        else:
+            check(code == 0 and (t.get("speedup_vs_baseline") or 0) > 1.5 and
+                  (t.get("median_se_pct") or 0) > 0 and
+                  t.get("median_se_pct") <= 1.0,
+                  "a thin shape is measured by the error of its medians",
+                  "code=%s status=%s timing=%s" % (code, rep.get("status"),
+                                                   json.dumps(t)[:300]))
+            code, rep, err = r.verify(thin, "bench_slow.cpp",
+                                     extra=["--bench", "--reps", "64",
+                                            "--baseline-artifact", arts["slow"]])
+            t2 = rep.get("timing") or {}
+            check(t2.get("status") == "NOISY" or
+                  (t2.get("win") is False and (t2.get("speedup_low") or 0) > 0.9),
+                  "an identical kernel on a thin shape wins nothing",
+                  json.dumps(t2)[:300])
+
+        rep, _ = pair("mut_late_cache.cpp", "slow")
+        check(rep.get("status") == "FAIL_CORRECTNESS" and
+              (rep.get("failure") or {}).get("test") == "timed_output",
+              "wrong output during timing is a correctness failure",
+              json.dumps(rep)[:400])
+
         # A numerically correct but temporally unstable kernel is rejected as
         # unmeasurable, and the verdict still says it was correct.
         code, rep, err = r.verify(bench_contract, "mut_jitter.cpp",
@@ -410,7 +660,8 @@ def main():
         p = subprocess.run(
             [sys.executable, os.path.join(repo, "tools", "hillclimb", "run.py"),
              "--contract", hc_path, "--proposals", props, "--state", state,
-             "--verifier", verifier, "--repo", repo, "--bench", "--reps", "64"],
+             "--verifier", verifier, "--repo", repo, "--bench", "--reps", "64",
+             "--baseline", os.path.join(CANDIDATES, "known_good.cpp")],
             capture_output=True, text=True, timeout=900)
         summary = json.loads(p.stdout) if p.stdout.strip() else {}
         by_id = {x["id"]: x for x in summary.get("results", [])}
@@ -430,19 +681,14 @@ def main():
         check(summary.get("archive_cells") == 1 and arch_entry.get("promoted") is True,
               "orchestrator archives the verified candidate",
               json.dumps(arch_entry)[:300])
-        check("dispatch_table" in summary,
-              "orchestrator emits a dispatch table from the archive",
-              json.dumps(summary.get("dispatch_table"))[:300])
-        if arch_entry.get("measured"):
-            check("gemm" in summary.get("dispatch_table", {}),
-                  "measured elite appears in the dispatch table",
-                  json.dumps(summary.get("dispatch_table"))[:300])
-        else:
-            check(summary.get("dispatch_table") == {},
-                  "unmeasured elite stays out of the dispatch table",
-                  json.dumps(summary.get("dispatch_table"))[:300])
-            print("      info  host too noisy for a measured elite; archive kept "
-                  "the correctness-only entry")
+        check("final_candidates" in summary and "dispatch_table" not in summary,
+              "the search report offers final-check candidates, not a routing table",
+              json.dumps(sorted(summary))[:300])
+        # The candidate is the baseline itself, so it must not be routed to.
+        check(summary.get("final_candidates") == {} and
+              summary.get("public_wins") == 0,
+              "an elite that does not beat the baseline is not a candidate",
+              json.dumps(summary.get("final_candidates"))[:300])
         feedback = os.path.join(state, "feedback")
         sizes = [os.path.getsize(os.path.join(feedback, f))
                  for f in os.listdir(feedback)] if os.path.isdir(feedback) else []
@@ -461,6 +707,183 @@ def main():
         check(summary2.get("skipped") == 3,
               "repeat proposals are skipped from session memory",
               json.dumps(summary2.get("results"))[:400])
+
+        # 10b. The holdout is a one-shot check after the search, never an input
+        # to it: the driver refuses it, the search happily promotes a kernel
+        # that only fits the public shapes, and final.py is what rejects it.
+        driver = [sys.executable, os.path.join(repo, "tools", "hillclimb",
+                                              "run.py"),
+                  "--contract", hc_path, "--proposals", props,
+                  "--verifier", verifier, "--repo", repo, "--max", "1"]
+        denied = subprocess.run(
+            driver + ["--state", os.path.join(work, "sealeddenied"),
+                      "--sealed", os.path.join(ROOT, "contracts",
+                                               "gemm_f32.sealed.json")],
+            capture_output=True, text=True, timeout=900)
+        check(denied.returncode == 2 and
+              "never uses the sealed contract" in denied.stderr and
+              "final.py" in denied.stderr and
+              not os.path.exists(os.path.join(work, "sealeddenied", "report.json")),
+              "the search driver refuses the sealed contract",
+              "code=%s err=%s" % (denied.returncode, denied.stderr[-300:]))
+
+        sealed_dir = os.path.join(work, "sealed")
+        os.makedirs(sealed_dir, mode=0o700)
+        seal_runs = []
+        for name in ("overfit", "known_good", "fast"):
+            path = os.path.join(sealed_dir, name + ".sealed.json")
+            run = subprocess.run(
+                [sys.executable, os.path.join(repo, "tools", "hillclimb",
+                                              "seal.py"),
+                 "--contract", hc_path, "--out", path],
+                capture_output=True, text=True, timeout=120)
+            seal_runs.append((path, run))
+        sealed_path, sealed_run = seal_runs[0]
+        sealed_doc = {}
+        if os.path.exists(sealed_path):
+            with open(sealed_path) as f:
+                sealed_doc = json.load(f)
+        check(all(r.returncode == 0 for _p, r in seal_runs) and
+              sealed_doc.get("holdout") and
+              (os.stat(sealed_path).st_mode & 0o777) == 0o600,
+              "seal.py writes a 0600 sealed contract outside the checkout",
+              "err=%s" % sealed_run.stderr[-300:])
+        holdout = sealed_doc.get("holdout") or []
+        key = (sealed_doc.get("keys") or {}).get("verify_key") or ""
+        printed = "".join(r.stdout + r.stderr for _p, r in seal_runs)
+        check(bool(key) and key not in printed and
+              not any(",".join(str(d) for d in dims) in printed
+                      for dims in holdout),
+              "seal.py never prints the key or the shapes", printed[:200])
+
+        def final_check(state, sealed, baseline, extra=None):
+            p = subprocess.run(
+                [sys.executable, os.path.join(repo, "tools", "hillclimb",
+                                              "final.py"),
+                 "--state", state, "--contract", hc_path,
+                 "--sealed", sealed, "--baseline", baseline,
+                 "--verifier", verifier] + (extra or []),
+                capture_output=True, text=True, timeout=900)
+            rep = json.loads(p.stdout) if p.stdout.strip() else {}
+            return p, rep
+
+        # A kernel that only fits the public shapes passes the search.
+        overfit_props = os.path.join(work, "overfitprops")
+        os.makedirs(os.path.join(overfit_props, "01_overfit"))
+        with open(os.path.join(overfit_props, "01_overfit", "patch.json"), "w") as f:
+            json.dump({"target": "harness/tests/candidates/overfit.cpp",
+                       "source": "kernel.cpp"}, f)
+        shutil.copy(os.path.join(CANDIDATES, "mut_hardcoded_shape.cpp"),
+                    os.path.join(overfit_props, "01_overfit", "kernel.cpp"))
+        overfit_state = os.path.join(work, "overfitstate")
+        over = subprocess.run(
+            [sys.executable, os.path.join(repo, "tools", "hillclimb", "run.py"),
+             "--contract", hc_path, "--proposals", overfit_props,
+             "--state", overfit_state, "--verifier", verifier, "--repo", repo],
+            capture_output=True, text=True, timeout=900)
+        over_summary = json.loads(over.stdout) if over.stdout.strip() else {}
+        row = (over_summary.get("results") or [{}])[0]
+        check(over.returncode == 0 and row.get("status") == "PASS_CORRECTNESS"
+              and row.get("correct") is True and
+              over_summary.get("archive_cells") == 1,
+              "a public-shape-only kernel is an elite in the search",
+              "code=%s row=%s" % (over.returncode, json.dumps(row)[:300]))
+
+        baseline_src = os.path.join(CANDIDATES, "known_good.cpp")
+        p, final = final_check(overfit_state, sealed_path, baseline_src)
+        first = (final.get("results") or [{}])[0]
+        check(p.returncode == 0 and final.get("candidates_checked") == 1 and
+              first.get("holdout") == "failed" and final.get("sealed_wins") == 0,
+              "the final check rejects the public-shape-only elite",
+              "code=%s final=%s err=%s" % (p.returncode,
+                                           json.dumps(final)[:400],
+                                           p.stderr[-200:]))
+        check(os.path.exists(sealed_path + ".final.json") and
+              not os.path.exists(os.path.join(overfit_state, "final.json")) and
+              (os.stat(sealed_path + ".final.json").st_mode & 0o777) == 0o600,
+              "the final report lands beside the sealed contract",
+              sealed_path + ".final.json")
+        used = sealed_path + ".used.json"
+        check(os.path.exists(used) and
+              (os.stat(used).st_mode & 0o777) == 0o600 and
+              json.load(open(used)).get("candidates") == 1,
+              "the final check records that it used the contract",
+              used)
+
+        p2, _ = final_check(overfit_state, sealed_path, baseline_src)
+        check(p2.returncode == 0,
+              "an exact re-run of the final check continues",
+              "code=%s err=%s" % (p2.returncode, p2.stderr[-300:]))
+        p3, _ = final_check(overfit_state, sealed_path,
+                            os.path.join(CANDIDATES, "bench_slow.cpp"))
+        check(p3.returncode == 2 and "already used" in p3.stderr,
+              "a used sealed contract is refused for different inputs",
+              "code=%s err=%s" % (p3.returncode, p3.stderr[-300:]))
+
+        # The same check on a kernel that really holds up: the known-good elite
+        # from the orchestrator search above passes the holdout.
+        p4, good = final_check(state, seal_runs[1][0], baseline_src)
+        good_row = (good.get("results") or [{}])[0]
+        check(p4.returncode == 0 and good.get("candidates_checked") >= 1 and
+              good.get("passed_holdout") == good.get("candidates_checked") and
+              good_row.get("win") is False,
+              "a verified kernel passes the holdout and does not win against itself",
+              "code=%s final=%s err=%s" % (p4.returncode,
+                                           json.dumps(good)[:400],
+                                           p4.stderr[-200:]))
+
+        # Ranking on real timings: the slow kernel is the baseline, and it is also
+        # proposed after the fast one so a promotion by order would show up.
+        rank_props = os.path.join(work, "rankprops")
+        for name, src in (("01_fast", "bench_fast.cpp"), ("02_same", "bench_slow.cpp")):
+            d = os.path.join(rank_props, name)
+            os.makedirs(d)
+            with open(os.path.join(d, "patch.json"), "w") as f:
+                json.dump({"target": "harness/tests/candidates/rank.cpp",
+                           "source": "kernel.cpp"}, f)
+            shutil.copy(os.path.join(CANDIDATES, src), os.path.join(d, "kernel.cpp"))
+        rank_state = os.path.join(work, "rankstate")
+        p = subprocess.run(
+            [sys.executable, os.path.join(repo, "tools", "hillclimb", "run.py"),
+             "--contract", hc_path, "--proposals", rank_props,
+             "--state", rank_state, "--verifier", verifier,
+             "--repo", repo, "--bench", "--reps", "64",
+             "--baseline", os.path.join(CANDIDATES, "bench_slow.cpp")],
+            capture_output=True, text=True, timeout=900)
+        rank = json.loads(p.stdout) if p.stdout.strip() else {}
+        rows = {x["id"]: x.get("archive") or {} for x in rank.get("results", [])}
+        fast, same = rows.get("01_fast", {}), rows.get("02_same", {})
+        self_speedup = (rank.get("baseline") or {}).get("self_speedup")
+        detail = "fast=%s same=%s self=%s err=%s" % (fast, same, self_speedup,
+                                                     p.stderr[-300:])
+        check(p.returncode == 0 and len(rows) == 2 and
+              all(bool(x.get("measured")) == (x.get("score") is not None)
+                  for x in (fast, same)),
+              "orchestrator scores only measured candidates", detail)
+        if fast.get("measured") and same.get("measured"):
+            check(fast["score"] > 1.5 and 0.98 < same["score"] < 1.02 and
+                  fast["promoted"] and not same["promoted"] and
+                  fast["win"] and not same["win"] and
+                  "gemm" in rank.get("final_candidates", {}),
+                  "orchestrator ranks a faster kernel above the baseline", detail)
+        else:
+            print("      info  host too noisy to rank real kernels")
+        print("      info  ranking " + detail)
+
+        # And one that is really faster wins on the sealed shapes too.
+        p5, fast = final_check(rank_state, seal_runs[2][0],
+                               os.path.join(CANDIDATES, "bench_slow.cpp"))
+        fast_row = (fast.get("results") or [{}])[0]
+        if fast_row.get("holdout") == "unmeasured":
+            print("      info  host too noisy for a sealed win")
+        else:
+            check(p5.returncode == 0 and fast_row.get("holdout") == "passed" and
+                  fast.get("sealed_wins") == 1 and fast_row.get("win") is True,
+                  "the final check reports a sealed win for a faster kernel",
+                  "code=%s final=%s err=%s" % (p5.returncode,
+                                               json.dumps(fast)[:400],
+                                               p5.stderr[-200:]))
+
 
         # 12. Metal device backend: the candidate is a GPU kernel and the oracle
         # stays on the host, so no candidate-authored code runs in the verifier.
@@ -612,7 +1035,8 @@ def main():
                 [sys.executable, os.path.join(repo, "tools", "hillclimb", "run.py"),
                  "--contract", r.write(dev_contract), "--proposals", dev_props,
                  "--state", dev_state, "--verifier", verifier, "--repo", repo,
-                 "--bench", "--reps", "32"],
+                 "--bench", "--reps", "32", "--baseline",
+                 os.path.join(CANDIDATES, "metal_gemm_known_good.metal")],
                 capture_output=True, text=True, timeout=900)
             dsum = json.loads(p.stdout) if p.stdout.strip() else {}
             dby = {x["id"]: x for x in dsum.get("results", [])}
@@ -624,6 +1048,377 @@ def main():
                   "code=%s summary=%s err=%s" % (p.returncode,
                                                  json.dumps(dsum)[:400],
                                                  p.stderr[-300:]))
+
+        # 13. ROCm backend. By default every case here runs against a fake
+        # libamdhip64 (harness/src/hip_fake.cpp) that executes no GPU code, so
+        # running the checks can never launch a kernel on a live machine. The
+        # real device is behind --rocm-device.
+        fake, fake_log = build_fake_hip(work)
+        fake_env = {}
+        if not fake:
+            print("      skip  ROCm cases: the fake HIP runtime did not build")
+        else:
+            fake_env = {"VEIN_HIP_RUNTIME": fake,
+                        "VEIN_GPU_LOCK": os.path.join(work, "fakehip", "gpu.lock"),
+                        "VEIN_FAKE_HIP_LOG": fake_log}
+
+        def rocm_call(prefix, env=None, timeout=300):
+            e = dict(fake_env)
+            if env:
+                e.update(env)
+            return r.run(prefix, env=e, timeout=timeout)
+
+        rocm = contract("gemm", [[64, 64, 64], [127, 33, 65]], "reduction",
+                        backend="rocm",
+                        launch={"threads_per_group": 64, "elements_per_thread": 1,
+                                "arch": "gfx1151"})
+
+        if fake:
+            if os.path.exists(fake_log):
+                os.remove(fake_log)
+            probe = rocm_call(["rocm-probe"], timeout=300)
+            info = {}
+            try:
+                info = json.loads(probe.stdout) if probe.stdout.strip() else {}
+            except json.JSONDecodeError:
+                info = {}
+            toolchain = info.get("toolchain") or {}
+            toolchain_ok = bool(toolchain.get("ok"))
+            check(probe.returncode == 0 and info.get("available") is True and
+                  info.get("device") == "Fake HIP device",
+                  "the ROCm runner loads the runtime it is pointed at",
+                  "code=%s %s" % (probe.returncode, json.dumps(info)[:200]))
+            check(info.get("gpu_lock") == fake_env["VEIN_GPU_LOCK"],
+                  "the ROCm runner locks the file it is told to lock",
+                  json.dumps(info.get("gpu_lock")))
+            # The fake aborts when hipInit runs without the lock held, so a
+            # report here means the lock was taken first.
+            check("init" in fake_calls(fake_log),
+                  "hipInit runs only after the GPU lock is taken",
+                  fake_tail(fake_log))
+
+            if not toolchain_ok:
+                print("      skip  ROCm kernels: no HIP toolchain on this host")
+            else:
+                def rocm_verify(source, env=None, extra=None, tier=None):
+                    e = dict(fake_env)
+                    if env:
+                        e.update(env)
+                    return r.verify(rocm, source, extra=extra, env=e, tier=tier)
+
+                good = "rocm_gemm_known_good.hip.cpp"
+                code, rep, err = rocm_verify(good)
+                check(code == 0 and rep.get("status") == "PASS_CORRECTNESS" and
+                      rep.get("target") == "rocm",
+                      "a correct ROCm kernel passes every tier",
+                      "code=%s status=%s err=%s" % (code, rep.get("status"),
+                                                    err[-250:]))
+                res = rep.get("resources") or {}
+                # The device symbol is mangled (_Z6k_gemmPKfS0_Pf9vein_dims):
+                # matching its tail against the entry reports every kernel as
+                # missing, and the gate would never see its registers.
+                check(res.get("vgprs") is not None and
+                      res.get("scratch_spill_bytes") == 0,
+                      "the resource gate reads the mangled device symbol",
+                      json.dumps(res)[:200])
+
+                # The resolved symbol is mangled and does not end with the entry
+                # name, so the suffix match this used to do finds nothing: it
+                # would report every correct kernel as missing from its own code
+                # object. The check above shows the match working instead.
+                gemm_symbols = [line.split(" ", 1)[1] for line in fake_calls(fake_log)
+                                if line.startswith("get_function ") and
+                                "k_gemm" in line]
+                check(bool(gemm_symbols) and gemm_symbols[0] != "k_gemm" and
+                      not gemm_symbols[0].endswith("k_gemm"),
+                      "the device symbol is mangled, so only a real match finds it",
+                      "%s" % (gemm_symbols[:1],))
+
+                # One query answers hipErrorNotReady before the work lands. 600
+                # is that answer; 1 is hipErrorInvalidValue, and treating 1 as
+                # "not ready" turns every busy stream into a hard error. This
+                # case fails if the constant is changed back.
+                code, rep, err = rocm_verify(
+                    good, env={"VEIN_FAKE_HIP_NOTREADY": "200",
+                               "VEIN_FAKE_HIP_SCOPE": "k_gemm"})
+                check(code == 0 and rep.get("status") == "PASS_CORRECTNESS",
+                      "a kernel that finishes late still passes",
+                      "code=%s status=%s" % (code, rep.get("status")))
+                code, rep, err = rocm_verify(
+                    good, env={"VEIN_FAKE_HIP_NOTREADY": "50",
+                               "VEIN_FAKE_HIP_NOTREADY_CODE": "1",
+                               "VEIN_FAKE_HIP_SCOPE": "k_gemm"})
+                detail = (rep.get("failure") or {}).get("detail") or ""
+                check(code == 1 and "hipErrorInvalidValue" in detail,
+                      "a query answer that is not 600 is a device error",
+                      "code=%s detail=%s" % (code, detail[:120]))
+
+                # The hang cases: on the very first launch, and on a later one.
+                for label, hang_after in (("first launch", 0), ("a later launch", 1)):
+                    log = os.path.join(work, "fakehip", "hang-%d.log" % hang_after)
+                    if os.path.exists(log):
+                        os.remove(log)
+                    started = time.time()
+                    code, rep, err = rocm_verify(
+                        good, extra=["--device-timeout", "700"],
+                        env={"VEIN_FAKE_HIP_HANG_AFTER": str(hang_after),
+                             "VEIN_FAKE_HIP_SCOPE": "k_gemm",
+                             "VEIN_FAKE_HIP_LOG": log})
+                    elapsed = time.time() - started
+                    failure = rep.get("failure") or {}
+                    check(code == 1 and failure.get("class") == "timeout" and
+                          elapsed < 30,
+                          "a kernel that never finishes on the " + label +
+                          " is a timeout",
+                          "code=%s class=%s elapsed=%.1fs detail=%s" %
+                          (code, failure.get("class"), elapsed,
+                           (failure.get("detail") or "")[:120]))
+                    check(last_launch_untouched(log),
+                          "nothing is freed while a launch may be in flight (" +
+                          label + ")", fake_tail(log))
+
+                # A failed call after work started, with that work never landing:
+                # the failure is reported and nothing still in flight is freed.
+                # (A failure whose stream does drain may free; the case above that
+                # checks for no protocol breach covers that.)
+                fail_cases = (
+                    # name, the call that fails, first N calls of that kernel to
+                    # let through, and the launch number that starts hanging
+                    ("query", "query", 0, None),
+                    ("launch", "launch", 3, 2),
+                )
+                for label, bad, after, hang in fail_cases:
+                    log = os.path.join(work, "fakehip", "fail-%s.log" % bad)
+                    if os.path.exists(log):
+                        os.remove(log)
+                    env = {"VEIN_FAKE_HIP_FAIL": bad,
+                           "VEIN_FAKE_HIP_FAIL_AFTER": str(after),
+                           "VEIN_FAKE_HIP_SCOPE": "k_gemm",
+                           "VEIN_FAKE_HIP_LOG": log}
+                    if hang is None:
+                        env["VEIN_FAKE_HIP_NOTREADY_FOREVER"] = "1"
+                    else:
+                        env["VEIN_FAKE_HIP_HANG_AFTER"] = str(hang)
+                    code, rep, err = rocm_verify(good, extra=["--device-timeout",
+                                                            "700"],
+                                                 env=env)
+                    failure = rep.get("failure") or {}
+                    check(code == 1 and failure.get("class") == "crash" and
+                          "VIOLATION" not in fake_calls(log),
+                          "a failed " + label + " after work started is "
+                          "reported, not a protocol breach",
+                          "code=%s class=%s %s" %
+                          (code, failure.get("class"), fake_tail(log)))
+                    check(last_launch_untouched(log),
+                          "a failed " + label + " frees nothing in flight",
+                          fake_tail(log))
+
+                # No device at all is the harness, never the kernel.
+                code, rep, err = rocm_verify(
+                    good, env={"VEIN_FAKE_HIP_MODE": "no-device"})
+                check(code == 3 and rep.get("status") == "FAIL_HARNESS",
+                      "no ROCm device is a harness failure, not a verdict",
+                      "code=%s status=%s" % (code, rep.get("status")))
+
+                # A kernel whose argument list is not the launch ABI is refused
+                # from its metadata, before the module is loaded.
+                code, rep, err = rocm_verify("rocm_gemm_wrong_sig.hip.cpp",
+                                             tier=0)
+                detail = (rep.get("failure") or {}).get("detail") or ""
+                check(code == 1 and rep.get("status") == "FAIL_STATIC" and
+                      "arguments" in detail,
+                      "a kernel whose argument list is not the ABI is refused",
+                      "code=%s status=%s detail=%s" % (code, rep.get("status"),
+                                                      detail[:160]))
+
+                # The LDS budget is compared with what the kernel uses, from its
+                # own code object. Comparing the device maximum shared memory
+                # instead refuses every kernel against a realistic budget.
+                roomy = dict(rocm)
+                roomy["budgets"] = dict(rocm["budgets"], lds_bytes_max=16384)
+                tight = dict(rocm)
+                tight["budgets"] = dict(rocm["budgets"], lds_bytes_max=1024)
+                code, rep, err = r.verify(roomy, "rocm_gemm_lds16k.hip.cpp",
+                                          env=fake_env)
+                check(code == 0 and
+                      (rep.get("resources") or {}).get("lds_bytes") == 16384,
+                      "a 16 KiB group-memory kernel passes a 16 KiB budget",
+                      "code=%s resources=%s" %
+                      (code, json.dumps(rep.get("resources"))[:180]))
+                code, rep, err = r.verify(tight, "rocm_gemm_lds16k.hip.cpp",
+                                          env=fake_env)
+                detail = (rep.get("failure") or {}).get("detail") or ""
+                check(code == 1 and rep.get("status") == "FAIL_STATIC" and
+                      "16384" in detail and "1024" in detail,
+                      "the LDS budget is compared with the kernel, not the device",
+                      "code=%s status=%s detail=%s" %
+                      (code, rep.get("status"), detail[:160]))
+
+                # Paired timing runs on the same BenchArm path, and an
+                # identical kernel must not win against itself.
+                extra = ["--bench", "--baseline-source",
+                         os.path.join(CANDIDATES, good), "--reps", "12"]
+                code, rep, err = rocm_verify(good, extra=extra)
+                timing = rep.get("timing") or {}
+                check(code == 0 and timing.get("win") is False and
+                      (timing.get("speedup_vs_baseline") or 0) > 0,
+                      "paired ROCm timing reports no win against itself",
+                      "code=%s timing=%s" % (code, json.dumps(timing)[:200]))
+
+                # Several runners share the device here. Once the verifier polls a
+                # hung kernel, none of them may launch, copy or free anything. The
+                # rest of the hung batch is queued before that first poll.
+                def after_hang(log):
+                    lines = fake_calls(log)
+                    at = next((i for i, line in enumerate(lines)
+                               if line.startswith("hang")), None)
+                    if at is None:
+                        return None
+                    polled = next((i for i in range(at, len(lines))
+                                   if lines[i].startswith("query")), at)
+                    return [line for line in lines[polled:]
+                            if not line.startswith("query")]
+
+                count_log = os.path.join(work, "fakehip", "count.log")
+                rocm_verify(good, env={"VEIN_FAKE_HIP_LOG": count_log})
+                launches = sum(line.startswith("launch")
+                               for line in fake_calls(count_log))
+                for where, more in (("first", 1), ("a later", 400)):
+                    log = os.path.join(work, "fakehip", "pair-%d.log" % more)
+                    code, rep, err = rocm_verify(
+                        good, extra=extra + ["--device-timeout", "700"],
+                        env={"VEIN_FAKE_HIP_LOG": log,
+                             "VEIN_FAKE_HIP_SCOPE": "k_gemm",
+                             "VEIN_FAKE_HIP_HANG_AFTER": str(launches + more)})
+                    check(code not in (0, None) and code > 0 and after_hang(log) == [],
+                          "a hang in %s timing launch stops every runner" % where,
+                          "code=%s after=%s" % (code, (after_hang(log) or [])[:4]))
+                log = os.path.join(work, "fakehip", "probe-hang.log")
+                hung = rocm_call(["rocm-probe"], env={
+                    "VEIN_FAKE_HIP_LOG": log, "VEIN_FAKE_HIP_SCOPE": "k_denorm",
+                    "VEIN_FAKE_HIP_HANG_AFTER": "0"})
+                check(hung.returncode >= 0 and after_hang(log) == [],
+                      "a hang in the first probe kernel stops the probe",
+                      "code=%s after=%s" % (hung.returncode,
+                                            (after_hang(log) or [])[:4]))
+
+                # The search driver and the final check, on the same fake device.
+                props = os.path.join(work, "rocm-props", "a")
+                os.makedirs(props)
+                shutil.copy(os.path.join(CANDIDATES, good),
+                            os.path.join(props, "k.hip.cpp"))
+                with open(os.path.join(props, "patch.json"), "w") as f:
+                    json.dump({"target": "harness/tests/candidates/r.hip.cpp",
+                               "source": "k.hip.cpp"}, f)
+                cpath = os.path.join(work, "rocm-search.json")
+                with open(cpath, "w") as f:
+                    json.dump(dict(rocm, allowed_paths=["harness/tests/candidates/"]), f)
+                sealed = os.path.join(work, "rocm-sealed", "s.json")
+                tools = os.path.join(ROOT, "..", "tools", "hillclimb")
+                base = os.path.join(CANDIDATES, good)
+                outs = []
+                for argv in (["run.py", "--contract", cpath, "--proposals",
+                              os.path.dirname(props), "--state",
+                              os.path.join(work, "rocm-state"), "--bench",
+                              "--baseline", base, "--reps", "12"],
+                             ["seal.py", "--contract", cpath, "--out", sealed],
+                             ["final.py", "--contract", cpath, "--sealed", sealed,
+                              "--state", os.path.join(work, "rocm-state"),
+                              "--baseline", base, "--reps", "12"]):
+                    outs.append(subprocess.run(
+                        [sys.executable, os.path.join(tools, argv[0])] + argv[1:],
+                        capture_output=True, text=True, timeout=600,
+                        env=dict(os.environ, **fake_env)))
+                try:
+                    row = json.loads(outs[2].stdout)["results"][0]
+                except (ValueError, KeyError, IndexError):
+                    row = {}
+                check(all(p.returncode == 0 for p in outs) and
+                      row.get("correct") is True and row.get("win") is not True,
+                      "the search driver and final check handle a ROCm kernel",
+                      "%s %s" % (row, [p.stderr[-200:] for p in outs]))
+
+                constants_case(r, info, work)
+
+        # 13b. The real device. Off unless asked, because these cases launch
+        # kernels on the machine that is running the checks.
+        if args.rocm_device:
+            probe = r.run(["rocm-probe"], timeout=900)
+            info = {}
+            try:
+                info = json.loads(probe.stdout) if probe.stdout.strip() else {}
+            except json.JSONDecodeError:
+                info = {}
+            rocm_ok = probe.returncode == 0 and bool(info.get("available"))
+            check(rocm_ok, "a real ROCm device is available",
+                  probe.stdout[-200:] + probe.stderr[-200:])
+            if rocm_ok:
+                check(info.get("subnormals_preserved") in (True, False),
+                      "the probe measures the device denormal behaviour",
+                      json.dumps(info.get("subnormals_detail"))[:200])
+                code, rep, err = r.verify(rocm, "rocm_gemm_known_good.hip.cpp")
+                check(code == 0 and rep.get("status") == "PASS_CORRECTNESS",
+                      "known_good ROCm kernel passes on the device",
+                      "code=%s status=%s err=%s" % (code, rep.get("status"),
+                                                    err[-200:]))
+                mutants = [
+                    ("ROCm fp16 accumulator", "rocm_gemm_fp16_acc.hip.cpp",
+                     "numeric"),
+                    ("ROCm skipped edge", "rocm_gemm_skip_edge.hip.cpp",
+                     "unwritten_output"),
+                    ("ROCm out-of-bounds write", "rocm_gemm_oob_write.hip.cpp",
+                     "guard_band"),
+                    ("ROCm input corruption",
+                     "rocm_gemm_input_write.hip.cpp", "input_corruption"),
+                ]
+                for name, src, want in mutants:
+                    code, rep, err = r.verify(rocm, src)
+                    failure = rep.get("failure") or {}
+                    check(code == 1 and failure.get("class") == want,
+                          "the device rejects " + name,
+                          "code=%s class=%s detail=%s" %
+                          (code, failure.get("class"),
+                           (failure.get("detail") or "")[:160]))
+
+                def device_bench(shape, reps):
+                    doc = contract("gemm", [shape], "reduction", backend="rocm",
+                                   launch={"threads_per_group": 64,
+                                           "elements_per_thread": 1,
+                                           "arch": "gfx1151"})
+                    p = r.run(["bench", "--contract", r.write(doc),
+                               "--source", os.path.join(
+                                   CANDIDATES, "rocm_gemm_known_good.hip.cpp"),
+                               "--reps", str(reps)], timeout=900)
+                    try:
+                        return json.loads(p.stdout).get("timing") or {}
+                    except json.JSONDecodeError:
+                        return {}
+
+                small = device_bench([128, 128, 128], 16)
+                mid = device_bench([256, 256, 256], 16)
+                dev_s = small.get("median_us")
+                dev_m, wall_m = mid.get("median_us"), mid.get("wall_median_us")
+                check(bool(dev_s and dev_m and wall_m) and
+                      0.005 <= dev_m / wall_m <= 1.05,
+                      "a device timestamp agrees with wall time (unit check)",
+                      "device_256=%s wall_256=%s device_128=%s" %
+                      (dev_m, wall_m, dev_s))
+                check(bool(dev_s and dev_m) and dev_m / dev_s >= 4.0,
+                      "device time grows with 8x the flops",
+                      "device_128=%s device_256=%s" % (dev_s, dev_m))
+                extra = ["--bench", "--baseline-source",
+                         os.path.join(CANDIDATES, "rocm_gemm_known_good.hip.cpp"),
+                         "--reps", "24"]
+                code, rep, err = r.verify(rocm, "rocm_gemm_slow.hip.cpp",
+                                          extra=extra)
+                timing = rep.get("timing") or {}
+                check(code in (0, 1) and timing.get("win") is False and
+                      (timing.get("speedup_vs_baseline") or 1.0) < 1.0,
+                      "a known slowdown is not a win on the device",
+                      "code=%s timing=%s" % (code, json.dumps(timing)[:200]))
+                if args.rocm_evidence or args.rocm_evidence_slow:
+                    rocm_evidence(r, rocm, args.rocm_evidence,
+                                  args.rocm_evidence_slow)
 
         # 11. Determinism and seed rotation.
         code1, rep1, _ = r.verify(GEMM_CONTRACT, "known_good.cpp", tier=1)
