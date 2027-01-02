@@ -66,9 +66,15 @@ and only the structure differs. Results: `4x8` 1.384x, `4x8` k-unrolled 1.209x,
 `8x4` 1.149x, `4x4` k-unrolled 1.100x as the four public wins; the proposal equal
 to the baseline scored 0.997 and was correctly refused a win; the slowest, `1x1`,
 scored 0.143. `seal.py` then drew holdouts `[109,61,47]` and `[41,61,23]`, and the
-one-shot `final.py` check passed the elite on both, at 1.386x. Two sweep points
+one-shot `final.py` check passed the elite on both, at 1.386x. A rerun of the
+same campaign reproduced the whole order (1.381, 1.205, 1.152, 1.101, 0.995,
+0.962, 0.785, 0.759, 0.752, 0.512, 0.147, 0.144) and the same four wins, so the
+ranking is not a single-run artefact. Two sweep points
 (`1x8`, `2x8`) came back `FAIL_NOISY` rather than being scored: their own timing is
-bimodal, which the verdict is right to refuse. This tests the loop, not the
+bimodal: `min_us` 148 against `max_us` 390 at `[128,128,128]`, while a
+neighbouring kernel held 107.2-111.1 in the same session. They are one-row,
+memory-bound kernels, so the spread is their own, and the verdict is right to
+refuse them. This tests the loop, not the
 hypothesis; the pilot is on a CPU kernel, and no Metal or ROCm run exists yet.
 
 **Hypothesis:** with a fixed budget, model-proposed structural changes plus a
