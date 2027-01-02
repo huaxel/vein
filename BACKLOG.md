@@ -254,10 +254,12 @@ scope, measurement, guardrails) is in
   `gemma4_spec_run_sampled`) and on the batched server with three overlapping
   requests. Every case carried all seven fields, `prompt_n` matched
   `prompt_tokens - cache_n` and `predicted_n` matched the completion count.
-  A repeated prompt correctly reported `prompt_n` 0 and a rate of 0.0. Still
-  unmeasured: no request has been timed against llama.cpp on the same host, so
-  only the presence and arithmetic of the fields is checked, not their accuracy
-  against another engine.
+  A repeated prompt correctly reported `prompt_n` 0 and a rate of 0.0. The
+  check is repeatable: `python3 tools/wire_timings.py --port N` sends the same
+  requests to any running server and `--concurrent N` does it with N in flight.
+  Still unmeasured: no request has been timed against llama.cpp on the same
+  host, so only the presence and arithmetic of the fields is checked, not their
+  accuracy against another engine.
 
 - **Gemma-4 pp512 gap vs oMLX:** vein paired profile improved from 478.1 to
   460.9 ms (~3.7% tps, ~1105-1110 t/s in quiet windows) vs oMLX 1051 avg

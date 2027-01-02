@@ -87,6 +87,15 @@ runs any command twice and compares the output bytes, and `... http --port N`
 sends one greedy request twice and compares the decoded text. Both exit 1 on a
 mismatch, and `tools/test_repro_check.py` covers the pass and mismatch paths.
 
+The numbers below come from the server's own `timings` object, so that object
+is checked directly: `python3 tools/wire_timings.py --port N` sends real
+requests and requires all seven llama.cpp fields, `prompt_n` equal to
+`prompt_tokens - cache_n`, `predicted_n` equal to the completion count, a
+positive time and rate for a phase that did work, and a rate of 0 for a prompt
+that evaluated nothing. `--concurrent N` sends N requests at once so a batched
+server has to spread them across slots. It exits 2 when a rule fails and names
+the request. `tools/test_wire_timings.py` covers the rules without a server.
+
 `tools/shaders_reduction_audit.py` looks for the same hazard statically. For
 each `threadgroup` array it reports a read/write direction change with no
 `threadgroup_barrier` between, when the two accesses sit under different
