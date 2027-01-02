@@ -10,6 +10,51 @@ pub const MAX_TOKENS: u64 = 4096
 /// Rows of a pass at least (below it, a pass costs more than it saves).
 pub const PREFILL_MIN: u64 = 96
 
+/// Rows processed in one synchronous prefill step. A longer pass would block
+/// HTTP handling for its whole duration; steps stay aligned to four rows.
+pub const PREFILL_SLICE: u64 = 512
+
+/// Length of the next prefill step starting at `cur` in a pass that ends at
+/// `pass_end`, stopping first at a capture boundary the caller still needs
+/// (`cap_sys` / `cap_usr`, 0 when none).
+///
+/// The step never ends under PREFILL_MIN rows while the pass has more left: the
+/// prefill kernels work in whole 64-row tiles and refuse a batch below that
+/// floor (HcDownF16Gemm returns false, which the host turns into a fatal
+/// `malformed input`), so a capture boundary that would leave a shorter piece
+/// is ignored and a tail shorter than a slice is folded into this step.
+pub fn prefill_step_len(cur: u64, pass_end: u64, cap_sys: u64, cap_usr: u64) -> u64 {
+    let end = pass_end
+    // Nested so the subtraction never runs on the short side: u64 underflow
+    // traps here, and this dialect does not promise short-circuit evaluation.
+    if cap_sys > cur && cap_sys < end {
+        let ahead = cap_sys - cur
+        if ahead >= PREFILL_MIN && ahead <= PREFILL_SLICE {
+            end = cap_sys
+        }
+    }
+    if cap_usr > cur && cap_usr < end {
+        let ahead = cap_usr - cur
+        if ahead >= PREFILL_MIN && ahead <= PREFILL_SLICE {
+            end = cap_usr
+        }
+    }
+    if cur >= end {
+        // Nothing left in this pass; the caller moves to the next one.
+        return 0
+    }
+    let rest = end - cur
+    if rest <= PREFILL_SLICE {
+        return rest
+    }
+    let left = rest - PREFILL_SLICE
+    if left < PREFILL_MIN {
+        rest
+    } else {
+        PREFILL_SLICE
+    }
+}
+
 /// How a prompt of n >= PREFILL_MIN tokens is read: passes of MAX_TOKENS
 /// rows (each pass reads every weight once, so wider is cheaper per row),
 /// then a last one of at least 1,024, borrowing rows from the pass before.

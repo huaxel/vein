@@ -4,9 +4,6 @@
 namespace phase0
 
 const MSLOTS: u64 = 8
-/// Rows processed in one synchronous prefill step. Long passes otherwise
-/// block HTTP handling for the whole pass; keep slices aligned to four rows.
-const PREFILL_SLICE: u64 = 512
 /// Grace period for active streams after SIGINT/SIGTERM before aborting them.
 const SHUTDOWN_GRACE_NS: u64 = 5_000_000_000u64
 
@@ -3309,32 +3306,9 @@ priv fn m_prefill_step(
     let ksn = slots[si].sys_capture_n
     let kun = slots[si].usr_capture_n
     let cur = base + rel
-    let end0 = cur + plen
-    let end = end0
-    // A capture boundary may only split the pass where the split itself is above
-    // the 96-row floor the mixer-down kernel implements. A shorter prefix is not
-    // worth a snapshot anyway, and splitting there killed the server with
-    // `malformed input (code 27901)`: skip the capture and run past it.
-    if ksn > 0u64 && !slots[si].sys_captured && ksn > cur && ksn < end && ksn - cur >= PREFILL_MIN {
-        end = ksn
-    }
-    if kun > 0u64 && !slots[si].usr_captured && kun > cur && kun < end && kun - cur >= PREFILL_MIN {
-        end = kun
-    }
-    if end < end0 {
-        plen = end - cur
-    }
-    if plen > PREFILL_SLICE {
-        // Never leave a final slice under the 96-row floor the mixer-down kernel
-        // implements (`HcDownF16Gemm` refuses n < 96): take the rest of the pass
-        // instead, which the buffers already cover because they are sized for the
-        // longest pass of the prompt.
-        let rest = end - cur
-        plen = PREFILL_SLICE
-        if rest - plen < PREFILL_MIN {
-            plen = rest
-        }
-    }
+    let cap_sys = if !slots[si].sys_captured { ksn } else { 0u64 }
+    let cap_usr = if !slots[si].usr_captured { kun } else { 0u64 }
+    plen = prefill_step_len(cur, cur + plen, cap_sys, cap_usr)
     let pb = pbuf
     pb.d2_feats = if slots[si].pf_use_d2 { slots[si].pf_feats } else { 0u64 }
     prefill_pass(pb, ws[..], st_slice, src, ub[..], base + rel, plen, 0, 0)?

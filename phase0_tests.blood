@@ -357,6 +357,77 @@ test "prefill_passes cover the prompt in wide passes and a last one of 1024" {
     assert prefill_passes(12288).len() == 3
 }
 
+test "prefill_step_len never ends a step under the 96-row floor" {
+    // The scheduler hands the GPU one step at a time; a step under PREFILL_MIN
+    // rows makes HcDownF16Gemm refuse the batch, which the host turns into a
+    // fatal exit ("malformed input (code 27901)"). Two sources caused it: a
+    // 512-row slice leaving a shorter tail, and a capture boundary splitting the
+    // pass just after its start. Both are folded away here.
+    let naive_short: u64 = 0
+    for pass in [96u64, 97, 128, 512, 513, 560, 600, 1024, 1072, 1532, 4096] {
+        let cur: u64 = 0
+        while cur < pass {
+            let rest = pass - cur
+            for cap in [0u64, 1, 40, 95, 96, 200, 512, 513, 600, 1000] {
+                let len = prefill_step_len(cur, pass, cap, 0)
+                // The invariant the crash broke: a step is never shorter than the
+                // floor while the pass still has at least that much left.
+                if rest >= 96 {
+                    assert len >= 96
+                }
+                assert len > 0
+                assert len <= rest
+                if len > 512 {
+                    assert len == rest
+                }
+                // A capture boundary is honoured only when it clears the floor.
+                // Nested so no subtraction runs on the short side: this dialect
+                // traps on u64 underflow.
+                if cap > cur && cap < pass {
+                    let ahead = cap - cur
+                    if ahead >= 96 && ahead <= 512 {
+                        assert len == ahead
+                    }
+                }
+            }
+            // The naive clamp would have handed the kernel a short step here.
+            if rest > 512 {
+                if rest - 512 < 96 {
+                    naive_short += 1
+                }
+            }
+            cur += 40
+        }
+    }
+    // The test is only worth something if the old behaviour was reachable.
+    assert naive_short > 0
+
+    // Both capture boundaries at once: the earlier one that clears the floor wins.
+    assert prefill_step_len(0, 4096, 200, 600) == 200
+    assert prefill_step_len(0, 4096, 600, 200) == 200
+    // One that is too close is ignored, and the step runs on.
+    assert prefill_step_len(0, 4096, 40, 0) == 512
+    assert prefill_step_len(100, 4096, 160, 0) == 512
+    // A pass under a slice is one step, and an empty pass has nothing to run.
+    assert prefill_step_len(0, 400, 0, 0) == 400
+    assert prefill_step_len(0, 96, 0, 0) == 96
+    assert prefill_step_len(96, 96, 0, 0) == 0
+    // Every pass of every tested prompt splits into steps that clear the floor.
+    for n in [96u64, 1024, 1072, 4097, 5000, 8192, 20480] {
+        for (start, len) in prefill_passes(n).view_of() {
+            let at = start
+            while at < start + len {
+                let step = prefill_step_len(at, start + len, 0, 0)
+                assert step > 0
+                if start + len - at >= 96 {
+                    assert step >= 96
+                }
+                at += step
+            }
+        }
+    }
+}
+
 test "qwen TensorOps prefill attention handles base_pos offsets" {
     // First chunk and later chunks/cached-prefix suffixes use TensorOps when padded.
     assert q_attn_tensorops_ok(0, 64, 64)

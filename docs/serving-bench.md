@@ -253,10 +253,13 @@ and a short system prompt splits the first pass there — under the floor again.
 Verified on `2291224`: `/v1/chat/completions` with system `Be terse.` and a
 ~2.8k-token user message exits the server before answering. No benchmark in this
 document reaches it, because `serving_load_bench.py` sends `cache_prompt: false`
-and no system prompt. A guard is on branch `exp/capture-guard` (skip a capture
-whose split would be under `PREFILL_MIN`), where the fatal request answers in
-1.3 s and repeats in 0.2-0.3 s; it is not landed because the benchmark shapes
-have not been re-run on that build yet.
+and no system prompt. Both sources now live in one place: `prefill_step_len`
+(`shared/passes.blood`) chooses the next step, honours a capture boundary only
+when it clears the floor and fits inside a slice, and folds a short tail into the
+step instead of emitting it. Its VM test pins the invariant over 11 pass lengths
+and 10 boundary positions, including the cases the old clamp got wrong, so the
+class is covered without a GPU. With both capture boundaries at 0 it reduces to
+the old slice rule, which is the path every benchmark here takes.
 
 The C=8 row is a control pair run for this purpose: the unfixed build (`36ecfba`)
 dies with `malformed input (code 27901)` after 22 completed requests, so the C=8
