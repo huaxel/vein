@@ -428,6 +428,47 @@ test "prefill_step_len never ends a step under the 96-row floor" {
     }
 }
 
+test "with no capture boundary the step rule is exactly the old slice clamp" {
+    // Every benchmark in docs/serving-bench.md runs the no-capture path, so the
+    // numbers there survive this refactor only if the rule is the same rule. The
+    // reference below is the pre-fix clamp from serve_multi, kept in its original
+    // order (clamp to a slice first, then fold a short tail back) so this asserts
+    // an equivalence rather than restating the implementation.
+    let boundary_cases: u64 = 0
+    for pass in [96u64, 97, 191, 192, 288, 512, 513, 607, 608, 609, 1024, 1072,
+                 1073, 1536, 2048, 2560, 3072, 3576, 4096, 8192] {
+        let cur: u64 = 0
+        while cur < pass {
+            let rest = pass - cur
+            let want = if rest > PREFILL_SLICE { PREFILL_SLICE } else { rest }
+            // the old fold, written the way it was written
+            let folded = if rest - want < PREFILL_MIN { rest } else { want }
+            assert prefill_step_len(cur, pass, 0, 0) == folded
+            if rest > PREFILL_SLICE && rest - PREFILL_SLICE < PREFILL_MIN {
+                boundary_cases += 1
+            }
+            cur += if rest > 40 { 40 } else { rest }
+        }
+    }
+    // The grid has to reach the fold, or the equivalence proves nothing.
+    assert boundary_cases > 0
+
+    // The documented benchmark shapes: every pass of the 20,401-token solo request
+    // and of the 3,576-word mixed prompts splits into the same steps as before.
+    for n in [3576u64, 17201, 18801, 20401] {
+        for (start, len) in prefill_passes(n).view_of() {
+            let at = start
+            while at < start + len {
+                let rest = start + len - at
+                let want = if rest > PREFILL_SLICE { PREFILL_SLICE } else { rest }
+                let folded = if rest - want < PREFILL_MIN { rest } else { want }
+                assert prefill_step_len(at, start + len, 0, 0) == folded
+                at += folded
+            }
+        }
+    }
+}
+
 test "qwen TensorOps prefill attention handles base_pos offsets" {
     // First chunk and later chunks/cached-prefix suffixes use TensorOps when padded.
     assert q_attn_tensorops_ok(0, 64, 64)
