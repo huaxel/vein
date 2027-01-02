@@ -1406,6 +1406,123 @@ pub fn gemma4_batch_decode_bench(model_path: str, ids_path: str, reps: u64, shad
     out
 }
 
+/// Per-pipe device time for one batched decode step at B = 1, 2, 4, 8.
+///
+/// The step timings in `batch-bench` say B = 8 costs more than twice B = 4 without
+/// saying which pipe grows. This runs each batch size in profile mode, where every
+/// dispatch is waited on and its device time attributed to the pipe, and prints the
+/// per-batch-size totals and the pipes in descending order.
+pub fn gemma4_batch_decode_profile(model_path: str, ids_path: str, shader_path: str, reps: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
+    let ids = g4_read_ids(ids_path)?
+    let token = if ids.len() > 0u64 { ids[0] } else { 2u32 }
+    let e = g4_load(model_path, shader_path, 512u64)?
+    let logits_all = metal_buf_new(e.ctx, 8u64 * e.cfg.n_vocab * 4u64)?
+    let argmax_out = metal_buf_new(e.ctx, 8u64 * 4u64)?
+    let tokens: Vec<u32> = Vec.new()
+    let positions: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < 8u64 {
+        tokens.push(token)
+        positions.push(0u64)
+        i += 1u64
+    }
+    let out = ""
+    let B: u64 = 1u64
+    while B <= 8u64 {
+        // Warm up at this batch size, then discard the accumulators, so the first
+        // dispatch of a size does not land in its profile.
+        let w: u64 = 0
+        while w < 2u64 {
+            let j: u64 = 0
+            while j < B {
+                positions[j] = w
+                j += 1u64
+            }
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            g4_decode_batch(mut e, tokens[..], positions[..], B, logits_all, argmax_out, true, false)?
+            let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+            let rcw = MetalSys.vm_cmd_wait(e.ctx.h)
+            if rcw != 0i32 { fail EngineFail { at: 39_140u64 } }
+            w += 1u64
+        }
+        let ks: Vec<u64> = Vec.new()
+        for k in e.prof.keys_view() {
+            ks.push(k)
+        }
+        let ki: u64 = 0
+        while ki < ks.len() {
+            e.prof.insert(ks[ki], 0.0)
+            ki += 1u64
+        }
+        e.profile = true
+        let r: u64 = 0
+        while r < reps {
+            let j: u64 = 0
+            while j < B {
+                positions[j] = 8u64 + r
+                j += 1u64
+            }
+            MetalSys.vm_cmd_begin(e.ctx.h)
+            g4_decode_batch(mut e, tokens[..], positions[..], B, logits_all, argmax_out, true, false)?
+            let _ = MetalSys.vm_cmd_commit(e.ctx.h)
+            let rc = MetalSys.vm_cmd_wait(e.ctx.h)
+            if rc != 0i32 { fail EngineFail { at: 39_141u64 } }
+            r += 1u64
+        }
+        e.profile = false
+        let total: f64 = 0.0
+        for k in e.prof.keys_view() {
+            total += e.prof.get(k) ?? 0.0
+        }
+        let head = "== B="
+        head.push_u64(B)
+        head.push(" total_ms_per_step=")
+        std.text.push_f64(mut head, total / reps.to_f64(), 3u8)
+        head.push(" ms_per_token=")
+        std.text.push_f64(mut head, total / reps.to_f64() / B.to_f64(), 3u8)
+        head.push("\n")
+        out.push(head)
+        let printed: u64 = 0
+        while printed < 40u64 {
+            let best_k: u64 = 0u64
+            let best_v: f64 = -1.0
+            for k in e.prof.keys_view() {
+                let v = e.prof.get(k) ?? 0.0
+                if v > best_v {
+                    best_v = v
+                    best_k = k
+                }
+            }
+            if best_v < 0.0 {
+                printed = 40u64
+            } else {
+                out.push("  ")
+                out.push(g4_pipe_name(e, best_k))
+                out.push(": ")
+                std.text.push_f64(mut out, best_v / reps.to_f64(), 3u8)
+                out.push(" ms\n")
+                e.prof.insert(best_k, -1.0)
+                printed += 1u64
+            }
+        }
+        // Restore the accumulators so the next batch size starts from zero.
+        let ks2: Vec<u64> = Vec.new()
+        for k in e.prof.keys_view() {
+            ks2.push(k)
+        }
+        let k2: u64 = 0
+        while k2 < ks2.len() {
+            e.prof.insert(ks2[k2], 0.0)
+            k2 += 1u64
+        }
+        B *= 2u64
+    }
+    metal_buf_free(logits_all)
+    metal_buf_free(argmax_out)
+    g4_free(mut e)
+    out
+}
+
 /// Verify batched decode logits/greedy parity vs B=1 for B = 2, 4, 8.
 pub fn gemma4_batch_decode_check(model_path: str, ids_path: str, shader_path: str) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { std.Malformed, std.sys.IoError, EngineFail } {
     let ids = g4_read_ids(ids_path)?

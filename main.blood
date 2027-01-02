@@ -248,6 +248,7 @@ priv fn g4_usage() -> str {
     u.push("  prefill MODEL IDS.u32 OUT.f32 [shader] [max_ctx] [max_layers]\n")
     u.push("  prefill-bench MODEL IDS.u32 [shader] [max_layers] [reps]\n")
     u.push("  prefill-profile MODEL IDS.u32 [shader] [max_layers]\n")
+    u.push("  batch-decode-profile MODEL IDS.u32 [shader] [reps]\n")
     u.push("  prefill-debug MODEL IDS.u32 OUTDIR [shader] [max_layers]\n")
     u.push("  gen MODEL IDS.u32 N [shader]\n")
     u.push("  bench MODEL [reps] [shader]\n")
@@ -1034,6 +1035,27 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     EngineFail { at } => {
                         let msg = provide { MetalSys } { metal_last_error() }
                         std.sys.Stdio.eprintln("gemma4 failed at ${at}: ${msg}")
+                        fail EngineFail { at }
+                    },
+                    _ => ?,
+                }
+                std.sys.Stdio.write_out(res)?
+                return 0u8
+            }
+            if what == "batch-decode-profile" && args.len() >= 4 {
+                let shader = if args.len() >= 5 { args[4].clone() } else { "shaders/mac/gemma4.metal" }
+                let reps = if args.len() >= 6 { arg_u64(args[..], 5u64, 3u64)? } else { 3u64 }
+                let res = try {
+                    provide { MetalSys, std.Unsafe } { gemma4_batch_decode_profile(args[2].clone(), args[3].clone(), shader, reps)? }
+                } catch {
+                    std.Malformed { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("vein: gemma4 failed at ${at}: ${msg}")
+                        fail std.Malformed { at }
+                    },
+                    EngineFail { at } => {
+                        let msg = provide { MetalSys } { metal_last_error() }
+                        std.sys.Stdio.eprintln("vein: gemma4 failed at ${at}: ${msg}")
                         fail EngineFail { at }
                     },
                     _ => ?,

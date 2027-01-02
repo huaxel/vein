@@ -70,6 +70,7 @@ are treated as ledger paths.
 | `prefill-profile` | `MODEL TOKENIZER FILE [SHADER=...] [MAX_LAYERS=0]` |
 | `batch-bench` | `MODEL TOKENIZER [SHADER=...] [REPS=32]` (aggregate decode t/s at B=1,2,4,8) |
 | `batch-check` | `MODEL TOKENIZER [SHADER=...]` (B=1,2,4,8 logits and greedy against solo) |
+| `batch-decode-profile` | `MODEL TOKENIZER [SHADER=...] [REPS=3]` (per-pipe device time for one batched decode step at B=1,2,4,8) |
 | `prefill-debug` | `MODEL TOKENIZER TOKENS FILE [SHADER=...] [MAX_LAYERS=0]` |
 | `gen` | `MODEL TOKENIZER N_GEN=16 [SHADER=...]` |
 | `spec` | `MODEL TOKENIZER DRAFT N_GEN=16 [N_DRAFT=3] [SHADER=...] [DSHADER=shaders/mac/dflash.metal]` |
