@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 TOOL_VERSION = 1
+_GATE_SERIAL = itertools.count()
 ROOT = Path(__file__).resolve().parent.parent
 SPACE_DIR = ROOT / "blood_gpu" / "tuning"
 
@@ -525,9 +526,12 @@ class Toolchain:
             version = (_run([self.blood, "--version"], timeout=120).stdout or "").strip()
         except (subprocess.SubprocessError, OSError):
             pass
+        # The linker does AMDGPU code generation, so its version changes the kernel.
+        # Resolve it: a profile path stays the same when the linker behind it changes.
+        linker = os.path.realpath(Path(self.lld_dir) / "ld.lld") if self.lld_dir else None
         return json.dumps(
-            [self.target, self.triple, self.cpu, self.clang, self.llvm_bin, version, TOOL_VERSION],
-            sort_keys=True)
+            [self.target, self.triple, self.cpu, self.clang, linker, self.llvm_bin, version,
+             TOOL_VERSION], sort_keys=True)
 
     def compile_env(self) -> Dict[str, str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_")}
@@ -653,20 +657,27 @@ def cache_key(space: Space, config: Mapping[str, Any], toolchain: Toolchain) -> 
     return digest.hexdigest()[:32]
 
 
-def gate_binary(root: Path, cache: Path, blood: str) -> Path:
+def gate_binary(root: Path, cache: Path, toolchain: Toolchain) -> Path:
+    """The host-side gate, built with the compiler the sweep resolved for the target.
+
+    A host without clang on PATH would otherwise fail here before any configuration
+    is compiled, and the sweep calls this from several threads, so each build writes
+    its own temporary file."""
     out = cache / "_tool" / "check_spills"
     if out.is_file():
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
     pkg = root / "blood_gpu" / "check_spills"
-    env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_")}
-    env["PATH"] = os.pathsep.join([str(Path(blood).parent), os.environ.get("PATH", "")])
-    tmp = out.with_suffix(".tmp")
-    res = _run([blood, "build", "app.main", "-o", str(tmp)], cwd=pkg, env=env, timeout=900)
+    env = toolchain.compile_env()
+    tmp = out.with_suffix(".%d.%d.tmp" % (os.getpid(), next(_GATE_SERIAL)))
+    res = _run([toolchain.blood, "build", "app.main", "-o", str(tmp)], cwd=pkg, env=env,
+               timeout=900)
     if res.returncode != 0 or not tmp.is_file():
+        if tmp.exists():
+            tmp.unlink()
         raise ToolchainError("cannot build the resource gate: %s"
                              % ((res.stderr or res.stdout or "").strip().splitlines()[-1:] or ""))
-    tmp.rename(out)
+    os.replace(tmp, out)
     return out
 
 
@@ -726,7 +737,7 @@ def build_config(space: Space, config: Mapping[str, Any], target_name: str,
                 reason = "spirv-val: %s" % " | ".join(
                     (vres.stderr or vres.stdout or "").strip().splitlines()[-2:])
     else:
-        gate = gate_binary(space.root, cache, toolchain.blood)
+        gate = gate_binary(space.root, cache, toolchain)
         gres = _run([str(gate), toolchain.readobj, str(artifact)], timeout=300)
         parsed = None
         for line in gres.stderr.splitlines():

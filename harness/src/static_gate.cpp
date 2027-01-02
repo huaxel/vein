@@ -127,7 +127,7 @@ StaticGateResult gate_source(const Contract &c, const std::string &source_text) 
   }
   // Host plugins must pin the ABI version; device kernels get their contract
   // from the declaration block the verifier prepends.
-  if (c.backend != "metal" &&
+  if (!is_device_backend(c.backend) &&
       source_text.find("vein_abi_version") == std::string::npos) {
     r.ok = false;
     r.reasons.push_back("source does not define vein_abi_version");

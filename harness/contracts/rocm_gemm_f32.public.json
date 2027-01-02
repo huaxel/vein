@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "kernel": "rocm_gemm_f32",
+  "backend": "rocm",
+  "op": "gemm",
+  "entry": "k_gemm",
+  "class": "reduction",
+  "accum_precision": "fp32",
+  "subnormal_policy": "strict",
+  "allowed_paths": [
+    "harness/tests/candidates/"
+  ],
+  "compile": {
+    "fast_math": false,
+    "forbid": [
+      "-ffast-math"
+    ]
+  },
+  "launch": {
+    "threads_per_group": 64,
+    "elements_per_thread": 1,
+    "arch": "gfx1151"
+  },
+  "budgets": {
+    "spill_bytes_max": 0,
+    "lds_bytes_max": 16384,
+    "occupancy_min_pct": 20
+  },
+  "shapes": {
+    "tuning": [
+      [
+        64,
+        64,
+        64
+      ],
+      [
+        127,
+        33,
+        65
+      ]
+    ]
+  },
+  "cache_bust": {
+    "mode": "ring",
+    "min_bytes": 1048576
+  }
+}

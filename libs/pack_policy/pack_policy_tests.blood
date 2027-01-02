@@ -20,6 +20,14 @@ test "pack_eligible enforces fresh, length, and pass-budget bounds" {
     assert pack_eligible(0u64, 2048u64, 2048u64)
 }
 
+test "layers_per_tick clamps the setting and steps singly when idle" {
+    assert layers_per_tick(0u64, 8u64) == 1u64
+    assert layers_per_tick(1u64, 0u64) == 1u64
+    assert layers_per_tick(1u64, 1u64) == 1u64
+    assert layers_per_tick(3u64, 8u64) == 8u64
+    assert layers_per_tick(1u64, 41u64) == MAX_LAYERS_PER_TICK
+}
+
 test "finite admission model proves safety and deadlock freedom" {
     let sp = verify.spec<PolicyModel, State, Action>(PolicyModel {})
     let _ = sp.explore(.{ name: "vein_pack_policy", deadlock: true })

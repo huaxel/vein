@@ -868,6 +868,18 @@ priv fn m_disk_max_from_mb(raw: str) -> u64 {
     mb * 1024u64 * 1024u64
 }
 
+/// `VEIN_PACK_LAYERS`: packed layers per tick while decode is active. Unset or
+/// invalid means the default; `layers_per_tick` clamps the rest.
+priv fn m_pack_layers(raw: str) -> u64 {
+    if raw.len() == 0u64 { return vein.pack_policy.DEFAULT_LAYERS_PER_TICK }
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => vein.pack_policy.DEFAULT_LAYERS_PER_TICK,
+        std.Overflow { .. } => vein.pack_policy.DEFAULT_LAYERS_PER_TICK,
+    }
+}
+
 priv fn m_disk_tmp_path(path: str, stamp: u64) -> str {
     let t = path.clone()
     t.push(".tmp")
@@ -2695,8 +2707,8 @@ priv fn m_slot_counts(slots: Vec<MSlot>) -> MSlotCounts {
     MSlotCounts { active, prefilling, pending }
 }
 
-/// State of an in-progress packed prefill, stepped one layer per event-loop
-/// tick so connections (including `/health`) stay responsive during a pass.
+/// State of an in-progress packed prefill, stepped `layers_per_tick` layers per
+/// event-loop tick so connections (including `/health`) stay responsive during a pass.
 priv struct PackRun {
     active: bool,
     group: Vec<u64>,
@@ -3365,6 +3377,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
     } else {
         ""
     }
+    let pack_layers = m_pack_layers(std.sys.Env.var("VEIN_PACK_LAYERS") ?? "")
     let prompt_cache_max = m_disk_max_from_mb(std.sys.Env.var("VEIN_PROMPT_CACHE_MAX_MB") ?? "")
     if prompt_cache_dir.len() > 0u64 {
         let _ = try {
@@ -3736,12 +3749,17 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
         start_woke = false
         let pack_layer = false
         if pack.active {
-            let pack_done = m_pack_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, hq, logits_host, mut pbuf, pack_logits_dev, pack_res_dev, pack_pos_dev, mut slots, d2_slots[..], mut pen_counts, mut pen_touched, mut sw, mut pack)?
+            let pack_left = vein.pack_policy.layers_per_tick(counts0.active, pack_layers)
+            let pack_done = false
+            while pack_left > 0u64 && !pack_done {
+                pack_done = m_pack_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, hq, logits_host, mut pbuf, pack_logits_dev, pack_res_dev, pack_pos_dev, mut slots, d2_slots[..], mut pen_counts, mut pen_touched, mut sw, mut pack)?
+                pack_left -= 1u64
+            }
             if !pack_done {
                 if counts0.active == 0u64 {
                     continue
                 }
-                // Advance one packed layer per tick, then decode active slots.
+                // Packed layers for this tick are done; decode active slots.
                 pack_layer = true
             } else {
                 woke = true
@@ -3774,7 +3792,7 @@ pub fn run_serve_multi(path0: str, path1: str, port: u16, model_id: str, dflash_
             }
         }
         // Advance one prefilling slot by one chunk, then decode active slots.
-        // A packed prefill advances one layer above; skip the chunked path so
+        // A packed prefill advances its layers above; skip the chunked path so
         // both cannot share `pbuf` in the same tick.
         if !pack_layer {
             let (next_rr, _did) = m_prefill_step(tok, eos, think_end_id, model_id, ws[..], sts_all, h, src, mut d, hq, plogits_dev, logits_host, mut pbuf, mut pbuf_rows, mut slots, mut pen_counts, mut pen_touched, mut sw, pf_rr)?
@@ -4378,6 +4396,12 @@ test "m_pack_policy requires a pair when idle and allows one busy prompt" {
     assert !a2
     let (a3, _) = m_pack_policy(0u64, 1u64)
     assert !a3
+}
+
+test "m_pack_layers defaults to four and ignores bad input" {
+    assert m_pack_layers("") == 4u64
+    assert m_pack_layers("x") == 4u64
+    assert m_pack_layers("1") == 1u64
 }
 
 test "m_pack_eligible enforces fresh, length, and pass-budget bounds" {

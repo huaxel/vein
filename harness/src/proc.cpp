@@ -14,6 +14,12 @@ namespace vharness {
 
 int run_capture(const std::vector<std::string> &argv, int timeout_seconds,
                 std::string &output, std::string &err) {
+  return run_capture_env(argv, {}, timeout_seconds, output, err);
+}
+
+int run_capture_env(const std::vector<std::string> &argv,
+                    const std::vector<std::string> &env, int timeout_seconds,
+                    std::string &output, std::string &err) {
   output.clear();
   err.clear();
   if (argv.empty()) {
@@ -38,6 +44,11 @@ int run_capture(const std::vector<std::string> &argv, int timeout_seconds,
     dup2(fds[1], STDERR_FILENO);
     close(fds[0]);
     close(fds[1]);
+    for (const std::string &kv : env) {
+      const size_t eq = kv.find('=');
+      if (eq == std::string::npos) continue;
+      setenv(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), 1);
+    }
     std::vector<char *> args;
     args.reserve(argv.size() + 1);
     for (const auto &a : argv) args.push_back(const_cast<char *>(a.c_str()));

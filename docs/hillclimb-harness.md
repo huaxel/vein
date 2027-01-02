@@ -78,6 +78,8 @@ Orchestrator (trusted, Python stdlib, no numerical evaluation):
 | Path | Role |
 |---|---|
 | `tools/hillclimb/run.py` | Gate driver, worktree/sandbox lifecycle, subprocess watchdog |
+| `tools/hillclimb/seal.py` | Sealed holdout generation, admission checks, keyed digest, one-use record |
+| `tools/hillclimb/final.py` | One-shot holdout check of the archived elites, run by the operator after the search |
 | `tools/hillclimb/tuner.py` | Deterministic inner parametric search (CMA-ES / constrained grid) |
 | `tools/hillclimb/archive.py` | MAP-Elites archive, holdout promotion, dispatch-table emission |
 | `tools/hillclimb/memory.py` | Session JSONL and per-target cross-session lessons |
@@ -138,6 +140,63 @@ Existing pieces reused rather than duplicated:
 `contract.sealed.json` holds `holdout` shapes, `jitter` rules (prime and
 unaligned variants derived from a keyed RNG), the holdout HMAC key, and the
 seed-rotation key. Both contracts are hashed into every verdict.
+
+A real sealed contract is generated, never written by hand:
+`tools/hillclimb/seal.py` draws prime holdout shapes for the op from `secrets`,
+refuses to write inside a git checkout, writes mode `0600` in a `0700`
+directory, never overwrites, and prints only the path, a keyed digest and the
+shape count. Both `final.py` and `seal.py` refuse a sealed file that is in a
+checkout, is readable by group or others, or keeps a placeholder key; the
+checked-in `harness/contracts` pair is an example and is refused for real use.
+
+**The holdout runs at the end, never during the search.** Any per-candidate
+answer about a hidden shape is a measuring instrument the search can drive: a
+kernel that returns a wrong result only when the shape is not public and `m`
+lies in a chosen range turns "holdout passed" into a binary search, and ten
+proposals recovered the largest sealed `m` exactly in seconds. The search
+therefore never sees the sealed contract: `run.py` has no `--sealed` flag and
+scores candidates on public shapes only, and every field of feedback, memory,
+lessons, feedback files and archive entries is a public-shape fact. What the
+search learns about the holdout is nothing at all.
+
+`tools/hillclimb/final.py` is the operator's one-shot check after the search
+stops. It applies the same admission rules to the sealed file, verifies each
+archived elite with `--sealed` and a fresh paired timing against the baseline,
+and reports which elites pass the holdout and win on it. Its `dispatch` block -
+sealed-winning elites keyed by op and regime - is the only routing table the
+system emits. The search report carries `final_candidates` instead of a table,
+and `run.py` cannot emit one, because it has no holdout answer to route on.
+
+**One use per contract.** A single final check spends the contract: before
+verifying anything, `final.py` writes `<sealed>.used.json` (mode 0600, beside
+the contract) with the contract hash, the baseline hash and the elite set, and
+states how many candidates it checked. A later run with different inputs is
+refused, because a second answer set is a second measuring instrument. An exact
+re-run - same contract, baseline and elites - continues, so noise or a crash
+does not waste the contract; the check itself is repeatable, the information is
+not. The report lands beside the sealed contract (`<sealed>.final.json`, mode
+0600) rather than in the search state directory, where a later search could read
+it.
+
+**Elites keep their source.** The archive stores each winning kernel under its
+own SHA-256 in `<state>/sources/`, and reading one verifies the hash first, so
+the final check verifies exactly the bytes the search measured and a tampered or
+missing file is reported instead of verified.
+
+**Why a keyed digest.** The final report carries `hmac-sha256:` + 128 bits,
+keyed with the sealed contract's own `keys.verify_key` over its holdout and
+jitter policy, so a report can be matched to the contract it was produced with.
+A plain hash would let a reader confirm a guessed shape list offline; the key
+never leaves the file, so the digest identifies a contract and nothing more.
+The search archive compares scores only when they share a contract and a
+baseline, and it no longer records anything about a holdout it never saw.
+
+**What this does not prevent.** Code running as the same user can read the
+sealed file, and a candidate sees the sealed dimensions while the final check
+runs it - the CPU backend executes candidate code in the verifier's process, so
+a hostile kernel could record the shapes it was handed. Hostile-code evaluation
+needs a separate UID or a container; the design here keeps the information out
+of the *search channel*, which is what a hill-climb can actually be steered by.
 
 The reference oracle is keyed by `op` and implemented in native FP64 CPU code
 inside `harness/oracle/`. The contract cannot reference a candidate-provided
@@ -395,6 +454,7 @@ Burn LLM tokens on structure, not tile constants.
 |---|---|
 | Modify verifier/oracle/build scripts | Read-only harness mount, allowed-path diff filter, manifest hash check, separate UID/namespace |
 | Hardcode test constants / memorize shapes | Keyed per-run seed rotation (`HMAC` with harness-only key); sealed holdout shapes; keyed prime/unaligned jitter shapes |
+| Read, commit, or guess the sealed contract | Generated outside every checkout, mode `0600` in a `0700` directory, no overwrite; the check refuses a checkout, group/other access, or placeholder key; the search never sees the contract, so no per-candidate answer exists to probe; one final check per contract, recorded beside it; keyed digest instead of a plain hash |
 | Skip edge tiles (unwritten output) | Pre-fill outputs with qNaN; 4 KB `0xA5` guard bands; verify every byte outside valid region; input hash before/after |
 | Cache outputs in SRAM or reuse warm cache | Rotating ring ≥ 2× LLC/SLC with fresh values; rotate weights/inputs where budget allows; flush kernel otherwise; verify sampled timed-slot outputs |
 | Drop FP32 accumulator to FP16/BF16 | Higham condition-scaled backward error with contract `u`; catastrophic-cancellation generator |
@@ -465,7 +525,7 @@ Stage 1 is implemented, gated, and runnable today on a host with no GPU:
 | 2 numerics | FP64 oracle, bitwise/ULP/Higham classes using the *contracted* precision, benign + cancellation + dynamic-range + non-finite + unaligned + edge-shape generators, qNaN payload poisoning, 4 KiB `0xA5` guard bands, input hashing, 3-run bitwise determinism, 200 ms shrinking | fp16 GEMM accumulator, bf16 RMSNorm accumulator, skipped edge tile, out-of-bounds write, NaN flush, saturating `exp`, output caching, and per-call reduction flip each fail their gate; a legitimate reassociation passes; on device, a skipped edge tile, an out-of-bounds write, and input corruption are caught by the device-side poison, sentinel tail, and input read-back |
 | 3 timing | rotating per-slot ring with distinct values, warmup, thread-CPU-time samples on the CPU backend and `GPUStartTime/GPUEndTime` on Metal, 10-90 percentile CoV, p95, retry-until-stable, post-timing slot verification | CoV under 2% on a loaded host, every ring slot re-checked, a faster kernel separated from a slower one, a deliberately jittery kernel rejected as unmeasurable while still reported numerically correct, and a device timestamp that agrees with the wall clock and scales with 8x the flops |
 | 4 profiling | not implemented; verdict reports `telemetry_degraded: true` with null counters | — |
-| 5 archive + memory | holdout gate inside the verifier, MAP-Elites cells keyed by target/op/regime, hash-pinned dispatch table restricted to measured elites, session JSONL, per-target lessons, repeat dedupe | overfit kernel fails only the sealed holdout with no dimension leakage; orchestrator promotes the verified candidate, keeps unmeasured candidates out of the dispatch table, rejects mutants, refuses outside paths, skips repeats |
+| 5 archive + memory | holdout gate inside the verifier, MAP-Elites cells keyed by target/op/regime, hash-pinned dispatch table restricted to elites that beat the baseline, session JSONL, per-target lessons, repeat dedupe | overfit kernel fails only the sealed holdout with no dimension leakage; orchestrator promotes the verified candidate, keeps unmeasured candidates out of the dispatch table, rejects mutants, refuses outside paths, skips repeats |
 
 Operational notes that changed from the design above:
 
@@ -477,11 +537,31 @@ Operational notes that changed from the design above:
   cannot be measured is `FAIL_NOISY` with the candidate's own medians, never a
   PASS with no speedup.
 - **Variance estimator.** CoV is computed on the 10th-90th percentile sample
-  window with up to five attempts, keeping the least noisy one. The 2% threshold
-  is unchanged, and the verdict now separates the two facts: `status:
+  window with up to five attempts, keeping the least noisy one; the 2% threshold
+  applies to that ungated `bench` measurement. A paired comparison instead judges
+  the error of its medians (see below). Both separate the two facts: `status:
   FAIL_NOISY` with `correctness: PASS` and `timing.status: NOISY`. The
   orchestrator archives a correct-but-unmeasured candidate but keeps it out of
-  the dispatch table, which only carries measured elites.
+  the dispatch table, which only carries elites that beat the baseline.
+- **Paired verdict.** A comparison interleaves the candidate with two copies of the
+  baseline and repeats over five sessions. The second copy measures the noise, and
+  a win must exceed it on every tuning and sealed shape set. Drift that hits all
+  three arms cancels.
+- **Precision is measured on the median, not on the rounds.** A session reports the
+  median of its rounds, so the yardstick is that median's standard error (a
+  fixed-seed bootstrap over the same rounds), not the spread of the rounds, which
+  overstates it by about sqrt(n). Before this, every round of a long thin shape
+  spread 2.4-3.8%, so every session was discarded and a 3.7x kernel on
+  `[7,269,347]` read as `FAIL_NOISY`.
+- **A session that misses 1% spends time, not precision.** It is retried with twice
+  the rounds (`session_attempts` attempts, up to `max_rounds`), since the error of a
+  median falls as 1/sqrt(n). On `[7,269,347]` a 5x kernel was measurable in 2 of 20
+  runs at 48 rounds and 6 of 6 once the rounds grew. The gate itself stays at 1%: a
+  session that passes is kept and its error (`timing.median_se_pct`) enters the
+  verdict, so a blurry one makes a win harder instead of being thrown away, but
+  loosening the gate to 5% let one identical kernel in 300 win on a thin shape,
+  because the bootstrap assumes independent rounds and a thin shape drifts inside a
+  session. At 1% none did in 776 measured pairs.
 - **Benchmark case selection.** Small shapes (0.2-0.3 ms per iteration) survive
   a contended host; a 2.7 ms iteration gets preempted and trips the CoV gate
   legitimately. The self-tests therefore time 64x64x64 and assert the gated A/B
@@ -536,15 +616,23 @@ Operational notes that changed from the design above:
 Run it:
 
 ```sh
-just harness-test                     # build + 70 gate self-tests
-python3 -m unittest tools.test_hillclimb   # 14 orchestrator unit tests
+just harness-test                     # build + gate self-tests
+python3 -m unittest tools.test_hillclimb   # orchestrator unit tests
 just hillclimb --contract harness/contracts/gemm_f32.public.json \
-  --sealed harness/contracts/gemm_f32.sealed.json \
-  --proposals P --state S --bench
+  --proposals P --state S \
+  --bench --baseline harness/tests/candidates/known_good.cpp
+just hillclimb-seal --contract harness/contracts/gemm_f32.public.json \
+  --out ~/.vein-sealed/gemm_f32.sealed.json
+just hillclimb-final --state S --contract harness/contracts/gemm_f32.public.json \
+  --sealed ~/.vein-sealed/gemm_f32.sealed.json \
+  --baseline harness/tests/candidates/known_good.cpp
 ```
 
-Next, in order: the ROCm adapter behind the same seam (Metal landed
-2026-01-01, see the notes below), the `ProfileReport`/roofline pass with the
+`run.py` refuses `--sealed`: the search has no holdout answer. The final check uses
+the contract up and writes its report beside it.
+
+Next, in order: the first ROCm launches on a real GPU
+([`harness-rocm.md`](harness-rocm.md)), the `ProfileReport`/roofline pass with the
 gfx1151 guardrails, then tuner wiring and the first measured hill-climb on
 gfx1151 and M5.
 
