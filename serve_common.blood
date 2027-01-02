@@ -498,6 +498,17 @@ pub fn q_json_bool_or(v: std.json.Value, key: str, default: bool) -> bool {
     }
 }
 
+/// `cache_prompt` from a raw request body, defaulting to true the way llama.cpp
+/// does. The Mac servers read it once per request before the route branches, so
+/// a prefill can be told to ignore a matching prefix. A body that does not parse
+/// returns the default, because the route that owns the parse reports the error.
+pub fn q_body_cache_prompt(body: [u8]) -> bool {
+    let root = std.json.Value.parse_bytes(body) catch {
+        std.json.Bad { .. } => return true,
+    }
+    q_json_bool_or(root, "cache_prompt", true)
+}
+
 pub const Q_MODEL_CREATED: u64 = 1_700_000_000u64
 pub const Q_REQUEST_ID_MAX: u64 = 128u64
 
@@ -2029,6 +2040,18 @@ test "sr_timings_tail reports no rate for a phase it did not time" {
     assert out.contains("\"predicted_n\":3")
     assert out.contains("\"predicted_ms\":0.0")
     assert out.contains("\"predicted_per_second\":0.0")
+}
+
+test "q_body_cache_prompt reads the flag and defaults to reuse" {
+    assert q_body_cache_prompt(std.bytes.of_str("{\"cache_prompt\":false}")[..]) == false
+    assert q_body_cache_prompt(std.bytes.of_str("{\"cache_prompt\":true}")[..]) == true
+    // Absent means reuse, which is llama.cpp's default.
+    assert q_body_cache_prompt(std.bytes.of_str("{\"prompt\":\"hi\"}")[..]) == true
+    // A non-bool value is not a request to go cold.
+    assert q_body_cache_prompt(std.bytes.of_str("{\"cache_prompt\":\"no\"}")[..]) == true
+    // A body that does not parse is left to the route that reports the 400.
+    assert q_body_cache_prompt(std.bytes.of_str("not json")[..]) == true
+    assert q_body_cache_prompt(b"") == true
 }
 
 test "g4_stream_new starts with no timing and no cached prefix" {

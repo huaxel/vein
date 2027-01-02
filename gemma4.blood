@@ -228,6 +228,9 @@ pub struct G4Engine {
     pub kv_k: Vec<MetalBuf>,
     pub kv_v: Vec<MetalBuf>,
     pub cache_valid: bool,
+    /// Whether the next prefill may start from a cached prefix. Set per request
+    /// from the client's `cache_prompt`, so a cold run really is cold.
+    pub cache_prompt: bool,
     pub cache_reused: u64,
     pub cache_ids: Vec<u32>,
     pub cache_k: Vec<MetalBuf>,
@@ -698,7 +701,7 @@ pub fn g4_load(model_path: str, shader_path: str, max_ctx: u64) -> G4Engine need
         x, xn, xn2, q, k, v, attn_out, proj, act, ffn, moe_gu, moe_act, moe_part, moe_out, router_ids, router_wts, logits,
         am_vals, am_idxs, am_out, router_tmp, router_logits, router_w_h,
         kv_k, kv_v,
-        cache_valid: false, cache_reused: 0u64, cache_ids: Vec.new(),
+        cache_valid: false, cache_prompt: true, cache_reused: 0u64, cache_ids: Vec.new(),
         cache_k: Vec.new(), cache_v: Vec.new(),
         cache_logits: MetalBuf { h: 0u64, ptr: 0u64, len: 0u64 },
         bkv_b: 0u64, bkv_k: Vec.new(), bkv_v: Vec.new(),
@@ -859,7 +862,7 @@ priv fn g4_cache_restore(mut e: G4Engine, ids: [u32]) -> u64 needs { MetalSys } 
 }
 
 priv fn g4_prepare_prompt(mut e: G4Engine, ids: [u32], N: u64) -> () needs { MetalSys, std.Unsafe, std.sys.Fs } fails { std.Malformed, std.sys.IoError, EngineFail } {
-    let reused = g4_cache_restore(mut e, ids[..])
+    let reused = if e.cache_prompt { g4_cache_restore(mut e, ids[..]) } else { 0u64 }
     e.cache_reused = reused
     if reused == N && reused > 0u64 { return () }
     MetalSys.vm_cmd_begin(e.ctx.h)
@@ -4415,6 +4418,9 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
     let m_str = req.method
     let p_str = req.path
     let body = req.body[..]
+    // One read per request: the prefill consults it, so cache_prompt: false
+    // costs a full prompt evaluation instead of a prefix hit.
+    e.cache_prompt = q_body_cache_prompt(body)
     if allow.len() > 0u64 && !q_route_method_allowed(p_str, m_str) {
         q_send_error_allow(fd, "405", "method not allowed", origin, hs.request_id, allow)?
         return ()
@@ -4695,6 +4701,9 @@ priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, 
     let m_str = req.method
     let p_str = req.path
     let body = req.body[..]
+    // One read per request: the prefill consults it, so cache_prompt: false
+    // costs a full prompt evaluation instead of a prefix hit.
+    e.cache_prompt = q_body_cache_prompt(body)
     if allow.len() > 0u64 && !q_route_method_allowed(p_str, m_str) {
         q_send_error_allow(fd, "405", "method not allowed", origin, hs.request_id, allow)?
         return ()
