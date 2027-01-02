@@ -194,6 +194,43 @@ curl -s -X POST http://127.0.0.1:8000/models/unload \
   -H 'Content-Type: application/json' -d '{}'
 ```
 
+## Usage and timings
+
+Every OpenAI and completion response carries `usage` and a `timings` object
+named after llama.cpp's, so a client can split its own wall time into prompt
+evaluation and decode instead of guessing from client-side timing. The same
+object is in the final chunk of a stream.
+
+| Field | Meaning |
+|---|---|
+| `cache_n` | prompt tokens served from the prefix cache |
+| `prompt_n` | prompt tokens actually evaluated, so `prompt_tokens - cache_n` |
+| `prompt_ms` / `prompt_per_second` | wall time and rate of that evaluation |
+| `predicted_n` | generated tokens, the same value as `usage.completion_tokens` |
+| `predicted_ms` / `predicted_per_second` | wall time and rate from the end of prefill to the last token |
+
+Rules a client can rely on:
+
+- A phase that was not measured reports `0.0` for both its time and its rate.
+  A prompt that was fully cached evaluates nothing, so its rate is `0.0` and
+  `prompt_n` is 0, never a division by no work.
+- Subtracting `prompt_ms + predicted_ms` from client wall time leaves the
+  request overhead.
+- On the Linux ROCm server a batched slot is charged the whole decode step it
+  waited on, so its `predicted_ms` is the sum of the steps it took part in and
+  excludes polling between steps.
+- The Anthropic `/v1/messages` routes carry that schema's `usage` block only;
+  it has no timings object.
+- `usage` is always present here. llama.cpp omits it from a streamed chat final
+  chunk and keeps it on text completions, so a client that reads both engines
+  should take the counts from `usage` when it is there and from
+  `cache_n`/`prompt_n`/`predicted_n` when it is not.
+
+Check a running server with `python3 tools/wire_timings.py --port N`
+(`--concurrent N` for a batched server). It sends real requests and fails by
+name when a field is missing, a count does not agree with `usage`, or a phase
+reports no time for work it did.
+
 ## Error shapes
 
 - Linux OpenAI/completion routes:

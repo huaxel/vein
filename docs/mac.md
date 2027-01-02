@@ -445,7 +445,9 @@ qwen35moe trunk for the local `Qwen3.6-35B-A3B-UD-IQ4_XS` GGUF:
   with `add_generation_prompt` defaulting to true), use `n_predict`,
   `max_tokens`, or `max_completion_tokens` capped at 512, honor `stop`
   sequences, report `finish_reason` (`stop` or `length`), run greedy MTP/decode, and return JSON with usage
-  token counts and `timings.cache_n` / `timings.prompt_n` on Qwen completion routes and Gemma4 completion/chat routes.
+  token counts and the full llama.cpp `timings` object (seven fields, see
+  [Server API matrix](server-api.md#usage-and-timings)) on both servers' chat and
+  completion routes, JSON and the final streaming chunk.
   `stream: true` switches chat completions to SSE
   (`text/event-stream`, role delta, per-token content deltas, finish chunk,
   `[DONE]`); delta bytes are buffered until valid UTF-8, and concatenated
