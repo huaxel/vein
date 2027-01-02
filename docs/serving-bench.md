@@ -188,7 +188,7 @@ another packed pass whenever a packable prompt was pending, and prompts outside
 run above may show long waits for the same reason.
 
 Admission now takes the longest-waiting prompt first (`vein.pack_policy.admit`).
-VM tests cover the rule, and the A/B below measures it at C=8; C=4 and the older
+VM tests cover the rule, and the A/B below measures it at C=8 and C=4; the older
 runs above are unmeasured on that side.
 The host ran with Blood `w8a8_hcdown` disabled by a kernel ABI
 mismatch.
@@ -231,3 +231,35 @@ byte-identically on both.
 
 Throughput is unchanged and the worst first-token wait for short prompts falls
 3.5x. One run per version, so only a difference this large means anything.
+
+### At C=4 (2027-01-02)
+
+`b33f8da` before against `e75e71f` after, same model and DFlash2 spec, `halo-box`
+stopped, `--warmup 3-4 --duration 120 --seed 7`, one server per side and two runs
+where noted. The default mix exposes nothing: it produced **no prompt under 96
+tokens**, and a prompt outside 96..4,096 cannot join a packed pass, so the
+starvation this change fixes has no cause there. The criterion needs prompts
+outside that band, hence `--short-words 20 200 --long-share 0` (prompts 53-357
+tokens, 32-33 of them under 96):
+
+| C=4 run | version | `steady_tps` | TTFT p50 / p95 / max | p95, under 96 tokens | worst wait, under 96 | later requests served first |
+|---|---|---:|---:|---:|---:|---:|
+| default mix, two runs | before | 166.09 / 167.62 | 640/1263/1514 · 593/1370/2368 | – | – | – |
+| default mix, two runs | after | 169.28 / 172.13 | 585/1626/2976 · 568/1337/1950 | – | – | – |
+| short only | before | 169.53 | 553 / 812 / 1047 | 352 (n=1) | 352 ms | 0 |
+| short only | after | 176.57 | 513 / 794 / 962 | 443 (n=1) | 443 ms | 0 |
+| sub-96 mix, two runs | before | 162.63 / 158.11 | 555/849/1750 · 574/847/1763 | 1,045 / 825 ms | 1,750 / 1,763 ms | 2 / 3 |
+| sub-96 mix, one run | after | 165.31 | 548 / 821 / 951 | 739 ms | 786 ms | 0 |
+
+- **The worst wait for a prompt under 96 tokens falls 2.2x**, 1.75-1.76 s to 0.79 s,
+the 95th percentile 825-1,045 ms to 739 ms, and no later request is served ahead of
+an older short one (2-3 before). Throughput is 165.3 t/s against 158.1-162.6, so the
+cost is not measurable.
+- **Where nothing falls outside the packable band the change is neutral**, as
+intended: on the default mix the two sides' TTFT ranges overlap
+(p95 1,263-1,370 against 1,337-1,626; max 1,514-2,368 against 1,950-2,976) and
+throughput is 166.1-167.6 against 169.3-172.1.
+- Three identical greedy prompts answered byte-identically on both sides and
+within each side.
+- Limits: the after side has one run on the sub-96 mix, and the box carried other
+sessions' builds, so the throughput gap is not claimed as a speedup.
