@@ -69,12 +69,16 @@ scored 0.143. `seal.py` then drew holdouts `[109,61,47]` and `[41,61,23]`, and t
 one-shot `final.py` check passed the elite on both, at 1.386x. A rerun of the
 same campaign reproduced the whole order (1.381, 1.205, 1.152, 1.101, 0.995,
 0.962, 0.785, 0.759, 0.752, 0.512, 0.147, 0.144) and the same four wins, so the
-ranking is not a single-run artefact. Two sweep points
-(`1x8`, `2x8`) came back `FAIL_NOISY` rather than being scored: their own timing is
-bimodal: `min_us` 148 against `max_us` 390 at `[128,128,128]`, while a
-neighbouring kernel held 107.2-111.1 in the same session. They are one-row,
-memory-bound kernels, so the spread is their own, and the verdict is right to
-refuse them. This tests the loop, not the
+ranking is not a single-run artefact. Two sweep points (`1x8`, `2x8`) came back
+`FAIL_NOISY` there: their timing was bimodal (148 against 390 us at
+`[128,128,128]`, while a neighbouring kernel held 107.2-111.1), and measuring
+per slot showed why: the ring's buffers were separate allocations, so their
+relative cache-set offsets differed from session to session (the same buffer ran
+158 or 190 us depending on where it landed). With the ring in one 2 MiB-aligned
+arena at fixed offsets the same kernel ran 158.3, 159.5 and 158.0 us across three
+fresh sessions, all fourteen proposals were measured, and there were five wins:
+`4x8` 1.355x, `2x8` 1.246x, `4x8` k-unrolled 1.203x, `8x4` 1.125x, `4x4` k-unrolled
+1.094x, with `4x8` passing both holdouts at 1.355x. This tests the loop, not the
 hypothesis; the pilot is on a CPU kernel, and no Metal or ROCm run exists yet.
 
 **Hypothesis:** with a fixed budget, model-proposed structural changes plus a

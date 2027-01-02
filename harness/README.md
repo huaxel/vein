@@ -97,7 +97,8 @@ feedback (self-tests assert it stays under 4 KiB).
    payload and wrapped in `0xA5` guard bands, and read-only inputs are hashed
    before and after the call.
 5. **Cache-cold, paired timing.** Each kernel runs over a rotating ring of slots
-   with different inputs. With a baseline, every round times the candidate and two
+   with different inputs, laid out in one 2 MiB-aligned arena so fresh sessions get
+   the same cache-set offsets. With a baseline, every round times the candidate and two
    copies of the baseline in rotating order, on each tuning shape and then each
    sealed shape. Five sessions with fresh buffers each give one speedup, plus one
    baseline-vs-itself ratio that shows what noise alone produces. `timing.win` is

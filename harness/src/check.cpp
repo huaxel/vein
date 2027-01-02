@@ -200,6 +200,15 @@ bool GuardedBuffer::allocate_shared(size_t elems_, size_t offset_floats,
   return true;
 }
 
+void GuardedBuffer::attach(unsigned char *region, size_t region_bytes,
+                           size_t elems_, size_t offset_floats) {
+  release();
+  raw = region;
+  raw_bytes = region_bytes;
+  attached = true;
+  bind(elems_, offset_floats);
+}
+
 void GuardedBuffer::bind(size_t elems_, size_t offset_floats) {
   if (!raw) return;
   data = reinterpret_cast<float *>(raw + kGuard + offset_floats * sizeof(float));
@@ -256,11 +265,12 @@ size_t GuardedBuffer::unwritten_count() const {
 }
 
 void GuardedBuffer::release() {
-  if (raw) {
+  if (raw && !attached) {
     if (shared) munmap(raw, raw_bytes);
     else std::free(raw);
   }
   shared = false;
+  attached = false;
   raw = nullptr;
   data = nullptr;
   elems = 0;

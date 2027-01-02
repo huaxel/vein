@@ -40,8 +40,12 @@ struct GuardedBuffer {
   size_t elems = 0;
 
   bool shared = false;  // mmap(MAP_SHARED) so a forked child can fill it
+  bool attached = false;  // points into memory someone else owns (the bench arena)
   bool allocate(size_t elems_, size_t offset_floats, std::string &err);
   bool allocate_shared(size_t elems_, size_t offset_floats, std::string &err);
+  // Use `region` as the guarded buffer without owning it; release() leaves it.
+  void attach(unsigned char *region, size_t region_bytes, size_t elems_,
+              size_t offset_floats);
   // Re-point the payload inside an existing allocation (arena reuse).
   void bind(size_t elems_, size_t offset_floats);
   // Prepare one case: bind, fill the whole region with the guard byte, poison

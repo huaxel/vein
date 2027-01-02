@@ -117,15 +117,42 @@ bool make_shape_data(const Contract &c, const std::vector<int> &dims,
 class CpuArm : public BenchArm {
  public:
   CpuArm(Candidate &cand, const Contract &c) : cand_(cand), c_(c) {}
+  ~CpuArm() override { std::free(arena_); }
 
   bool setup(const ShapeData &d, std::string &err) override {
     d_ = &d;
+    // One 2 MiB-aligned arena holds every slot's a, b and guarded output at the
+    // same offsets, so a fresh session (new addresses) lands on the same cache
+    // sets. With one allocation per buffer the relative offsets differ from
+    // session to session, and a kernel can be far slower on some placements:
+    // the 1x8 pilot kernel ran 158 us or 190 us at [128,128,128] depending on
+    // which session it got, which no number of retries could settle.
+    const size_t kAlign = 2u << 20;
+    auto round_up = [](size_t n, size_t a) { return (n + a - 1) / a * a; };
+    const size_t a_bytes = round_up(d.a_elems * sizeof(float), 64);
+    const size_t b_bytes = round_up(d.b_elems * sizeof(float), 64);
+    const size_t out_bytes =
+        round_up(2 * GuardedBuffer::kGuard + d.out_elems * sizeof(float), 64);
+    const size_t stride = a_bytes + b_bytes + out_bytes;
+    const size_t total = round_up(stride * size_t(d.slots), kAlign);
+    std::free(arena_);
+    arena_ = nullptr;
+    if (posix_memalign(&arena_, kAlign, total) != 0 || !arena_) {
+      arena_ = nullptr;
+      err = "out of memory allocating " + std::to_string(total) + " bytes";
+      return false;
+    }
     ring_ = std::vector<Slot>(size_t(d.slots));
     for (size_t s = 0; s < ring_.size(); ++s) {
-      ring_[s].a = d.a[s];
-      ring_[s].b = d.b[s];
-      if (!ring_[s].out.allocate(d.out_elems, 0, err)) return false;
-      ring_[s].out.poison();
+      unsigned char *base = static_cast<unsigned char *>(arena_) + s * stride;
+      if (a_bytes) std::memcpy(base, d.a[s].data(), d.a_elems * sizeof(float));
+      if (b_bytes)
+        std::memcpy(base + a_bytes, d.b[s].data(), d.b_elems * sizeof(float));
+      ring_[s].a = a_bytes ? reinterpret_cast<float *>(base) : nullptr;
+      ring_[s].b = b_bytes ? reinterpret_cast<float *>(base + a_bytes) : nullptr;
+      unsigned char *out = base + a_bytes + b_bytes;
+      ring_[s].out.attach(out, out_bytes, d.out_elems, 0);
+      ring_[s].out.arm(d.out_elems, 0);
     }
     return true;
   }
@@ -134,8 +161,8 @@ class CpuArm : public BenchArm {
     Slot &s = ring_[size_t(slot)];
     s.out.poison();
     vein_call args;
-    args.a = s.a.empty() ? nullptr : s.a.data();
-    args.b = s.b.empty() ? nullptr : s.b.data();
+    args.a = s.a;
+    args.b = s.b;
     args.out = s.out.data;
     args.m = d_->dim(0);
     args.n = d_->dim(1);
@@ -157,12 +184,13 @@ class CpuArm : public BenchArm {
 
  private:
   struct Slot {
-    std::vector<float> a, b;
+    float *a = nullptr, *b = nullptr;
     GuardedBuffer out;
   };
   Candidate &cand_;
   const Contract &c_;
   const ShapeData *d_ = nullptr;
+  void *arena_ = nullptr;
   std::vector<Slot> ring_;
 };
 

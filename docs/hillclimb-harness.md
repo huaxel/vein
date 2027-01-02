@@ -555,10 +555,13 @@ Operational notes that changed from the design above:
   spread 2.4-3.8%, so every session was discarded and a 3.7x kernel on
   `[7,269,347]` read as `FAIL_NOISY`.
 - **The extremes are reported.** `timing.min_us` and `timing.max_us` separate a
-  bimodal kernel from a busy machine: one pilot kernel ran 148-390 us with a 8.7%
-  body CoV while a neighbouring one ran 107.2-111.1 us, both at [128,128,128] on a
-  quiet host. A kernel like that cannot be paired against a baseline at a 0.5% floor,
-  and the verdict refuses rather than inventing a number.
+  bimodal kernel from a busy machine.
+- **The CPU ring is one 2 MiB-aligned arena.** Every slot's a, b and guarded output
+  sits at the same offset from the base, so a fresh session lands on the same cache
+  sets. With a separate allocation per buffer the relative offsets differed from
+  session to session, and one pilot kernel ran 158 or 190 us depending on where its
+  buffers landed; that read as `FAIL_NOISY` every time. Fixed offsets gave 158.3,
+  159.5 and 158.0 us across three fresh sessions and the kernel became measurable.
 - **A session that misses 1% spends time, not precision.** It is retried with twice
   the rounds (`session_attempts` attempts, up to `max_rounds`), since the error of a
   median falls as 1/sqrt(n). On `[7,269,347]` a 5x kernel was measurable in 2 of 20
