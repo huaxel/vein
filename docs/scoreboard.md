@@ -155,13 +155,20 @@ runs from the end of prefill to the last token, so
 tokenization, sampling) that client-side SSE timing hides. A gap there is a
 serving bug, not a kernel result.
 
-Coverage today: the Qwen server emits all seven fields on JSON responses and on
-the streaming final chunk, for greedy and sampled streams alike; the Gemma-4
-server emits them on its single-request JSON responses. Still open: Gemma-4
-streaming and its DFlash path, and `tools/server_protocol_test.py` assertions
-for the fields. The payload builders are covered without a GPU by the
-`sse_finish_timed_payload` tests in `serve_common.blood`; an on-the-wire check
-of the Gemma-4 fields still waits for a free GPU.
+Coverage: both Mac servers emit all seven fields on JSON responses and on the
+streaming final chunk, for greedy and sampled requests alike. On Gemma-4 that
+covers the plain streaming path, the constrained path, the DFlash runs and the
+batched slot path, where a slot is charged the shared decode step it waited on.
+The Linux host server emits the same seven. The Anthropic `/v1/messages` routes
+carry their schema's usage block and no timings.
+
+The field contract itself is in
+[server-api.md](server-api.md#usage-and-timings). It is checked three ways, none
+of which needs a model: the payload builders have unit tests in
+`serve_common.blood`, two native tests write a Gemma4 sink through a socket pair
+and read the frames back, and `tools/wire_timings.py` runs the same rules against
+a server that is already up. `tools/server_protocol_test.py` asserts the fields
+on the host server, which needs a Linux host to run.
 
 Two different owners emit the terminator, and getting this wrong sends two
 `[DONE]`s: the chat stream is terminated by the serve handler
@@ -345,7 +352,7 @@ prompt, 64 generated tokens, greedy, streaming, one ABBA pair:
 | client TTFT | 2.19–2.22 s | 0.757–0.767 s |
 | client decode t/s | 28.9–48.5 | 41.6–56.0 |
 | end-to-end t/s | 14.6–18.2 | 28.0–34.0 |
-| server prompt t/s | — (not reported) | ~1646 |
+| server prompt t/s | — (that build reported no `timings`) | ~1646 |
 | output determinism | 2 different hashes | 2 different hashes |
 
 A second run used Splash `--kv-format bf16 --disable-ane`, both streaming, both
