@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "blood_hsaco_util.h"
+#include "blood_f16_dispatch.h"
 
 namespace {
 
@@ -30,7 +31,16 @@ BloodDenseState g_dense;
 BloodDenseState g_w8a8;
 BloodDenseState g_w8a8_hcdown;
 BloodDenseState g_hcmix;
-BloodDenseState g_small;
+
+namespace f16d = vein_blood_f16gemm_wmma_dispatch;
+
+struct SmallVariant {
+  int init_state = 0;  // 0 = unloaded, 1 = ready, -1 = absent or failed
+  hipModule_t mod = nullptr;
+  hipFunction_t fn = nullptr;
+};
+
+SmallVariant g_small[f16d::kF16Variants_count];
 
 void CleanupDense() {
   if (g_dense.mod != nullptr) {
@@ -49,18 +59,20 @@ void CleanupDense() {
     (void)hipModuleUnload(g_hcmix.mod);
     g_hcmix.mod = nullptr;
   }
-  if (g_small.mod != nullptr) {
-    (void)hipModuleUnload(g_small.mod);
-    g_small.mod = nullptr;
+  for (SmallVariant& v : g_small) {
+    if (v.mod != nullptr) {
+      (void)hipModuleUnload(v.mod);
+      v.mod = nullptr;
+    }
+    v.fn = nullptr;
+    v.init_state = 0;
   }
   g_dense.fn = nullptr;
   g_w8a8.fn = nullptr;
   g_w8a8_hcdown.fn = nullptr;
   g_hcmix.fn = nullptr;
-  g_small.fn = nullptr;
   g_dense.arg_size = 0;
   g_hcmix.arg_size = 0;
-  g_small.arg_size = 0;
 }
 
 bool LoadDenseKernel(const std::string& dir, const char* name, const char* sym, const char* who,
@@ -225,34 +237,65 @@ bool EnsureHcmixInit() {
 }
 
 bool EnsureSmallInit() {
-  if (g_small.init_state != 0) {
-    return g_small.init_state == 1;
-  }
-  const std::string dir = vein_blood::KernelDir("VEIN_BLOOD_DENSE_DIR");
-  if (dir.empty() && !vein_blood::HasKernel(dir, "f16gemm_wmma.hsaco")) {
-    g_small.init_state = -1;
-    return false;
-  }
-  const int ksize = vein_blood::KernelKernargSize(dir, "f16gemm_wmma.hsaco");
-  if (ksize != 36) {
-    if (ksize >= 0) {
-      std::fprintf(stderr,
-                   "blood_f16: f16gemm_wmma.hsaco has kernarg size %d, expected 36 "
-                   "(incompatible Blood kernel ABI; rebuild with blood_gpu/build_pure.sh); "
-                   "disabling Blood small F16\n", ksize);
+  bool any = false;
+  bool first = false;
+  for (int i = 0; i < f16d::kF16Variants_count; ++i) {
+    SmallVariant& v = g_small[i];
+    if (v.init_state == 1) {
+      any = true;
+      continue;
     }
-    g_small.init_state = -1;
-    return false;
+    if (v.init_state == -1) {
+      continue;
+    }
+    first = first || i == 0;
+    const char* file = f16d::kF16Variants[i].file;
+    const std::string dir = vein_blood::KernelDir("VEIN_BLOOD_DENSE_DIR");
+    if (!vein_blood::HasKernel(dir, file)) {
+      v.init_state = -1;
+      continue;
+    }
+    const int ksize = vein_blood::KernelKernargSize(dir, file);
+    if (ksize != 36) {
+      if (ksize >= 0) {
+        std::fprintf(stderr,
+                     "blood_f16: %s has kernarg size %d, expected 36 "
+                     "(incompatible Blood kernel ABI; rebuild with blood_gpu/build_pure.sh); "
+                     "disabling this Blood small F16 variant\n", file, ksize);
+      }
+      v.init_state = -1;
+      continue;
+    }
+    if (!LoadDenseKernel(dir, file, f16d::kF16Variants[i].symbol, "blood_f16", &v.mod, &v.fn)) {
+      v.init_state = -1;
+      continue;
+    }
+    v.init_state = 1;
+    any = true;
   }
-  if (!LoadDenseKernel(dir, "f16gemm_wmma.hsaco", "k_f16gemm_wmma_kernel", "blood_f16",
-                       &g_small.mod, &g_small.fn)) {
-    g_small.init_state = -1;
-    return false;
+  if (any && first) {
+    std::atexit(CleanupDense);
   }
-  g_small.arg_size = ksize;
-  g_small.init_state = 1;
-  std::atexit(CleanupDense);
-  return true;
+  return any;
+}
+
+int SmallVariantFor(std::uint64_t n, std::uint64_t m, std::uint64_t k) {
+  const std::int64_t sm = static_cast<std::int64_t>(m);
+  const std::int64_t sn = static_cast<std::int64_t>(n);
+  const std::int64_t sk = static_cast<std::int64_t>(k);
+  for (int i = 0; i < f16d::kF16Variants_count; ++i) {
+    const f16d::Variant& v = f16d::kF16Variants[i];
+    if (v.min_m >= 0 && sm < v.min_m) continue;
+    if (v.max_m >= 0 && sm > v.max_m) continue;
+    if (v.min_n >= 0 && sn < v.min_n) continue;
+    if (v.max_n >= 0 && sn > v.max_n) continue;
+    if (v.min_k >= 0 && sk < v.min_k) continue;
+    if (v.max_k >= 0 && sk > v.max_k) continue;
+    if (g_small[i].init_state == 1) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 struct DenseArgs {
@@ -441,18 +484,37 @@ extern "C" int blood_small_f16(const void* w, const void* x, void* out, std::uin
   if (!EnsureSmallInit()) {
     return 0;
   }
+  const int pick = SmallVariantFor(n, m, k);
+  if (pick < 0) {
+    return 0;
+  }
+  const f16d::Variant& v = f16d::kF16Variants[pick];
   DenseArgs args{w, x, out, static_cast<std::int32_t>(m), static_cast<std::int32_t>(n),
                  static_cast<std::int32_t>(k)};
   std::size_t arg_sz = 36;  // 3 pointers + 3 int32
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_sz,
                  HIP_LAUNCH_PARAM_END};
-  const unsigned gx = static_cast<unsigned>((m + 63u) / 64u);
-  const unsigned gy = static_cast<unsigned>((n + 127u) / 128u);
+  const unsigned gx = static_cast<unsigned>((m + v.tile_m - 1u) / v.tile_m);
+  const unsigned gy = static_cast<unsigned>((n + v.tile_n - 1u) / v.tile_n);
   const hipError_t e =
-      hipModuleLaunchKernel(g_small.fn, gx, gy, 1, 256, 1, 1, 0, stream, nullptr, cfg);
+      hipModuleLaunchKernel(g_small[pick].fn, gx, gy, 1, v.threads, 1, 1, 0, stream, nullptr, cfg);
   if (e != hipSuccess) {
     std::fprintf(stderr, "blood_f16: launch failed: %s\n", hipGetErrorString(e));
     return -1;
   }
   return 1;
+}
+
+// Test hook: the hsaco file blood_small_f16 would launch for this shape, or null.
+extern "C" const char* blood_small_f16_choice(std::uint64_t n, std::uint64_t m,
+                                              std::uint64_t k) {
+  if ((k & 31u) != 0 || m == 0 || n == 0 || k == 0 || m > 0x7fffffffu ||
+      n > 0x7fffffffu || k > 0x7fffffffu) {
+    return nullptr;
+  }
+  if (!EnsureSmallInit()) {
+    return nullptr;
+  }
+  const int pick = SmallVariantFor(n, m, k);
+  return pick < 0 ? nullptr : f16d::kF16Variants[pick].file;
 }

@@ -1,0 +1,6 @@
+Package {
+    name: "f16gemm_wmma_tile_m64_tile_n64_bk2"
+    version: "0.1.0"
+    entry: "f16gemm_wmma_tile_m64_tile_n64_bk2.main"
+    ffi: Ffi { symbols: ["k_*"] }
+}

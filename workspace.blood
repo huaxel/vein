@@ -1,7 +1,7 @@
 /// Workspace members: the root CLI, pure capability-free libraries under `libs/`,
 /// the shared Blood modules, and the host-specific package.
 Workspace {
-    members: [".", "libs/*", "shared", "gufo_host/host", "blood_gpu/pure/*"]
+    members: [".", "libs/*", "shared", "gufo_host/host", "blood_gpu/pure/*", "blood_gpu/tuning/generated/*"]
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
         Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] }

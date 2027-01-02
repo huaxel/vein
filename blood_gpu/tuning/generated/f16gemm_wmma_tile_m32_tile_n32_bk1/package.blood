@@ -1,0 +1,6 @@
+Package {
+    name: "f16gemm_wmma_tile_m32_tile_n32_bk1"
+    version: "0.1.0"
+    entry: "f16gemm_wmma_tile_m32_tile_n32_bk1.main"
+    ffi: Ffi { symbols: ["k_*"] }
+}

@@ -1,11 +1,12 @@
-// Checks and times f32gemm HSACO variants on a gfx1151 GPU.
+// Checks and times f32gemm and f16gemm_wmma HSACO variants on a gfx1151 GPU. The
+// kernel is recognized by the symbol in the code object.
 //
-//   f32gemm_variants VARIANT.hsaco M N K GRID_X GRID_Y THREADS
-//   f32gemm_variants --bench ROUNDS M N K (VARIANT.hsaco GRID_X GRID_Y THREADS)...
+//   gemm_variants VARIANT.hsaco M N K GRID_X GRID_Y THREADS
+//   gemm_variants --bench ROUNDS M N K (VARIANT.hsaco GRID_X GRID_Y THREADS)...
 //
 // Grid and threads are arguments because they depend on the variant's tiles;
 // tools/vein_tune.py derives them from the tuning space's launch block. Each
-// output is compared bit for bit with the uncontracted ascending-k CPU sum. The
+// output is compared bit for bit, f32gemm with the uncontracted ascending-k CPU sum. The
 // output buffer starts as a NaN pattern and ends in a guard band, so unwritten
 // elements and writes past y fail too. Reads past a or w are not detected.
 //
@@ -13,11 +14,22 @@
 // rotated each round. The first variant is the baseline and is timed twice per
 // round: the "A/A" row is the noise floor for the paired ratios below it.
 //
+// WMMA F16 arithmetic is not IEEE-exact (a sum of +-1 products can return
+// 2.99999928), so no CPU sum matches f16gemm_wmma bit for bit. It is checked in two
+// ways. The single-variant form uses integer inputs: each output must lie within 0.25
+// of the exact integer, and a wrong, missing or repeated product moves it by at least
+// 1. --bench uses fractional inputs, holds the first variant to a rounding-error bound,
+// and requires every other variant to equal the first bit for bit.
+//
+// f16gemm_wmma is timed over a ring of buffer sets larger than the GPU caches,
+// because in the model each call reads activations that are not cached.
+//
 // Exit: 0 pass, 1 wrong result, 2 usage or I/O, 3 no usable device.
 // Build: hipcc -O2 -ffp-contract=off
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +39,7 @@
 static constexpr uint32_t kPoison = 0x7fc0dead;
 static constexpr size_t kGuard = 4096;
 static constexpr double kSampleMs = 5.0;
+static constexpr size_t kColdBytes = size_t(256) << 20;  // well above the 32 MiB last-level cache
 
 static void Ok(hipError_t e, const char* what, int code = 2) {
   if (e != hipSuccess) { std::fprintf(stderr, "%s: %s\n", what, hipGetErrorString(e)); std::exit(code); }
@@ -38,13 +51,14 @@ static unsigned Num(const char* s) {
   return unsigned(v);
 }
 
-struct Variant { const char* path; unsigned gx, gy, threads; hipModule_t mod; hipFunction_t fn; };
-struct Args { float* a; float* w; uint32_t* y; int32_t m, n, k; };
+struct Variant { const char* path; unsigned gx, gy, threads; hipModule_t mod; hipFunction_t fn; bool f16; };
+struct Args { void* a; void* w; uint32_t* y; int32_t m, n, k; };
 
 static Variant Load(char** v) {
-  Variant r{v[0], Num(v[1]), Num(v[2]), Num(v[3]), nullptr, nullptr};
+  Variant r{v[0], Num(v[1]), Num(v[2]), Num(v[3]), nullptr, nullptr, false};
   Ok(hipModuleLoad(&r.mod, r.path), r.path);
-  Ok(hipModuleGetFunction(&r.fn, r.mod, "k_f32gemm_kernel"), "get function");
+  r.f16 = hipModuleGetFunction(&r.fn, r.mod, "k_f16gemm_wmma_kernel") == hipSuccess;
+  if (!r.f16) Ok(hipModuleGetFunction(&r.fn, r.mod, "k_f32gemm_kernel"), "get function");
   return r;
 }
 static void Launch(const Variant& v, Args& args) {
@@ -52,9 +66,10 @@ static void Launch(const Variant& v, Args& args) {
   void* cfg[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &args, HIP_LAUNCH_PARAM_BUFFER_SIZE, &size, HIP_LAUNCH_PARAM_END};
   Ok(hipModuleLaunchKernel(v.fn, v.gx, v.gy, 1, v.threads, 1, 1, 0, nullptr, nullptr, cfg), "launch");
 }
-static double Sample(const Variant& v, Args& args, unsigned launches) {
+static double Sample(const Variant& v, std::vector<Args>& ring, unsigned launches) {
+  static size_t turn = 0;  // continues across samples, so a buffer set is always the oldest
   const auto t0 = std::chrono::steady_clock::now();
-  for (unsigned i = 0; i < launches; ++i) Launch(v, args);
+  for (unsigned i = 0; i < launches; ++i) Launch(v, ring[turn++ % ring.size()]);
   Ok(hipDeviceSynchronize(), "sync");
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / launches;
 }
@@ -83,6 +98,11 @@ int main(int argc, char** argv) {
     vs.push_back(Load(one));
   }
 
+  const bool f16 = vs[0].f16;
+  for (const Variant& v : vs)
+    if (v.f16 != f16) { std::fprintf(stderr, "variants of different kernels\n"); return 2; }
+  if (f16 && k % 32 != 0) { std::fprintf(stderr, "f16gemm_wmma needs k %% 32 == 0\n"); return 2; }
+
   std::vector<float> a(m * k), w(n * k);
   uint64_t rng = 0xF86E1;
   auto next = [&]() {
@@ -94,20 +114,46 @@ int main(int argc, char** argv) {
   };
   for (auto& x : a) x = next();
   for (auto& x : w) x = next();
+  if (f16 && !bench) {
+    // |product| <= 64, so the CPU sum is exact and the WMMA error stays far below 0.25.
+    if (k > 4096) { std::fprintf(stderr, "the integer f16gemm_wmma check needs k <= 4096\n"); return 2; }
+    for (auto& x : a) x = std::nearbyint(x * 4.0f);
+    for (auto& x : w) x = std::nearbyint(x * 4.0f);
+  }
+  std::vector<_Float16> ha, hw;
+  if (f16) {
+    ha.assign(a.begin(), a.end());
+    hw.assign(w.begin(), w.end());
+    a.assign(ha.begin(), ha.end());
+    w.assign(hw.begin(), hw.end());
+  }
   std::vector<uint32_t> want(m * n + kGuard, kPoison), got(want.size());
+  std::vector<float> bound(f16 ? m * n : 0);
   for (size_t r = 0; r < m; ++r)
     for (size_t c = 0; c < n; ++c) {
-      float s = 0.0f;
-      for (size_t t = 0; t < k; ++t) s = s + a[r * k + t] * w[c * k + t];
-      std::memcpy(&want[r * n + c], &s, 4);
+      float s = 0.0f, mag = 0.0f;
+      for (size_t t = 0; t < k; ++t) {
+        const float p = a[r * k + t] * w[c * k + t];
+        s = s + p;
+        mag += std::fabs(p);
+      }
+      const size_t at = f16 ? c * m + r : r * n + c;
+      std::memcpy(&want[at], &s, 4);
+      if (f16) bound[at] = !bench ? 0.25f : 2.0f * float(k + 2) * 0x1p-24f * mag;  // both sums may round
     }
 
-  Args args{nullptr, nullptr, nullptr, int32_t(m), int32_t(n), int32_t(k)};
-  Ok(hipMalloc(&args.a, a.size() * 4), "malloc");
-  Ok(hipMalloc(&args.w, w.size() * 4), "malloc");
-  Ok(hipMalloc(&args.y, got.size() * 4), "malloc");
-  Ok(hipMemcpy(args.a, a.data(), a.size() * 4, hipMemcpyHostToDevice), "h2d");
-  Ok(hipMemcpy(args.w, w.data(), w.size() * 4, hipMemcpyHostToDevice), "h2d");
+  const size_t elem = f16 ? 2 : 4;
+  const size_t set_bytes = (a.size() + w.size()) * elem + got.size() * 4;
+  std::vector<Args> ring(bench && f16 ? kColdBytes / set_bytes + 1 : 1);
+  for (Args& s : ring) {
+    s = Args{nullptr, nullptr, nullptr, int32_t(m), int32_t(n), int32_t(k)};
+    Ok(hipMalloc(&s.a, a.size() * elem), "malloc");
+    Ok(hipMalloc(&s.w, w.size() * elem), "malloc");
+    Ok(hipMalloc(&s.y, got.size() * 4), "malloc");
+    Ok(hipMemcpy(s.a, f16 ? static_cast<void*>(ha.data()) : a.data(), a.size() * elem, hipMemcpyHostToDevice), "h2d");
+    Ok(hipMemcpy(s.w, f16 ? static_cast<void*>(hw.data()) : w.data(), w.size() * elem, hipMemcpyHostToDevice), "h2d");
+  }
+  Args& args = ring[0];
 
   bool pass = true;
   for (const Variant& v : vs) {
@@ -117,10 +163,18 @@ int main(int argc, char** argv) {
     Ok(hipDeviceSynchronize(), "sync");
     Ok(hipMemcpy(got.data(), args.y, got.size() * 4, hipMemcpyDeviceToHost), "d2h");
     size_t bad = 0, unwritten = 0, guard = 0;
-    for (size_t i = 0; i < m * n; ++i) { bad += got[i] != want[i]; unwritten += got[i] == kPoison; }
+    const bool bounded = &v == &vs[0] && !bound.empty();
+    for (size_t i = 0; i < m * n; ++i) {
+      float g, c;
+      std::memcpy(&g, &got[i], 4);
+      std::memcpy(&c, &want[i], 4);
+      bad += bounded ? !(std::fabs(g - c) <= bound[i]) : got[i] != want[i];
+      unwritten += got[i] == kPoison;
+    }
     for (size_t i = m * n; i < got.size(); ++i) guard += got[i] != kPoison;
     const bool ok = bad == 0 && guard == 0;
     pass = pass && ok;
+    if (bounded) std::copy_n(got.begin(), m * n, want.begin());  // the others must equal it
     std::printf("m=%zu n=%zu k=%zu bad=%zu/%zu unwritten=%zu guard=%zu device=\"%s\" %s\n", m, n, k, bad, m * n,
                 unwritten, guard, prop.name, ok ? "PASS" : "FAIL");
   }
@@ -128,15 +182,15 @@ int main(int argc, char** argv) {
 
   const unsigned rounds = Num(argv[2]);
   vs.push_back(vs[0]);  // A/A control
-  for (const Variant& v : vs) Sample(v, args, 20);
-  const unsigned launches = unsigned(std::min(10000.0, std::max(1.0, kSampleMs / Sample(vs[0], args, 20) + 1)));
+  for (const Variant& v : vs) Sample(v, ring, 20);
+  const unsigned launches = unsigned(std::min(10000.0, std::max(1.0, kSampleMs / Sample(vs[0], ring, 20) + 1)));
   std::vector<std::vector<double>> ms(vs.size());
   for (unsigned r = 0; r < rounds; ++r)
     for (size_t i = 0; i < vs.size(); ++i) {
       const size_t j = (i + r) % vs.size();
       // Reverse every other cycle so a variant does not always follow the same neighbor.
       const size_t at = (r / vs.size()) % 2 ? vs.size() - 1 - j : j;
-      ms[at].push_back(Sample(vs[at], args, launches));
+      ms[at].push_back(Sample(vs[at], ring, launches));
     }
   std::printf("bench rounds=%u launches=%u speedup=baseline/variant, median [p25 p75]\n", rounds, launches);
   for (size_t i = 0; i < vs.size(); ++i) {

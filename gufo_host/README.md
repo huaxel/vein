@@ -1061,9 +1061,16 @@ Parity against pinned Gufo on Qwen4 shapes (`hidden=2048`, `rank=256`) is
 `VEIN_BLOOD_DENSE_DIR` can also contain `f16gemm_wmma.hsaco` (built by
 `blood_gpu/build_pure.sh`). The launcher validates the 36-byte kernarg ABI and
 routes `gk_small_f16` (router [257x2048] and ssm_ab [64x2048] on prefill, plus
-decode small projections) to the pure-Blood 64x128 tile when `k % 32 == 0`;
+decode small projections) to the pure-Blood F16 kernel when `k % 32 == 0`;
 unsupported shapes or a missing kernel fall back to Gufo's
-`UnquantizedF16Gemm`. The kernel is bit-identical to Gufo on all tested shapes
+`UnquantizedF16Gemm`. The launch geometry and per-shape tile come from the
+generated `blood_f16_dispatch.h`: 32x32 BK=1 for `m <= 64` with `n >= 128` and
+`k >= 256`, 64x64 BK=2 for `m >= 65` and `n >= 1024`, 128x64 BK=2 for `m >= 65`
+and `n >= 128`, and the 64x128 BK=2 default otherwise. The non-default variants
+are generated packages under `blood_gpu/tuning/generated/` embedded in
+`blood-host` alongside the default (`blood_gpu/build_pure.sh` also builds them
+into the kernel directory); when one is absent that rule falls through to the
+default. The kernel is bit-identical to Gufo on all tested shapes
 (including `64x4096x2048` and `257x4096x2048`) and faster in same-window
 paired runs (router 0.236 vs 0.254 ms, ssm_ab 0.067 vs 0.089 ms on gfx1151).
 

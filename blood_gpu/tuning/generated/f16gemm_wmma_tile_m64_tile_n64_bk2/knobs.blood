@@ -1,0 +1,18 @@
+namespace f16gemm_wmma_tile_m64_tile_n64_bk2;
+
+/// GENERATED FILE - do not edit. tools/vein_tune.py specialize rewrites this
+/// from blood_gpu/tuning/f16gemm_wmma.space.json; tools/vein_tune.py lint f16gemm_wmma
+/// fails if it drifts from the schema's default configuration.
+///
+/// Tier 1 (monomorphized before AMDGPU instruction selection / SPIR-V emission):
+/// - tile_m: output rows per workgroup
+pub const TILE_M: i32 = 64
+/// - tile_n: tokens per workgroup
+pub const TILE_N: i32 = 64
+/// - bk: K32 blocks staged per barrier and prefetched one stage ahead
+pub const BK: i32 = 2
+pub const WAVES_N: i32 = 2
+pub const LOG2_WAVES_N: i32 = 1
+pub const LOG2_BK: i32 = 1
+pub const THREADS: i32 = 128
+pub const B_WORD: i32 = 2048

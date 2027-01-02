@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 KERNEL = "f32gemm"
 
 
-def space_for(root=ROOT):
-    return vt.load_space(KERNEL, Path(root))
+def space_for(root=ROOT, kernel=KERNEL):
+    return vt.load_space(kernel, Path(root))
 
 
 def hand_feasible(tile_m, tile_n, w_pad):
@@ -463,6 +463,182 @@ class VerifyTests(unittest.TestCase):
     def test_vulkan_timing_is_refused(self):
         with self.assertRaises(vt.SpaceError):
             vt.verify(self.space, "vulkan:spirv", bench=True)
+
+
+class ToolchainTests(unittest.TestCase):
+    """A clang and an ld.lld from different LLVM releases compile different code."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def tool(self, name, version):
+        path = self.tmp / version / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\necho '%s'\n" % version)
+        path.chmod(0o755)
+        return path
+
+    def clang(self, release):
+        return self.tool("clang", "clang version %s" % release)
+
+    def lld(self, release):
+        return self.tool("ld.lld", "LLD %s (compatible with GNU linkers)" % release)
+
+    def test_matching_release_is_kept(self):
+        clang, lld = self.clang("22.1.8"), self.lld("22.1.8")
+        self.assertEqual(vt.resolve_lld_dir(str(clang), str(lld)), str(lld.parent))
+
+    def test_a_mismatched_linker_is_replaced_by_the_matching_nix_one(self):
+        clang, lld = self.clang("22.1.8"), self.lld("23.1.7")
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(vt, "_nix_lld_dir", return_value="/nix/lld-22/bin") as nix:
+            self.assertEqual(vt.resolve_lld_dir(str(clang), str(lld)), "/nix/lld-22/bin")
+            nix.assert_called_once_with((22, 1))
+
+    def test_a_mismatch_with_no_matching_linker_is_refused(self):
+        clang, lld = self.clang("22.1.8"), self.lld("23.1.7")
+        with mock.patch.object(vt, "_nix_lld_dir", return_value=None):
+            with self.assertRaises(vt.ToolchainError) as caught:
+                vt.resolve_lld_dir(str(clang), str(lld))
+        message = str(caught.exception)
+        self.assertIn("ld.lld is LLVM 23.1", message)
+        self.assertIn("clang is LLVM 22.1", message)
+        self.assertIn("VEIN_TUNE_ALLOW_MIXED_LLVM", message)
+
+    def test_an_explicit_directory_wins(self):
+        clang, lld = self.clang("22.1.8"), self.lld("23.1.7")
+        with mock.patch.dict(os.environ, {"VEIN_TUNE_LLD_DIR": "/custom/bin"}):
+            self.assertEqual(vt.resolve_lld_dir(str(clang), str(lld)), "/custom/bin")
+
+    def test_the_mix_can_be_accepted_explicitly(self):
+        clang, lld = self.clang("22.1.8"), self.lld("23.1.7")
+        with mock.patch.dict(os.environ, {"VEIN_TUNE_ALLOW_MIXED_LLVM": "1"}):
+            self.assertEqual(vt.resolve_lld_dir(str(clang), str(lld)), str(lld.parent))
+
+    def test_no_linker_at_all_is_an_error(self):
+        clang = self.clang("22.1.8")
+        with mock.patch.object(vt, "_nix_lld_dir", return_value=None):
+            with self.assertRaises(vt.ToolchainError):
+                vt.resolve_lld_dir(str(clang), None)
+
+
+class HostLauncherTests(unittest.TestCase):
+    """The C launcher reads its geometry from the generated dispatch table."""
+
+    def setUp(self):
+        self.space = space_for(kernel="f16gemm_wmma")
+        self.host = self.space.raw["host"]["file"]
+        self.body = """#include "blood_f16_dispatch.h"
+extern "C" int blood_small_f16(const void* w, const void* x, void* out,
+                               std::uint64_t n, std::uint64_t m, std::uint64_t k,
+                               hipStream_t stream) {
+  const int pick = SmallVariantFor(n, m, k);
+  if (pick < 0) return 0;
+  const auto& v = vein_blood_f16gemm_wmma_dispatch::kF16Variants[pick];
+  const unsigned gx = static_cast<unsigned>((m + v.tile_m - 1u) / v.tile_m);
+  const unsigned gy = static_cast<unsigned>((n + v.tile_n - 1u) / v.tile_n);
+  const hipError_t e =
+      hipModuleLaunchKernel(fn, gx, gy, 1, v.threads, 1, 1, 0, stream, nullptr, cfg);
+  return e == hipSuccess ? 1 : -1;
+}
+"""
+
+    def lint_with(self, launcher, header=None, space_text=None, host_pkg=None,
+                  break_variant=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tuning = root / "blood_gpu" / "tuning"
+            tuning.mkdir(parents=True)
+            text = space_text or self.space.path.read_text()
+            (tuning / ("%s.space.json" % self.space.kernel)).write_text(text)
+            space = vt.load_space(self.space.kernel, root)
+            pkg = root / self.space.package
+            pkg.mkdir(parents=True)
+            for src in self.space.package_dir.glob("*.blood"):
+                shutil.copy2(src, pkg / src.name)
+            target = root / self.host
+            target.parent.mkdir(parents=True)
+            target.write_text(launcher)
+            hdr = root / space.raw["dispatch"]["header"]
+            hdr.write_text(header if header is not None else vt.dispatch_header(space))
+            pkg_file = root / space.raw["dispatch"]["host_package"]
+            pkg_file.parent.mkdir(parents=True, exist_ok=True)
+            if host_pkg is not None:
+                pkg_file.write_text(host_pkg)
+            else:
+                pkg_file.write_text("".join(
+                    'Dep { name: "%s", source: .Path { path: "../../%s" } }\n'
+                    % (p["name"], p["dir"]) for p in vt.variant_packages(space)))
+            vt.materialize_variants(space)
+            if break_variant is not None:
+                (root / "blood_gpu" / "tuning" / "generated" / break_variant / "app.blood").write_text(
+                    "// stale\n")
+            return vt.lint(space)
+
+    def test_matching_launcher_passes(self):
+        self.assertEqual(self.lint_with(self.body), [])
+
+    def test_launcher_ignoring_the_table_is_caught(self):
+        stale = self.body.replace("kF16Variants", "somethingElse")
+        findings = self.lint_with(stale)
+        self.assertTrue(any("does not use kF16Variants" in f for f in findings), findings)
+
+    def test_launcher_without_the_header_is_caught(self):
+        stale = self.body.replace('#include "blood_f16_dispatch.h"\n', "")
+        findings = self.lint_with(stale)
+        self.assertTrue(any("does not include blood_f16_dispatch.h" in f for f in findings),
+                        findings)
+
+    def test_stale_header_is_caught(self):
+        header = vt.dispatch_header(self.space).replace(
+            "32u, 32u, 32u, -1, 64", "64u, 64u, 64u, -1, 64")
+        findings = self.lint_with(self.body, header=header)
+        self.assertTrue(any("drifts from the schema" in f for f in findings), findings)
+
+    def test_missing_header_is_caught(self):
+        findings = self.lint_with(self.body, header="")
+        self.assertTrue(any("drifts from the schema" in f for f in findings), findings)
+
+    def test_dispatch_rules_must_be_feasible(self):
+        text = self.space.path.read_text().replace(
+            '"config": {"tile_m": 32, "tile_n": 32, "bk": 1}',
+            '"config": {"tile_m": 32, "tile_n": 32, "bk": 4}', 1)
+        with self.assertRaises(vt.SpaceError) as caught:
+            self.lint_with(self.body, space_text=text)
+        self.assertIn("infeasible configuration", str(caught.exception))
+
+    def test_last_dispatch_rule_must_be_the_default(self):
+        text = self.space.path.read_text().replace(
+            '"when": {},\n        "config": {"tile_m": 64, "tile_n": 128, "bk": 2}',
+            '"when": {},\n        "config": {"tile_m": 64, "tile_n": 64, "bk": 2}', 1)
+        with self.assertRaises(vt.SpaceError) as caught:
+            self.lint_with(self.body, space_text=text)
+        self.assertIn("unbounded default", str(caught.exception))
+
+    def test_stale_variant_package_is_caught(self):
+        findings = self.lint_with(
+            self.body, break_variant="f16gemm_wmma_tile_m32_tile_n32_bk1")
+        self.assertTrue(any("drifts from the schema or kernel source" in f for f in findings),
+                        findings)
+
+    def test_missing_host_dependency_is_caught(self):
+        findings = self.lint_with(self.body, host_pkg="")
+        self.assertTrue(any("does not depend on generated variant package" in f
+                            for f in findings), findings)
+
+    def test_dispatch_variants_are_the_non_default_configs_once(self):
+        variants = vt.dispatch_variants(self.space)
+        self.assertEqual([v["file"] for v in variants], [
+            "f16gemm_wmma_tile_m32_tile_n32_bk1.hsaco",
+            "f16gemm_wmma_tile_m64_tile_n64_bk2.hsaco",
+            "f16gemm_wmma_tile_m128_tile_n64_bk2.hsaco",
+        ])
+        header = vt.dispatch_header(self.space)
+        self.assertIn("kF16Variants_count", header)
+        self.assertIn('"f16gemm_wmma.hsaco", "k_f16gemm_wmma_kernel", 64u, 128u, 256u, '
+                      '-1, -1, -1, -1, -1, -1', header)
+        self.assertIn('"k_f16gemm_wmma_tile_m32_tile_n32_bk1_kernel"', header)
 
 
 class ToolingTests(unittest.TestCase):

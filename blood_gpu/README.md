@@ -31,8 +31,9 @@ blood_gpu/build_pure.sh OUT_DIR
 
 `build_pure.sh` builds every manifest kernel to `OUT_DIR/<name>.hsaco` (gfx1151)
 and the `coop` kernels additionally to `OUT_DIR/<name>.spv` (validated with
-`spirv-val --target-env vulkan1.3`), then runs the same spill gate as
-`build.sh`. The `.hsaco` filenames and kernel symbols match the legacy build,
+`spirv-val --target-env vulkan1.3`), builds the non-default configurations of
+any kernel whose tuning space declares a `dispatch` table beside the default
+(see `f16gemm_wmma`), then runs the same spill gate as `build.sh`. The `.hsaco` filenames and kernel symbols match the legacy build,
 so the host can load the output directory unchanged: `gufo_host/build.sh OUT`
 embeds the HSACO bytes in `blood-host` via Blood's `--gpu-arch gfx1151` table
 for automatic loading, while `VEIN_BLOOD_FFN_DIR` / `VEIN_BLOOD_DENSE_DIR` or
@@ -368,10 +369,13 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   22.5 TF at 512×4096×2048 on gfx1151 (163 VGPR, 0 spills).
 - `k_f16gemm_wmma`: shape-aware F16×F16 GEMM for the tiny Qwen4 projections
   (`router` [257x2048] and `ssm_ab` [64x2048]): `y[token][row] = sum_k
-  f16(a[row,k]) * f16(b[token,k])`, F32 output, `k` multiple of 32. A
-  256-thread (8-wave) **64-row × 128-token** workgroup tile (2 row tiles ×
-  2 token tiles per wave), BK=2 K32 blocks per stage, 24 KiB A/B LDS with the
-  same chunk swizzle as Gufo's dense kernel, 1-stage register prefetch, and
+  f16(a[row,k]) * f16(b[token,k])`, F32 output, `k` multiple of 32. The tile is
+  tuning values now: `tile_m`, `tile_n` and `bk` live in
+  `blood_gpu/tuning/f16gemm_wmma.space.json` and are generated into
+  `knobs.blood`, at the default **64-row × 128-token** workgroup (2 row tiles ×
+  2 token tiles per 32-lane wave), 8 waves, BK=2 K32 blocks per stage, 40,960 B
+  of LDS with the same chunk swizzle as Gufo's dense kernel, 1-stage register
+  prefetch, and
   separate low/high K16 F32 WMMA chains added once at the end (matching Gufo
   `DenseF16GEMMKernel` `kHalfWeights`, so outputs are bit-identical to
   `UnquantizedF16Gemm`). The epilogue transposes 32 rows × 16 tokens per wave
@@ -379,7 +383,13 @@ Six 256-thread kernels use them, plus five 32-lane WMMA GEMMs:
   `1x1x32`, `3x5x32`, `17x23x64`, `64x128x256`, `65x129x96`, `257x77x256`,
   `64x4096x2048`, and `257x4096x2048`; same-window paired A/B on gfx1151:
   router 0.236 vs 0.254 ms (1.07x), ssm_ab 0.067 vs 0.089 ms (1.32x).
-  Resources: 170 VGPR, 22 SGPR, 40,960 B LDS, 0 spills/private.
+  Resources: 170 VGPR, 19 SGPR, 40,960 B LDS, 0 spills/private (measured by
+  `blood_gpu/check_spills` with Blood 0.0.28 and LLVM 22.1.8). The default
+  configuration is codegen-identical to the pre-parameterization kernel. The
+  host launcher (`gufo_host/blood_dense.hip.cpp`) reads its grid, thread count
+  and per-shape tile choice from the generated `gufo_host/blood_f16_dispatch.h`;
+  `blood_gpu/build_pure.sh` builds the three non-default dispatch variants beside
+  the default kernel, and a missing variant falls back to the default.
 - `k_q8f16gemm_wmma`: workgroup-level fused Q8_0×F16 GEMM: `y[row,col] = sum_k
   dequant_q8_0(a[row,k]) * f16(b[col,k])`. `a` is ggml row-major `block_q8_0`
   (34 bytes per 32 values; `k` multiple of 32), `b` is row-major F16
@@ -817,7 +827,7 @@ decoded from register-resident code chunks, only activations staged in LDS.
 live_j guards): 154 VGPR / 31 SGPR, 25728 B LDS, 16 static
 `v_wmma_f32_16x16x16_f16`, no spills; `q5kf16_moe_wmma_h` (register-weight
 slot-scatter with `rows_in`): 162 VGPR / 36 SGPR, 17408 B LDS, 0 spills.
-`f16gemm_wmma` (64×128, 8 waves, BK=2): 170 VGPR / 22 SGPR, 40960 B LDS,
+`f16gemm_wmma` (64×128, 8 waves, BK=2): 170 VGPR / 19 SGPR, 40960 B LDS,
 0 spills; bit-identical to Gufo `UnquantizedF16Gemm` on the router/ssm_ab
 shapes and small odd shapes. `q6kf16gemm_wmma` /
 dense `_h` / f32 `_moe_wmma` (128×128, 8 waves, live_j guards): 156 VGPR /

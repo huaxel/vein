@@ -577,17 +577,61 @@ Design, measured results and limits in
   Padding the staged W rows by one slot (`w_pad`, on by default) avoids a
   shared-memory bank conflict and makes the default 3.4-3.8x faster at the two larger
   bench shapes. `f32gemm` is a probe, so this does not change model speed.
-- **Open — recheck `f32gemm`:** repeat the bench on a quiet host (command in the doc),
-  and rerun `just space-verify f32gemm` on the M5, which has not run `w_pad`.
+- **Repeated 2027-01-01 on a quiet host** (`llama-server` gone, GTT 1.0 GB, load
+  1.1-2.0): every `f32gemm` and `f16gemm_wmma` ratio reproduced within its `A/A` spread,
+  no disagreement over 0.03. The box still ran `tts-server`, so an isolated machine is
+  unmeasured; the command is in the doc.
+- **Landed 2027-01-01 — `f32gemm` gate passes on the Apple M5.** The padded
+  kernel (`w_pad=1`) and the rest of the table pass on the M5 over Vulkan: all 16
+  feasible configurations, 80 shape cases, the short-grid control caught (run from
+  a copy of this worktree with `python3 tools/vein_tune.py verify f32gemm`).
 - **Open — promotion check:** have `vein-verify` refuse a tuned variant that has not
   passed `space-verify` on its target.
-- **Open — toolchain mix:** `vein_tune.py` can pair clang and `ld.lld` from different
-  LLVM versions when `clang` is on PATH, which changes VGPR counts. The cache key
-  separates them, but nothing rejects the mix.
-- **Open — production adoption:** port the tier-1 tile set to a weight-bearing
-  kernel (`bf16gemm_wmma`, `f16gemm_wmma`, `w8a8gemm_wmma`) with a numeric gate on
-  gfx1151 before any tuning claim; those kernels need WMMA fragment shaping per
-  tile, not just index arithmetic.
+- **Fixed 2027-01-01 — toolchain mix.** `vein_tune.py` paired a PATH `clang` with
+  whatever `ld.lld` was on PATH, and the linker decides the emitted kernel (49 VGPRs
+  with LLD 22.1.8, 33 with 23.1.7 for one configuration). Discovery now keeps the linker
+  on the clang's LLVM release, preferring `VEIN_TUNE_LLD_DIR`, a sibling `ld.lld`,
+  a matching PATH `ld.lld`, then the Nix `lld` of that release, and refuses the pairing
+  when none matches. `VEIN_TUNE_ALLOW_MIXED_LLVM=1` accepts it deliberately.
+- **Landed 2027-01-01 — `f16gemm_wmma` is parameterized end to end.** `tile_m`,
+  `tile_n` and `bk` are knobs (12 of 36 combinations feasible), the default
+  64x128 BK=2 compiles to the hand-written kernel's instructions, and all 12
+  configurations pass the device gate on gfx1151. Measured against the default:
+  32x32 BK=1 is 1.30-1.67x faster where m=64, 64x64 BK=2 is 1.33-1.35x at
+  257x4096, 128x64 BK=2 is 1.39-1.41x at 257x512. Provisional (shared host); the
+  bench reads a 256 MiB ring so operands are uncached, which halves the numbers
+  against a warm run.
+- **WMMA arithmetic is not IEEE, so a bit-for-bit gate is wrong for these kernels.**
+  The 16-term matrix-unit sum returns 2.99999928 for a dot of +-1 integers that is
+  exactly 3, and 1.2e-7 for 0, under every CPU order tried. `gemm_variants.cpp`
+  therefore checks WMMA kernels in two tiers: integer inputs with a 0.25 bound
+  (a wrong product moves the sum by at least 1), and a bit-equality comparison
+  against the default variant whenever timing runs. Any other WMMA kernel that
+  adopts a space needs the same shape; a tolerance alone cannot separate a tile bug
+  from a rounding difference.
+- **Landed 2027-01-01 — `space-lint` checks the C launcher too.** A space may name
+  its launcher (`host`: file and function); lint reads that function's grid
+  expressions and thread count back and fails when they disagree with the default
+  configuration. Changing `f16gemm_wmma`'s tile without changing `blood_small_f16`
+  used to compile on both sides and return wrong answers; it now fails `just check`.
+- **Landed 2027-01-01 — shape dispatch for `f16gemm_wmma`.** The space declares a
+  `dispatch` table of ordered shape rules; `vein_tune.py dispatch` writes
+  `gufo_host/blood_f16_dispatch.h` (variant file, tile, threads, bounds) and
+  `blood_small_f16` launches the first matching variant that loaded, falling back
+  to the default. Rules: 32x32 BK=1 for `m<=64, n>=128, k>=256`; 64x64 BK=2 for
+  `m>=65, n>=1024`; 128x64 BK=2 for `m>=65, n>=128`; default otherwise. Lint checks
+  the header against the schema and that the launcher uses it. `build_pure.sh`
+  builds the three variants beside the default, and each variant is a generated
+  package under `blood_gpu/tuning/generated/` depended on by
+  `gufo_host/host`, so `blood-host` embeds all four kernels (verified by building
+  it and finding the variant packages and symbols in the embedded table).
+  `dense_host_test` verifies each regime and the fallback on gfx1151. Open: the
+  model-level speedup has not been measured here because the 34 GB Qwen4 weights
+  do not fit in GTT. The SPIR-V target also needs a runner before the space
+  claims it.
+- **Open — production adoption:** the remaining weight-bearing kernels
+  (`bf16gemm_wmma`, `w8a8gemm_wmma`) still need their tier-1 knobs; they need WMMA
+  fragment shaping per tile, not just index arithmetic.
 - **Open — Metal and SPIR-V tiers:** Blood has no Metal/AIR backend, so Metal
   needs generated MSL with `[[function_constant]]` declarations; the SPIR-V path
   re-specializes per config today and has no `OpSpecConstant` plumbing. The

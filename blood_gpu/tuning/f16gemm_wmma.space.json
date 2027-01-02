@@ -1,0 +1,291 @@
+{
+  "kernel": "f16gemm_wmma",
+  "package": "blood_gpu/pure/f16gemm_wmma",
+  "entry": "f16gemm_wmma.main",
+  "symbol": "k_f16gemm_wmma_kernel",
+  "namespace": "f16gemm_wmma",
+  "knobs_file": "knobs.blood",
+  "default": {
+    "tile_m": 64,
+    "tile_n": 128,
+    "bk": 2
+  },
+  "tier_docs": {
+    "1": "Tier 1 (monomorphized before AMDGPU instruction selection / SPIR-V emission):"
+  },
+  "targets": {
+    "rocm:gfx1151": {
+      "triple": "amdgcn-amd-amdhsa",
+      "cpu": "gfx1151",
+      "wave_size": 32,
+      "max_threads_per_group": 1024,
+      "max_shared_bytes": 65536
+    }
+  },
+  "limits": {
+    "smem32_bytes": 32768,
+    "note": "std.gpu's smem32_* window is [8192 x i32]."
+  },
+  "knobs": [
+    {
+      "name": "tile_m",
+      "blood": "TILE_M",
+      "tier": 1,
+      "type": "int",
+      "domain": [
+        32,
+        64,
+        128
+      ],
+      "doc": "output rows per workgroup"
+    },
+    {
+      "name": "tile_n",
+      "blood": "TILE_N",
+      "tier": 1,
+      "type": "int",
+      "domain": [
+        32,
+        64,
+        128,
+        256
+      ],
+      "doc": "tokens per workgroup"
+    },
+    {
+      "name": "bk",
+      "blood": "BK",
+      "tier": 1,
+      "type": "int",
+      "domain": [
+        1,
+        2,
+        4
+      ],
+      "doc": "K32 blocks staged per barrier and prefetched one stage ahead"
+    }
+  ],
+  "derived": [
+    {
+      "name": "waves_n",
+      "tier": 1,
+      "type": "int",
+      "expr": "tile_n // 32",
+      "blood": "WAVES_N"
+    },
+    {
+      "name": "log2_waves_n",
+      "tier": 1,
+      "type": "int",
+      "expr": "log2(waves_n)",
+      "blood": "LOG2_WAVES_N"
+    },
+    {
+      "name": "log2_bk",
+      "tier": 1,
+      "type": "int",
+      "expr": "log2(bk)",
+      "blood": "LOG2_BK"
+    },
+    {
+      "name": "threads",
+      "tier": 1,
+      "type": "int",
+      "expr": "tile_m * waves_n",
+      "blood": "THREADS"
+    },
+    {
+      "name": "b_word",
+      "tier": 1,
+      "type": "int",
+      "expr": "tile_m * bk * 16",
+      "blood": "B_WORD"
+    },
+    {
+      "name": "stage_bytes",
+      "tier": 1,
+      "type": "int",
+      "expr": "(tile_m + tile_n) * bk * 64"
+    }
+  ],
+  "constraints": [
+    {
+      "id": "a_staged",
+      "expr": "tile_m * bk <= threads",
+      "msg": "each thread stages one K32 block of one row, so the workgroup has too few threads for the A tile"
+    },
+    {
+      "id": "b_staged",
+      "expr": "tile_n * bk <= threads",
+      "msg": "each thread stages one K32 block of one token, so the workgroup has too few threads for the B tile"
+    },
+    {
+      "id": "threads_in_group",
+      "expr": "threads <= target.max_threads_per_group",
+      "msg": "the workgroup exceeds the per-workgroup thread cap"
+    },
+    {
+      "id": "stage_fits",
+      "expr": "stage_bytes <= limit.smem32_bytes",
+      "msg": "A and B staging exceeds the smem32 window"
+    },
+    {
+      "id": "epilogue_fits",
+      "expr": "(threads // 32) * 2304 <= limit.smem32_bytes",
+      "msg": "the per-wave 2304 B transpose scratch exceeds the smem32 window"
+    }
+  ],
+  "resource_gate": {
+    "vgpr_max": 256,
+    "vgpr_spill_max": 0,
+    "sgpr_spill_max": 0,
+    "private_bytes_max": 0,
+    "lds_max": "target.max_shared_bytes"
+  },
+  "launch": {
+    "kind": "dispatch",
+    "local": {
+      "x": "threads",
+      "y": 1,
+      "z": 1
+    },
+    "grid": {
+      "x": "ceil_div(m, tile_m)",
+      "y": "ceil_div(n, tile_n)",
+      "z": 1
+    },
+    "note": "gufo_host/blood_dense.hip.cpp launches the default configuration with these values"
+  },
+  "host": {
+    "file": "gufo_host/blood_dense.hip.cpp",
+    "function": "blood_small_f16",
+    "note": "the launcher reads its launch geometry and per-shape choice from the generated dispatch header; lint checks that header against this schema and that the launcher uses the table"
+  },
+  "dispatch": {
+    "header": "gufo_host/blood_f16_dispatch.h",
+    "table": "kF16Variants",
+    "host_package": "gufo_host/host/package.blood",
+    "note": "ordered shape rules (m rows, n tokens, k depth). Each rule's config must be feasible. The last rule is the unbounded default. Variant files are built beside the default by blood_gpu/build_pure.sh; a missing variant falls through to the next matching rule.",
+    "rules": [
+      {
+        "when": {"m_max": 64, "n_min": 128, "k_min": 256},
+        "config": {"tile_m": 32, "tile_n": 32, "bk": 1},
+        "why": "m=64 (ssm_ab): 1.30-1.67x over the default on gfx1151"
+      },
+      {
+        "when": {"m_min": 65, "n_min": 1024},
+        "config": {"tile_m": 64, "tile_n": 64, "bk": 2},
+        "why": "m=257 with many tokens (router prefill): 1.33-1.35x"
+      },
+      {
+        "when": {"m_min": 65, "n_min": 128},
+        "config": {"tile_m": 128, "tile_n": 64, "bk": 2},
+        "why": "m=257 with few tokens: 1.39-1.41x"
+      },
+      {
+        "when": {},
+        "config": {"tile_m": 64, "tile_n": 128, "bk": 2},
+        "why": "default tile for small or unmeasured shapes"
+      }
+    ]
+  },
+  "invariants": {},
+  "lint": {
+    "files": [
+      "app.blood"
+    ],
+    "allow_literals": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      8,
+      15,
+      16,
+      31,
+      32,
+      36,
+      48,
+      64,
+      576
+    ],
+    "note": "fixed by the hardware or the data layout: 32-lane waves, 16x16x16 WMMA tiles, 16 B chunks, 64 B K32 blocks, and the 576-word epilogue scratch. 32 and 64 are also tile values, so the lint cannot catch those two when hardcoded"
+  },
+  "verify": {
+    "runners": {
+      "amdgcn": "blood_gpu/native/gemm_variants.cpp"
+    },
+    "shape_args": [
+      "m",
+      "n",
+      "k"
+    ],
+    "shapes": [
+      {
+        "m": 1,
+        "n": 1,
+        "k": 32
+      },
+      {
+        "m": 3,
+        "n": 5,
+        "k": 32
+      },
+      {
+        "m": 17,
+        "n": 23,
+        "k": 64
+      },
+      {
+        "m": 65,
+        "n": 129,
+        "k": 96
+      },
+      {
+        "m": 64,
+        "n": 128,
+        "k": 256
+      },
+      {
+        "m": 257,
+        "n": 77,
+        "k": 256
+      },
+      {
+        "m": 130,
+        "n": 300,
+        "k": 224
+      },
+      {
+        "m": 257,
+        "n": 512,
+        "k": 2048
+      }
+    ],
+    "note": "k must be a multiple of 32; 96 and 224 leave a partial last stage",
+    "bench_shapes": [
+      {
+        "m": 257,
+        "n": 4096,
+        "k": 2048
+      },
+      {
+        "m": 64,
+        "n": 4096,
+        "k": 2048
+      },
+      {
+        "m": 257,
+        "n": 512,
+        "k": 2048
+      },
+      {
+        "m": 64,
+        "n": 512,
+        "k": 2048
+      }
+    ]
+  }
+}

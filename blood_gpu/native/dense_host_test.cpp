@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 extern "C" int blood_dense_f16(const void*, const void*, void*, std::uint64_t,
@@ -18,6 +20,8 @@ extern "C" int blood_hcmix_f16(const void*, const void*, const void*, void*, voi
                                std::uint64_t, std::uint64_t, hipStream_t);
 extern "C" int blood_small_f16(const void*, const void*, void*, std::uint64_t,
                                std::uint64_t, std::uint64_t, hipStream_t);
+extern "C" const char* blood_small_f16_choice(std::uint64_t n, std::uint64_t m,
+                                              std::uint64_t k);
 
 namespace {
 
@@ -364,6 +368,30 @@ bool run_small_case(const char* name, int m, int n, int k) {
   return bad == 0;
 }
 
+// The launcher must pick the dispatch rule that matches the shape, falling back to
+// the default when that variant is not in the kernel directory.
+bool check_choice(const char* arg, int m, int n, int k, const char* variant) {
+  std::string dir = arg;
+  if (dir == "-") {
+    char buf[4096];
+    const ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len > 0) {
+      buf[len] = '\0';
+      std::string exe(buf);
+      const std::size_t slash = exe.find_last_of('/');
+      dir = (slash == std::string::npos ? std::string(".") : exe.substr(0, slash)) + "/kernels";
+    }
+  }
+  const bool have_variant = access((dir + "/" + variant).c_str(), R_OK) == 0;
+  const char* want = have_variant ? variant : "f16gemm_wmma.hsaco";
+  const char* got = blood_small_f16_choice(std::uint64_t(n), std::uint64_t(m),
+                                           std::uint64_t(k));
+  const bool ok = got != nullptr && std::strcmp(got, want) == 0;
+  std::printf("small choice m=%d n=%d k=%d -> %s (want %s) %s\n", m, n, k,
+              got ? got : "(none)", want, ok ? "PASS" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -388,5 +416,16 @@ int main(int argc, char** argv) {
   ok = run_small_case("odd", 17, 23, 64) && ok;
   ok = run_small_case("ssm_ab", 64, 128, 256) && ok;
   ok = run_small_case("router", 257, 77, 256) && ok;
+  ok = run_small_case("ssm_wide", 64, 256, 256) && ok;
+  ok = run_small_case("router_many", 257, 1024, 256) && ok;
+  ok = run_small_case("router_few", 257, 256, 256) && ok;
+  ok = check_choice(argv[1], 64, 256, 256,
+                    "f16gemm_wmma_tile_m32_tile_n32_bk1.hsaco") && ok;
+  ok = check_choice(argv[1], 257, 2048, 2048,
+                    "f16gemm_wmma_tile_m64_tile_n64_bk2.hsaco") && ok;
+  ok = check_choice(argv[1], 257, 256, 2048,
+                    "f16gemm_wmma_tile_m128_tile_n64_bk2.hsaco") && ok;
+  ok = check_choice(argv[1], 64, 64, 2048, "f16gemm_wmma.hsaco") && ok;
+  ok = check_choice(argv[1], 64, 256, 128, "f16gemm_wmma.hsaco") && ok;
   return ok ? 0 : 1;
 }

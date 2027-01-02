@@ -1,8 +1,11 @@
 namespace f16gemm_wmma;
 
-// 64-row x 128-token F16 x F16 -> F32 GEMM for small output-row projections
-// (Qwen4 router m=257 and ssm_ab m=64). 256 threads / 8 waves, BK=2 K32 blocks
-// per LDS stage, 2 row tiles x 2 token tiles per wave, 24 KiB LDS. The low and
+// TILE_M-row x TILE_N-token F16 x F16 -> F32 GEMM for small output-row projections
+// (Qwen4 router m=257 and ssm_ab m=64). Each wave owns 32 rows x 32 tokens (2 x 2
+// WMMA tiles); BK K32 blocks are staged in LDS between barriers. The knobs are
+// consts in knobs.blood, generated from blood_gpu/tuning/f16gemm_wmma.space.json;
+// they do not change the order of any sum, so all variants agree bit for bit. The
+// host launcher (gufo_host/blood_dense.hip.cpp) must use the same tile. The low and
 // high K16 halves keep separate F32 WMMA chains and are added once at the end,
 // matching Gufo's DenseF16GEMMKernel kHalfWeights route (UnquantizedF16Gemm).
 
@@ -34,17 +37,17 @@ namespace f16gemm_wmma;
       simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
     let bt0 = ((wave_tok * 2 + 0) * 16) + sub_lane
     let bsw0 = (bt0 >> 1) & 3
-    let bb0 = 2048 + (kb * 128 + bt0) * 16
+    let bb0 = B_WORD + (kb * TILE_N + bt0) * 16
     let b0lo = f16g_ld16(bb0, bsw0, 0)
     let b0hi = f16g_ld16(bb0, bsw0, 2)
     let bt1 = ((wave_tok * 2 + 1) * 16) + sub_lane
     let bsw1 = (bt1 >> 1) & 3
-    let bb1 = 2048 + (kb * 128 + bt1) * 16
+    let bb1 = B_WORD + (kb * TILE_N + bt1) * 16
     let b1lo = f16g_ld16(bb1, bsw1, 0)
     let b1hi = f16g_ld16(bb1, bsw1, 2)
     let ar0 = ((wave_row * 2 + 0) * 16) + sub_lane
     let asw0 = (ar0 >> 1) & 3
-    let ab0 = (kb * 64 + ar0) * 16
+    let ab0 = (kb * TILE_M + ar0) * 16
     let a0lo = f16g_ld16(ab0, asw0, 0)
     let a0hi = f16g_ld16(ab0, asw0, 2)
     let n00 = std.gpu.wmma_f16_f32(a0lo, b0lo, acc00)
@@ -53,7 +56,7 @@ namespace f16gemm_wmma;
     let nH01 = std.gpu.wmma_f16_f32(a0hi, b1hi, accH01)
     let ar1 = ((wave_row * 2 + 1) * 16) + sub_lane
     let asw1 = (ar1 >> 1) & 3
-    let ab1 = (kb * 64 + ar1) * 16
+    let ab1 = (kb * TILE_M + ar1) * 16
     let a1lo = f16g_ld16(ab1, asw1, 0)
     let a1hi = f16g_ld16(ab1, asw1, 2)
     let n10 = std.gpu.wmma_f16_f32(a1lo, b0lo, acc10)
@@ -113,32 +116,33 @@ namespace f16gemm_wmma;
 @overflow(wrap)
 @kernel("k_f16gemm_wmma_kernel")
 pub fn k_f16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
-    std.gpu.launch_bounds(256, 1)
+    std.gpu.launch_bounds(THREADS, 1)
     let tid = std.gpu.tid()
-    let row0 = std.gpu.bid_x().to_i32() * 64
-    let col0 = std.gpu.bid_y().to_i32() * 128
+    let row0 = std.gpu.bid_x().to_i32() * TILE_M
+    let col0 = std.gpu.bid_y().to_i32() * TILE_N
     if m <= 0 || n <= 0 { return }
     let wave_id = tid >> 5
     let lane = tid & 31
     let sub_lane = tid & 15
     let half_id = lane >> 4
-    let wave_row = wave_id >> 2
-    let wave_tok = wave_id & 3
+    let wave_row = wave_id >> LOG2_WAVES_N
+    let wave_tok = wave_id & (WAVES_N - 1)
     let num_kb = k >> 5
-    let nstage = (num_kb + 1) >> 1
+    let nstage = (num_kb + BK - 1) >> LOG2_BK
     let brow = k.to_u64() << 1
 
-    // A: tid < 128 owns row tid>>1, K32 block tid&1 of the 64-row tile.
-    let a_is = tid < 128
-    let a_rl = tid >> 1
-    let a_kk = tid & 1
+    // A: the first TILE_M * BK threads each own one K32 block of one row.
+    let a_is = tid < TILE_M * BK
+    let a_rl = tid >> LOG2_BK
+    let a_kk = tid & (BK - 1)
     let a_rg = row0 + a_rl
     let a_inm = a_rg < m
     let a_safe = if a_inm { a_rg } else { 0 }
     let a_roff = a_safe.to_u64() * brow
-    // B: every thread owns token tid>>1, K32 block tid&1 of the 128-token tile.
-    let b_tl = tid >> 1
-    let b_kk = tid & 1
+    // B: the first TILE_N * BK threads each own one K32 block of one token.
+    let b_is = TILE_N * BK == THREADS || tid < TILE_N * BK
+    let b_tl = tid >> LOG2_BK
+    let b_kk = tid & (BK - 1)
     let b_tg = col0 + b_tl
     let b_inn = b_tg < n
     let b_safe = if b_inn { b_tg } else { 0 }
@@ -150,7 +154,7 @@ pub fn k_f16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
     let a1 = f16g_ldc(a, a_o0 + 16u64, a_v0)
     let a2 = f16g_ldc(a, a_o0 + 32u64, a_v0)
     let a3 = f16g_ldc(a, a_o0 + 48u64, a_v0)
-    let b_v0 = b_inn && (b_kk < num_kb)
+    let b_v0 = b_is && b_inn && (b_kk < num_kb)
     let b_o0 = b_roff + b_kk.to_u64() * 64u64
     let b0 = f16g_ldc(b, b_o0 + 0u64, b_v0)
     let b1 = f16g_ldc(b, b_o0 + 16u64, b_v0)
@@ -171,23 +175,25 @@ pub fn k_f16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
     while stage < nstage {
         if a_is {
             let asw = (a_rl >> 1) & 3
-            let abase = (a_kk * 64 + a_rl) * 16
+            let abase = (a_kk * TILE_M + a_rl) * 16
             std.gpu.smem32_st_u32x4(abase + ((0 ^ asw) << 2), a0)
             std.gpu.smem32_st_u32x4(abase + ((1 ^ asw) << 2), a1)
             std.gpu.smem32_st_u32x4(abase + ((2 ^ asw) << 2), a2)
             std.gpu.smem32_st_u32x4(abase + ((3 ^ asw) << 2), a3)
         }
-        let bsw = (b_tl >> 1) & 3
-        let bbase = 2048 + (b_kk * 128 + b_tl) * 16
-        std.gpu.smem32_st_u32x4(bbase + ((0 ^ bsw) << 2), b0)
-        std.gpu.smem32_st_u32x4(bbase + ((1 ^ bsw) << 2), b1)
-        std.gpu.smem32_st_u32x4(bbase + ((2 ^ bsw) << 2), b2)
-        std.gpu.smem32_st_u32x4(bbase + ((3 ^ bsw) << 2), b3)
+        if b_is {
+            let bsw = (b_tl >> 1) & 3
+            let bbase = B_WORD + (b_kk * TILE_N + b_tl) * 16
+            std.gpu.smem32_st_u32x4(bbase + ((0 ^ bsw) << 2), b0)
+            std.gpu.smem32_st_u32x4(bbase + ((1 ^ bsw) << 2), b1)
+            std.gpu.smem32_st_u32x4(bbase + ((2 ^ bsw) << 2), b2)
+            std.gpu.smem32_st_u32x4(bbase + ((3 ^ bsw) << 2), b3)
+        }
         std.gpu.sync()
 
         let next_stage = stage + 1
         let has_next = next_stage < nstage
-        let nkb0 = next_stage * 2
+        let nkb0 = next_stage * BK
         let a_kbn = nkb0 + a_kk
         let a_vn = has_next && a_is && a_inm && (a_kbn < num_kb)
         let a_on = a_roff + a_kbn.to_u64() * 64u64
@@ -196,27 +202,28 @@ pub fn k_f16gemm_wmma(a: u64, b: u64, y: u64, m: i32, n: i32, k: i32) {
         let na2 = f16g_ldc(a, a_on + 32u64, a_vn)
         let na3 = f16g_ldc(a, a_on + 48u64, a_vn)
         let b_kbn = nkb0 + b_kk
-        let b_vn = has_next && b_inn && (b_kbn < num_kb)
+        let b_vn = has_next && b_is && b_inn && (b_kbn < num_kb)
         let b_on = b_roff + b_kbn.to_u64() * 64u64
         let nb0 = f16g_ldc(b, b_on + 0u64, b_vn)
         let nb1 = f16g_ldc(b, b_on + 16u64, b_vn)
         let nb2 = f16g_ldc(b, b_on + 32u64, b_vn)
         let nb3 = f16g_ldc(b, b_on + 48u64, b_vn)
 
-        let (t00, t01, t10, t11, tH00, tH01, tH10, tH11) =
-            f16g_step(0, wave_row, wave_tok, sub_lane, acc00, acc01, acc10, acc11,
-                      accH00, accH01, accH10, accH11)
-        let (u00, u01, u10, u11, uH00, uH01, uH10, uH11) =
-            f16g_step(1, wave_row, wave_tok, sub_lane, t00, t01, t10, t11,
-                      tH00, tH01, tH10, tH11)
-        acc00 = u00
-        acc01 = u01
-        acc10 = u10
-        acc11 = u11
-        accH00 = uH00
-        accH01 = uH01
-        accH10 = uH10
-        accH11 = uH11
+        let kb = 0i32
+        while kb < BK {
+            let (u00, u01, u10, u11, uH00, uH01, uH10, uH11) =
+                f16g_step(kb, wave_row, wave_tok, sub_lane, acc00, acc01, acc10, acc11,
+                          accH00, accH01, accH10, accH11)
+            acc00 = u00
+            acc01 = u01
+            acc10 = u10
+            acc11 = u11
+            accH00 = uH00
+            accH01 = uH01
+            accH10 = uH10
+            accH11 = uH11
+            kb += 1
+        }
         std.gpu.sync()
         a0 = na0
         a1 = na1
