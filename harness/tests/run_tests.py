@@ -536,8 +536,10 @@ def main():
         built = json.loads(p.stdout) if p.stdout.strip() else {}
         built_timing = built.get("timing") or {}
         check(p.returncode == 0 and (built_timing.get("median_us") or 0) > 0 and
-              built_timing.get("slots_verified") is True,
-              "bench builds a --source candidate instead of loading the contract",
+              built_timing.get("slots_verified") is True and
+              (built_timing.get("min_us") or 0) > 0 and
+              (built_timing.get("max_us") or 0) >= built_timing.get("p95_us", 0),
+              "bench builds a --source candidate, and reports the extremes",
               "code=%s out=%s err=%s" % (p.returncode, p.stdout[:200],
                                          p.stderr[-200:]))
         p = r.run(["bench", "--contract", r.write(bench_contract)])

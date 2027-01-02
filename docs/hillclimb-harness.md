@@ -382,7 +382,8 @@ Canonical agent payload (compressed; cap ~4 KB):
   "target": "rocm:gfx1151",
   "kernel": "fused_rmsnorm_qkv_bf16",
   "status": "PASS_CORRECTNESS",
-  "timing": {"median_us": 412.6, "p95_us": 418.1, "cov_pct": 0.7,
+  "timing": {"median_us": 412.6, "p95_us": 418.1, "min_us": 409.8,
+             "max_us": 431.0, "cov_pct": 0.7,
              "speedup_vs_baseline": 1.38, "speedup_vs_best": 0.96},
   "roofline": {"achieved_bw_gbs": 184.2, "pct_peak_bw": 71.9,
                "achieved_tflops": 4.1, "pct_peak_compute": 11.4,
@@ -553,6 +554,11 @@ Operational notes that changed from the design above:
   overstates it by about sqrt(n). Before this, every round of a long thin shape
   spread 2.4-3.8%, so every session was discarded and a 3.7x kernel on
   `[7,269,347]` read as `FAIL_NOISY`.
+- **The extremes are reported.** `timing.min_us` and `timing.max_us` separate a
+  bimodal kernel from a busy machine: one pilot kernel ran 148-390 us with a 8.7%
+  body CoV while a neighbouring one ran 107.2-111.1 us, both at [128,128,128] on a
+  quiet host. A kernel like that cannot be paired against a baseline at a 0.5% floor,
+  and the verdict refuses rather than inventing a number.
 - **A session that misses 1% spends time, not precision.** It is retried with twice
   the rounds (`session_attempts` attempts, up to `max_rounds`), since the error of a
   median falls as 1/sqrt(n). On `[7,269,347]` a 5x kernel was measurable in 2 of 20

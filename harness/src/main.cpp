@@ -189,6 +189,10 @@ vjson::Value timing_json(const BenchStats &s, const char *clock) {
   t.set("median_us", vjson::Value::number(s.median_ns / 1000.0));
   t.set("p95_us", vjson::Value::number(s.p95_ns / 1000.0));
   t.set("cov_pct", vjson::Value::number(s.cov_pct));
+  // The extremes are what tell a bimodal kernel from a merely busy machine: a
+  // wide gap between min and p95 with a small body CoV is the kernel, not the host.
+  t.set("min_us", vjson::Value::number(s.min_ns / 1000.0));
+  t.set("max_us", vjson::Value::number(s.max_ns / 1000.0));
   t.set("reps", vjson::Value::number(double(s.reps)));
   t.set("slots", vjson::Value::number(double(s.slots)));
   t.set("ring_bytes", vjson::Value::number(double(s.ring_bytes)));
