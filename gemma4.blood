@@ -2990,12 +2990,15 @@ priv fn g4_stop_token(tok: u32) -> bool {
 
 /// Tokenize `text`, run Gemma4 prompt prefill (batched) and greedy decode until
 /// EOS / `<turn|>` / `<|tool_response>` or `n_gen`, and detokenize the result.
-pub fn gemma4_generate_text(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+pub fn gemma4_generate_text(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let ids = lbt.tokenize_text(st, text[..], add_special, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 40_001u64 } }
     let N = ids.len()
     if N >= e.max_ctx { fail std.Malformed { at: 40_002u64 } }
+    let pf_t0 = std.sys.Clock.now()
     g4_prepare_prompt(mut e, ids[..], N)?
+    let prompt_ns = std.sys.Clock.now() - pf_t0
+    let dc_t0 = std.sys.Clock.now()
     MetalSys.vm_cmd_begin(e.ctx.h)
     g4_argmax(mut e)?
     let _ = MetalSys.vm_cmd_commit(e.ctx.h)
@@ -3031,16 +3034,19 @@ pub fn gemma4_generate_text(mut e: G4Engine, st: u64, text: str, n_gen: u64, add
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
+    let decode_ns = std.sys.Clock.now() - dc_t0
     QGenText {
         text: std.text.from_utf8_lossy(mut_bytes[..]),
         prompt_tokens: N,
         generated_tokens: generated,
         stats: "",
         finish: if stop { "stop" } else { "length" },
+        prompt_ns: prompt_ns,
+        decode_ns: decode_ns,
     }
 }
 
-pub fn gemma4_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+pub fn gemma4_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { std.sys.Clock, MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let st = tokenizer_open_file(model_path)?
     defer lbt.destroy(st)
     if st == 0u64 { fail std.Malformed { at: 40_010u64 } }
@@ -3050,13 +3056,13 @@ pub fn gemma4_text_gen(model_path: str, text: str, n_gen: u64, shader_path: str,
     r.text
 }
 
-pub fn gemma4_text(model_path: str, prompt_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+pub fn gemma4_text(model_path: str, prompt_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { std.sys.Clock, MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let raw = std.sys.Fs.read(prompt_path)?
     let text = std.text.from_utf8_lossy(raw[..])
     gemma4_text_gen(model_path, text, n_gen, shader_path, max_ctx)?
 }
 
-pub fn gemma4_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+pub fn gemma4_chat(model_path: str, request_path: str, n_gen: u64, shader_path: str, max_ctx: u64) -> str needs { std.sys.Clock, MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let body = std.sys.Fs.read(request_path)?
     let text = vein.chat_template.chat_gemma4_json(body[..])?
     let st = tokenizer_open_file(model_path)?
@@ -3069,12 +3075,15 @@ pub fn gemma4_chat(model_path: str, request_path: str, n_gen: u64, shader_path: 
 }
 
 /// Gemma4 greedy decode with temperature/top-k/top-p/min-p sampling.
-pub fn gemma4_generate_text_sampled(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+pub fn gemma4_generate_text_sampled(mut e: G4Engine, st: u64, text: str, n_gen: u64, add_special: bool, sp: GenSample) -> QGenText needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let ids = lbt.tokenize_text(st, text[..], add_special, true)?
     if ids.len() == 0u64 { fail std.Malformed { at: 40_400u64 } }
     let N = ids.len()
     if N >= e.max_ctx { fail std.Malformed { at: 40_401u64 } }
+    let pf_t0 = std.sys.Clock.now()
     g4_prepare_prompt(mut e, ids[..], N)?
+    let prompt_ns = std.sys.Clock.now() - pf_t0
+    let dc_t0 = std.sys.Clock.now()
     let mut_work = lbs.work_new()
     defer lbs.work_free(move mut_work)
     let rng = lbs.rng_new(sp.seed)?
@@ -3105,7 +3114,8 @@ pub fn gemma4_generate_text_sampled(mut e: G4Engine, st: u64, text: str, n_gen: 
             lbt.token_piece(st, tok, mut mut_bytes, false)
         }
     }
-    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: N, generated_tokens: generated, stats: "", finish: if stop { "stop" } else { "length" } }
+    let decode_ns = std.sys.Clock.now() - dc_t0
+    QGenText { text: std.text.from_utf8_lossy(mut_bytes[..]), prompt_tokens: N, generated_tokens: generated, stats: "", finish: if stop { "stop" } else { "length" }, prompt_ns: prompt_ns, decode_ns: decode_ns }
 }
 
 /// Streaming Gemma4 greedy decode: emits SSE content deltas per token.
@@ -3578,7 +3588,7 @@ priv fn g4_batch_admit(
     n_gen: u64, sp: GenSample, stops: Vec<str>, mut hs: HttpState,
     mut e: G4Engine, st: u64, mut slots: Vec<G4BatchSlot>, mut work: lbs.Work,
     logits_all: MetalBuf, argmax_out: MetalBuf
-) -> bool needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+) -> bool needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let ids = lbt.tokenize_text(st, text[..], add_special, true)?
     if ids.len() == 0u64 || ids.len() >= e.max_ctx {
         fail std.Malformed { at: 40_604u64 }
@@ -3733,7 +3743,7 @@ priv fn g4_batch_step(
 /// inference slots are busy. Returns false for inference/unknown routes.
 priv fn g4_serve_static_fd(
     fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState, mut vcache: QVocabCsr
-) -> bool needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+) -> bool needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let m_str = req.method
     let p_str = req.path
     let origin = hs.origin.clone()
@@ -3777,7 +3787,7 @@ priv fn g4_serve_ready_fd(
     fd: std.os.Fd, req: HttpRequest, mut e: G4Engine, st: u64, chat_tmpl: str,
     mut slots: Vec<G4BatchSlot>, mut work: lbs.Work, logits_all: MetalBuf, argmax_out: MetalBuf,
     mut vcache: QVocabCsr, mut hs: HttpState
-) -> bool needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+) -> bool needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let allow = q_route_allow(req.path)
     let ct_for_access = if req.method == "POST" && allow.len() > 0u64 && !q_route_method_allowed(req.path, req.method) {
         "application/json"
@@ -4220,7 +4230,7 @@ priv fn g4_serve_conn(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str, m
     }
 }
 
-priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState, mut vcache: QVocabCsr) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState, mut vcache: QVocabCsr) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let allow = q_route_allow(req.path)
     let ct_for_access = if req.method == "POST" && allow.len() > 0u64 && !q_route_method_allowed(req.path, req.method) {
         "application/json"
@@ -4361,6 +4371,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         resp.push_u64(e.cache_reused)
         resp.push(",\"prompt_n\":")
         resp.push_u64(r.prompt_tokens - e.cache_reused)
+        sr_timings_tail(mut resp, r.prompt_tokens - e.cache_reused, r.generated_tokens, r.prompt_ns, r.decode_ns)
         resp.push("}}")
         q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
@@ -4412,6 +4423,7 @@ priv fn g4_handle_request(fd: std.os.Fd, mut e: G4Engine, st: u64, chat_tmpl: st
         resp.push_u64(e.cache_reused)
         resp.push(",\"prompt_n\":")
         resp.push_u64(r.prompt_tokens - e.cache_reused)
+        sr_timings_tail(mut resp, r.prompt_tokens - e.cache_reused, r.generated_tokens, r.prompt_ns, r.decode_ns)
         resp.push("}}")
         q_send_json_req(fd, "200", resp, origin, hs.request_id, false)?
         return ()
@@ -4498,7 +4510,7 @@ priv fn g4_serve_conn_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: 
     }
 }
 
-priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState, mut vcache: QVocabCsr) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
+priv fn g4_handle_request_spec(fd: std.os.Fd, mut e: G4Engine, mut d: D4Engine, st: u64, n_draft: u64, chat_tmpl: str, req: HttpRequest, mut hs: HttpState, mut vcache: QVocabCsr) -> () needs { MetalSys, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Clock, lbt.CAlloc, lbs.CAlloc, lbs.LibM, std.sys.Stdio, std.sys.Env } fails { std.Malformed, std.sys.IoError, EngineFail, lbt.OutOfMemory } {
     let allow = q_route_allow(req.path)
     let ct_for_access = if req.method == "POST" && allow.len() > 0u64 && !q_route_method_allowed(req.path, req.method) {
         "application/json"

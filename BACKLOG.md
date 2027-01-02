@@ -178,6 +178,23 @@ scope, measurement, guardrails) is in
   do: the same two-run check for Gemma-4 and on the servers (cold vs
   cached-prefix).
 
+- **Mac server `timings` (Qwen done, Gemma4 open):** the Qwen server now
+  reports the llama.cpp fields `cache_n`, `prompt_n`, `prompt_ms`,
+  `prompt_per_second`, `predicted_n`, `predicted_ms` and
+  `predicted_per_second` on both the JSON responses and the streaming final
+  chunk (which previously carried no timings at all). `prompt_ns` is measured
+  around `q_prepare_prompt` and `decode_ns` from the end of prefill to the
+  last token, so client wall time minus `prompt_ms + predicted_ms` is the
+  request overhead that client-side SSE timing used to hide. The field writer
+  (`serve_common.sr_timings_tail`) and the timed final frames
+  (`sse_finish_timed`, `sse_finish_completion_timed`) are shared, so Gemma4
+  only needs its own ns measurements. Gemma4 uses it on its single-request
+  chat and completion JSON; still open: Gemma4 streaming and its DFlash path,
+  the batched slot path, and `tools/server_protocol_test.py` assertions for the
+  fields (the payload builders are covered by unit tests in
+  `serve_common.blood`; Qwen's fields were also checked on the wire, Gemma4's
+  were not).
+
 - **Gemma-4 pp512 gap vs oMLX:** vein paired profile improved from 478.1 to
   460.9 ms (~3.7% tps, ~1105-1110 t/s in quiet windows) vs oMLX 1051 avg
   (1167 warmed); dense/MoE kernels are near the fp16 TensorOps limit with the
