@@ -25,7 +25,7 @@ measured evidence.
 | ID | Experiment | Scope | Effort | Impact | Depends on | Status |
 |---|---|---|---:|---|---|---|
 | R01 | Protected-driver fused multi-op subgraph hill-climbing (`gfx1151` first, Metal second) | `blood_gpu/`, `gufo_host/`, `tools/bench_ab.py`, `shaders/mac/` | L | 1.5× north-star prefill / UMA fusion | `fram` online (`gfx1151`), `tools/nll_gate.py` | QUEUED |
-| R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; four false refusals found, no unsoundness or miscompilation; next: services, maps, `break`/`continue`) |
+| R02 | Differential fuzzer + delta-shrinker for Blood (`compiler/own/` and VM/LLVM/GPU) | `tools/blood_fuzz.py`, `tools/test_blood_fuzz.py`, `huaxel/blood` (`upstream/README.md`) | M | compiler soundness | local Blood `0.0.28`; GPU lanes need `fram` | IN PROGRESS (typed generator with reference model; nine false refusals found, no unsoundness or miscompilation; next: services, maps, `break`/`continue`) |
 | R03 | Machine-checked equivalence for GGUF quant math: dequant (Q4_K/Q5_K/Q6_K/Q8_0), the row-dot reference budget, and the gfx1151 lowering | `tools/quant_equiv.py`, `tools/quant_crosscheck.py`, `tools/quant_dot.py`, `tools/quant_fuzz.py`, `tools/quant_gpu_ref.py`, `tools/ggml_dequant.c`, `docs/quant-equivalence.md`, `libs/gguf_quant/` | M | bit-exact quant parity | z3 binary (`nixpkgs#z3`); `libggml-base` for the anchor; `fram` (gfx1151) for the lowering lane | DONE (69/69 SMT lemmas, 7/7 proof controls, model ≡ Blood at -O0 and -O3 ≡ upstream ggml over 231,264 values, 7/7 cross-check controls, 6/6 row-dot budget cases in both lanes, derived gate with ≥2x headroom over 8 widths and 3/3 controls, boundary-dense corpus over 153,600 values with 4/4 reach controls, gfx1151 lowering 74/74 checks with 49,152 oracle weights equal to the model; `just quant-equiv`, `just kernels-verify-remote`; one encoder bug found and fixed) |
 
 ---
@@ -92,7 +92,7 @@ effects, and LLVM/GPU lowering).
 duplicates of already-known limitations after narrowing the grammar and
 deduplication signature.
 
-**Status (2027-01-01, release `v0.0.30 #76630ce8`, macOS arm64):** eight kinds of valid program refused by the ownership checker, no invalid
+**Status (2027-01-01, release `v0.0.30 #76630ce8`, macOS arm64):** nine kinds of valid program refused by the ownership checker, no invalid
 program accepted, no miscompilation.
 
 - **Typed generator** (`tools/blood_fuzz_typed.py`, `--families typed`): invents
@@ -103,7 +103,9 @@ program accepted, no miscompilation.
   functions are used at random types, and arena slices hold elements that own
   memory, are cut into sub-slices, and are read during cleanup. Structs and enums
   hold `view` and slice fields, which are replaced, rewritten directly or through
-  a `mut` call, copied out, and read during cleanup.
+  a `mut` call, copied out, and read during cleanup. Structs also hold fixed-size
+  arrays, whose elements and ranges are viewed, and `mut` calls store a view of one
+  struct in another.
   A Python model computes the expected result without Blood. About 40% of
   programs get one deliberate violation, which must be refused with the
   diagnostic of the rule it breaks. There are twelve kinds: use after move, move
@@ -123,8 +125,8 @@ program accepted, no miscompilation.
   the right rule, and one valid program was refused (false refusal 8). Separately,
   150 each of the three view violations were refused for the right rule.
 - **False refusals:** found in earlier runs; reproducers and upstream links are in
-  `upstream/issues/08-ownership-false-refusals.md`. The generator avoids 1 to 3 and
-  5 to 7 so they cannot hide other findings; `known_bugs=True` brings back all of
+  `upstream/issues/08-ownership-false-refusals.md`. The generator avoids 1 to 3,
+  5 to 7 and 9 so they cannot hide other findings; `known_bugs=True` brings back all of
   those but 3. 4 (seed 5066) and 8 (seed 900666) are rare and can still appear.
 - **Shared messages:** findings with the same message are counted as duplicates, but
   7 and 8 share one and differ in cause. `duplicate_summaries` lists their seeds.
@@ -139,12 +141,12 @@ program accepted, no miscompilation.
   violations were refused.
 - **Disk:** each run uses its own compiler cache, emptied every 60 batches and
   deleted at the end. It peaked at 3.5 GB with ten programs per batch.
-- **Sensitivity to `fd5c117b8`** (the ownership hole closed in `v0.0.30`): compilers
-  built from the commit before it and from it differ on the same 150 violations of
-  each kind. Before, 49 `rebind_under_view` cases passed the access check and were
-  stopped only by the later BIR verifier, and 4 `view_escapes` cases got another
-  rule's message. After, all are refused for the right rule. None was accepted
-  before the fix, so this shows a weaker check, not unsafe code being compiled.
+- **Sensitivity to `fd5c117b8`** (the ownership hole closed in `v0.0.30`): the
+  compiler built from the commit before it accepts and runs 72 of 100 programs that
+  replace a struct after a `mut` call stored a view of it elsewhere, while that view
+  is still read. The compiler built from the fix refuses all 100 for the right rule.
+  The accepted programs compute the expected value, and ASan reports nothing on the
+  one checked, so this shows a broken ownership rule, not memory corruption.
 - **Arena blind spot:** ASan does not report a read of arena memory after its
   `provide` block ends; a C helper that kept the pointer read it unnoticed in
   both ASan lanes. For arena slices only a wrong value or a wrong verdict can
@@ -152,7 +154,7 @@ program accepted, no miscompilation.
 - **Limits:** the typed family has no services, maps, trait-bound generics beyond
   `std.Clone`, or `break`/`continue`, and one error type. Twelve violation kinds do not
   cover the ownership rules, so this is not evidence that the checker is sound.
-- **Next:** add inline arrays, services, maps and `break`/`continue`, to the typed generator, then AMDGCN/SPIR-V lanes on `fram`.
+- **Next:** add services, maps and `break`/`continue` to the typed generator, then AMDGCN/SPIR-V lanes on `fram`.
 
 ```sh
 # v0.0.28 is upstream's pinned seed compiler; run from the blood checkout.

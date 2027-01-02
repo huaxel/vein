@@ -1,4 +1,4 @@
-# [compiler] Eight valid programs refused by the ownership checker
+# [compiler] Nine valid programs refused by the ownership checker
 
 Status (2027-01-01):
 
@@ -10,10 +10,11 @@ Status (2027-01-01):
   It duplicates the second example of anomalyco/blood#12095, filed earlier; the issue does not link it yet.
 - 4: filed as https://github.com/anomalyco/blood/issues/14392, after a recheck on `v0.0.30` and `dev`
   `5de94c901`.
-- 5 to 8: not posted, and not yet rechecked on `dev`. 8 may share a cause with 4.
+- 5 to 9: not posted. 8 may share a cause with 4.
 
 1 and 3 were rechecked on `v0.0.29` (`#c8e66b85`) and `dev` `911c8b2ff` before posting. 1 to 4 still
-reproduce on `v0.0.30` (`#76630ce8`), as do 5 to 8. Another user confirmed 3 on `v0.0.30`, Linux x86_64.
+reproduce on `v0.0.30` (`#76630ce8`), as do 5 to 9. All nine still reproduce on `dev`
+`c69945215`. Another user confirmed 3 on `v0.0.30`, Linux x86_64.
 
 Found by `tools/blood_fuzz.py --families typed`. 1 to 3 reproduce on `dev`
 `7b0ccc4bb` (`0.0.29 #094871af`) and on release `v0.0.28`, macOS arm64; 4 on releases `v0.0.29` and
@@ -81,6 +82,23 @@ passed to a call, and `size` returns a number, so nothing keeps the view.
 - Accepted when `size` returns `p.len()` without the closure.
 - Also refused when the closure reads `p.clone()` held in a local, although that is an owned copy.
   Accepted when it reads `std.text.concat(p, "")`.
+
+No closure is needed when the function is generic. This is refused the same way, at the `dup`:
+
+```blood
+fn dup<T: std.Clone>(x: T) -> Vec<T> { [x.clone(), x.clone()] }
+
+fn f() -> u64 {
+    let o: Option<str> = .Some("ab")
+    let w: view Option<str> = o
+    match w {
+        .Some(b) => dup<str>(b).len()
+        .None => 0u64
+    }
+}
+```
+
+It is accepted as `match o`, or when `b` is read directly or by a function that is not generic.
 
 ## 3. A closure that writes one field conflicts with a view of another field
 
@@ -265,3 +283,75 @@ Accepted after any one of these changes:
 - `p` is a local instead of a `move` parameter.
 - `p` is not moved into `x`.
 - The later `replace` is written as `x.r = x.r.clone()`.
+
+## 9. A struct's sources stay locked after a call stored a view of it in another struct
+
+```blood
+namespace repro
+
+struct H { a: view str }
+struct Out { h: view H }
+
+fn stash(mut out: Out, x: H) { out.h = x }
+
+fn f() -> u64 {
+    let q = "ab"
+    {
+        let k = H { a: q }
+        let first = H { a: q }
+        let o = Out { h: first }
+        stash(mut o, k)
+    }
+    let old = std.mem.replace(mut q, "xyz")
+    old.len() + q.len()
+}
+
+test "t" {
+    assert f() == 5u64
+}
+```
+
+`blood test` reports `[access] rejected live_view` at the `replace`, although `k`, `first` and `o` ended
+with the block. `move q` there is refused too.
+
+Accepted after any one of these changes:
+
+- `stash(mut o, k)` is written as `o.h = k`.
+- `k` or `first` views another string.
+- `q` is assigned (`q = "xyz"`) instead of passed to `replace`.
+
+The same call is refused with `view_escapes` when the struct's sources end at different times:
+
+```blood
+fn f(p: str) -> u64 {
+    {
+        let q = "cd"
+        let k = H2 { a: p, b: q }
+        let first = H2 { a: p, b: q }
+        let o = Out2 { h: first }
+        stash2(mut o, k)
+    }
+    p.len()
+}
+```
+
+`H2` has two `view str` fields. It is accepted as `o.h = k`, or when `p` is not read after the block.
+
+Reading a source through a generic call is refused with `view_escapes` as well, at the `dup`:
+
+```blood
+fn dup<T: std.Clone>(x: T) -> Vec<T> { [x.clone(), x.clone()] }
+
+fn f() -> u64 {
+    let p = "ab"
+    let k = H { a: p }
+    let q = "cd"
+    let m = H { a: q }
+    let o = Out { h: k }
+    stash(mut o, m)
+    let n = dup<str>(p).len()
+    n + o.h.a.len()
+}
+```
+
+It is accepted without the `stash`, or when `p` is read directly or by a function that is not generic.

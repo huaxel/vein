@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import unittest
 from unittest import mock
 
@@ -93,6 +94,29 @@ ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0
         self.assertRegex(src, r"struct H\d+_t \{[^}]*: view ")
         self.assertRegex(src, r"struct H\d+_t \{[^}]*: \[")
         self.assertRegex(src, r"enum K\d+_t \{.*: view ")
+
+    def test_typed_programs_view_inline_arrays_and_stash_views(self) -> None:
+        programs = [bf.blood_fuzz_typed.generate(seed, "t") for seed in range(60)]
+        src = "\n".join(p.helpers() + p.body() for p in programs)
+        self.assertRegex(src, r"struct S\d+_t \{[^}]*; \d\]")
+        self.assertRegex(src, r"let w\d+: view .* = \w+(\.f\d)*\[\d\]")
+        self.assertRegex(src, r"let w\d+: \[.*\] = \w+(\.f\d)*\[\d\.\.\d\]")
+        self.assertRegex(src, r"stash_\w+\(mut o\d+, k\d+\)")
+
+    def test_names_bound_from_a_named_view_count_as_one(self) -> None:
+        t = bf.blood_fuzz_typed
+        text = t.opt(t.STR)
+        for head, expected in (("w1", True), ("w1.f0", True), ("x1", False)):
+            gen = t.Gen(1, "t")
+            gen.match(text, head, lambda env: None, "view", 9)
+            self.assertEqual(bool(gen.from_view), expected, head)
+            self.assertTrue(all(gen.named_view(n) for n in gen.from_view))
+
+    def test_typed_identifiers_fit_the_length_limit(self) -> None:
+        # Seed 1301176 nests generic types deeply enough to need shortened names.
+        program = bf.blood_fuzz_typed.generate(1301176, "t1301176")
+        src = "\n".join(program.helpers() + program.body())
+        self.assertLessEqual(max(map(len, re.findall(r"\w+", src))), 128)
 
     def test_model_unwinds_like_blood(self) -> None:
         t = bf.blood_fuzz_typed

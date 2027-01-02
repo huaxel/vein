@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import random
+import zlib
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -43,9 +44,9 @@ HOLE_RULES = {
 
 @dataclass(frozen=True)
 class Ty:
-    kind: str  # int str atom tok vec opt struct enum slice view
+    kind: str  # int str atom tok vec arr opt struct enum slice view
     name: str  # Blood spelling
-    args: tuple = ()  # vec/opt/slice: (T,); struct: fields; enum: variants (tuples of fields)
+    args: tuple = ()  # vec/opt/slice: (T,); arr: T once per element; struct: fields; enum: variants (tuples of fields)
 
     @property
     def head(self) -> str:
@@ -54,7 +55,9 @@ class Ty:
 
     @property
     def key(self) -> str:
-        return "".join(ch if ch.isalnum() else "_" for ch in self.name)
+        """The type's name as part of an identifier, which Blood limits to 128 bytes."""
+        key = "".join(ch if ch.isalnum() else "_" for ch in self.name)
+        return key if len(key) <= 90 else f"{key[:80]}_{zlib.crc32(self.name.encode()):08x}"
 
     def any(self, kind: str) -> bool:
         if self.kind == kind:
@@ -85,6 +88,14 @@ def vec(t: Ty) -> Ty:
     return Ty("vec", f"Vec<{t.name}>", (t,))
 
 
+def arr(t: Ty, n: int) -> Ty:
+    return Ty("arr", f"[{t.name}; {n}]", (t,) * n)
+
+
+def slice_of(t: Ty) -> Ty:
+    return Ty("slice", f"[{t.name}]", (t,))
+
+
 def opt(t: Ty) -> Ty:
     return Ty("opt", f"Option<{t.name}>", (t,))
 
@@ -101,7 +112,7 @@ def hash_value(t: Ty, v) -> int:
         for b in v.encode():
             h = mix(h, b)
         return h
-    if t.kind in ("vec", "slice"):
+    if t.kind in ("vec", "arr", "slice"):
         h = 7
         for x in v:
             h = mix(h, hash_value(t.args[0], x))
@@ -369,6 +380,7 @@ class Gen:
     def reset(self) -> None:
         self.vars: dict[str, Var] = {}
         self.locks: list[str] = []  # places with a live view
+        self.from_view: set[str] = set()  # names bound by matching on a named view
         self.pins: list[str] = []  # variables a pending defer still uses
         self.can_return = True
         self.fail_to = ""  # where a failure goes: "" (not allowed), "caller", "catch"
@@ -404,6 +416,7 @@ class Gen:
             f"fn gate_{g}<T>(c: i64, k: i64, move x: T) -> T fails {{ Bad_{g} }} {{ if c == k {{ fail Bad_{g} {{ n: k }} }}; move x }}",
             f"fn fill_{g}<T: std.Clone>(mut s: [T], x: T) -> i64 {{ let i = 0u64; while i < s.len() {{ s[i] = x.clone(); i = i + 1u64 }}; s.len().to_i64() }}",
         ]
+        self.types += [arr(self.owned_type(), self.r.randint(1, 3)) for _ in range(2)]
         for i in range(self.r.randint(2, 4)):
             fields = tuple(self.r.choice(self.types) for _ in range(self.r.randint(2, 4)))
             if self.atomics and self.r.random() < 0.4:
@@ -412,6 +425,7 @@ class Gen:
             fs = ", ".join(f"f{j}: {ft.name}" for j, ft in enumerate(fields))
             self.decls.append(f"struct {t.name} {{ {fs} }}")
             self.types += [t, vec(t) if t.inline_atom else self.r.choice([vec, opt])(t)]
+        self.types.append(arr(self.r.choice([t for t in self.borrowable() if t.kind == "struct"] or [STR]), 2))
         for i in range(self.r.randint(1, 3)):
             self.types.append(self.make_enum(f"E{i}_{self.tag}", self.borrowable()))
         for _ in range(2):
@@ -426,6 +440,9 @@ class Gen:
         ]
         for t in self.types + self.linear + [self.tok] + [ATOM] * self.atomics:
             self.help(t)
+            if t.kind == "arr":
+                self.help(slice_of(t.args[0]))
+                self.help(vec(t.args[0]))  # a slice field may bind a new vector
         self.make_holders()
 
     def make_holders(self) -> None:
@@ -436,7 +453,7 @@ class Gen:
             out = []
             for _ in range(self.r.randint(1, 3)):
                 t = self.r.choice([t for t in self.types if t.kind != "int"])
-                elem = Ty("slice", f"[{t.args[0].name}]", t.args) if t.kind == "vec" else None
+                elem = slice_of(t.args[0]) if t.kind in ("vec", "arr") else None
                 out.append(elem if elem and self.r.random() < 0.5 else Ty("view", f"view {t.name}", (t,)))
             out.insert(self.r.randint(0, len(out)), INT)
             return tuple(out)
@@ -468,7 +485,11 @@ class Gen:
         self.decls.append(f"enum {t.name} {{ {', '.join(f'V{i} {{ {spell(fs)} }}' for i, fs in enumerate(t.args))} }}")
         for t in self.holders:
             self.help(t)
-            self.decls.append(f"fn whole_{t.key}(x: {t.name}) -> view {t.name} from {{ x }} {{ x }}")
+            self.decls += [
+                f"fn whole_{t.key}(x: {t.name}) -> view {t.name} from {{ x }} {{ x }}",
+                f"struct Out_{t.key} {{ f0: view {t.name}, f1: i64 }}",
+                f"fn stash_{t.key}(mut out: Out_{t.key}, x: {t.name}) {{ out.f0 = x }}",
+            ]
 
     def pair(self, a: Ty, b: Ty) -> Ty:
         return Ty("struct", f"Pair_{self.tag}<{a.name}, {b.name}>", (a, b))
@@ -515,7 +536,7 @@ class Gen:
             b = "x"
         elif t.kind == "atom":
             b = "x.load(std.sync.Ordering.Relaxed).to_i64()"
-        elif t.kind in ("str", "vec", "slice"):
+        elif t.kind in ("str", "vec", "arr", "slice"):
             start = 11 if t.kind == "str" else 7
             item = "x.byte(i).to_i64()" if t.kind == "str" else f"{self.hname(t.args[0])}(x[i])"
             b = f"let h = {start}i64; let i = 0u64; while i < x.len() {{ h = (h * 31i64 + {item}) {m}; i = i + 1u64 }}; h"
@@ -625,6 +646,9 @@ class Gen:
         if t.kind == "vec":
             xs = [self.expr(t.args[0], d, pure) for _ in range(self.r.randint(0, 3 if d < 3 else 1))]
             return Expr(f"[{', '.join(x.text for x in xs)}]", lambda env: [x.run(env) for x in xs])
+        if t.kind == "arr":
+            xs = [self.expr(ft, d, pure) for ft in t.args]
+            return Expr(f"[{', '.join(x.text for x in xs)}]", lambda env: [x.run(env) for x in xs])
         if t.kind == "opt":
             if self.r.random() < 0.3:
                 return Expr(".None", lambda env: None)
@@ -691,6 +715,11 @@ class Gen:
             self.hole("use_after_move", self.feed_text(f"{self.hname(t)}({name})")),
         ]
 
+    def named_view(self, path: str) -> bool:
+        """Whether `path` is read through a `let` of view type (anomalyco/blood#1610)."""
+        root = path.split(".")[0].split("[")[0]
+        return root.startswith("w") or root in self.from_view
+
     def scoped(self, make: Callable[[], list[Stmt]]) -> Block:
         """Generate a nested block: its locals, locks and pins end with it."""
         outer, locks, pins = set(self.vars), list(self.locks), list(self.pins)
@@ -732,7 +761,7 @@ class Gen:
                 self.s_replace, self.s_field_cycle, self.s_revive, self.s_element, self.s_closure,
                 self.s_call, self.s_call, self.s_destructure, self.s_fail,
                 self.s_generic, self.s_generic, self.s_slice_write]
-        nested = [self.s_if, self.s_loop, self.s_view, self.s_match_move, self.s_match_move,
+        nested = [self.s_if, self.s_loop, self.s_view, self.s_inline, self.s_inline, self.s_match_move, self.s_match_move,
                   self.s_match_view, self.s_linear, self.s_linear, self.s_defer, self.s_defer, self.s_return, self.s_escape,
                   self.s_try, self.s_try, self.s_mut_closure, self.s_mut_closure, self.s_arena, self.s_arena,
                   self.s_holder, self.s_holder, self.s_holder]
@@ -844,8 +873,8 @@ class Gen:
         return [Stmt(lambda ind: [ind + x for x in lines], run)]
 
     def s_element(self, depth: int) -> list[Stmt]:
-        """Write through and read back one vector element."""
-        p = self.pick("write", lambda t: t.kind == "vec" and t.args[0].kind != "int")
+        """Write through and read back one vector or array element."""
+        p = self.pick("write", lambda t: t.kind in ("vec", "arr") and t.args[0].kind != "int")
         if not p:
             return []
         path, t = p
@@ -1034,12 +1063,45 @@ class Gen:
 
         return [self.block(self.scoped(make))]
 
+    def s_inline(self, depth: int) -> list[Stmt]:
+        """A view or slice into the inline storage of an array."""
+        p = self.pick("read", lambda t: t.kind == "arr")
+        if not p:
+            return []
+        path, t = p
+        root, et, get = path.split(".")[0], t.args[0], self.ref(path)
+        whole = self.vars[root]
+        w, tmp, k = self.fresh("w"), self.fresh("x"), self.r.randrange(len(t.args))
+        a = self.r.randint(0, k)
+        cut = self.r.random() < 0.5
+        vt = slice_of(et) if cut else et
+        at = f"[{a}..{k + 1}]" if cut else f"[{k}]"
+
+        def let(env: dict) -> None:
+            xs = get(env).get()
+            env[w] = Ref([Span(xs, a, k + 1 - a)], 0) if cut else Ref(xs, k)
+
+        def make() -> list[Stmt]:
+            self.vars[w] = Var(vt, "cut" if cut else "view", size=k + 1 - a)
+            self.locks.append(path)
+            out = [self.line(f"let {w}: {vt.name if cut else 'view ' + vt.name} = {path}{at}", let)]
+            out += self.stmts(self.r.randint(0, 2), depth + 1)
+            if whole.kind in ("own", "mut") and whole.ty.cloneable:
+                out.append(self.hole("rebind_under_view", f"{root} = {self.literal(whole.ty, 2, True).text}"))
+            if whole.kind in ("own", "mut") and et.cloneable:
+                out.append(self.hole("write_under_view", f"{path}[{k}] = {self.literal(et, 2, True).text}"))
+            lit = self.literal(t, 1, True).text
+            out.append(self.hole("view_escapes", "{", f"    let {tmp}: {t.name} = {lit}", f"    {w} = {tmp}{at}", "}"))
+            return out + [self.feed(w, vt)]
+
+        return [self.block(self.scoped(make))]
+
     def block(self, b: Block) -> Stmt:
         return Stmt(lambda ind: [ind + "{", *b.text(ind + "    "), ind + "}"], b.run, [b])
 
     def s_escape(self, depth: int) -> list[Stmt]:
         """An outer view that is re-pointed; the hole points it at a local that ends first."""
-        p = self.pick("read", lambda t: t.kind in ("str", "vec"))
+        p = self.pick("read", lambda t: t.kind in ("str", "vec", "arr"))
         if not p:
             return []
         path, t = p
@@ -1083,6 +1145,8 @@ class Gen:
                     ))
                 elif n:
                     self.vars[n] = Var(ft, kind)
+                    if kind == "view" and self.named_view(head):
+                        self.from_view.add(n)
             out += self.stmts(self.r.randint(0, 2), depth + 1)
             for n, ft in zip(names[i], variants[i]):
                 if n and n in self.vars and not self.vars[n].moved:
@@ -1222,7 +1286,7 @@ class Gen:
         ok = [t.args[0] for t in self.types if t.kind == "vec" and t.cloneable]
         p = self.pick("read", lambda t: t in ok)
         # anomalyco/blood#1610: a named view can't be passed to a function that clones it.
-        if not p or (p[0].startswith("w") and not self.known_bugs):
+        if not p or (self.named_view(p[0]) and not self.known_bugs):
             return []
         get = self.ref(p[0])
         e = Expr(f"dup_{self.tag}<{p[1].name}>({p[0]})", lambda env: [copy.deepcopy(get(env).get()) for _ in range(2)])
@@ -1348,16 +1412,22 @@ class Gen:
     def source(self, ft: Ty, pre: list[Stmt], fresh: bool) -> tuple[str, str, Callable[[dict], object]]:
         """(place, text, value) for a view or slice field; may bind a new owner in `pre`."""
         owner = ft.args[0] if ft.kind == "view" else vec(ft.args[0])
-        ps = [] if fresh else self.places("read", lambda t: t in (owner, ft))
+        base = ft.args[0]
+        ps = [] if fresh else self.places(
+            "read", lambda t: t in (owner, ft) or (t.kind == "arr" and t.args[0] == base)
+        )
         if self.only is not None and not fresh:
             ps = [p for p in ps if p[0].split(".")[0] in self.only]
             if not ps:
                 raise NoSource
-        path = self.r.choice(ps)[0] if ps else None
+        path, found = self.r.choice(ps) if ps else (None, owner)
         if path is None:
             path, s = self.bind(owner, self.literal(owner, 1, True))
             pre.append(s)
         get = self.ref(path)
+        if ft.kind == "view" and found != owner:
+            k = self.r.randrange(len(found.args))
+            return path, f"{path}[{k}]", lambda env: Ref(get(env).get(), k)
         if ft.kind == "view":
             return path, path, get
         return path, f"{path}[..]", lambda env: get(env).get()
@@ -1380,7 +1450,7 @@ class Gen:
         inner = ", ".join(f"f{j}: {x}" for j, x in enumerate(texts))
         if t.kind == "enum":
             return Expr(f"{t.name}.V{i} {{ {inner} }}", lambda env: (i, [g(env) for g in gets])), held
-        named_view = any(x.startswith("w") for x in texts)  # anomalyco/blood#1610
+        named_view = any(self.named_view(x) for x in texts)  # anomalyco/blood#1610
         made = self.r.random() < 0.4 and not named_view
         text = f"mk_{t.key}({', '.join(texts)})" if made else f"{t.name} {{ {inner} }}"
         return Expr(text, lambda env: [g(env) for g in gets]), held
@@ -1442,6 +1512,59 @@ class Gen:
                 self.feed(w, t),
             ]))]
 
+        def stash() -> list[Stmt]:
+            """A view of the holder kept in another struct, usually by a `mut` call."""
+            return [self.block(self.scoped(stashed))]
+
+        def stashed() -> list[Stmt]:
+            call, out = self.r.random() < 0.7, []
+            # Blood wrongly keeps the owners locked after such a call, so a call gets a holder
+            # and owners of its own that end with this block and that nothing else uses. See
+            # upstream/issues/08-ownership-false-refusals.md.
+            fresh = call and not self.known_bugs
+            before = set(self.vars)
+
+            def holder() -> tuple[str, Expr] | None:
+                got = limited(lambda: self.holder_value(t, out, fresh))
+                if got is None:
+                    return None
+                name, (e, new) = self.fresh("k"), got
+                self.locks.extend(p for ps in new.values() for p in ps)
+                out.append(self.line(
+                    f"let {name}: {t.name} = {e.text}", lambda env: env.__setitem__(name, Ref([e.run(env)], 0))
+                ))
+                return name, e
+
+            first = holder()
+            kept = holder() if fresh else (k, Expr(last, lambda env: None))
+            if first is None or kept is None:
+                return []
+            held_by, again = kept[0], kept[1].text
+            o, tmp, n = self.fresh("o"), self.fresh("k"), self.r.randint(0, 99)
+
+            def put(x: str) -> str:
+                return f"stash_{t.key}(mut {o}, {x})" if call else f"{o}.f0 = {x}"
+
+            owners = {n: v for n, v in self.vars.items() if n not in before} if fresh else {}
+            self.vars = {n: v for n, v in self.vars.items() if n not in owners}
+            inner = self.scoped(lambda: self.stmts(self.r.randint(0, 2), depth + 1)).stmts
+            self.vars.update(owners)
+            return [
+                *out,
+                self.line(
+                    f"let {o}: Out_{t.key} = Out_{t.key} {{ f0: {first[0]}, f1: {n}i64 }}",
+                    lambda env: env.__setitem__(o, Ref([[env[first[0]], n]], 0)),
+                ),
+                self.line(put(held_by), lambda env: env[o].get().__setitem__(0, env[held_by])),
+                *inner,
+                self.hole("rebind_under_view", f"{held_by} = {again}"),
+                self.hole("view_escapes", "{", f"    let {tmp}: {t.name} = {again}", f"    {put(tmp)}", "}"),
+                self.line(
+                    self.feed_text(f"{self.hname(t)}({o}.f0)"),
+                    lambda env: env["acc"].set(mix(env["acc"].get(), hash_value(t, env[o].get()[0].get()))),
+                ),
+            ]
+
         def views() -> list[int]:
             return [j for j, ft in enumerate(t.args) if ft.kind == "view"] if t.kind == "struct" else []
 
@@ -1470,7 +1593,7 @@ class Gen:
                 return []
             path, text, get = got
             call = not direct or self.r.random() < 0.5
-            if call and (path.startswith("w") or stored) and not self.known_bugs:
+            if call and (self.named_view(path) or stored) and not self.known_bugs:
                 return []
             held[j] = [path]
             self.locks.append(path)
@@ -1505,7 +1628,7 @@ class Gen:
                 early = early or set(self.vars)
             for _ in range(self.r.randint(1, 4)):
                 out += self.r.choice([
-                    rebind, rebind, whole, take, put, lambda: [self.feed(k, t)],
+                    rebind, rebind, whole, stash, stash, take, put, lambda: [self.feed(k, t)],
                     lambda: self.stmts(1, depth + 1),
                 ])()
             writable = [
