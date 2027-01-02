@@ -3321,7 +3321,15 @@ priv fn m_prefill_step(
         plen = end - cur
     }
     if plen > PREFILL_SLICE {
+        // Never leave a final slice under the 96-row floor the mixer-down kernel
+        // implements (`HcDownF16Gemm` refuses n < 96): take the rest of the pass
+        // instead, which the buffers already cover because they are sized for the
+        // longest pass of the prompt.
+        let rest = end - cur
         plen = PREFILL_SLICE
+        if rest - plen < PREFILL_MIN {
+            plen = rest
+        }
     }
     let pb = pbuf
     pb.d2_feats = if slots[si].pf_use_d2 { slots[si].pf_feats } else { 0u64 }

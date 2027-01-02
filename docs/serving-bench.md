@@ -215,8 +215,39 @@ above 4,096 tokens on their own are fine even for 36 requests over 120 s, since
 no pass can pack them, and speculation is not involved. A prompt near 20k
 tokens also triggers it alone. `--seed 7` reproduces the crash
 at the same request every time. It reproduced on both sides of the admission
-change, so it is older than that change. Cause unknown, and this work changed
-no scheduler code.
+change, so it is older than that change.
+
+### Cause and fix (2027-01-02)
+
+The exit was never a HIP error. `27901` is `hip_ok`'s encoding of a kernel
+failure, `site * 1000 + 900 + |rc| % 100`, so it reads as site 27, rc -1:
+`Layer.hc_down`, the mixer-down projection. Instrumenting `gk_hc_down` printed
+`hc_down refused, n=48 rank=256 hc=8192 hip=no error`: the kernel was asked for
+a 48-token batch. `HcDownF16Gemm` works in whole 64-row tiles and returns false
+for `n_tokens < 96` by design, the shim maps that refusal to -1, and the host
+treats any -1 as fatal.
+
+The 48 rows came from the slice clamp in `m_prefill_step`: a pass is emitted in
+`PREFILL_SLICE` (512) token slices, so the last slice of a pass can be any
+remainder, including one under the 96-row floor. Nothing enforced it, so a
+single short final slice killed every slot. The same 96-row floor is why prompts
+under 96 tokens cannot join a packed pass.
+
+The fix takes the rest of the pass instead of a final slice under 96 rows
+(`gufo_host/host/serve_multi.blood`, `m_prefill_step`); the buffers already cover
+it, because they are sized for the longest pass of the prompt. Measured on
+`36ecfba` + the fix, same box and model:
+
+| Load | Before | After |
+|---|---|---|
+| mixed `--long-words 2700 3600`, C=4, 90 s | exits after 25-27 requests | **80/80 clean**, 115.6 t/s |
+| solo 20,401-token request | `malformed input (code 27901)` | **7.3 s**, completes |
+| solo 17,201 / 18,801-token requests | completed | 6.2 / 6.7 s, completes |
+| `--long-share 1 --long-words 3300 3400`, C=4, 120 s | 36/36 clean, 85.2 t/s | 37/37 clean, 89.7 t/s |
+| default mix, C=4, 120 s | (unaffected) | 166/166 clean, 171.7 t/s |
+
+The one case still unmeasured is a load that mixes a >4,096-token prompt with
+short prompts *and* fills every slot, which only the first row above exercises.
 
 ## Admission order, A/B (2027-01-01)
 
